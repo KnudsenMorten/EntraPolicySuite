@@ -2,6 +2,32 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.79 - The rights check names a job queue an older installation never got
+FIX-ONLY: defects only - no feature, right, setting or schema change
+- Fix: the rights check no longer reports a job queue that an older installation never got as a missing right. It names the queue and says to re-run the install.
+- Fix: the report after an update is sent once.
+
+## 2.1.78 - Identity rights are checked on each job queue
+FIX-ONLY: defects only - no feature, right, setting or schema change
+Builds on the owner's decision: "Yes - panel for fix-only" (2026-11-10, form 80638e7a)
+- Fix: the rights check reads each job queue separately, so a right missing on one queue is reported for that queue.
+- Fix: after an update, its result and the rights check reach Invardia support within minutes instead of at the next 4-hourly report.
+
+## 2.1.77 - Public releases are published only after the owner's approval
+FIX-ONLY: defects only - no feature, right, setting or schema change
+Builds on the owner's decision: "yes go ahead" (2026-11-27)
+- Fix: the public GitHub release of a version is published only through Invardia's approval, from exactly the approved code.
+- Fix: the example server names in the scripts are now neutral.
+
+## 2.1.76 - Updates keep only the images that run, every identity's rights are checked on each update, and alert mail through a relay is clearer
+Builds on the owner's decision: "current only, no previous, ever" (2026-11-16)
+- New: after an update, the images that are no longer used are removed from your registry once a job has run on the new version, so security scans show only what runs.
+- New: each update reads the rights every Entra Policy Suite identity holds and compares them with its approved list. A missing or extra right is reported to Invardia support; nothing is changed.
+- New: the alert mail settings say which address mail comes from while your SMTP relay still sends from the old one, until a test mail from the new address passes; the sender mailbox's help text says what happens through a relay.
+- Security: a break-glass policy that requires an authentication strength is exempt only when that strength is the FIDO strength set for this install.
+- Fix: changing the sender mailbox now waits correctly while Microsoft still uses an older sign-in, keeps a scope another role still uses, says when the new sender is checked, and refuses to start on an engine too old to check it.
+- Fix: a normal update and a security image update can no longer move the web app at the same time, and an update run that finds nothing to install puts back its setting for running two at once.
+
 ## 2.1.75 - Security image updates install faster and on their own, a new overview of them, and failed alert mails are sent again
 Builds on the owner's decision: "all installs upd separately to normal updater" (2026-11-26)
 - New: Security image release overview - a page that lists each security image release for this install: when the new base image was detected, when work started, and when each update ring got it. A time Invardia holds no record of is shown as such, never estimated.

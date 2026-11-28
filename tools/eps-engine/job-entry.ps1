@@ -64,12 +64,21 @@ try {
         # ONE-SENDER-1 C (framework, 2026-11-26): during a sender change Initialize-EpsMailSender starts ONE execution of the
         # engine's job with EPS_JOB = MailProbe: the engine's OWN probe of the CANDIDATE sender (sendMail with no recipient -
         # nothing is delivered): allowed for it, denied for the probe mailbox, no tenant-wide Mail.Send. Reads only; stores
-        # nothing (the current sender's state stays). Exit 0 = verified (the switch may go on), 3 = not yet / not restricted.
+        # nothing (the current sender's state stays) - except the one after-switch check below (EPS_MAIL_PROBE_STORE = 1).
+        # Exit 0 = verified (the switch may go on), 3 = not yet, 4 = failed (see the exit line).
         $mailRx = '^[^@\s''"<>;,]{1,64}@[^@\s''"<>;,]{1,190}\.[A-Za-z]{2,24}$'
         $cand = "$env:EPS_MAIL_PROBE_SENDER"; $pm = "$env:EPS_MAIL_PROBE_MAILBOX"
         if ($cand -notmatch $mailRx -or ($pm -and $pm -notmatch $mailRx)) { Say 'MailProbe: EPS_MAIL_PROBE_SENDER / EPS_MAIL_PROBE_MAILBOX is not a mail address'; exit 2 }
-        $r = Invoke-EpsMailRestrictionCheck -ConnectionString $ConnectionString -Config ([pscustomobject]@{ Mode = 'sharedMailbox'; Sender = $cand; ProbeMailbox = $pm }) -NoStore
-        Say "MailProbe: $cand - $($r.State): $($r.Detail)"
+        # 2.1.76 (2.1.73 two-agent check A#5): after a switch Initialize-EpsMailSender starts this once more for the sender
+        # the settings NOW name, with EPS_MAIL_PROBE_STORE = 1 - that check is STORED (the current sender's own check, as
+        # the daily one), so the status report stops showing drift within minutes instead of at the next daily check.
+        # Reviewer U M1: ONLY that call stores (Test-EpsMailProbeStore); every probe of the wait loop - also one for the sender
+        # the settings already name - is a candidate check: the operator's probe mailbox, the token rule, nothing written.
+        $curCfg = if ("$env:EPS_MAIL_PROBE_STORE" -eq '1') { try { Get-EpsMailConfig -ConnectionString $ConnectionString } catch { $null } } else { $null }
+        $isCurrent = Test-EpsMailProbeStore -Store ("$env:EPS_MAIL_PROBE_STORE" -eq '1') -Config $curCfg -Candidate $cand -Probe $pm
+        $r = if ($isCurrent) { Invoke-EpsMailRestrictionCheck -ConnectionString $ConnectionString -Config $curCfg }
+             else { Invoke-EpsMailRestrictionCheck -ConnectionString $ConnectionString -Config ([pscustomobject]@{ Mode = 'sharedMailbox'; Sender = $cand; ProbeMailbox = $pm }) -NoStore }
+        Say "MailProbe: $cand - $($r.State): $($r.Detail)$(if ($isCurrent) { ' (the current sender: stored)' })"
         # 0 = verified; 3 = pending (may not send yet: Exchange's lag); 4 = failed (not restricted / not a mailbox) - final
         # (2.1.73 two-agent check A#4 / B#3: a definite failure no longer waits out the whole wait)
         exit $(if ($r.State -eq 'verified') { 0 } elseif ($r.State -eq 'pending') { 3 } else { 4 })
@@ -178,7 +187,7 @@ WHERE q.Job = 'Uplink' AND q.Status = 'Dispatched'
         # UPDATER-1: which release is approved for this install's ring (verified), and - phase 2 - its apply as the job's
         # own identity id-eps-updater (EPS-UpdateApply.ps1: no SQL; the run record below stays the engine identity's). A
         # "Run now" request is taken and closed like the uplink's.
-        foreach ($f in 'EPS-Arm', 'EPS-Install', 'EPS-UpdateApply') { . (Join-Path $sol "engine\_shared\$f.ps1") }
+        foreach ($f in 'EPS-Arm', 'EPS-Install', 'EPS-UpdateApply', 'EPS-RightsLive') { . (Join-Path $sol "engine\_shared\$f.ps1") }   # 2.1.76: RIGHTS-1.8
         # SEC-PATCH-PIPELINE-1 G3/G5: EPS_UPDATE_MODE=ImageOnly (only from the tick's checked message) = the SHORT image-only
         # path (Invoke-EpsImageOnlyUpdate); anything else = the normal update cycle, as before
         $imgMode = "$env:EPS_UPDATE_MODE" -eq 'ImageOnly'

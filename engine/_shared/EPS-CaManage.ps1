@@ -315,8 +315,15 @@ function Test-EpsCaBreakGlassExclusion {
     # group(s) or the strength templates' unshared pilot groups - never the main group or a pilot group the MFA templates share
     $fidoG = & $low $BreakGlass.FidoGroupIds; $spil = & $low $BreakGlass.StrengthPilotGroupIds
     $mfaStrength = $null -ne $strength -and (@($incAcc | Where-Object { "$($_.Method)" -ine 'FIDO' }).Count -or @($ig | Where-Object { $fidoG -notcontains $_ -and $spil -notcontains $_ }).Count)
+    # 2.1.75 review A3 = B1 (2.1.76): the strength must be THE FIDO strength (setting CA.AuthStrengthFidoName, resolved to its
+    # id in the context) - any other strength (a custom one the FIDO keys cannot meet, a WHfB-only one) could lock the FIDO
+    # break-glass accounts out. By id when both sides carry one (a body EPS-CaWrite resolved), else by name (a template body);
+    # the FIDO strength not known = not exempt (stricter, never looser)
+    $fs = $BreakGlass.FidoStrength
+    $sId = if ($null -ne $strength) { "$(Get-EpsCaV $strength 'id')" } else { '' }; $sName = if ($null -ne $strength) { "$(Get-EpsCaV $strength 'displayName')" } else { '' }
+    $fidoStrengthOk = if ($null -eq $strength) { $true } elseif (-not $fs) { $false } elseif ($sId -and "$($fs.Id)") { $sId -ieq "$($fs.Id)" } elseif ($sName -and "$($fs.Name)") { $sName.Trim() -ieq "$($fs.Name)".Trim() } else { $false }
     $grantOk = -not @($controls | Where-Object { $_ -notin 'mfa', 'block' }).Count -and -not (Get-EpsCaV $Policy 'grantControls.termsOfUse') -and -not (Get-EpsCaV $Policy 'grantControls.customAuthenticationFactors')
-    if ($IsBreakGlassPolicy -and -not $broad -and ($iu.Count -or $ig.Count) -and $grantOk -and -not $mfaStrength -and (-not $blocks -or ($trustedOut -and -not $fidoBlocked))) {
+    if ($IsBreakGlassPolicy -and -not $broad -and ($iu.Count -or $ig.Count) -and $grantOk -and -not $mfaStrength -and $fidoStrengthOk -and (-not $blocks -or ($trustedOut -and -not $fidoBlocked))) {
         return @{ Ok = $true; Exempt = $true; Text = 'a break-glass policy (it targets only the break-glass accounts)'; Missing = @() }
     }
     # TRUST-1 point 2 (Invardia 2026-11-12 Q1; review: never hide a DEFINITE lock-out): a configured account whose id could
@@ -1213,13 +1220,25 @@ function Get-EpsCaContext {
         $acc.Add(@{ Upn = $a.Upn; Method = $a.Method; Id = $id })
     }
     if (-not $acc.Count) { & $note 'no break-glass account is configured (eps.BreakGlassAccount): the break-glass check uses the group only' }
+    # 2.1.75 review A3 = B1: THE FIDO authentication strength a break-glass strength template may ask for - its name (the
+    # setting, else the catalog default) and, with Graph, its id (the same read EPS-CaOptions makes; Policy.Read.All). An id
+    # that cannot be read (or two strengths with that name) stays unknown: the check then matches by name only
+    $fsName = if ("$($s.AuthStrength.FIDO)".Trim()) { "$($s.AuthStrength.FIDO)".Trim() } else { "$($Catalog.authStrengthDefaults.FIDO)".Trim() }
+    $fsId = $null
+    if ($fsName -and -not $NoGraph) {
+        try {
+            $hit = @(Invoke-EpsGraph -Path 'v1.0/policies/authenticationStrengthPolicies?$select=id,displayName' -All | Where-Object { "$($_.displayName)".Trim() -ieq $fsName })
+            if ($hit.Count -eq 1) { $fsId = "$($hit[0].id)" } elseif ($hit.Count -gt 1) { & $note "$($hit.Count) authentication strengths are named '$fsName': the break-glass check matches the FIDO strength by name only" }
+        } catch { & $note "the authentication strengths could not be read: $($_.Exception.Message)" }
+    }
     # EPS full review 2026-11-26 (2.1.73 two-agent check, reviewer B #1): the PILOT groups of the break-glass templates, by
     # id - the only other groups a break-glass template may target and stay exempt. Known from the names already read (the
     # policy being judged has its groups resolved); a pilot group not known by id is simply not allowed (stricter, never looser)
     # MfaGroupIds (2.1.73 two-agent check B #1): the MFA-method break-glass group(s) - the only groups CA095's block may name
     $ctx.BreakGlass = @{ GroupIds = @($gids); RelatedGroupIds = @($rel); Accounts = @($acc); PilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $Names -Catalog $Catalog); MfaGroupIds = @($mfa)
                          BlockPilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $Names -Catalog $Catalog -ForBlock)
-                         FidoGroupIds = @($fido); StrengthPilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $Names -Catalog $Catalog -ForStrength) }
+                         FidoGroupIds = @($fido); StrengthPilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $Names -Catalog $Catalog -ForStrength)
+                         FidoStrength = $(if ($fsName) { @{ Name = $fsName; Id = $fsId } }) }
     $ctx
 }
 

@@ -103,6 +103,21 @@ function Test-EpsJobDue {
     @{ Due = $true; Reason = "$Schedule ($($occ.ToString('yyyy-MM-dd HH:mm')) $TimeZone)"; OccurrenceUtc = $occUtc }
 }
 
+function Test-EpsUplinkAfterUpdate {
+    <#
+      PURE. 2.1.78 (Invardia 2026-11-28, found on internal: the 02:05Z heartbeat left 52 s before the 02:06Z update run
+      ended, so the update's result and its live-rights steps waited ~4 h for the next heartbeat): start ONE heartbeat
+      (Uplink) when an update run ENDED after the heartbeat's last start - within -WithinMinutes (an older one waits for the
+      schedule). -> @{ Due; Reason }
+    #>
+    param($UpdateEndedUtc, $UplinkLastStartedUtc, [Parameter(Mandatory)][datetime]$NowUtc, [int]$WithinMinutes = 60)
+    if (-not $UpdateEndedUtc) { return @{ Due = $false; Reason = 'no finished update run' } }
+    $end = [datetime]::SpecifyKind([datetime]$UpdateEndedUtc, 'Utc'); $now = [datetime]::SpecifyKind($NowUtc, 'Utc')
+    if (($now - $end).TotalMinutes -gt $WithinMinutes) { return @{ Due = $false; Reason = "the last update run ended $([math]::Round(($now - $end).TotalMinutes)) min ago - the schedule reports it" } }
+    if ($UplinkLastStartedUtc -and [datetime]::SpecifyKind([datetime]$UplinkLastStartedUtc, 'Utc') -ge $end) { return @{ Due = $false; Reason = 'the heartbeat already started after the last update run ended' } }
+    @{ Due = $true; Reason = "the update run that ended $($end.ToString('HH:mm')) UTC is reported now (its result and live-rights steps)" }
+}
+
 function Get-EpsNextRunUtc {
     # ADMIN-WALK (2026-11-05): when the schedule starts the job next (the Jobs page's Next run). $null = manual / off / a
     # schedule it cannot read. An every-N job: the last start + N (now when it never ran or is overdue).
@@ -408,6 +423,19 @@ function Invoke-EpsTick {
             $why = & $blocked $r.Job
             if ($why) { $decisions.Add(@{ Job = $r.Job; Action = 'Skipped'; Reason = $why }); continue }
             $decisions.Add((& $start $r.Job $due.Reason $false))
+        }
+        # 2a. 2.1.78: the heartbeat right after an update run ends (Test-EpsUplinkAfterUpdate) - the schedule's start path,
+        # so the 4-hour schedule counts from this start; never a second one in the same engine check
+        $upl = @($rows | Where-Object { $_.Job -eq 'Uplink' })[0]
+        # 2.1.79 (2.1.78 reviews A L1 / B L3): not when step 2 already decided the heartbeat in this check - started, blocked
+        # (a second Skipped row) or a failed start (a second send) - only a 'NotDue' leaves it to this step
+        if ($upl -and -not $startedNow['Uplink'] -and -not @($decisions | Where-Object { $_.Job -eq 'Uplink' -and $_.Action -in 'Started', 'Skipped', 'StartFailed' }).Count) {
+            $updEnd = try { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT TOP (1) EndedAtUtc FROM eps.Run WHERE Job = N'Update' AND Status <> N'Running' AND EndedAtUtc IS NOT NULL ORDER BY EndedAtUtc DESC" } catch { $null }
+            $ua = Test-EpsUplinkAfterUpdate -UpdateEndedUtc $(if ($updEnd -is [DBNull]) { $null } else { $updEnd }) -UplinkLastStartedUtc $upl.LastStartedUtc -NowUtc $NowUtc
+            if ($ua.Due) {
+                $why = & $blocked 'Uplink'
+                if ($why) { $decisions.Add(@{ Job = 'Uplink'; Action = 'Skipped'; Reason = $why }) } else { $decisions.Add((& $start 'Uplink' $ua.Reason $false)) }
+            }
         }
         # 2b. tag a changed user / device within minutes - OPT-IN (owner 2026-10-31: "chg in directory must not by default
         # trigger a run, as there are millions of chg"). The job reads a Graph delta of the rule properties and tags only

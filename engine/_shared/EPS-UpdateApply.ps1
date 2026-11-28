@@ -143,6 +143,33 @@ function Get-EpsUpdateJobScalePatch {
     @{ Configuration = $c; From = $from; To = $to; Text = "executions at once $from -> $to (an image-only swap never waits behind a normal update)" }
 }
 
+function Invoke-EpsUpdateJobScaleConverge {
+    <#
+      2.1.76 (2.1.75 review LOW): the update job's executions at once (Get-EpsUpdateJobScalePatch, 2) converge on EVERY
+      normal run whose release check finds nothing to install (up to date, ahead, held, unreachable, refused) - before, only a code update's own roll set it, so an install whose job
+      was set back to 1 (by hand, or an older install run) kept 1 until the next code release, and an image-only swap then
+      waited in the queue behind a normal update. As the updater identity (the caller's token provider): one read of the
+      job, one configuration PATCH (no secrets, no template = no new revision, a running execution is untouched), one read
+      back. No new right: the updater already PATCHes its jobs. Never throws: @{ State (ok | converged | error); Lines }.
+    #>
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$SelfKey = 'caj-eps-update')
+    try {
+        $n = Resolve-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+        $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$(Get-EpsAcaJobResourceName -Names $n -Key $SelfKey)"
+        $sp = Get-EpsUpdateJobScalePatch -Job (Invoke-EpsArm -Path $path -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1)
+        if (-not $sp) { return @{ State = 'ok'; Lines = @('update job: executions at once as set - nothing to change') } }
+        [void](Invoke-EpsArm -Method PATCH -Path $path -ApiVersion $script:EpsApi.acajob -Body @{ properties = @{ configuration = $sp.Configuration } } -TimeoutRetry 1)
+        # reviewer T L3: the read-back names what it needs - still queue-started (Event) AND the executions at the target;
+        # "no patch needed" alone would also be true for a job that lost its trigger
+        $bc = (Invoke-EpsArm -Path $path -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1).properties.configuration
+        $bx = [int]"0$($bc.eventTriggerConfig.scale.maxExecutions)"
+        if ("$($bc.triggerType)" -ne 'Event' -or $bx -ne [int]$sp.To) { return @{ State = 'error'; Lines = @("WARNING update job: $($sp.Text) - written, but it reads back trigger '$($bc.triggerType)', $bx at once - the next run tries again") } }
+        @{ State = 'converged'; Lines = @("update job: $($sp.Text) - put right and read back") }
+    } catch {
+        @{ State = 'error'; Lines = @("WARNING update job: executions at once could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again") }
+    }
+}
+
 function Test-EpsForeignCodeImage {
     <# PURE. Is -Image (the 'eps' container's image now) on OTHER code than -RunningVersion (its first three parts)? Only a
        readable version tag counts; a digest, no tag or an unreadable one = $false (as before: swapped). #>
@@ -449,7 +476,8 @@ function Invoke-EpsUpdateApply {
           # 2.1.75 review M1: @{ SetMine { param([bool]$on) }; OtherActive { } -> bool; Sleep { param($s) } (optional) } -
           # New-EpsRollGuard (EPS-Updater.ps1). A normal update holds 'rolling' from before its database step to its last
           # read-back and waits while a short swap holds 'swapping'; a short swap holds 'swapping' and stops before ANY PATCH
-          # while 'rolling' is set. $null = no guard (as before 2.1.75)
+          # while 'rolling' is set. $null = no guard (as before 2.1.75). 2.1.76 (re-review A L1): Hold = $true keeps the
+          # mark set at the end (Held = $true) for the caller's revision step, which clears it
           [hashtable]$RollGuard = $null)
     # -Prune (IMAGE-PRUNE CONTRACT, 2.1.12): @{ Switch = <EPS_Updater_ImagePrune>; SaveRecord = { param($record) } } - the
     # clean-up after 'health' and before 'done' (its totals go to Invardia with the run); $null = no clean-up
@@ -614,6 +642,10 @@ function Invoke-EpsUpdateApply {
         & $Emit 'health' 'ok' "every job and the web app read back on $image"
         & $Log 'Info' "updated $RunningVersion -> $($Target.Version): $($rolled.Count) components on the new image"
         # IMAGE-PRUNE (contract point 1): only here - the update read back healthy; never fails the update (point 6)
+        # 2.1.76 (owner FINAL 2026-11-16, framework IMAGE-PATCH-1: "current only, no previous, ever"): this clean-up keeps
+        # current + previous; the previous release's images go in the PROVEN clean-up (-OnlyCurrent) once a job succeeded on
+        # the new image and no run from before the roll still runs (EPS-Updater: the update.prune-pending mark, also for a
+        # normal update since 2.1.76; review B M1 - deleting at the health read-back could strand a run still on the old image)
         $pr = $null
         if ($Prune) {
             $pr = try {
@@ -641,13 +673,18 @@ function Invoke-EpsUpdateApply {
             $r.Rolled = @($rolled); $r.Patched = @($patched); $r.Image = $image; $r.Mixed = $true; return $r
         }
         return (& $fail $step $msg)
-    } finally { if ($guardHeld) { try { & $RollGuard.SetMine $false } catch { & $Log 'Warning' "roll guard: the mark could not be cleared ($((("$($_.Exception.Message)") -split "`n")[0])) - it runs out on its own" } }
+    } finally {
+        # 2.1.76 (2.1.75 re-review A L1): a guard with Hold set is NOT cleared here - the caller's revision step
+        # (Complete-EpsSwapRevisions -RollGuard) runs inside the mark and clears it after (Held tells it the mark is ours)
+        if ($guardHeld -and $RollGuard.Hold) { $RollGuard.Held = $true }
+        elseif ($guardHeld) { try { & $RollGuard.SetMine $false } catch { & $Log 'Warning' "roll guard: the mark could not be cleared ($((("$($_.Exception.Message)") -split "`n")[0])) - it runs out on its own" } }
         $script:EpsArmNotice = $savedNotice; if ($work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue } }
 }
 
 # ---------------------------------------------------------------------------------------------------- IMAGE-PRUNE
 # OWNER DECISION 2026-11-12 (framework IMAGE-PATCH-1 "IMAGE-PRUNE"; "why woud we need to keep old images" -> "agreed"):
-# each install's OWN registry keeps only the current release + 1 previous image. Defender scans every STORED image, so old
+# each install's OWN registry keeps only the current release + 1 previous image. [REPLACED 2.1.76 by the owner's FINAL
+# 2026-11-16 decision "current only, no previous, ever": only what runs now is kept, after a normal update too] Defender scans every STORED image, so old
 # ones keep listing old CVEs; the rollback moves down one version (an older one rebuilds from its release).
 # 2.1.12 = the framework IMAGE-PRUNE CONTRACT (Invardia 3bc5e5bf; owner 2026-11-12: "prune images must be part of the
 # framework" / "we cannot loose a single row of data. stability + data quality is prio 1"):

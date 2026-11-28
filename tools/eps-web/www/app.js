@@ -5024,8 +5024,18 @@ function schedPicker(current, job) {
           });
           p.appendChild(list);
           blocks.push({ h: h, list: list });
-          if (g.id === 'Mail' && isRole('Admin')) p.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', class: 'secondary', text: 'Send a test mail', onclick: function () {
-            withReason('Send a test mail', 'The engine sends one mail from the sender mailbox to the alert recipients, as its own identity - the way every alert goes.', function (reason) { return api('POST', '/api/mail/test', { reason: reason }); }); } })));
+          if (g.id === 'Mail' && isRole('Admin')) {
+            // 2.1.76 (Invardia 2026-11-27, item 1 B): while an SMTP relay still sends from the address it accepted before,
+            // one line beside the test mail button (GET /api/mail/status, read only); nothing shows otherwise or on an error
+            // (review X L3: the line and the button sit in one box that the settings search hides with the Mail list)
+            var mailBox = el('div'), mailDrift = el('div', { class: 'bar bar-warn', hidden: true });
+            mailBox.appendChild(mailDrift); p.appendChild(mailBox); blocks[blocks.length - 1].extra = mailBox;
+            api('GET', '/api/mail/status').then(function (s) {
+              if (s && s.drift && s.drift.provenFrom && s.drift.sender) { mailDrift.textContent = 'Mail still comes from ' + s.drift.provenFrom + '. ' + s.drift.sender + ' takes over when its test mail passes.'; mailDrift.hidden = false; }
+            }).catch(function () { /* the settings still work; the status report shows the drift */ });
+            mailBox.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', class: 'secondary', text: 'Send a test mail', onclick: function () {
+              withReason('Send a test mail', 'The engine sends one mail from the sender mailbox to the alert recipients, as its own identity - the way every alert goes.', function (reason) { return api('POST', '/api/mail/test', { reason: reason }); }); } })));
+          }
         });
         if (j.unknown.length) {
           p.appendChild(el('h3', { text: 'Other stored settings' }));
@@ -5037,7 +5047,7 @@ function schedPicker(current, job) {
           blocks.forEach(function (b) {
             var n = 0;
             Array.prototype.forEach.call(b.list.children, function (row) { var hit = !q || (row.getAttribute('data-find') || '').indexOf(q) >= 0; row.hidden = !hit; if (hit) n++; });
-            b.h.hidden = b.list.hidden = !n; if (n) any = true;
+            b.h.hidden = b.list.hidden = !n; if (b.extra) b.extra.hidden = !n; if (n) any = true;
           });
           nores.hidden = any;
         });

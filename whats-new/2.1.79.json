@@ -1,0 +1,17 @@
+{
+  "version": "2.1.79",
+  "date": "2026-11-28",
+  "type": "fix-only",
+  "summary": "The rights check names a job queue an older installation never got.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Missing job queues named",
+      "text": "The rights check names a job queue an older installation never got and says to re-run the install, instead of reporting a missing right."
+    },
+    {
+      "title": "One update report",
+      "text": "The report after an update is sent once."
+    }
+  ]
+}

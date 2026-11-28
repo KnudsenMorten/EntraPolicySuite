@@ -27,7 +27,7 @@
     C:\ProgramData\HybridWorkerHost\guests\eps.json (PIM's remove refuses to delete the machine while it exists). Refused on
     an Azure Arc host (only the system identity exists there) and where PIM's worker is not installed.
 .EXAMPLE
-    .\Install-EpsHybridWorker.ps1 -GmsaName 'CORP\gmsa-eps$' -SqlServer sql-eps-1a2b3c4d.database.windows.net -WhatIf
+    .\Install-EpsHybridWorker.ps1 -GmsaName 'CORP\gmsa-eps$' -SqlServer example.database.windows.net -WhatIf
 .LINK
     https://invardia.com/docs/eps/scripts/Install-EpsHybridWorker
 #>

@@ -1,0 +1,34 @@
+{
+  "version": "2.1.76",
+  "date": "2026-11-27",
+  "type": "feature",
+  "summary": "Updates keep only the images that run, every identity's rights are checked on each update, and alert mail through a relay is clearer.",
+  "new": [
+    {
+      "title": "Only the running images are kept",
+      "text": "After an update, the images that are no longer used are removed from your registry once a job has run on the new version, so security scans show only what runs."
+    },
+    {
+      "title": "Identity rights checked on every update",
+      "text": "Each update reads the rights every Entra Policy Suite identity holds and compares them with its approved list. A missing or extra right is reported to Invardia support; nothing is changed."
+    },
+    {
+      "title": "Alert mail through a relay",
+      "text": "Alert mail settings now say which address mail comes from while your relay still sends from the old one, until a test mail from the new address passes."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Break-glass strength checked by id",
+      "text": "A break-glass policy that requires an authentication strength is exempt only when that strength is the FIDO strength set for this install."
+    },
+    {
+      "title": "Changing the mail sender",
+      "text": "Changing the sender mailbox now waits correctly while Microsoft still uses an older sign-in, keeps a scope another role still uses, and refuses to start on an engine too old to check it."
+    },
+    {
+      "title": "Safer updates",
+      "text": "A normal update and a security image update can no longer move the web app at the same time, and an update run that finds nothing to install puts back its setting for running two at once."
+    }
+  ]
+}

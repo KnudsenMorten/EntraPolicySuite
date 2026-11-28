@@ -134,7 +134,9 @@ function Get-EpsSetupSteps {
     # -DbJob: eps.UplinkState setup.dbjob (the version whose database setup job last read every principal back; $null =
     # not readable). -UpdateRun: the last update run's summary ($null = not readable, '' = none yet).
     # -GraphWriteNeed: Get-EpsGraphWriteNeed (SEC-02-GRAPH, 2.0.99) - not given = the write rights reported as needed
-    param($Rights, [string]$MailMode, [datetime]$NowUtc = [datetime]::UtcNow, $ExchangeNeed = $null, [AllowNull()][object]$DbJob = $null, [AllowNull()][object]$UpdateRun = $null, $GraphWriteNeed = $null, $AdDelegation = $null, [AllowNull()][object]$KeyVault = $null)
+    # -LiveRights (2.1.76, RIGHTS-1.8): eps.UplinkState setup.rights as the update job last read it ($null = not read yet)
+    param($Rights, [string]$MailMode, [datetime]$NowUtc = [datetime]::UtcNow, $ExchangeNeed = $null, [AllowNull()][object]$DbJob = $null, [AllowNull()][object]$UpdateRun = $null, $GraphWriteNeed = $null, $AdDelegation = $null, [AllowNull()][object]$KeyVault = $null,
+          [AllowNull()][object]$LiveRights = $null)
     $d = Get-EpsOnboardingDefaults
     $at = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     $out = [System.Collections.Generic.List[object]]::new()
@@ -190,6 +192,25 @@ function Get-EpsSetupSteps {
     $kvS = if ($KeyVault -and "$($KeyVault.secrets)" -in 'ok', 'missing') { "$($KeyVault.secrets)" } else { 'unknown' }
     $out.Add([ordered]@{ key = 'keyvault-secrets-only'; title = 'Every secret the product uses is in Key Vault (none in app settings or job definitions)'; state = $kvS; since = '2.1.2'; how = 'updater'; checkedAt = $kvAt
         detail = $(switch ($kvS) { 'ok' { "0 secrets outside Key Vault in $([int]$KeyVault.resources) job(s) / app(s)" } 'missing' { "$([int]$KeyVault.plain) secret(s) outside Key Vault in the job / app definitions - move them to Key Vault references" } default { 'not read yet: the next update run reads it' } }) })
+    # 2.1.76 RIGHTS-1.8 (framework, Invardia 2026-11-10): each identity's LIVE Azure + Graph rights against eps-rights.json,
+    # as the update job last read them (setup.rights) - one step per identity, live-rights-<role>. MISSING = Invardia's
+    # Support-app step (a product never grants a right, RIGHTS-1); EXTRA = reported only, nothing removed; not read yet = one
+    # 'live-rights' step unknown (the next update run reads it). Invardia 2026-11-27: the prefix 'rights-' is RESERVED for
+    # Invardia's own live-rights checks (its alignment skips those keys) - first written as 'rights-<role>' / 'rights'
+    $lrAt = if ($LiveRights -and "$($LiveRights.checkedUtc)" -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') { "$($LiveRights.checkedUtc)" } elseif ($LiveRights -and $LiveRights.checkedUtc -is [datetime]) { ([datetime]$LiveRights.checkedUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $at }
+    $lrIds = @(if ($LiveRights) { @($LiveRights.identities) | Where-Object { $_ -and "$($_.role)" -match '^[a-z]{2,20}$' } })
+    if (-not $lrIds.Count) {
+        $out.Add([ordered]@{ key = 'live-rights'; title = 'Every identity holds the rights on its approved list (read by the update job)'; state = 'unknown'; since = '2.1.76'; how = 'updater'; checkedAt = $at; detail = 'not read yet: the next update run reads every identity''s rights' })
+    }
+    foreach ($li in $lrIds) {
+        $st = if ("$($li.state)" -in 'ok', 'missing', 'unknown') { "$($li.state)" } else { 'unknown' }
+        $parts = @()
+        if (@($li.missing).Count) { $parts += "missing (Invardia support grants it): $(@($li.missing) -join '; ')" }
+        if (@($li.extra).Count) { $parts += "also holds (reported only, nothing removed): $(@($li.extra) -join '; ')" }
+        if (@($li.unread).Count) { $parts += "not read here: $(@($li.unread) -join '; ')" }
+        $out.Add([ordered]@{ key = "live-rights-$($li.role)"; title = "The $($li.role) identity holds the rights on its approved list (read by the update job)"; state = $st; since = '2.1.76'; how = $(if ($st -eq 'missing') { 'support-app' } else { 'updater' }); checkedAt = $lrAt
+            detail = $(if ($parts.Count) { $parts -join ' | ' } elseif ($st -eq 'ok') { 'exactly the Azure and Graph rights on its list' } else { 'not read' }) })
+    }
     foreach ($s in $out) { if ($s.detail.Length -gt 200) { $s.detail = $s.detail.Substring(0, 200) } }
     @($out)
 }

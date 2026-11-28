@@ -1569,6 +1569,15 @@ FROM eps.PendingChange p WHERE p.Status = 'Applied' AND p.CommitId IS NOT NULL G
             [void](Invoke-EpsSql -ConnectionString $cs -NonQuery -Parameters @{ i = [guid]$m.vid } -Query 'DELETE FROM eps.SavedView WHERE ViewId = @i')
             New-EpsWebResponse -Body @{ ok = $true; text = "View '$($cur.Name)' deleted." } -Audit @{ Target = $t; Before = @{ name = $cur.Name; shared = [bool]$cur.Shared } } } }
 
+        # 2.1.76 (Invardia 2026-11-27, item 1 A + B): READ ONLY, a person (Admin) only, no new right - the Alert mail group's
+        # line while an SMTP relay still sends from the address it accepted before (ONE-SENDER-1 A1 drift); the same settings
+        # the test mail reads. { mode, sender, from, drift = { sender, provenFrom } | null }
+        @{ Method = 'GET'; Pattern = '^/api/mail/status$'; Summary = 'The alert mail mode, the sender, the address mail goes out from now, and whether a relay still sends from an earlier address.'; Public = $false
+           Role = 'Admin'; Handler = { param($c, $m)
+            $cfg = Get-EpsMailConfig -ConnectionString $c.Ctx.ConnectionString
+            $from = if ("$($cfg.FromAddress)".Trim()) { "$($cfg.FromAddress)".Trim() } else { "$($cfg.Sender)" }
+            $dr = if ("$($cfg.Mode)" -eq 'smtp' -and $cfg.Drift -and "$($cfg.Drift.ProvenFrom)".Trim() -and "$($cfg.Drift.Sender)".Trim()) { [ordered]@{ sender = "$($cfg.Drift.Sender)".Trim(); provenFrom = "$($cfg.Drift.ProvenFrom)".Trim() } } else { $null }
+            New-EpsWebResponse -Body ([ordered]@{ mode = "$($cfg.Mode)"; sender = "$($cfg.Sender)"; from = $from; drift = $dr }) } }
         # "Send a test mail": the engine sends one through the configured sender, as ITS identity (the scoped right)
         @{ Method = 'POST'; Pattern = '^/api/mail/test$'; Summary = 'Ask the engine to send one test mail to the alert recipients.'; Public = $true
            Role = 'Admin'; Action = 'mail.test.request'; NeedsReason = $true; Handler = { param($c, $m)

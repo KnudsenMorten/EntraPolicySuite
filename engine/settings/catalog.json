@@ -449,7 +449,7 @@
     {
       "key": "Mail.Sender", "group": "Mail", "label": "Sender mailbox", "type": "text", "maxLength": 320, "default": "", "role": "SuperAdmin", "editable": false, "setBy": "tools/setup/Initialize-EpsMailSender.ps1",
       "info": {
-        "what": "The one address every mail from Entra Policy Suite comes from - also through an SMTP relay. Through Microsoft Graph, the engine's identity may send as this one mailbox only (an Exchange scope for exactly it), never as anyone else; Entra Policy Suite checks that once a day.",
+        "what": "The address alert mail comes from.\n- With Microsoft Graph: Entra Policy Suite can send only as this one mailbox, never as anyone else, and checks that once a day.\n- With an SMTP relay: your relay decides which addresses it accepts. Send a test mail after you change this address. After an update, mail can keep coming from the address the relay accepted before, until a test mail from this address passes.",
         "enabled": "Set by Initialize-EpsMailSender.ps1 together with the right to send as it (with -SmtpRelay for a relay).",
         "disabled": "Empty: no mail can be sent.",
         "risk": "It is not editable here: a new sender without the Exchange right would stop every alert mail. Run Initialize-EpsMailSender.ps1 with the new mailbox instead: it gives the right for the new mailbox, checks it works (Exchange can take up to 2 hours), and only then switches the sender and removes the right for the old one. If it does not work in time, the old sender stays.",

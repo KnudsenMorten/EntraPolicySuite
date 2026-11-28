@@ -241,7 +241,7 @@ function Get-EpsPrivateEndpointSpecs {
 }
 
 function Get-EpsARecordFor {
-    # PURE. 'sql-eps-1.database.windows.net' -> @{ Zone = 'privatelink.database.windows.net'; Record = 'sql-eps-1' }
+    # PURE. 'example.database.windows.net' -> @{ Zone = 'privatelink.database.windows.net'; Record = 'example' }
     param([Parameter(Mandatory)][string]$Fqdn)
     foreach ($suffix in $script:EpsPrivateZones.Keys) {
         if ($Fqdn.ToLowerInvariant().EndsWith(".$suffix")) { return @{ Zone = $script:EpsPrivateZones[$suffix]; Record = $Fqdn.Substring(0, $Fqdn.Length - $suffix.Length - 1).ToLowerInvariant() } }

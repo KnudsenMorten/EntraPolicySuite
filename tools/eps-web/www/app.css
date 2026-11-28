@@ -147,6 +147,7 @@ dialog textarea { width:100%; box-sizing:border-box; margin-top:4px; }
 dl.info { margin:0 0 6px; display:grid; grid-template-columns:max-content 1fr; gap:4px 12px; }
 dl.info dt { font-weight:600; color:var(--text-heading); }
 dl.info dd { margin:0; }
+.infobox dl.info dd { white-space:pre-line; }   /* 2.1.76: a setting's info text may list its cases on lines of their own (the settings help only - reviews W L1 / X L4) */
 @media (max-width: 600px) { dl.info { grid-template-columns:1fr; } dl.info dd { margin-bottom:4px; } }
 
 /* rule cards (DESIGN §5.9) and the editors */

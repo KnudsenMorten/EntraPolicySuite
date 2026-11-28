@@ -154,7 +154,7 @@ function Get-EpsPruneProofDecision {
     $sw = Get-EpsPruneSwappedUtc -Pending $Pending
     if (-not $p -or -not "$($p.version)" -or -not $sw) { return @{ Start = $false; Stale = $true; Reason = 'the waiting swap cannot be read - cleared' } }
     if ($RunningVersion -and "$($p.version)" -ne $RunningVersion) { return @{ Start = $false; Stale = $true; Reason = "the waiting swap is to $($p.version), this install runs $RunningVersion - cleared, nothing deleted (its update keeps its own previous images)" } }
-    if (($NowUtc.ToUniversalTime() - $sw).TotalHours -ge 24) { return @{ Start = $false; Stale = $true; Reason = "no proof within 24 h of the swap to $($p.version) - cleared; the next update removes the old images" } }
+    if (($NowUtc.ToUniversalTime() - $sw).TotalHours -ge 24) { return @{ Start = $false; Stale = $true; Reason = "no proof within 24 h of the swap to $($p.version) - cleared; the old images stay until a later update's clean-up after that update's own proof run" } }
     if ($UpdateRunning) { return @{ Start = $false; Reason = 'an update runs now' } }
     if ($OldRunning -gt 0) { return @{ Start = $false; Reason = "$OldRunning run(s) that started before the swap still run on the previous image - it stays until they end" } }
     if ($ProofRuns -lt 1) { return @{ Start = $false; Reason = "the swap to $($p.version) waits for a job to succeed on the new image" } }
@@ -357,8 +357,33 @@ function Complete-EpsSwapRevisions {
       re-run that PATCHed nothing (its components already on the image, but the first run's revision may never have become
       ready). The marks keep another roll out meanwhile. The latest revision must run the
       swap's image (-Applied.Image). -Converge { param($image) } is the test seam.
+      2.1.76 (2.1.75 re-review A L1): -RollGuard = the guard the apply ran with (Hold = $true): the step runs INSIDE this
+      run's roll mark (the apply leaves it set, Held), the mark's time is refreshed at every wait for a new revision, and it
+      is cleared here at the end - whatever the result. So no other roll PATCHes an app while this run checks its revisions
+      (before, both marks were cleared in the apply's finally and the check ran outside them: a normal update could move
+      the web app meanwhile and the short run reported a false failure at 'health'). What keeps ANOTHER run's new revision
+      safe is still the verdict rule (Get-EpsRevisionVerdict: nothing while the latest revision is not ready; only
+      revisions older than a ready latest one are deactivated, never the latest).
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$TokenProvider, $Applied, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Converge)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$TokenProvider, $Applied, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Converge,
+          [hashtable]$RollGuard = $null, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
+    try { Complete-EpsSwapRevisionsCore -ConnectionString $ConnectionString -TokenProvider $TokenProvider -Applied $Applied -Log $Log -Converge $Converge -RollGuard $RollGuard -Sleep $Sleep }
+    finally { Clear-EpsHeldRollMark -RollGuard $RollGuard -Log $Log }
+}
+
+function Clear-EpsHeldRollMark {
+    <# 2.1.76 (re-review A L1): clears a roll mark the apply left set for the revision step (-RollGuard Held) - once: Held
+       goes off first. A guard not held = nothing. Never throws (a mark not cleared runs out on its own). #>
+    param([hashtable]$RollGuard, [scriptblock]$Log = { param($l, $m) })
+    if (-not ($RollGuard -and $RollGuard.Held)) { return }
+    $RollGuard.Held = $false
+    try { & $RollGuard.SetMine $false } catch { & $Log 'Warning' "roll guard: the mark could not be cleared ($((("$($_.Exception.Message)") -split "`n")[0])) - it runs out on its own" }
+}
+
+function Complete-EpsSwapRevisionsCore {
+    <# The body of Complete-EpsSwapRevisions (above); the caller clears the roll mark after it. -Sleep = the wait (test seam). #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$TokenProvider, $Applied, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Converge,
+          [hashtable]$RollGuard = $null, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
     # 2.1.75 re-review B M2: EVERY result that reached the roll converges - also a ROLL-RETRY re-run that PATCHed nothing
     # because every component already reads back on the new image (the first run's new revision may never have become
     # ready, so the OLD one still answers). Only 'wait' (stopped by the other kind's mark) and a stop before the roll skip
@@ -370,8 +395,14 @@ function Complete-EpsSwapRevisions {
         return $r0
     }
     if (-not $Converge -and -not (Get-Command Invoke-EpsRevisionConverge -ErrorAction SilentlyContinue)) { return $Applied }
+    # reviewer T L1: before the check starts, the mark's time is refreshed once (the update job's own PATCH may have waited
+    # minutes since its last refresh), then after every wait below
+    if ($RollGuard -and $RollGuard.Held) { try { & $RollGuard.SetMine $true } catch { } }
     $s = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $TokenProvider
-    try { $rv = if ($Converge) { & $Converge "$($Applied.Image)" } else { Invoke-EpsRevisionConverge -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Log $Log -Image "$($Applied.Image)" } } finally { $global:EPS_TokenProvider = $s }
+    # A L1: while a new revision is waited for (at most 10 min), this run's mark is kept fresh (the short mark's bound is 10 min)
+    $g = $RollGuard; $sl = $Sleep
+    $markedWait = { param($sec) & $sl $sec; if ($g -and $g.Held) { try { & $g.SetMine $true } catch { } } }.GetNewClosure()
+    try { $rv = if ($Converge) { & $Converge "$($Applied.Image)" } else { Invoke-EpsRevisionConverge -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Log $Log -Image "$($Applied.Image)" -Sleep $markedWait } } finally { $global:EPS_TokenProvider = $s }
     & $Log $(if ($rv.Ok) { 'Info' } else { 'Warning' }) "revisions (nothing old answers): $($rv.Reason)"
     if ($rv.Fact) {
         try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = ($rv.Fact | ConvertTo-Json -Compress) } -Query "MERGE eps.UplinkState AS d USING (SELECT N'update.revisions' AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'update.revisions', @v);" | Out-Null }
@@ -443,13 +474,15 @@ function Invoke-EpsImageOnlyUpdate {
     & $tr.Emit 'check' 'ok' "$($t.Version) is approved for ring $ringN (image-only)"
     $saved = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $ApplyTokenProvider
     if (-not $RollGuard) { $RollGuard = New-EpsRollGuard -ConnectionString $ConnectionString -Role short -RunId $RunId }
+    $RollGuard.Hold = $true   # 2.1.76 (re-review A L1): the mark stays set through the revision step, which clears it
     # the apply proves the marker on the package IT downloads, before anything is built or moved; no -Prune: the previous
     # images stay until a job succeeded on the new image (the mark below; the tick starts the clean-up then)
     try { $applied = Invoke-EpsUpdateApply -Target @{ Version = $t.Version; Sha256 = $t.Sha256; Size = $t.Size; DownloadUrl = $t.DownloadUrl } -RunningVersion $Version `
             -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Emit $tr.Emit -Log $Log -Fetch $Fetch -PollSeconds $PollSeconds -Prune $null -ImageOnly -RollGuard $RollGuard }
+    catch { Clear-EpsHeldRollMark -RollGuard $RollGuard -Log $Log; throw }   # reviewer S L3: a throw out of the apply never leaves the mark held
     finally { $global:EPS_TokenProvider = $saved }
     # SEC-PATCH-PIPELINE-1 point 6: the LAST step of the swap - nothing old answers from the internet (read back, put right)
-    $applied = Complete-EpsSwapRevisions -ConnectionString $ConnectionString -TokenProvider $ApplyTokenProvider -Applied $applied -Log $Log
+    $applied = Complete-EpsSwapRevisions -ConnectionString $ConnectionString -TokenProvider $ApplyTokenProvider -Applied $applied -Log $Log -RollGuard $RollGuard
     if ($applied.Ok) {
         try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsPrunePendingName; v = ([ordered]@{ version = "$($t.Version)"; fromVersion = "$Version"; swappedUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } | ConvertTo-Json -Compress) } -Query "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Update', @v, N'engine (update job)');" | Out-Null; & $Log 'Info' 'image clean-up: the previous images stay until a job succeeds on the new image' }
         catch { & $Log 'Warning' "image clean-up: the wait for the proof could not be marked ($($_.Exception.Message)) - the old images stay until a later update" }
@@ -893,6 +926,21 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
             catch { & $Log 'Warning' "Key Vault (SEC-10): not stored: $($_.Exception.Message)" }
         }
     }
+    # 2.1.76 RIGHTS-1.8 (framework, Invardia 2026-11-10): every identity's LIVE Azure + Graph rights against eps-rights.json,
+    # read only, as the updater -> eps.UplinkState 'setup.rights' (the heartbeat's setup steps live-rights-<role>); a missing right
+    # names Invardia's Support-app step (EPS grants nothing, RIGHTS-1); an extra one is reported only. A failed read leaves
+    # the last stored value; the feature rows are judged from the optional components' state (RIGHTS-1.7)
+    if ($updater -and -not $CheckOnly -and (Get-Command Get-EpsRightsLiveFact -ErrorAction SilentlyContinue)) {
+        $feat = @{}
+        if (Get-Command Get-EpsOptionalComponents -ErrorAction SilentlyContinue) { try { foreach ($oc in @((Get-EpsOptionalComponents -ConnectionString $ConnectionString).components)) { if ($oc) { $feat["$($oc.key)"] = "$($oc.state)" } } } catch { $feat = @{} } }
+        $saved9 = $global:EPS_TokenProvider; if ($ApplyTokenProvider) { $global:EPS_TokenProvider = $ApplyTokenProvider } else { $global:EPS_TokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
+        try { $rlf = Get-EpsRightsLiveFact -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Features $feat } finally { $global:EPS_TokenProvider = $saved9 }
+        & $Log $(if ($rlf.Fact -and @($rlf.Fact.identities | Where-Object { $_.state -eq 'missing' }).Count) { 'Warning' } else { 'Info' }) "rights (RIGHTS-1.8): $($rlf.Reason)"
+        if ($rlf.Fact) {
+            try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = (ConvertTo-Json -InputObject $rlf.Fact -Depth 6 -Compress) } -Query "MERGE eps.UplinkState AS d USING (SELECT N'setup.rights' AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'setup.rights', @v);" | Out-Null }
+            catch { & $Log 'Warning' "rights (RIGHTS-1.8): not stored: $($_.Exception.Message)" }
+        }
+    }
     # framework rule 11g (5): the build pool as read now -> eps.UplinkState 'buildpool' (the uplink sends it); no pool = ''
     # (the heartbeat field is then left out); a failed read leaves the last stored value as it was
     if ($updater -and -not $CheckOnly -and (Get-Command Get-EpsBuildPoolFact -ErrorAction SilentlyContinue)) {
@@ -924,6 +972,16 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
         $saved6 = $global:EPS_TokenProvider; if ($ApplyTokenProvider) { $global:EPS_TokenProvider = $ApplyTokenProvider } else { $global:EPS_TokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
         try { $bia = Invoke-EpsBuiltInAuthConverge -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -PollSeconds $PollSeconds } finally { $global:EPS_TokenProvider = $saved6 }
         foreach ($l in $bia.Lines) { & $Log $(if ($l -like 'WARNING*') { 'Warning' } elseif ($bia.State -eq 'switched') { 'Notice' } else { 'Info' }) $l }
+    }
+    # 2.1.76 (2.1.75 review LOW): the update job keeps 2 executions at once on EVERY normal run whose release check finds
+    # nothing to install (up to date, ahead, held, unreachable, refused - reviewers S L2 / T; a run that finds a version
+    # and then installs nothing - the hold wait gave up, the claim was busy - leaves it to the next run; a roll sets it in
+    # its own PATCH,
+    # Get-EpsUpdateJobScalePatch); settings only, never an image; as the updater identity, never fails the cycle
+    if ($t.State -ne 'available' -and $updater -and -not $CheckOnly -and (Get-Command Invoke-EpsUpdateJobScaleConverge -ErrorAction SilentlyContinue)) {
+        $saved8 = $global:EPS_TokenProvider; if ($ApplyTokenProvider) { $global:EPS_TokenProvider = $ApplyTokenProvider } else { $global:EPS_TokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
+        try { $usc = Invoke-EpsUpdateJobScaleConverge -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" } finally { $global:EPS_TokenProvider = $saved8 }
+        foreach ($l in $usc.Lines) { & $Log $(if ($l -like 'WARNING*') { 'Warning' } else { 'Info' }) $l }
     }
     # 2.1.36 framework SECURE-WEB-1 ONE STANDARD + NO LEFTOVERS: every run READS the web app against the standard and
     # reports DIFF / LEFTOVERS (nothing changed); as the updater identity, never fails the cycle
@@ -1080,12 +1138,17 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                 $prune = @{ Switch = "$([Environment]::GetEnvironmentVariable('EPS_Updater_ImagePrune'))"
                             SaveRecord = { param($record) Save-EpsReleaseRecord -ConnectionString $pruneCs -Record $record }
                             ReadRecord = { Invoke-EpsSql -ConnectionString $pruneCs -Scalar -Parameters @{ n = 'update.release-record' } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n' } }
+                # 2.1.76 (re-review A L1): Hold = the mark stays set through the revision step, which clears it
+                $guard = if ($RollGuard) { $RollGuard } else { New-EpsRollGuard -ConnectionString $ConnectionString -Role $(if ($isImageOnly) { 'short' } else { 'normal' }) -RunId $RunId }
+                $guard.Hold = $true
+                try {
                 $applied = Invoke-EpsUpdateApply -Target @{ Version = $t.Version; Sha256 = $t.Sha256; Size = $t.Size; DownloadUrl = $t.DownloadUrl } -RunningVersion $Version `
                     -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Emit $tr.Emit -Log $Log -Fetch $Fetch -PollSeconds $PollSeconds `
                     -Prune $(if (Get-Command Invoke-EpsImagePruneAfterUpdate -ErrorAction SilentlyContinue) { $prune } else { $null }) -ImageOnly:$isImageOnly `
-                    -RollGuard $(if ($RollGuard) { $RollGuard } else { New-EpsRollGuard -ConnectionString $ConnectionString -Role $(if ($isImageOnly) { 'short' } else { 'normal' }) -RunId $RunId })
+                    -RollGuard $guard
+                } catch { Clear-EpsHeldRollMark -RollGuard $guard -Log $Log; throw }   # reviewer S L3: a throw out of the apply never leaves the mark held
                 # SEC-PATCH-PIPELINE-1 point 6: the LAST step of the swap - nothing old answers from the internet (read back, put right)
-                $applied = Complete-EpsSwapRevisions -ConnectionString $ConnectionString -TokenProvider $ApplyTokenProvider -Applied $applied -Log $Log
+                $applied = Complete-EpsSwapRevisions -ConnectionString $ConnectionString -TokenProvider $ApplyTokenProvider -Applied $applied -Log $Log -RollGuard $guard
             }
         } finally {
             $global:EPS_TokenProvider = $saved
@@ -1104,11 +1167,16 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
         $track = @{ Ok = $tr.Ok; Reason = $tr.Reason }
         # SEC-LANE-1: an image-only swap that read back healthy waits for its PROOF (a job succeeding on the new image) before
         # its previous images go - marked here; the tick starts this job when the proof run is there
-        # review: a NORMAL update since a waiting swap makes that mark stale - cleared (its own prune keeps what it must)
-        if ($applied.Ok -and -not $applied.ImageOnly) { try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsPrunePendingName } -Query "UPDATE eps.Setting SET Value = N'', UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHERE Name = @n AND Value <> N''" | Out-Null } catch { } }
-        if ($applied.Ok -and $applied.ImageOnly) {
+        # review: a NORMAL update since a waiting swap makes that mark stale - [2.1.76: REPLACED - it now writes its OWN mark]
+        # 2.1.76 (owner FINAL 2026-11-16 "current only, no previous, ever"; 2.1.76 review B M1): a NORMAL update waits for the
+        # same proof - its own clean-up keeps current + previous, and the previous release's images go only once a job
+        # SUCCEEDED on the new image and no run from before the roll still runs (the proven clean-up, -OnlyCurrent). Its mark
+        # replaces a waiting swap's (that swap's version no longer runs - the proof decision would clear it anyway).
+        if ($applied.Ok) {
             try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsPrunePendingName; v = ([ordered]@{ version = "$($t.Version)"; fromVersion = "$Version"; swappedUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } | ConvertTo-Json -Compress) } -Query "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Update', @v, N'engine (update job)');" | Out-Null; & $Log 'Info' 'image clean-up: the previous images stay until a job succeeds on the new image' }
             catch { & $Log 'Warning' "image clean-up: the wait for the proof could not be marked ($($_.Exception.Message)) - the old images stay until a later update" }
+        }
+        if ($applied.Ok -and $applied.ImageOnly) {
             # SECIMG-1 (2.1.74, agreed with Invardia 2026-11-26): the Security image release overview is read again once now.
             # The read itself is not done here: this job only marks eps.Setting 'update.secimg-refresh' (as the engine
             # identity, like the mark above); the support link takes the mark and reads the list (the engine's next check

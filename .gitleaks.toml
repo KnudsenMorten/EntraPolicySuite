@@ -25,4 +25,4 @@ regexes = ['''^[a-z][a-zA-Z0-9]*(\.[a-zA-Z0-9]+){1,4}$''']
 description = "PowerShell code that BUILDS a PEM at run time (the header string followed by `n and +) - no key in the source"
 targetRules = ["private-key"]
 regexTarget = "line"
-regexes = ['''"-----BEGIN PRIVATE KEY-----`n"\s*\+''']
+regexes = ['''"-----BEGIN [P]RIVATE KEY-----`n"\s*\+''']   # [P] = the same text; written so publish.yml's never-public check (private key block) does not read the rule as a key

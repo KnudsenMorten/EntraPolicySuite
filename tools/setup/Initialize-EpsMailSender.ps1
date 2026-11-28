@@ -98,13 +98,22 @@ if ($SmtpRelay) {
     return
 }
 
+# 2.1.76 (2.1.73 two-agent check B#4): the change is proven by the ENGINE's own probe (its job, EPS_JOB = MailProbe, since
+# 2.1.73) - an engine on an older image could never pass it; said before anything changes
+$tickJob = Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$($names.TickJob)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
+$probeImg = Test-EpsEngineMailProbeImage -Image "$(if ($tickJob) { @($tickJob.properties.template.containers | Where-Object { "$($_.name)" -eq 'eps' })[0].image })"
+if (-not $probeImg.Ok) { throw "the sender was NOT changed: $($probeImg.Reason)" }
+
 $state = Get-EpsMailSenderState -TenantId "$TenantId" -Sender $Sender -AppId $appId -ObjectId $oid
 $plan = Get-EpsMailSenderPlan -Sender $Sender -AppId $appId -ObjectId $oid -DisplayName $names.EngineIdentity -State $state
+# A#3: a change that removes the tenant-wide Graph Mail.Send - the engine's token can still carry it for up to 24 hours
+$graphRemoved = [bool]@($plan.Steps | Where-Object { $_.Cmdlet -eq 'Graph:RemoveMailSend' }).Count
 Write-Host "Sender $Sender for $($names.EngineIdentity) ($appId), scope $($plan.ScopeName)$(if ($ProbeMailbox) { ", probe $ProbeMailbox" })" -ForegroundColor Cyan
 if (-not $plan.Steps.Count) { Write-Host '  the send right for this mailbox is in place' -ForegroundColor DarkGray }
 foreach ($s in $plan.Steps) { Write-Host "  $($s.What)" }
 foreach ($s in $plan.Cleanup) { Write-Host "  after the new right reads back: $($s.What)" }
 foreach ($k in $plan.Kept) { Write-Host "  kept (not removed on a guess): $k" -ForegroundColor Yellow }
+foreach ($k in @($plan.ScopesInUse)) { if ($k) { Write-Host "  the previous sender's scope stays: $k" -ForegroundColor Yellow } }
 Write-Host "  settings: $(& $show)"
 if ($what) { Write-Host "`nWhatIf: nothing was changed." -ForegroundColor Cyan; return }
 
@@ -123,7 +132,7 @@ while ($true) {
     if ($v.Verdict -eq 'verified') {
         $ep = Invoke-EpsEngineMailProbe -Ctx $ctx -Sender $Sender -Probe $ProbeMailbox
         if ($ep.Verdict -eq 'verified') { Write-Host "  the engine's own probe ($($ep.Execution)): it may send as $Sender$(if ($ProbeMailbox) { " and not as $ProbeMailbox" })" -ForegroundColor Green }
-        else { $v = @{ Verdict = 'pending'; Text = "Exchange says in scope; $($ep.Reason)" } }
+        else { $v = @{ Verdict = 'pending'; Text = "Exchange says in scope; $($ep.Reason)$(if ($graphRemoved) { " - the engine's token can still carry the tenant-wide Graph Mail.Send removed above for up to 24 hours" })" } }
     }
     if ($v.Verdict -ne 'pending' -or $sw.Elapsed.TotalMinutes -ge $WaitMinutes) { break }
     Write-Host "  PENDING ($([int]$sw.Elapsed.TotalMinutes) of $WaitMinutes min): Exchange has not applied the send right for $Sender yet - the previous sender keeps sending meanwhile$(if ($v.Text) { " - $($v.Text)" })" -ForegroundColor Yellow
@@ -141,7 +150,7 @@ function Invoke-EpsMailPutBack {
 }
 if ($v.Verdict -ne 'verified') {
     # 3a. it did not work: PUT BACK
-    $why = if ($v.Verdict -eq 'unrestricted') { "the engine could ALSO send as $ProbeMailbox - its right is not restricted to $Sender (another grant is in the tenant)" } else { "Exchange did not apply the send right for $Sender within $WaitMinutes minutes$(if ($v.Text) { " ($($v.Text))" })" }
+    $why = if ($v.Verdict -eq 'unrestricted') { "the engine could ALSO send as $ProbeMailbox - its right is not restricted to $Sender (another grant is in the tenant)" } else { "Exchange did not apply the send right for $Sender within $WaitMinutes minutes$(if ($v.Text) { " ($($v.Text))" })$(if ($graphRemoved) { '. The tenant-wide Graph Mail.Send is given back now; when the engine''s token was the reason, run the script again with -WaitMinutes 240 - a run passes only when the engine''s token is renewed during its wait (a token lasts up to 24 hours)' })" }
     $done = Invoke-EpsMailPutBack
     throw "the sender was NOT changed: $why. Put back: $done; the engine keeps sending as before. Nothing else was changed."
 }
@@ -165,4 +174,15 @@ if ($plan.Cleanup.Count) {
     else { Write-Host "  the previous sender's right is removed: $(@($plan.Cleanup | ForEach-Object What) -join '; ')" -ForegroundColor Green }
 }
 foreach ($k in $plan.Kept) { Write-Host "  kept (its scope filter could not be read - check it by hand): $k" -ForegroundColor Yellow }
+foreach ($k in @($plan.ScopesInUse)) { if ($k) { Write-Host "  the previous sender's scope stays (another role assignment uses it): $k" -ForegroundColor Yellow } }
+# 2.1.76 (2.1.73 two-agent check A#5): the engine checks the sender the settings NOW name once, STORED - the status report
+# shows the new sender within minutes, not only after the next daily check (started only; nothing waits for it)
+# (reviewers U / V M1: -Store - only THIS call asks the job to store; reviewer V L1: an engine before 2.1.76 does not
+# store it, so the message says the daily check then; reviewers U / V L-a: without a probe mailbox the settings keep the
+# stored one, the job would not store - so it is not started and the daily check is named)
+if ($probeImg.StoresCheck -and $ProbeMailbox) {
+    $ck = Invoke-EpsEngineMailProbe -Ctx $ctx -Sender $Sender -Probe $ProbeMailbox -NoWait -Store
+    if ($ck.Verdict -eq 'started') { Write-Host "  the engine checks $Sender once now ($($ck.Execution)): the status report shows the new sender within minutes" -ForegroundColor DarkGray }
+    else { Write-Host "  the engine's check of $Sender could not be started now ($($ck.Reason)) - the next daily check shows it" -ForegroundColor Yellow }
+} else { Write-Host "  the status report shows the new sender after the engine's next daily check" -ForegroundColor DarkGray }
 Write-Host "`nMail is set up: the engine sends as $Sender only (scope $($plan.ScopeName)), to $($Recipients -join ', ')." -ForegroundColor Green

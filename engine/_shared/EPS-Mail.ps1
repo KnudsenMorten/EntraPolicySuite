@@ -375,16 +375,34 @@ function Get-EpsMailRestrictionVerdict {
         failed    the sender is no mailbox, the right is not restricted (the probe mailbox is allowed, or the token holds
                   the tenant-wide Mail.Send), or the check said nothing
     #>
-    param([bool]$TokenHasMailSend, [string]$Self, [string]$Other, [string]$Sender, [string]$ProbeMailbox)
+    # -Candidate (2.1.76, 2.1.73 two-agent check A#3): the probe of a CANDIDATE sender during a change. The change has just
+    # removed the tenant-wide Graph Mail.Send (Initialize-EpsMailSender reads it back as gone before this probe), but a
+    # managed identity's token is kept for up to 24 hours - a token that still carries it is NOT a failed restriction: it is
+    # 'pending' (exit 3) with that reason, and passes once the token is renewed. The daily stored check keeps 'failed'.
+    param([bool]$TokenHasMailSend, [string]$Self, [string]$Other, [string]$Sender, [string]$ProbeMailbox, [switch]$Candidate)
     $r = { param($s, $d) [pscustomobject]@{ State = $s; Detail = $d } }
     if ($Self -eq 'not-found') { return (& $r 'failed' "the sender $Sender is not a mailbox") }
     if ($Self -eq 'denied') { return (& $r 'pending' "the engine may not send as $Sender yet - its 'Application Mail.Send' right for it is missing or not active yet (Exchange takes up to 2 hours); run Initialize-EpsMailSender.ps1") }
     if ($Self -ne 'allowed') { return (& $r 'failed' "the send right on $Sender could not be checked") }
+    if ($Candidate -and $TokenHasMailSend) { return (& $r 'pending' "the engine's token still carries the tenant-wide Graph Mail.Send this change removed - a managed identity keeps a token for up to 24 hours; the check passes once it is renewed during the wait") }
     if ($Other -eq 'allowed') { return (& $r 'failed' "NOT restricted: the engine could also send as $ProbeMailbox$(if ($TokenHasMailSend) { ' - it holds the tenant-wide Graph Mail.Send; run Initialize-EpsMailSender.ps1 (it removes it)' })") }
     if ($TokenHasMailSend) { return (& $r 'failed' 'NOT restricted: the engine holds the tenant-wide Graph Mail.Send - run Initialize-EpsMailSender.ps1 (it removes it)') }
     $d = "restricted to $Sender (Exchange RBAC for Applications; no tenant-wide Mail.Send)"
     if ($Other -eq 'denied') { $d += "; sending as $ProbeMailbox is refused" } elseif ($ProbeMailbox -and $Other) { $d += "; the probe mailbox $ProbeMailbox could not be used ($Other)" }
     & $r 'verified' $d
+}
+
+function Test-EpsMailProbeStore {
+    <#
+      PURE. 2.1.76 (2.1.73 two-agent check A#5; reviewer U M1): does the MailProbe job STORE its check (as the current
+      sender's own, like the daily one)? Only when the setup ASKED for it (EPS_MAIL_PROBE_STORE = 1 - its one call after the
+      settings switch) AND the settings now name that sender in sharedMailbox mode AND the probe mailbox is the stored one.
+      Every other probe - the wait loop's, also for the sender the settings already name - is a candidate check (-NoStore).
+    #>
+    param([bool]$Store, $Config, [string]$Candidate, [string]$Probe)
+    if (-not $Store -or -not $Config -or "$($Config.Mode)" -ne 'sharedMailbox') { return $false }
+    $eq = { param($a, $b) [string]::Equals("$a".Trim(), "$b".Trim(), [StringComparison]::OrdinalIgnoreCase) }
+    [bool]((& $eq $Config.Sender $Candidate) -and "$Candidate".Trim() -and (& $eq $Config.ProbeMailbox $Probe))
 }
 
 function Test-EpsTokenHasMailSend {
@@ -411,7 +429,7 @@ function Invoke-EpsMailRestrictionCheck {
             $ask = { param($box) $x = & $script:EpsHttp 'POST' "https://graph.microsoft.com/v1.0/users/$([uri]::EscapeDataString($box))/sendMail" @{ Authorization = "Bearer $tok"; 'Content-Type' = 'application/json' } $body; Get-EpsMailProbeVerdict -StatusCode ([int]$x.Status) -Body "$($x.Body)" }
             $self = & $ask $Config.Sender
             $other = if ($self -eq 'allowed' -and $Config.ProbeMailbox -and $Config.ProbeMailbox -ne $Config.Sender) { & $ask $Config.ProbeMailbox } else { '' }
-            $v = Get-EpsMailRestrictionVerdict -TokenHasMailSend (Test-EpsTokenHasMailSend $tok) -Self $self -Other $other -Sender $Config.Sender -ProbeMailbox $Config.ProbeMailbox
+            $v = Get-EpsMailRestrictionVerdict -TokenHasMailSend (Test-EpsTokenHasMailSend $tok) -Self $self -Other $other -Sender $Config.Sender -ProbeMailbox $Config.ProbeMailbox -Candidate:$NoStore
             $out.State = $v.State; $out.Detail = $v.Detail
         } catch { $out.State = 'failed'; $out.Detail = "the send right could not be checked: $($_.Exception.Message)" }
     }
@@ -482,13 +500,15 @@ function Complete-EpsMailFromPromotion {
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Sender, [Parameter(Mandatory)][string]$ProvenFrom, [string]$RequestedBy, [string]$SmtpServer = '')
     $by = 'engine (test mail)'
+    # 2.1.75 re-review B LOW (2.1.76): every compared value trimmed on BOTH sides - a stray space fails safe but blocked the promotion
+    $Sender = "$Sender".Trim(); $ProvenFrom = "$ProvenFrom".Trim(); $SmtpServer = "$SmtpServer".Trim()
     try {
         $row = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ s = $Sender; p = $ProvenFrom; a = $by; v = $SmtpServer } -Query @'
 SET NOCOUNT ON; SET XACT_ABORT ON;
 BEGIN TRAN;
 DECLARE @n INT = 0;
 IF EXISTS (SELECT 1 FROM eps.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'Mail.Sender' AND LTRIM(RTRIM(CONVERT(NVARCHAR(400), Value))) = @s)
-   AND EXISTS (SELECT 1 FROM eps.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'Mail.Mode' AND CONVERT(NVARCHAR(40), Value) = N'smtp')
+   AND EXISTS (SELECT 1 FROM eps.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'Mail.Mode' AND LOWER(LTRIM(RTRIM(CONVERT(NVARCHAR(40), Value)))) = N'smtp')
    AND (@v = N'' OR EXISTS (SELECT 1 FROM eps.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'Mail.SmtpServer' AND LTRIM(RTRIM(CONVERT(NVARCHAR(400), Value))) = @v))
 BEGIN
     UPDATE eps.Setting SET Value = N'', UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = @a WHERE Name = N'Mail.SmtpFrom' AND LTRIM(RTRIM(CONVERT(NVARCHAR(400), Value))) = @p;

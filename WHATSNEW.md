@@ -1,5 +1,60 @@
 # What's new in Entra Policy Suite
 
+## 2.1.79 · 2026-11-28 · Fix-only
+
+The rights check names a job queue an older installation never got.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Missing job queues named** - The rights check names a job queue an older installation never got and says to re-run the install, instead of reporting a missing right.
+- **One update report** - The report after an update is sent once.
+
+## 2.1.78 · 2026-11-28 · Fix-only
+
+Identity rights are checked on each job queue.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Rights checked per queue** - The rights check now reads each job queue separately, so a right missing on one queue is reported for that queue.
+- **Faster update report** - After an update, its result reaches Invardia support within minutes.
+
+## 2.1.77 · 2026-11-28 · Fix-only
+
+Public releases are published only after the owner's approval.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Approved releases only** - A public release is published only after it is approved, from exactly the approved code.
+- **Neutral examples** - The example server names in the scripts are now neutral.
+
+## 2.1.76 · 2026-11-27 · Feature update
+
+Updates keep only the images that run, every identity's rights are checked on each update, and alert mail through a relay is clearer.
+
+### New features
+
+- **Only the running images are kept** - After an update, the images that are no longer used are removed from your registry once a job has run on the new version, so security scans show only what runs.
+- **Identity rights checked on every update** - Each update reads the rights every Entra Policy Suite identity holds and compares them with its approved list. A missing or extra right is reported to Invardia support; nothing is changed.
+- **Alert mail through a relay** - Alert mail settings now say which address mail comes from while your relay still sends from the old one, until a test mail from the new address passes.
+
+### Fixes
+
+- **Break-glass strength checked by id** - A break-glass policy that requires an authentication strength is exempt only when that strength is the FIDO strength set for this install.
+- **Changing the mail sender** - Changing the sender mailbox now waits correctly while Microsoft still uses an older sign-in, keeps a scope another role still uses, and refuses to start on an engine too old to check it.
+- **Safer updates** - A normal update and a security image update can no longer move the web app at the same time, and an update run that finds nothing to install puts back its setting for running two at once.
+
 ## 2.1.75 · 2026-11-26 · Feature update
 
 Security image updates install faster and on their own, a new overview of them, and failed alert mails are sent again.

@@ -79,7 +79,7 @@ $script:EpsUplinkLists = @{
 # the fields each kind may carry - anything else is dropped before the send (Invardia refuses a whole record on one)
 $script:EpsUplinkEnvelope = @('Schema', 'Kind', 'Product', 'Version', 'Edition', 'Hosting', 'RuntimeIdentity', 'ClaimedTenantId', 'LastSeenUtc')
 $script:EpsUplinkFields = @{
-    heartbeat = $script:EpsUplinkEnvelope + @('Ring', 'Outcome', 'Counts', 'EnvironmentName', 'Jobs', 'Update', 'Mail', 'SignIn', 'Database', 'SetupSteps', 'Endpoints', 'Pipeline', 'SupportAccess', 'BuildPool', 'UplinkBacklog', 'LicenceState', 'LicenceId', 'docsVersion', 'Worker')
+    heartbeat = $script:EpsUplinkEnvelope + @('Ring', 'Outcome', 'Counts', 'EnvironmentName', 'Jobs', 'Update', 'Mail', 'SignIn', 'Database', 'SetupSteps', 'Endpoints', 'Pipeline', 'SupportAccess', 'BuildPool', 'UplinkBacklog', 'LicenceState', 'LicenceId', 'docsVersion', 'Worker', 'OptionalComponents', 'LicenceUsage', 'LastRun', 'Published')
     # TRANSIENT-RETRY-1 (2.1.46): 'Retry' - Invardia's contract accepts it since 2026-11-15 (2d6b8a8c, invardia.com
     # 1.0.1093; server-first: an unknown key would refuse the whole record)
     # RUN-MONITOR-STALE-1 (2.1.47): 'EndedUtc' - accepted since 2026-11-15 (07a001b4, invardia.com 1.0.1094)
@@ -89,7 +89,68 @@ $script:EpsUplinkFields = @{
     alert     = @($script:EpsUplinkEnvelope | Where-Object { $_ -notin 'Hosting', 'RuntimeIdentity' }) + @('AlertId', 'Severity', 'Measured', 'FirstSeenUtc', 'Count', 'Area', 'Job', 'ActionText', 'Link')
 }
 # the heartbeat fields newer than the liveness record (§8.17): left out on the one resend after a 4xx refusal
-$script:EpsUplinkNewHeartbeatFields = @('EnvironmentName', 'Jobs', 'Update', 'Mail', 'SignIn', 'Database', 'SetupSteps', 'Endpoints', 'Pipeline', 'SupportAccess', 'BuildPool', 'UplinkBacklog', 'LicenceState', 'LicenceId', 'docsVersion', 'Worker')
+$script:EpsUplinkNewHeartbeatFields = @('EnvironmentName', 'Jobs', 'Update', 'Mail', 'SignIn', 'Database', 'SetupSteps', 'Endpoints', 'Pipeline', 'SupportAccess', 'BuildPool', 'UplinkBacklog', 'LicenceState', 'LicenceId', 'docsVersion', 'Worker', 'OptionalComponents', 'LicenceUsage', 'LastRun', 'Published')
+# 2.1.76 (framework RIGHTS-LIVE-1 point 4 + the users-in-scope cap; Invardia live f4b054bc 2026-11-26): OptionalComponents
+# [{ key, state: off | report-only | on }] (max 20, unique keys) and LicenceUsage { usersInScope, cap, percent, state,
+# countedUtc } - a CLOSED block (an unknown key drops it whole). Identified PRO heartbeats only: never on Community.
+$script:EpsUplinkOptionalStates = @('off', 'report-only', 'on')
+$script:EpsUplinkUsageStates = @('none', 'ok', 'warn', 'at', 'over')
+
+function ConvertTo-EpsUplinkOptionalComponents {
+    # PURE. The Optional components page's rows -> [{ key; state }]: only on / off (a component EPS cannot read - 'not
+    # readable' - is left out, never guessed), each key once, at most 20; $null when none
+    param($Rows)
+    $seen = @{}
+    $o = @(@(foreach ($r in @($Rows)) {
+        $k = "$($r.key)"; $st = "$($r.state)"
+        if ($k -cnotmatch '^[a-zA-Z][a-zA-Z0-9._-]{0,39}$' -or $st -notin $script:EpsUplinkOptionalStates -or $seen[$k]) { continue }
+        $seen[$k] = $true; [ordered]@{ key = $k; state = $st }
+    }) | Select-Object -First 20)
+    if ($o.Count) { , $o } else { $null }
+}
+
+# 2.1.76 TELEMETRY-SAME-1 (owner 2026-11-26 "same with install telemetry" / "must be consistent"; mapping decided by Invardia
+# 2026-11-26): SI's LastRun + Published. EPS's data collection is the identity report: LastRun = the last FINISHED
+# IdentityReport run (one step, eps-identityreport); Published = the newest COMPLETE (Succeeded) one - what customers see
+# (collectionId = its start in unix seconds; no copy step, so no copiedUtc). Every EPS heartbeat.
+function ConvertTo-EpsUplinkLastRun {
+    # PURE. The last finished IdentityReport eps.Run row (RunId, StartedAtUtc, EndedAtUtc, Status, Manual) -> LastRun; $null
+    param($Row)
+    if (-not $Row -or $Row.StartedAtUtc -is [DBNull] -or $Row.EndedAtUtc -is [DBNull] -or -not $Row.StartedAtUtc -or -not $Row.EndedAtUtc) { return $null }
+    $res = switch ("$($Row.Status)") { 'Succeeded' { 'complete' } 'PartlyFailed' { 'partial' } 'Failed' { 'failed' } 'Held' { 'cancelled' } default { $null } }
+    if (-not $res) { return $null }
+    $st = ([datetime]$Row.StartedAtUtc); $en = ([datetime]$Row.EndedAtUtc)
+    $sec = [int][math]::Max(0, [math]::Min(2147483646, [math]::Round(($en - $st).TotalSeconds)))
+    $stepRes = switch ($res) { 'complete' { 'ok' } 'partial' { 'failed' } 'failed' { 'failed' } 'cancelled' { 'cancelled' } }
+    $id = "$($Row.RunId)"
+    $o = [ordered]@{}
+    if ($id -match '^[A-Za-z0-9._:-]{1,80}$') { $o.runId = $id.ToLowerInvariant() }
+    $o.kind = if ("$($Row.Manual)" -eq '1') { 'manual' } else { 'scheduled' }
+    $o.startedUtc = ConvertTo-EpsUplinkIso $st; $o.endedUtc = ConvertTo-EpsUplinkIso $en; $o.totalSec = $sec; $o.result = $res; $o.collectionUtc = ConvertTo-EpsUplinkIso $st
+    $o.steps = @([ordered]@{ step = 'eps-identityreport'; startedUtc = (ConvertTo-EpsUplinkIso $st); sec = $sec; result = $stepRes })
+    $o
+}
+
+function ConvertTo-EpsUplinkPublished {
+    # PURE. The newest COMPLETE IdentityReport run (StartedAtUtc, EndedAtUtc) -> Published { collectionId, collectionUtc,
+    # publishedUtc, newestCompleteUtc }; $null when none completed yet (not sent = nothing published yet)
+    param($Row)
+    if (-not $Row -or $Row.StartedAtUtc -is [DBNull] -or $Row.EndedAtUtc -is [DBNull] -or -not $Row.StartedAtUtc -or -not $Row.EndedAtUtc) { return $null }
+    $st = [datetime]::SpecifyKind([datetime]$Row.StartedAtUtc, [DateTimeKind]::Utc); $en = [datetime]$Row.EndedAtUtc
+    [ordered]@{ collectionId = [int]([DateTimeOffset]$st).ToUnixTimeSeconds(); collectionUtc = (ConvertTo-EpsUplinkIso $st); publishedUtc = (ConvertTo-EpsUplinkIso $en); newestCompleteUtc = (ConvertTo-EpsUplinkIso $en) }
+}
+
+function ConvertTo-EpsUplinkLicenceUsage {
+    # PURE. Get-EpsLicenceUsage + the count's time -> exactly { usersInScope, cap, percent, state, countedUtc } (never
+    # edition / editionText / message - the block is closed); $null when nothing is known
+    param($Usage, $CountedUtc)
+    if (-not $Usage) { return $null }
+    $n = { param($v, $max) if ($null -ne $v -and "$v" -match '^\d+$' -and [int64]"$v" -le $max) { [int]"$v" } else { $null } }
+    $st = "$($Usage.state)"; if ($st -notin $script:EpsUplinkUsageStates) { $st = 'none' }
+    $cnt = & $n $Usage.count 10000000; $cap = & $n $Usage.cap 10000000; if ($cap -eq 0) { $cap = $null }
+    [ordered]@{ usersInScope = $cnt; cap = $cap; percent = $(if ($null -ne $cnt -and $null -ne $cap) { & $n $Usage.percent 100000 } else { $null })
+                state = $st; countedUtc = $(if ($CountedUtc) { ConvertTo-EpsUplinkIso $CountedUtc } else { $null }) }
+}
 # DOCS-FRESH (framework ALIGN-AUTO-ALL item 3, Invardia 2026-11-15): the version the shipped docs/REQUIREMENTS.md §0 names
 # live, on its "Live version:" line. The packages leave docs/ out, so engine/docs-version.txt carries it; the release
 # refuses to tag unless that file, the §0 line and VERSION are the same version. No file / not a version = left out.
@@ -588,6 +649,16 @@ function New-EpsUplinkHeartbeat {
         # leaves out only it; no worker = left out
         $wk = ConvertTo-EpsUplinkWorkerRollback -Rows @($Facts.Workers)
         if ($wk) { $o.Worker = $wk }
+        # 2.1.76 TELEMETRY-SAME-1: every EPS heartbeat (soft at Invardia - a bad value drops the one block)
+        $lrb = ConvertTo-EpsUplinkLastRun -Row $Facts.LastRunRow; if ($lrb) { $o.LastRun = $lrb }
+        $pub = ConvertTo-EpsUplinkPublished -Row $Facts.PublishedRow; if ($pub) { $o.Published = $pub }
+        # 2.1.76: identified PRO heartbeats only (Invardia: Community must not carry these two)
+        if ("$($o.Edition)" -ne 'community') {
+            $oc = ConvertTo-EpsUplinkOptionalComponents -Rows @($Facts.OptionalComponents)
+            if ($oc) { $o.OptionalComponents = $oc }
+            $lu = if ($Facts.LicenceUsage) { ConvertTo-EpsUplinkLicenceUsage -Usage $Facts.LicenceUsage.Usage -CountedUtc $(if ($Facts.LicenceUsage.CountedUtc -isnot [DBNull]) { $Facts.LicenceUsage.CountedUtc }) }
+            if ($lu) { $o.LicenceUsage = $lu }
+        }
     }
     # a field Invardia named in its refusal (422 { fields }) is left out of the one resend - the rest still goes
     foreach ($d in @($Drop)) { if ("$d" -and $o.Contains("$d")) { $o.Remove("$d") } }
@@ -797,6 +868,15 @@ function Get-EpsUplinkHeartbeatFacts {
         Workers = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP (1001) WorkerName, Version, LEFT(ISNULL(UpdateResult, N''''), 1000) AS UpdateResult, UpdateAtUtc FROM eps.WorkerHeartbeat ORDER BY WorkerName') } catch { @() })
         Endpoints = $(if ("$env:EPS_WEB_URL" -match '^https://') { $u = "$env:EPS_WEB_URL".TrimEnd('/'); @(@{ kind = 'webapp'; url = $u }, @{ kind = 'api'; url = "$u/api" }) })
         LongRun = (Get-EpsUplinkLongRun -ConnectionString $ConnectionString)
+        # 2.1.76 TELEMETRY-SAME-1: the identity report's last finished run and its newest complete one
+        LastRunRow = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) r.RunId, r.StartedAtUtc, r.EndedAtUtc, r.Status, CASE WHEN EXISTS (SELECT 1 FROM eps.JobRequest q WHERE q.RunId = r.RunId) THEN 1 ELSE 0 END AS Manual FROM eps.Run r WHERE r.Job = N'IdentityReport' AND r.Status <> N'Running' AND r.EndedAtUtc IS NOT NULL ORDER BY r.StartedAtUtc DESC")[0] } catch { $null })
+        PublishedRow = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) StartedAtUtc, EndedAtUtc FROM eps.Run WHERE Job = N'IdentityReport' AND Status = N'Succeeded' AND EndedAtUtc IS NOT NULL ORDER BY StartedAtUtc DESC")[0] } catch { $null })
+        # 2.1.76: the Optional components page's own states (RIGHTS-LIVE-1 point 4) and the Business cap's users in scope
+        OptionalComponents = $(if (Get-Command Get-EpsOptionalComponents -ErrorAction SilentlyContinue) { try { @((Get-EpsOptionalComponents -ConnectionString $ConnectionString).components) } catch { $null } })
+        LicenceUsage = $(if (Get-Command Get-EpsLicenceUsage -ErrorAction SilentlyContinue) { try {
+            $lic = Get-EpsLicence -ConnectionString $ConnectionString; $sl = Get-EpsStoredLicence -ConnectionString $ConnectionString
+            @{ Usage = (Get-EpsLicenceUsage -License $lic.License -TenantId $lic.TenantId -UsersInScope $(if ($sl) { $sl.UsersInScope }))
+               CountedUtc = $(& $q "SELECT TOP (1) EndedAtUtc FROM eps.Run WHERE Job = 'UserTagging' AND Objects IS NOT NULL AND Scope IS NULL AND EndedAtUtc IS NOT NULL ORDER BY StartedAtUtc DESC") } } catch { $null } })
         # FLEET-STEPS: the engine's rights read back now (its own app role assignments), never a remembered value
         # OPEN-09: whether the Exchange role is needed at all, from the features that are on
         SetupSteps = $(if (Get-Command Get-EpsSetupSteps -ErrorAction SilentlyContinue) { try {
@@ -811,7 +891,9 @@ function Get-EpsUplinkHeartbeatFacts {
             $adCheck = if (Get-Command Request-EpsAdDelegationCheck -ErrorAction SilentlyContinue) { try { [void](Request-EpsAdDelegationCheck -ConnectionString $ConnectionString); Get-EpsAdDelegationCheckState -ConnectionString $ConnectionString } catch { $null } }
             # SEC-10 (2.1.2): the Key Vault steps as the update job last read them (eps.UplinkState setup.keyvault)
             $kvs = try { $kt = "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'setup.keyvault'")"; if ($kt.Trim()) { $kt | ConvertFrom-Json } } catch { $null }
-            @(Get-EpsSetupSteps -Rights (Get-EpsEngineRightsState) -MailMode $mailMode -ExchangeNeed $xn -DbJob $dbj -UpdateRun $upd -GraphWriteNeed $gwn -AdDelegation $adCheck -KeyVault $kvs) } catch { @() } })
+            # 2.1.76 RIGHTS-1.8: every identity's live rights as the update job last read them (eps.UplinkState setup.rights)
+            $lrs = try { $lt = "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'setup.rights'")"; if ($lt.Trim()) { $lt | ConvertFrom-Json } } catch { $null }
+            @(Get-EpsSetupSteps -Rights (Get-EpsEngineRightsState) -MailMode $mailMode -ExchangeNeed $xn -DbJob $dbj -UpdateRun $upd -GraphWriteNeed $gwn -AdDelegation $adCheck -KeyVault $kvs -LiveRights $lrs) } catch { @() } })
     }
 }
 

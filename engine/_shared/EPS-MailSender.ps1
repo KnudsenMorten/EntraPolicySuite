@@ -61,7 +61,7 @@ function Get-EpsMailSenderPlan {
     # reads back (Cleanup - Initialize-EpsMailSender runs it then), and only when that scope's filter was READ and names
     # another mailbox (an unread filter may be this sender's own scope under an older name: never removed on a guess).
     # The old scope goes too when no other assignment is on it.
-    $cleanup = [System.Collections.Generic.List[object]]::new(); $kept = [System.Collections.Generic.List[string]]::new()
+    $cleanup = [System.Collections.Generic.List[object]]::new(); $kept = [System.Collections.Generic.List[string]]::new(); $inUse = [System.Collections.Generic.List[string]]::new()
     foreach ($a in @($ours | Where-Object { "$($_.CustomResourceScope)" -ne $scopeName })) {
         $sn = "$($a.CustomResourceScope)"
         $sc = @($State.Scopes | Where-Object { "$($_.Name)" -eq $sn })[0]
@@ -78,16 +78,27 @@ function Get-EpsMailSenderPlan {
         }
         $idn = if ("$($a.Identity)".Trim()) { "$($a.Identity)".Trim() } else { "$($a.Name)".Trim() }
         $cleanup.Add([pscustomobject]@{ Cmdlet = 'Remove-ManagementRoleAssignment'; What = "remove the previous sender's right $idn (scope $($a.CustomResourceScope): $f)"; Parameters = @{ Identity = $idn; Confirm = $false } })
-        $others = @($State.Assignments | Where-Object { "$($_.CustomResourceScope)" -eq "$($a.CustomResourceScope)" -and "$($_.Name)" -ne "$($a.Name)" })
-        if (-not $others.Count -and "$($a.CustomResourceScope)" -like '*-SendScope' -and -not @($cleanup | Where-Object { $_.Cmdlet -eq 'Remove-ManagementScope' -and $_.Parameters.Identity -eq "$($a.CustomResourceScope)" }).Count) {
+        # A#6 (2.1.76): every assignment on the scope, of ANY role (AllAssignments; an older state has only the Mail.Send ones)
+        $onScope = if ($null -ne $State.AllAssignments) { @($State.AllAssignments) + @($State.Assignments) } else { @($State.Assignments) }
+        # reviewer V L2: a scope is "used" also as an assignment's write scope (CustomRecipientWriteScope /
+        # CustomConfigWriteScope); reviewer U L4: our OWN rights that this clean-up removes are not "others"
+        $sn0 = "$($a.CustomResourceScope)"
+        $ourNames = @($ours | ForEach-Object { "$($_.Name)" })
+        $others = @($onScope | Where-Object { $_ -and "$($_.Name)" -ne "$($a.Name)" -and $ourNames -notcontains "$($_.Name)" -and
+                        ("$($_.CustomResourceScope)" -eq $sn0 -or "$($_.CustomRecipientWriteScope)" -eq $sn0 -or "$($_.CustomConfigWriteScope)" -eq $sn0) } | ForEach-Object { "$($_.Name)" } | Sort-Object -Unique)
+        $planned = @($cleanup | Where-Object { $_.Cmdlet -eq 'Remove-ManagementScope' -and $_.Parameters.Identity -eq "$($a.CustomResourceScope)" }).Count
+        if (-not $others.Count -and "$($a.CustomResourceScope)" -like '*-SendScope' -and -not $planned) {
             $cleanup.Add([pscustomobject]@{ Cmdlet = 'Remove-ManagementScope'; What = "remove the previous sender's scope $($a.CustomResourceScope) (nothing else is on it)"; Parameters = @{ Identity = "$($a.CustomResourceScope)"; Confirm = $false } })
+        } elseif ($others.Count -and "$($a.CustomResourceScope)" -like '*-SendScope' -and -not @($inUse | Where-Object { $_ -like "$($a.CustomResourceScope) *" }).Count) {
+            $inUse.Add("$($a.CustomResourceScope) (other role assignments use it: $(@($others | Select-Object -First 3) -join ', ')$(if ($others.Count -gt 3) { " and $($others.Count - 3) more" }))")
         }
     }
     # EPS full review 2026-11-26 (tools-pro reviewers 1 #2 / 2 #1, HIGH): a tenant-wide Graph Mail.Send is removed in the
     # first steps (the engine's probe can only prove the restriction once it is gone), but a put-back never restored it, so
     # an install that sent through it lost mail. The put-back now adds it again (PutBack: Graph:AddMailSend).
     $putBack = @(if (@($State.GraphMailSendAssignmentIds).Count -and $State.GraphSpId -and $State.MailSendRoleId) { [pscustomobject]@{ Cmdlet = 'Graph:AddMailSend'; What = "give back the tenant-wide Graph Mail.Send of $AppId it had (the change did not work)"; Parameters = @{ ResourceId = "$($State.GraphSpId)"; AppRoleId = "$($State.MailSendRoleId)" } } })
-    @{ Steps = @($steps); ScopeName = $scopeName; AssignmentName = $assignName; Cleanup = @($cleanup); Kept = @($kept); NewScope = (-not $scope); PutBack = @($putBack) }
+    @{ Steps = @($steps); ScopeName = $scopeName; AssignmentName = $assignName; Cleanup = @($cleanup); Kept = @($kept); NewScope = (-not $scope); PutBack = @($putBack)
+       ScopesInUse = @($inUse) }   # A#6: previous scopes kept because another role assignment uses them (named, never retried)
 }
 
 function ConvertTo-EpsExoNamePart {
@@ -120,13 +131,33 @@ function Invoke-EpsEngineMailProbe {
       sendMail with no recipient (nothing is delivered) - allowed as the sender, denied as the probe mailbox. Reads only.
       Returns @{ Verdict = verified | pending; Status; Execution; Reason }.
     #>
-    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Sender, [string]$Probe, [int]$TimeoutSeconds = 600)
+    # -NoWait (2.1.76, 2.1.73 two-agent check A#5): only started - after the switch, the engine's check of the sender the
+    # settings now name (the MailProbe job STORES that one); Verdict 'started' / 'pending'
+    # -Store (reviewers U / V M1): the ONE call after the settings switch asks the job to store its check of the sender the
+    # settings now name (EPS_MAIL_PROBE_STORE = 1); every other call is a candidate check (= 0)
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Sender, [string]$Probe, [int]$TimeoutSeconds = 600, [switch]$NoWait, [switch]$Store)
     $n = $Ctx.Names
-    $s = Start-EpsAcaJob -SubscriptionId $Ctx.SubscriptionId -ResourceGroup $n.ResourceGroup -Name $n.TickJob -Env @{ EPS_JOB = 'MailProbe'; EPS_MAIL_PROBE_SENDER = $Sender; EPS_MAIL_PROBE_MAILBOX = "$Probe" }
+    $s = Start-EpsAcaJob -SubscriptionId $Ctx.SubscriptionId -ResourceGroup $n.ResourceGroup -Name $n.TickJob -Env @{ EPS_JOB = 'MailProbe'; EPS_MAIL_PROBE_SENDER = $Sender; EPS_MAIL_PROBE_MAILBOX = "$Probe"; EPS_MAIL_PROBE_STORE = $(if ($Store) { '1' } else { '0' }) }
     if (-not $s.Ok) { return @{ Verdict = 'pending'; Status = 'NotStarted'; Execution = ''; Reason = "the engine's probe could not be started: $($s.Reason)" } }
+    if ($NoWait) { return @{ Verdict = 'started'; Status = 'Started'; Execution = $s.Execution; Reason = '' } }
     $w = Wait-EpsAcaJobExecution -Ctx $Ctx -Job $n.TickJob -Execution $s.Execution -TimeoutSeconds $TimeoutSeconds -PollSeconds 15
     @{ Verdict = $(if ($w.Status -eq 'Succeeded') { 'verified' } else { 'pending' }); Status = $w.Status; Execution = $s.Execution
        Reason = $(if ($w.Status -eq 'Succeeded') { '' } else { "the engine may not send as $Sender yet ($($s.Execution): $($w.Status))" }) }
+}
+
+function Test-EpsEngineMailProbeImage {
+    <#
+      PURE. 2.1.76 (2.1.73 two-agent check B#4): can the engine's job run the MailProbe this script needs? The engine image's
+      version tag (its container 'eps') - MailProbe came with 2.1.73. Older = @{ Ok = $false; Reason } (the probe would never
+      pass: an unknown EPS_JOB, every try 'pending' until the wait ends). A digest, no tag or an unreadable one = Ok (never
+      refused on a guess: the probe's own wait still applies). @{ Ok; Version; Reason }
+    #>
+    param([AllowEmptyString()][string]$Image, [version]$Minimum = '2.1.73')
+    if ("$Image" -match '@sha256:' -or "$Image" -notmatch ':(\d+\.\d+\.\d+)(\.\d+)?$') { return @{ Ok = $true; Version = ''; Reason = 'the engine image carries no version tag - the probe''s own wait applies'; StoresCheck = $false } }
+    $v = [version]$Matches[1]
+    if ($v -lt $Minimum) { return @{ Ok = $false; Version = "$v"; Reason = "the engine runs $v; this script needs Entra Policy Suite $Minimum or later - update first, then run it again (nothing was changed)" } }
+    # reviewer V L1: the engine stores its after-switch check from 2.1.76 on (StoresCheck)
+    @{ Ok = $true; Version = "$v"; Reason = ''; StoresCheck = ($v -ge [version]'2.1.76') }
 }
 
 function Test-EpsMailSenderAuthorization {
@@ -155,6 +186,9 @@ function Get-EpsMailSenderState {
         ServicePrincipals = @(& $exo 'Get-ServicePrincipal')
         Scopes = @(& $exo 'Get-ManagementScope')
         Assignments = @(& $exo 'Get-ManagementRoleAssignment' @{ Role = 'Application Mail.Send' })
+        # 2.1.76 (2.1.73 two-agent check A#6): EVERY role assignment, any role - a scope another role still uses is never
+        # planned for removal (Exchange refuses it "currently in use", which the clean-up retried for 15 minutes)
+        AllAssignments = @(& $exo 'Get-ManagementRoleAssignment')
         GraphMailSendAssignmentIds = @($mine | ForEach-Object { [string]$_.id })
         GraphSpId = "$($graphSp.id)"; MailSendRoleId = "$mailSend"   # to give a removed tenant-wide Mail.Send back on a put-back
     }

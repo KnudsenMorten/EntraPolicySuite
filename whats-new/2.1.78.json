@@ -1,0 +1,17 @@
+{
+  "version": "2.1.78",
+  "date": "2026-11-28",
+  "type": "fix-only",
+  "summary": "Identity rights are checked on each job queue.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Rights checked per queue",
+      "text": "The rights check now reads each job queue separately, so a right missing on one queue is reported for that queue."
+    },
+    {
+      "title": "Faster update report",
+      "text": "After an update, its result reaches Invardia support within minutes."
+    }
+  ]
+}

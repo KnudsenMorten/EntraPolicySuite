@@ -461,7 +461,40 @@
           "when": "always",
           "feature": "install an approved release: build the image, patch the jobs and the web app",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
-          "recorded": "owner 2026-11-03: \"Contributor, like SI/PIM\" (DESIGN)"
+          "recorded": "owner 2026-11-03: \"Contributor, like SI/PIM\" (DESIGN)",
+          "neededActions": {
+            "note": "DOCUMENTATION ONLY (2.1.76, Invardia ruling 2026-11-26 on G3): the ARM actions the update job really uses on its resource group, read from its code. The right stays Contributor (owner 2026-11-03 \"Contributor, like SI/PIM\"); narrowing it to a custom role is on the owner's clean-up list, for all products together.",
+            "actions": [
+              "Microsoft.App/jobs/read - read every job, its image, configuration and executions",
+              "Microsoft.App/jobs/write - put each job on the new image (PATCH), its timeout and executions at once; create the database setup job (PUT)",
+              "Microsoft.App/jobs/start/action - start the database setup job and the support link job",
+              "Microsoft.App/jobs/stop/action - stop a hung execution of the update itself (ROLL-HUNG-1)",
+              "Microsoft.App/jobs/executions/read - wait for the database setup job and see running work",
+              "Microsoft.App/containerApps/read - read the web app and its sign-in configuration",
+              "Microsoft.App/containerApps/write - put the web app on the new image; Single revision mode and traffic; the built-in sign-in switch",
+              "Microsoft.App/containerApps/revisions/read - read the web app's revisions",
+              "Microsoft.App/containerApps/revisions/deactivate/action - switch off old revisions after a swap (nothing old answers)",
+              "Microsoft.App/containerApps/listSecrets/action - the names of the web app's secrets (the built-in sign-in check; names only)",
+              "Microsoft.App/containerApps/authConfigs/read - read the built-in sign-in",
+              "Microsoft.App/containerApps/authConfigs/write - set the built-in sign-in (a current install still behind the retired sign-in front)",
+              "Microsoft.ContainerRegistry/registries/read - the install's registry (private or public network)",
+              "Microsoft.ContainerRegistry/registries/listBuildSourceUploadUrl/action - upload the release's build context",
+              "Microsoft.ContainerRegistry/registries/scheduleRun/action - build the engine image with ACR Tasks",
+              "Microsoft.ContainerRegistry/registries/runs/read - follow the build",
+              "Microsoft.ContainerRegistry/registries/runs/listLogSasUrl/action - the build log when a build fails",
+              "Microsoft.ContainerRegistry/registries/agentPools/read - the build pool of a private install",
+              "Microsoft.ContainerRegistry/registries/agentPools/write - run the build pool only while it builds (rule 11g)",
+              "Microsoft.ContainerRegistry/registries/pull/read - read an image's manifest (the running images, the clean-up)",
+              "Microsoft.ContainerRegistry/registries/metadata/read - list the stored images (the clean-up)",
+              "Microsoft.ContainerRegistry/registries/artifacts/delete - delete old images (IMAGE-PRUNE)",
+              "Microsoft.ManagedIdentity/userAssignedIdentities/read - the identities' ids for the database setup job",
+              "Microsoft.KeyVault/vaults/read - read the vault's settings (SEC-10)",
+              "Microsoft.KeyVault/vaults/write - put the vault's network setting back (the vault shape check)",
+              "Microsoft.Sql/servers/read - the database server for the database setup job",
+              "Microsoft.Authorization/roleAssignments/read - read the web identity's rights (the built-in sign-in check; never writes one)"
+            ],
+            "notNeeded": "Everything else Contributor allows on the group: creating or deleting resources of any other type (databases, storage accounts, networks, identities, the environment, the registry itself), reading any data or secret value, and Key Vault data. Contributor allows no role assignment write, and the updater needs none."
+          }
         },
         {
           "kind": "graph",
