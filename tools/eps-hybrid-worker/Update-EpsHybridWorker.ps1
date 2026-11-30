@@ -9,10 +9,10 @@
     that ring, checks the signature, the sequence, the archive's SHA-256 and size and the VERSION inside, unpacks it next
     to the running version, switches <Root>\app to it, sets the folder permissions again and runs the new version's
     self-test - and switches back to the previous version when the test fails. The outcome is written to the worker's
-    heartbeat (the Hybrid worker page) and to <Root>\system-logs\update-<yyyyMMdd>.log (since HYBRID-WORKER-1; was <Root>\logs).
+    heartbeat (the Hybrid worker page) and to <Root>\system-logs\update-<yyyyMMdd>.log.
     Exit 0 = updated, already current or waiting; 1 = refused, switched back or failed; 2 = misconfigured.
 .PARAMETER Root
-    The worker's folder (Install-EpsHybridWorker.ps1 -Root; C:\EntraPolicySuite, or C:\EPS as a guest of PIM's worker).
+    The worker's folder (Install-EpsHybridWorker.ps1 -Root; C:\EntraPolicySuite by default).
 .PARAMETER SelfTest
     Only the self-test of the code this script belongs to (the update runs the NEW version's script with it).
 .LINK

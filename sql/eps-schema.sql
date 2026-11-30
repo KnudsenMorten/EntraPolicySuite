@@ -1468,3 +1468,24 @@ CREATE TABLE eps.SecurityImageRelease (
 GO
 IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 43)
 INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (43, '2.1.75');
+GO
+-- v44 (2.1.82, SUPPORTREAD-NARROW-1 - Invardia 2026-11-30: "its own item, and do it"): the support-read identity records its
+-- own finished run ONLY through this procedure, EXECUTE AS OWNER (the eps.RefreshChangedStats pattern) - it no longer holds
+-- INSERT on eps.Run, so it cannot write any other run row (a "Running" Update row that would hold the overlap guard). The
+-- shape is fixed here: Job 'SupportRead', Mode 'Preview', the run already ended (EndedAtUtc = now), its status one of the
+-- three a read ends with, its start never in the future and never more than a day back; nothing else can be set.
+CREATE OR ALTER PROCEDURE eps.RecordSupportReadRun @RunId UNIQUEIDENTIFIER, @StartedAtUtc DATETIME2, @Status NVARCHAR(20), @HeldReason NVARCHAR(1000) = NULL, @Applied INT = 0, @Failed INT = 0
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF @Status NOT IN (N'Succeeded', N'Held', N'Failed') THROW 50044, N'eps.RecordSupportReadRun: the status must be Succeeded, Held or Failed', 1;
+    DECLARE @now DATETIME2 = SYSUTCDATETIME();
+    DECLARE @at DATETIME2 = CASE WHEN @StartedAtUtc IS NULL OR @StartedAtUtc > @now OR @StartedAtUtc < DATEADD(DAY, -1, @now) THEN @now ELSE @StartedAtUtc END;
+    INSERT INTO eps.Run (RunId, Job, Mode, StartedAtUtc, EndedAtUtc, Status, HeldReason, Applied, Failed)
+    VALUES (ISNULL(@RunId, NEWID()), N'SupportRead', N'Preview', @at, @now, @Status, LEFT(@HeldReason, 1000),
+            CASE WHEN @Applied > 0 THEN 1 ELSE 0 END, CASE WHEN @Failed > 0 THEN 1 ELSE 0 END);
+END
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 44)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (44, '2.1.82');

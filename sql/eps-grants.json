@@ -83,7 +83,8 @@
         "AuditEvent": ["SELECT", "INSERT"],
         "JobSchedule": ["SELECT"],
         "License": ["SELECT(Id, ClaimAction, ClaimMessage, ClaimAtUtc, RequestStatus, RequestAtUtc, NextPollUtc, SupersededBy, UsersInScope, UsageState)"],
-        "Run": ["SELECT", "INSERT"],
+        "RecordSupportReadRun": ["EXECUTE"],
+        "Run": ["SELECT"],
         "Setting": ["SELECT"],
         "WorkerHeartbeat": ["SELECT"]
       }

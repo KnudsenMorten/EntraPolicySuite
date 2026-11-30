@@ -38,6 +38,14 @@ $script:EpsUplinkMaxPosts   = $script:EpsUplinkRoundPosts * $script:EpsUplinkMax
 $script:EpsUplinkSendBacklog = $true
 $script:EpsUplinkPauseMs    = 2500
 $script:EpsUplinkHeartbeatHours = 4       # owner 2026-10-10 "make it every 4 hr": a product constant, not a setting
+function Set-EpsUplinkHeartbeatSlotMirror {
+    # 2.1.82 HEARTBEAT-CLOCK-1: the last regular heartbeat's time into eps.Setting 'uplink.heartbeat-slot' (the tick's
+    # Test-EpsUplinkHeartbeatDue reads it). Never throws: a failed write leaves the schedule counting from the last start.
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][datetime]$SlotUtc)
+    try {
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = 'uplink.heartbeat-slot'; v = $SlotUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } -Query "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (support link)' WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Uplink', @v, N'engine (support link)');")
+    } catch { }
+}
 $script:EpsUplinkAlertMax   = 10
 $script:EpsUplinkAlertRepeatHours = 24
 $script:EpsUplinkWorkerSilentMinutes = 60
@@ -55,7 +63,7 @@ $script:EpsUplinkLists = @{
     Hosting         = @('container', 'vm', 'arc')
     RuntimeIdentity = @('mi-container', 'mi-vm', 'mi-arc', 'spn-certificate', 'spn-secret')
     FixKind         = @('customer-config', 'product-defect')
-    ErrorClass      = @('held-guard', 'partly-failed', 'queue-start-timeout', 'run-limit', 'permission', 'throttled', 'sql', 'timeout', 'upstream-error', 'unclassified', 'repeat-failure', 'run-stalled')
+    ErrorClass      = @('held-guard', 'partly-failed', 'queue-start-timeout', 'run-limit', 'permission', 'throttled', 'sql', 'timeout', 'upstream-error', 'unclassified', 'repeat-failure', 'run-stalled', 'force-cancelled')
     JobResult       = @('succeeded', 'failed', 'stopped', 'running')
     UpdaterResult   = @('succeeded', 'failed', 'nothing-to-do')
     MailJob         = @('present', 'missing')
@@ -117,7 +125,7 @@ function ConvertTo-EpsUplinkLastRun {
     # PURE. The last finished IdentityReport eps.Run row (RunId, StartedAtUtc, EndedAtUtc, Status, Manual) -> LastRun; $null
     param($Row)
     if (-not $Row -or $Row.StartedAtUtc -is [DBNull] -or $Row.EndedAtUtc -is [DBNull] -or -not $Row.StartedAtUtc -or -not $Row.EndedAtUtc) { return $null }
-    $res = switch ("$($Row.Status)") { 'Succeeded' { 'complete' } 'PartlyFailed' { 'partial' } 'Failed' { 'failed' } 'Held' { 'cancelled' } default { $null } }
+    $res = switch ("$($Row.Status)") { 'Succeeded' { 'complete' } 'PartlyFailed' { 'partial' } 'Failed' { 'failed' } 'Held' { 'cancelled' } 'Cancelled' { 'cancelled' } default { $null } }
     if (-not $res) { return $null }
     $st = ([datetime]$Row.StartedAtUtc); $en = ([datetime]$Row.EndedAtUtc)
     $sec = [int][math]::Max(0, [math]::Min(2147483646, [math]::Round(($en - $st).TotalSeconds)))
@@ -668,7 +676,7 @@ function New-EpsUplinkHeartbeat {
 function ConvertTo-EpsUplinkJobResult {
     # PURE. eps.Run.Status -> the §8.17 lastResult (a Held run stopped on purpose; partly failed = failed)
     param([string]$Status)
-    switch ($Status) { 'Succeeded' { 'succeeded' } 'Failed' { 'failed' } 'PartlyFailed' { 'failed' } 'Held' { 'stopped' } 'Running' { 'running' } default { '' } }
+    switch ($Status) { 'Succeeded' { 'succeeded' } 'Failed' { 'failed' } 'PartlyFailed' { 'failed' } 'Held' { 'stopped' } 'Cancelled' { 'stopped' } 'Running' { 'running' } default { '' } }
 }
 
 # IDENTITY-MOVE-1 rule 13 (owner 2026-11-09: "things must also work with the customers when they have time"): the AD
@@ -841,7 +849,7 @@ function Get-EpsUplinkHeartbeatFacts {
         # UPD-HOLD: the last update run's give-up line ("... waited 45 min for running jobs ..., retries next night"), only
         # while it is the LATEST update run and under 26 h old - so it shows in Invardia's fleet view, never fails silently
         # UPD-07 (2.1.2): the updater's LAST run (time + outcome) - the alignment check "the updater reaches every install"
-        Update = @{ Installed = $Version; LastRun = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) Status, Applied, EndedAtUtc FROM eps.Run WHERE Job = N'Update' AND Status <> N'Running' AND EndedAtUtc IS NOT NULL ORDER BY StartedAtUtc DESC")[0] } catch { $null }); Waited = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) CASE WHEN HeldReason LIKE N'%waited % min for running jobs%' AND StartedAtUtc > DATEADD(HOUR, -26, SYSUTCDATETIME()) THEN HeldReason END AS Text, EndedAtUtc AS AtUtc FROM eps.Run WHERE Job = N'Update' AND Status <> N'Running' ORDER BY StartedAtUtc DESC")[0] } catch { $null }); RunningImages = $(try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'update.runningImages'")" } catch { '' }); Revisions = $(try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'update.revisions'")" } catch { '' }) }
+        Update = @{ Installed = $Version; LastRun = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) Status, Applied, EndedAtUtc FROM eps.Run WHERE Job = N'Update' AND Status <> N'Running' AND EndedAtUtc IS NOT NULL AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")[0] } catch { $null }); Waited = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) CASE WHEN HeldReason LIKE N'%waited % min for running jobs%' AND StartedAtUtc > DATEADD(HOUR, -26, SYSUTCDATETIME()) THEN HeldReason END AS Text, EndedAtUtc AS AtUtc FROM eps.Run WHERE Job = N'Update' AND Status <> N'Running' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")[0] } catch { $null }); RunningImages = $(try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'update.runningImages'")" } catch { '' }); Revisions = $(try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'update.revisions'")" } catch { '' }) }
         # ONE-SENDER-1 D: the engine's last check of its send right (eps.UplinkState 'mail.restriction', the Backup job and
         # the first send of a process) and the one key it must match
         Mail = $(if ($null -ne $mailMode) { @{ Mode = $mailMode; LastSentUtc = $(if ($lastMail -isnot [DBNull]) { $lastMail })
@@ -884,7 +892,7 @@ function Get-EpsUplinkHeartbeatFacts {
             # TEL-03 (SEC-08 / UPDATER-1): the database setup job's last record (it writes setup.dbjob) and what the last
             # update run said about its updater identity - both real records, never a remembered value
             $dbj = try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'setup.dbjob'")" } catch { $null }
-            $upd = try { "$(& $q "SELECT TOP (1) HeldReason FROM eps.Run WHERE Job = N'Update' AND HeldReason IS NOT NULL ORDER BY StartedAtUtc DESC")" } catch { $null }
+            $upd = try { "$(& $q "SELECT TOP (1) HeldReason FROM eps.Run WHERE Job = N'Update' AND HeldReason IS NOT NULL AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")" } catch { $null }
             # SEC-02-GRAPH (2.0.99): whether the Graph write rights are needed, from the features that are on
             $gwn = if (Get-Command Get-EpsGraphWriteNeed -ErrorAction SilentlyContinue) { try { Get-EpsGraphWriteNeed -Row @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsGraphWriteNeedSql)[0] } catch { $null } }
             # IDENTITY-MOVE-1 rule 13: the AD delegation, asked of the worker on this heartbeat and read from its last answer
@@ -918,7 +926,9 @@ function Get-EpsRunStreak {
     <# PURE. Runs of ONE job, NEWEST FIRST -> how many in a row (from the newest) did not complete. #>
     param([object[]]$Runs = @())
     $n = 0
-    foreach ($r in $Runs) { if (Test-EpsRunIncomplete -Job "$($r.Job)" -Status "$($r.Status)" -HeldReason "$($r.HeldReason)" -PartialKind "$($r.PartialKind)") { $n++ } else { break } }
+    # UPDATE-NOW-FORCE-1 review round 4 N L2: a run a forced update CANCELLED says nothing about the job - it neither counts nor
+    # breaks the streak (skipped)
+    foreach ($r in $Runs) { if ("$($r.Status)" -eq 'Cancelled') { continue }; if (Test-EpsRunIncomplete -Job "$($r.Job)" -Status "$($r.Status)" -HeldReason "$($r.HeldReason)" -PartialKind "$($r.PartialKind)") { $n++ } else { break } }
     $n
 }
 function Get-EpsJobRunStreak {
@@ -928,6 +938,9 @@ function Get-EpsJobRunStreak {
 }
 
 # ---------------------------------------------------------------------------------------------------- run records
+# UPDATE-NOW-FORCE-1 round 4: Invardia's force-cancelled run-record shape (framework UPDATE-NOW point 7) - $false until Invardia
+# confirms core takes it live; then this ONE line is $true (ErrorClass + CauseClass 'force-cancelled', Outcome stays warning)
+$script:EpsForceCancelledLive = $true   # 2.1.82: LIVE at Invardia (site 1.0.1477, follow-up 1.0.1479)
 function Get-EpsUplinkErrorClass {
     # PURE. eps.Run -> @{ Outcome; ErrorClass; FixKind } (closed lists). A held run is a warning (the guard did its job).
     param([string]$Status, [string]$Text, [string]$Job, [string]$PartialKind = '')
@@ -937,6 +950,9 @@ function Get-EpsUplinkErrorClass {
     switch ($Status) {
         'Succeeded'    { return @{ Outcome = 'ok'; ErrorClass = ''; FixKind = '' } }
         'Held'         { return @{ Outcome = 'warning'; ErrorClass = 'held-guard'; FixKind = '' } }
+        # UPDATE-NOW-FORCE-1 (2.1.81, Invardia: "report a cancelled run as CANCELLED, never Failed"): a run a forced update
+        # cancelled - a warning with its text ("cancelled by a forced update ..."), no error class, never a failure streak
+        'Cancelled'    { return @{ Outcome = 'warning'; ErrorClass = $(if ($script:EpsForceCancelledLive) { 'force-cancelled' } else { 'held-guard' })   <# round 5 S L5: off = the shape a held warning has today #>; FixKind = '' } }
         'PartlyFailed' {
             # SUP-2026-00438 (Invardia 2026-11-07): a tick whose ONLY failures are job starts through the queue that timed
             # out = queue-start-timeout (a transient: the next tick starts the job); anything else stays partly-failed
@@ -1028,6 +1044,11 @@ function New-EpsUplinkRunRecord {
     # with no stable error code - eps-update / eps-capolicyanalyzer")
     if ($o.Outcome -ne 'ok' -and -not @($o.Reports | Where-Object { $_ }).Count) {
         $fb = Get-EpsRunFallbackCode -Job "$($Run.Job)" -Text "$($Run.HeldReason)" -ErrorClass "$($cls.ErrorClass)" -PartialKind "$($Run.PartialKind)"
+        # UPDATE-NOW-FORCE-1 review round 2 R5: a run a forced update CANCELLED is the owner's order, never a support item - the
+        # existing non-escalating cause (held-for-approval, action none), its text says "cancelled by a forced update"
+        # round 4 (Invardia, framework UPDATE-NOW point 7 - gated by core, NOT live yet): the force-cancelled shape is built behind
+        # $script:EpsForceCancelledLive; until Invardia confirms it is live the existing held-for-approval goes (a one-line switch)
+        if ("$($Run.Status)" -eq 'Cancelled') { $fb = @{ Code = 'eps-run-0102'; CauseClass = $(if ($script:EpsForceCancelledLive) { 'force-cancelled' } else { 'held-for-approval' }); Action = 'none' } }
         $o.Reports = @([ordered]@{ Report = $o.Job; Code = $fb.Code; CauseClass = $fb.CauseClass; Action = $fb.Action })
     }
     $o.FixKind = Select-EpsUplinkEnum $cls.FixKind 'FixKind'
@@ -1153,7 +1174,7 @@ WHERE rn <= 10 ORDER BY Job, EndedAtUtc DESC
     } catch { }
     # BUILD-STOP-ALERT: an update that stopped before the roll alerts at ONCE (not after 3 runs)
     try {
-        $us = Get-EpsUpdateStopAlert -Rows @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (10) Status, HeldReason, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND Status <> 'Running' AND EndedAtUtc IS NOT NULL ORDER BY EndedAtUtc DESC")
+        $us = Get-EpsUpdateStopAlert -Rows @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (10) Status, HeldReason, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND Status <> 'Running' AND EndedAtUtc IS NOT NULL AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY EndedAtUtc DESC")
         if ($us) { $out.Add($us) }
     } catch { }
     # gap (a): records skipped after 3 refusals in a row - open for 24 h after the last skip
@@ -1250,7 +1271,7 @@ function Send-EpsUpdateStopAlertNow {
         if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install (Uplink.Enabled)' } }
         if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install (Uplink.Alerts.Enabled)' } }
         if (-not "$Key".Trim()) { return @{ Sent = $false; Reason = 'no install key - nothing is sent to Invardia' } }
-        $prev = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (10) Status, HeldReason, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND Status <> 'Running' AND EndedAtUtc IS NOT NULL ORDER BY EndedAtUtc DESC")
+        $prev = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (10) Status, HeldReason, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND Status <> 'Running' AND EndedAtUtc IS NOT NULL AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY EndedAtUtc DESC")
         $a = Get-EpsUpdateStopAlert -Rows (@($Stop) + $prev)
         if (-not $a) { return @{ Sent = $false; Reason = 'not a stop before the roll' } }
         $stName = "alert:$($a.AlertId)"
@@ -1735,6 +1756,11 @@ function Invoke-EpsUplinkCycle {
             # heartbeat before this one).
             if ($hbDue -and -not $newVer) { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'heartbeat.slot' -Value (ConvertTo-EpsUplinkIso $NowUtc) }
             elseif ($newVer -and -not $st['heartbeat.slot'] -and $lastHb) { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'heartbeat.slot' -Value (ConvertTo-EpsUplinkIso $lastHb) }
+            # 2.1.82 HEARTBEAT-CLOCK-1: the regular heartbeat's time is mirrored where the TICK can read it (eps.Setting - it
+            # holds no right on eps.UplinkState): the schedule then counts its 4 h from the last SENT heartbeat, never from a
+            # link run that sent none
+            $slotNow = if ($hbDue -and -not $newVer) { $NowUtc } elseif ($newVer -and -not $st['heartbeat.slot'] -and $lastHb) { $lastHb } else { $null }
+            if ($slotNow) { Set-EpsUplinkHeartbeatSlotMirror -ConnectionString $ConnectionString -SlotUtc $slotNow }
             if ("$Version" -match '^\d+\.\d+\.\d+(\.\d+)?$') { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'heartbeat.version' -Value "$Version" }
             & $say 'Info' "Invardia support link: heartbeat sent ($($res.Heartbeat))$(if ($newVer) { " - at once: the install runs $Version, the last heartbeat did not say it" })"
             # framework SUPPORT ACCESS point 2: the customer's consent level from THIS identified heartbeat's answer only

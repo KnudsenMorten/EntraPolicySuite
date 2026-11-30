@@ -87,7 +87,7 @@
           "right": "Reader",
           "scope": "<rg>/containerApps/ca-eps-web",
           "when": "always",
-          "feature": "the heartbeat reports the sign-in front version (OPEN-15)",
+          "feature": "the heartbeat reports the sign-in front version",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
           "recorded": "owner 2026-11-06 (decision 6479e15b): \"Yes, Reader on that one app\"; 2026-11-08 \"Install run after release\""
         },
@@ -428,7 +428,7 @@
           "right": "member of grp-eps-sql-admins (the SQL server's Entra admin)",
           "scope": "<sql>",
           "when": "always",
-          "feature": "the database setup job makes the schema and every role; no person needs database admin rights (SEC-08)",
+          "feature": "the database setup job makes the schema and every role; no person needs database admin rights",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
           "recorded": "owner 2026-11-05: \"i propose that it is role assign grp\", \"i agree. safer\", \"delegate what is needed\"; Invardia decision (b) (REQUIREMENTS SQL-ADMIN-GROUP)"
         }
@@ -468,7 +468,7 @@
               "Microsoft.App/jobs/read - read every job, its image, configuration and executions",
               "Microsoft.App/jobs/write - put each job on the new image (PATCH), its timeout and executions at once; create the database setup job (PUT)",
               "Microsoft.App/jobs/start/action - start the database setup job and the support link job",
-              "Microsoft.App/jobs/stop/action - stop a hung execution of the update itself (ROLL-HUNG-1)",
+              "Microsoft.App/jobs/stop/action - stop a hung execution of the update itself, and the running work executions an urgent update from Invardia support cancels",
               "Microsoft.App/jobs/executions/read - wait for the database setup job and see running work",
               "Microsoft.App/containerApps/read - read the web app and its sign-in configuration",
               "Microsoft.App/containerApps/write - put the web app on the new image; Single revision mode and traffic; the built-in sign-in switch",
@@ -488,7 +488,7 @@
               "Microsoft.ContainerRegistry/registries/metadata/read - list the stored images (the clean-up)",
               "Microsoft.ContainerRegistry/registries/artifacts/delete - delete old images (IMAGE-PRUNE)",
               "Microsoft.ManagedIdentity/userAssignedIdentities/read - the identities' ids for the database setup job",
-              "Microsoft.KeyVault/vaults/read - read the vault's settings (SEC-10)",
+              "Microsoft.KeyVault/vaults/read - read the vault's settings",
               "Microsoft.KeyVault/vaults/write - put the vault's network setting back (the vault shape check)",
               "Microsoft.Sql/servers/read - the database server for the database setup job",
               "Microsoft.Authorization/roleAssignments/read - read the web identity's rights (the built-in sign-in check; never writes one)"
@@ -518,7 +518,7 @@
           "right": "owner of the 'Entra Policy Suite' app registration and its enterprise application",
           "scope": "the registration",
           "when": "always",
-          "feature": "SECAUDIT-1a: only the updater owns it",
+          "feature": "only the updater owns it",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
           "recorded": "SECAUDIT-1a (Invardia 2026-11-07); since 2.1.35 an owner WITHOUT a write right (Application.ReadWrite.OwnedBy dropped, review G point 2) - it only reads the registration"
         }
@@ -577,7 +577,7 @@
       "role": "worker",
       "identity": "id-eps-worker",
       "jobs": [],
-      "note": "Only for the guest case: EPS's hybrid worker on a server that also runs another product's worker; otherwise the server's own managed identity holds these rights. The AD writes are made by the worker's gMSA (through <gMSA>-PermissionGroup at the domain root, set up by Initialize-EpsHybridWorkerAd - HYBRID-AD-1), not by this identity.",
+      "note": "A user-assigned identity, when you give one to the worker's install; otherwise the server's own managed identity holds these rights. The AD writes are made by the worker's gMSA (through <gMSA>-PermissionGroup at the domain root, set up by Initialize-EpsHybridWorkerAd), not by this identity.",
       "oldNames": {
         "jobs": [],
         "identities": []
@@ -686,7 +686,7 @@
         "when": "feature",
         "condition": "the install was given -SupportAppId",
         "featureKey": "supportAccess",
-        "feature": "Invardia support's named reads (SUP-02)"
+        "feature": "Invardia support's named reads"
       },
       {
         "kind": "sql",
@@ -821,7 +821,7 @@
           {
             "kind": "local",
             "right": "exempt from PIM Manager's metadata-service block (one DENY entry for the gMSA's SID in PIM Manager's firewall rule 'PIM-HybridWorker-MetadataAccess')",
-            "scope": "only an existing guest install beside PIM Manager's worker (-AsGuestOf pim: not available) - host configuration on PIM Manager's worker, owned by the guest",
+            "scope": "only an existing guest install beside PIM Manager's worker (a shared server is not available for a new install) - host configuration on PIM Manager's worker, owned by the guest",
             "who": "the gMSA",
             "when": "feature",
             "condition": "the worker is installed as a guest of PIM Manager's worker (-AsGuestOf pim)",

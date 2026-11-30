@@ -3,8 +3,8 @@
   "product": "eps",
   "version": "2.0.0",
   "title": "Install the Entra Policy Suite hybrid worker on a domain-joined server",
-  "purpose": "Installs the worker that writes the tags of AD-synced users in on-premises AD and reads AD group membership for the rules. It talks to Entra Policy Suite only through its SQL database with the machine's managed identity, and writes AD as the gMSA you name. Nothing inbound, no password, no gallery module. From 2.0.102 the worker updates itself once a day to the version the install runs, only from Invardia's signed release, and switches back to the previous version when the new one fails its self-test.",
-  "whenToRun": "Once on the worker (an Azure VM or an Azure Arc-enabled server), after Initialize-EpsHybridWorkerAd.ps1 and Grant-EpsHybridWorkerAccess.ps1. Run it once again on a worker installed before 2.0.102, to add its daily update. Again with -Remove to take it away.",
+  "purpose": "Installs the worker that writes the tags of AD-synced users in on-premises AD and reads AD group membership for the rules. It talks to Entra Policy Suite only through its SQL database with the machine's managed identity, and writes AD as the gMSA you name. Nothing inbound, no password, no gallery module. From 2.0.102 the worker updates itself every hour to the version the install runs, only from Invardia's signed release, and switches back to the previous version when the new one fails its self-test.",
+  "whenToRun": "Once on the worker (an Azure VM or an Azure Arc-enabled server), after Initialize-EpsHybridWorkerAd.ps1 and Grant-EpsHybridWorkerAccess.ps1. Run it once again on a worker installed before 2.0.102, to add its hourly update. Again with -Remove to take it away.",
   "runAs": [
     {
       "kind": "other",
@@ -19,8 +19,8 @@
       "action": "create",
       "object": "C:\\EntraPolicySuite\\versions\\<version> (the worker code; the current and the previous version), the junction C:\\EntraPolicySuite\\app pointing at the current one, C:\\EntraPolicySuite\\worker.json (the database, the worker name, the gMSA - no secret), C:\\EntraPolicySuite\\logs",
       "scope": "the worker machine",
-      "why": "the worker runs from there; the daily update switches the junction",
-      "undo": "-Remove (deletes app and versions; the logs stay)"
+      "why": "the worker runs from there; the hourly update switches the junction",
+      "undo": "-Remove (deletes app, versions, host and worker.json; the logs stay)"
     },
     {
       "target": "the worker",
@@ -170,6 +170,6 @@
     "https://invardia.com and the release download it names (the update check every hour, HTTPS outbound)"
   ],
   "whatIf": "Every step it would take; nothing is copied, granted or registered.",
-  "undo": "-Remove: both tasks, the group membership and the code; then Initialize-EpsHybridWorkerAd.ps1 -Remove and Grant-EpsHybridWorkerAccess.ps1 -Remove.",
+  "undo": "-Remove: both tasks, the group membership, the code and the worker's host.json marker; then Initialize-EpsHybridWorkerAd.ps1 -Remove and Grant-EpsHybridWorkerAccess.ps1 -Remove.",
   "docUrl": "https://invardia.com/docs/eps/scripts/Install-EpsHybridWorker"
 }

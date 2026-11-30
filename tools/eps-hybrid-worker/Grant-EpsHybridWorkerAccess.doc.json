@@ -140,7 +140,7 @@
     "<server>.database.windows.net",
     "management.azure.com"
   ],
-  "whatIf": "The T-SQL it would run; nothing is run.",
-  "undo": "Run again with -Remove.",
+  "whatIf": "The T-SQL, and the firewall rules and zone links it would set or delete; nothing is changed.",
+  "undo": "Run again with -Remove (add -WorkerName <server> for its firewall rules, -RemoveDnsLink -PrivateDnsLinkVnetId <id> for a link this script made)",
   "docUrl": "https://invardia.com/docs/eps/scripts/Grant-EpsHybridWorkerAccess"
 }

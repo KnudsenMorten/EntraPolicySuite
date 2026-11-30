@@ -19,7 +19,7 @@ $script:EpsSupportReads = [ordered]@{
     'runs-last-7d'     = @{ What = 'The runs of the last 7 days: job, status, start, end, held reason'
                             Query = "SELECT TOP (200) Job, Mode, Status, StartedAtUtc, EndedAtUtc, LEFT(ISNULL(HeldReason, ''), 300) AS HeldReason FROM eps.Run WHERE StartedAtUtc > DATEADD(DAY, -7, SYSUTCDATETIME()) ORDER BY StartedAtUtc DESC" }
     'jobs-schedule'    = @{ What = 'Each job''s schedule, on / off and its last start'
-                            Query = 'SELECT Job, Schedule, AcaJobName, Enabled, LastStartedUtc, LastStartResult FROM eps.JobSchedule ORDER BY Job' }
+                            Query = 'SELECT Job, Schedule, AcaJobName, Enabled, LastStartedUtc, LastStartResult FROM eps.JobSchedule WHERE Job <> N''UpdateNowForce'' ORDER BY Job' }   # (round 6 W L2: the forced order's state row is no job)
     'config-summary'   = @{ What = 'The stored settings: name, when, by whom; the value only for an on/off, a choice or a number (text and lists - addresses, names, ids - say only that they are set and how long; 2.1.74)'
                             Query = 'SELECT Name, Feature, LEFT(ISNULL(Value, N''''), 200) AS Value, UpdatedAtUtc, UpdatedBy FROM eps.Setting ORDER BY Name' }
     'licence-state'    = @{ What = 'The licence claim and request state (never the licence text)'
@@ -139,7 +139,7 @@ function Invoke-EpsSupportReadJob {
 
 function Write-EpsSupportReadRun {
     <# Deterministic-failure gap (6) (Invardia 2026-11-08: "every job reports"): ONE finished eps.Run row per support read
-       (INSERT only - the role may not change a run): ok = Succeeded, refused = Held (the check did its job), error = Failed.
+       (2.1.82 SUPPORTREAD-NARROW-1: through eps.RecordSupportReadRun only - the role holds no INSERT on eps.Run): ok = Succeeded, refused = Held (the check did its job), error = Failed.
        The read's result is never in it - only which read and the outcome. A failed write never fails the read. #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Result, [datetime]$StartedUtc = [datetime]::UtcNow, [scriptblock]$Say = { param($m) Write-Host $m })
     $st = switch ("$($Result.Outcome)") { 'ok' { 'Succeeded' } 'refused' { 'Held' } 'error' { 'Failed' } default { $null } }
@@ -148,6 +148,6 @@ function Write-EpsSupportReadRun {
     if ($h.Length -gt 1000) { $h = $h.Substring(0, 997) + '...' }
     try {
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [guid]::NewGuid(); t = $StartedUtc; s = $st; h = $h; a = $(if ($st -eq 'Succeeded') { 1 } else { 0 }); f = $(if ($st -eq 'Failed') { 1 } else { 0 }) } `
-            -Query "INSERT INTO eps.Run (RunId, Job, Mode, StartedAtUtc, EndedAtUtc, Status, HeldReason, Applied, Failed) VALUES (@id, 'SupportRead', 'Preview', @t, SYSUTCDATETIME(), @s, @h, @a, @f)" | Out-Null
+            -Query 'EXEC eps.RecordSupportReadRun @RunId = @id, @StartedAtUtc = @t, @Status = @s, @HeldReason = @h, @Applied = @a, @Failed = @f' | Out-Null
     } catch { & $Say "could not record the run: $((("$($_.Exception.Message)") -split "`n")[0])" }
 }

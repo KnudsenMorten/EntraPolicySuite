@@ -1,0 +1,25 @@
+{
+  "version": "2.1.82",
+  "date": "2026-11-30",
+  "type": "feature",
+  "summary": "The support read job runs with fewer rights, the 4-hourly status report keeps its rhythm, and a re-run of the install explains at once what it leaves unchanged.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Support read job with fewer rights",
+      "text": "The support read job now records its own finished runs through a fixed database step, with only the rights it needs."
+    },
+    {
+      "title": "Status report every 4 hours",
+      "text": "The 4-hourly status report now counts from the last report sent, so an extra run of the support link no longer delays the next one."
+    },
+    {
+      "title": "Clearer install re-run",
+      "text": "A re-run of the install now says at once why it leaves the user and device write rights unchanged, instead of retrying for about three minutes."
+    },
+    {
+      "title": "Urgent update details",
+      "text": "Waiting requests stopped by an urgent update now say to ask again after the update, and removing the hybrid worker also deletes its settings file."
+    }
+  ]
+}

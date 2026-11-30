@@ -103,6 +103,31 @@ function Test-EpsJobDue {
     @{ Due = $true; Reason = "$Schedule ($($occ.ToString('yyyy-MM-dd HH:mm')) $TimeZone)"; OccurrenceUtc = $occUtc }
 }
 
+function Test-EpsUplinkHeartbeatDue {
+    <#
+      PURE. HEARTBEAT-CLOCK-1 (2.1.82, Invardia; 4 h = the owner's decision): the support link's 'every <N>h' schedule counts
+      from the last SENT regular heartbeat (-HeartbeatSlotUtc - the link mirrors its 'heartbeat.slot' into eps.Setting
+      'uplink.heartbeat-slot', which the tick may read), never from the link's last START: a link run that sent no heartbeat
+      (a report-only run, the at-once run after an update) no longer pushes the next heartbeat out (internal 2026-11-30: 04:25
+      heartbeat, 04:55 start, the next one ~08:56). Due = N h since that heartbeat (30 s slack) and the link has not started
+      in the last -MinGapMinutes (a heartbeat that keeps failing is tried again hourly, never every engine check). No slot
+      readable = the schedule as before (from the last start). -> @{ Due; Reason; OccurrenceUtc }
+    #>
+    param([Parameter(Mandatory)][string]$Schedule, [Parameter(Mandatory)][datetime]$NowUtc, $LastStartedUtc, $HeartbeatSlotUtc, [int]$MinGapMinutes = 60)
+    $p = try { ConvertFrom-EpsSchedule $Schedule } catch { $null }
+    $slot = $null
+    if ($HeartbeatSlotUtc -and $HeartbeatSlotUtc -isnot [DBNull]) { try { $slot = [datetime]::Parse("$HeartbeatSlotUtc", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { $slot = $null } }
+    if (-not $p -or $p.Kind -ne 'every' -or -not $slot) { return (Test-EpsJobDue -Schedule $Schedule -NowUtc $NowUtc -LastStartedUtc $LastStartedUtc) }
+    $now = [datetime]::SpecifyKind($NowUtc, 'Utc')
+    $since = ($now - $slot).TotalSeconds
+    if ($since -lt ($p.Every * 60 - 30)) { return @{ Due = $false; Reason = "every $($p.Every)m from the last heartbeat sent ($($slot.ToString('yyyy-MM-dd HH:mm'))Z): $([math]::Round($since / 60)) min ago" } }
+    if ($LastStartedUtc -and $LastStartedUtc -isnot [DBNull]) {
+        $ls = [datetime]::SpecifyKind([datetime]$LastStartedUtc, 'Utc')
+        if (($now - $ls).TotalMinutes -lt $MinGapMinutes) { return @{ Due = $false; Reason = "the heartbeat is due (last sent $($slot.ToString('yyyy-MM-dd HH:mm'))Z) - the link started $([math]::Round(($now - $ls).TotalMinutes)) min ago, tried again after $MinGapMinutes min" } }
+    }
+    @{ Due = $true; Reason = "every $($p.Every)m from the last heartbeat sent ($($slot.ToString('yyyy-MM-dd HH:mm'))Z)"; OccurrenceUtc = $now }
+}
+
 function Test-EpsUplinkAfterUpdate {
     <#
       PURE. 2.1.78 (Invardia 2026-11-28, found on internal: the 02:05Z heartbeat left 52 s before the 02:06Z update run
@@ -262,12 +287,22 @@ function Read-EpsJobMessage {
     }
     # SEC-PATCH-PIPELINE-1 G3/G5: the update job's short image-only mode - only on the update job's own queue, one value.
     # Safe to ask for: the short mode still verifies the signed release, its image-only name and the package's marker.
-    if ($AcaJobName -eq 'caj-eps-update') { $allowed['EPS_UPDATE_MODE'] = '^ImageOnly$' }
+    if ($AcaJobName -eq 'caj-eps-update') {
+        $allowed['EPS_UPDATE_MODE'] = '^(ImageOnly|Force)$'
+        # UPDATE-NOW-FORCE-1 (2.1.81): the forced update's version + raisedAt - only plain shapes; the job reads Invardia's
+        # signal itself and acts only when it still orders exactly this (a message alone never cancels a run)
+        $allowed['EPS_FORCE_VERSION'] = '^\d{1,4}\.\d{1,4}\.\d{1,6}(\.\d{1,6})?$'
+        $allowed['EPS_FORCE_RAISED_AT'] = '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?Z$'
+    }
     $out = @{}
     $m = try { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($txt)) | ConvertFrom-Json -AsHashtable } catch { $null }
     if (-not $m -or "$($m.job)" -ne $AcaJobName) { return @{ Refused = "message $id is not a message for $AcaJobName - ignored, a normal run" } }
     foreach ($k in @($m.env.Keys)) {
         $v = [string]$m.env[$k]
+        # UPDATE-NOW-FORCE-1: ConvertFrom-Json turns an ISO time (the forced update's raisedAt) into a DateTime - back to
+        # the one plain UTC text the tick sent (yyyy-MM-ddTHH:mm:ssZ), never a culture's date text
+        if ($m.env[$k] -is [datetime]) { $v = ([datetime]$m.env[$k]).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+        elseif ($m.env[$k] -is [datetimeoffset]) { $v = ([datetimeoffset]$m.env[$k]).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
         if (-not $allowed.ContainsKey($k) -or $v -notmatch $allowed[$k]) { return @{ Refused = "message $id carries a parameter this job does not take ($k) - refused" } }
         $out[$k] = $v
     }
@@ -294,6 +329,225 @@ function Get-EpsSetting {
     if ($null -eq $v -or "$v" -eq '') { $Default } else { $v }
 }
 
+# ---- UPDATE-NOW-FORCE-1 (2.1.81, framework §8.18; owner 2026-11-29): the tick's part of a forced update. The words below
+# are the guard's text: a STARTED forced update is recorded in the tick's run as "forced update for <v> (raised <r>):", a
+# started full run as "full run after the forced update to <v> (raised <r>)" - one of each per raisedAt.
+$script:EpsForceTick = @{ StartText = 'urgent update for'; FullRunText = 'full run after the urgent update to'; HoldMinutes = 30; MarkHours = 24
+    # never part of the full run: the update itself, the support link (started right after the update run), the checks and
+    # the request-only jobs (a manual schedule)
+    GaveUpText = 'urgent update gave up for'; DoneText = 'urgent update done for'
+    NotInFullRun = @('Update', 'Uplink', 'Wake', 'Config', 'Tick')
+    # the queued requests the forced update cancels: every work job's, never the update's, the support link's or a configuration change
+    KeepRequests = @('Update', 'Uplink', 'Wake', 'Config', 'Tick', 'DbInit', 'SupportAccess', 'SupportRead', 'Support') }
+
+function Get-EpsForceLikeText {
+    # PURE. The LIKE pattern of a guard text in the tick's SummaryJson ([ % _ of the values removed - they are a version and a time)
+    param([Parameter(Mandatory)][string]$Prefix, [string]$Version, [string]$RaisedAt)
+    '%"Reason":"' + $Prefix + ' ' + ("$Version" -replace '[\[\]%_]', '') + ' (raised ' + ("$RaisedAt" -replace '[\[\]%_]', '') + ')%'
+}
+
+# ---- UPDATE-NOW-FORCE-1 review rounds 5 + 6 (U1 / U4 / U5 / V1): the forced order's STATE ROW - one reserved eps.JobSchedule row
+# ('UpdateNowForce', Schedule manual, no job, disabled) that only the tick and the engine can write (the support-read identity
+# may only SELECT eps.JobSchedule; it can INSERT any eps.Run row, so no run-record text is trusted for an order). It is THE
+# ARBITER of who reports an order - the tick's starts, the run's claim and every final live on this one row, each change a
+# compare-and-set from the value read, so one order can never get two finals:
+#   LastStartResult = 'force-open:<v>|<raisedAt>|<starts>|<firstSeenUtc>'    the tick saw / started it (starts counted here)
+#                     'force-claimed:<v>|<raisedAt>|<runId>|<firstSeenUtc>'   an update run took it - from now on the RUN reports
+#                     'force-final:<v>|<raisedAt>|<kind>|<sent>|<words>'      the ONE final (kind updated | not-updated | done |
+#                                                                            given-up; sent pending | retry | sent | lost | off)
+#   LastStartedUtc  = the tick's last forced start (the lost-message rule, the hold before the claim)
+# The tick writes a final only from 'open', or from 'claimed' when the claiming run is dead (Test-EpsForceClaimAlive); the run
+# writes its own final from 'claimed'.
+$script:EpsForceRow = 'UpdateNowForce'
+function Get-EpsForceState {
+    <# The state row as stored. @{ Read; Exists; Raw; Kind ('open' | 'claimed' | 'final' | ''); Version; RaisedAt; Starts;
+       FirstSeenUtc; ClaimRunId; LastStartUtc; FinalKind; Sent; Text }. Read = $false when it could not be read. Never throws. #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $r = $null
+    try { $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ k = $script:EpsForceRow } -Query 'SELECT LastStartedUtc, LastStartResult FROM eps.JobSchedule WHERE Job = @k')[0] } catch { return @{ Read = $false } }
+    $st = @{ Read = $true; Exists = [bool]$r; Raw = ''; Kind = ''; Version = ''; RaisedAt = ''; Starts = 0; FirstSeenUtc = $null; ClaimRunId = ''; StartRunId = ''; LastStartUtc = $null; FinalKind = ''; Sent = ''; Text = '' }
+    if (-not $r) { return $st }
+    $st.Raw = if ($r.LastStartResult -is [DBNull]) { '' } else { "$($r.LastStartResult)" }
+    $st.LastStartUtc = if ($r.LastStartedUtc -is [DBNull]) { $null } else { $r.LastStartedUtc }
+    # (round 7 AA L1: (?s) - a value written before the newline rule below still reads as what it is, never as "no order")
+    $m = [regex]::Match($st.Raw, '(?s)^force-(open|claimed|final):([^|]*)\|([^|]*)\|(.*)$')
+    if ($m.Success) {
+        $st.Kind = $m.Groups[1].Value; $st.Version = $m.Groups[2].Value; $st.RaisedAt = $m.Groups[3].Value
+        $rest = $m.Groups[4].Value
+        $asUtc = { param($x) if ("$x".Trim()) { try { [datetime]::Parse("$x", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { $null } } else { $null } }
+        if ($st.Kind -eq 'open') { $f = $rest -split '\|', 3; $n = 0; [void][int]::TryParse($f[0], [ref]$n); $st.Starts = $n; if ($f.Count -gt 1) { $st.FirstSeenUtc = & $asUtc $f[1] }; if ($f.Count -gt 2) { $st.StartRunId = "$($f[2])".Trim() } }   # (round 10 AH L2: |<the forced run's own RunId>, written by that run)
+        elseif ($st.Kind -eq 'claimed') { $f = $rest -split '\|', 2; $st.ClaimRunId = $f[0]; if ($f.Count -gt 1) { $st.FirstSeenUtc = & $asUtc $f[1] } }
+        else { $f = $rest -split '\|', 3; $st.FinalKind = $f[0]; $st.Sent = $(if ($f.Count -gt 1) { $f[1] } else { 'sent' }); $st.Text = $(if ($f.Count -gt 2) { $f[2] } else { '' }) }
+    }
+    $st
+}
+function Set-EpsForceState {
+    <# Compare-and-set the state row from -Old (the raw value read; -Exists = the row was there) to -New; -StartedUtc also sets
+       LastStartedUtc (a forced start). $true = this caller won (exactly one row changed). Never throws (a failed write = lost). #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Old = '', [Parameter(Mandatory)][string]$New, [bool]$Exists, $StartedUtc = $null,
+          # 2.1.82 AL2 L7: a NEW order starts with no forced start of its own (the previous order's start time never holds it)
+          [switch]$ClearStart)
+    # round 7 AA L1: one line always - a final's words with a line break (an exception text) never make the row unreadable
+    $New = ($New -replace '[\r\n]+', ' ')
+    $v = if ($New.Length -gt 400) { $New.Substring(0, 397) + '...' } else { $New }
+    try {
+        $n = if (-not $Exists) {
+            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ k = $script:EpsForceRow; n = $v; t = $(if ($StartedUtc) { $StartedUtc } else { [DBNull]::Value }) } -Query "INSERT INTO eps.JobSchedule (Job, Schedule, AcaJobName, Enabled, LastStartResult, LastStartedUtc) SELECT @k, N'manual', N'', 0, @n, @t WHERE NOT EXISTS (SELECT 1 FROM eps.JobSchedule WITH (UPDLOCK, HOLDLOCK) WHERE Job = @k)"
+        } else {
+            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ k = $script:EpsForceRow; n = $v; o = "$Old"; t = $(if ($StartedUtc) { $StartedUtc } else { [DBNull]::Value }) } -Query $(if ($ClearStart) { 'UPDATE eps.JobSchedule SET LastStartResult = @n, LastStartedUtc = NULL, UpdatedAtUtc = SYSUTCDATETIME() WHERE Job = @k AND ISNULL(LastStartResult, N'''') = @o' } else { 'UPDATE eps.JobSchedule SET LastStartResult = @n, LastStartedUtc = COALESCE(@t, LastStartedUtc), UpdatedAtUtc = SYSUTCDATETIME() WHERE Job = @k AND ISNULL(LastStartResult, N'''') = @o' })
+        }
+        return ("$n" -eq '1')
+    } catch { return $false }
+}
+function ConvertTo-EpsForceUtcText {
+    # PURE. A DateTime as the state row's plain UTC text (yyyy-MM-ddTHH:mm:ssZ)
+    param($Value)
+    if (-not $Value -or $Value -is [DBNull]) { return '' }
+    ([datetime]$Value).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+}
+function Test-EpsForceFinal {
+    # Has this order (version + raisedAt) its FINAL in the state row? @{ Final; Kind; Text; Sent }
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version, [string]$RaisedAt)
+    $st = Get-EpsForceState -ConnectionString $ConnectionString
+    if ($st.Read -and $st.Kind -eq 'final' -and $st.Version -eq "$Version" -and $st.RaisedAt -eq "$RaisedAt") { return @{ Final = $true; Kind = $st.FinalKind; Text = $st.Text; Sent = $st.Sent } }
+    @{ Final = $false; Kind = ''; Text = ''; Sent = '' }
+}
+
+function Get-EpsForceClaimMark {
+    <# round 6 V1: the claim as the liveness rule reads it - the run id from the STATE ROW (the arbiter), its beat / claim time /
+       outcome / cancelled from the engine's order mark (eps.Setting update.force-order) when that mark is for the same order. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, $State)
+    $mk = if (Get-Command Get-EpsForceOrderMark -ErrorAction SilentlyContinue) { Get-EpsForceOrderMark -ConnectionString $ConnectionString } else { @{ Read = $false } }
+    $same = $mk.Read -and "$($mk.Version)" -eq "$($State.Version)" -and "$($mk.RaisedAt)" -eq "$($State.RaisedAt)"
+    # round 7 AA L5: a mark that could not be read is passed on as unread - the liveness rule then never gives up on a doubt
+    $mkRead = if (Get-Command Get-EpsForceOrderMark -ErrorAction SilentlyContinue) { [bool]$mk.Read } else { $true }
+    @{ Read = $mkRead; Version = $State.Version; RaisedAt = $State.RaisedAt; RunId = $State.ClaimRunId
+       BeatUtc = $(if ($same) { $mk.BeatUtc }); ClaimedUtc = $(if ($same -and $mk.ClaimedUtc) { $mk.ClaimedUtc } else { ConvertTo-EpsForceUtcText $State.FirstSeenUtc })
+       Outcome = $(if ($same) { $mk.Outcome }); Cancelled = $(if ($same) { [bool]$mk.Cancelled } else { $false }) }
+}
+
+function Test-EpsForceClaimAlive {
+    <#
+      UPDATE-NOW-FORCE-1 review round 4 T1: is the update run that CLAIMED this order (-Mark: Get-EpsForceOrderMark) still alive?
+      Alive = its eps.Run row reads Running AND it showed progress within the last 45 min: the mark's beatUtc (the run beats it
+      with its log lines), else its claimedUtc, or the watchdog's ProgressAtUtc on its row. A row that no longer reads Running,
+      or no sign of life for 45 min = dead. A mark that cannot be read = alive (never a give-up on a doubt). Never throws.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, $Mark, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Mark -or -not $Mark.Read) { return $true }
+    $rg = [guid]::Empty
+    if (-not [guid]::TryParse("$($Mark.RunId)", [ref]$rg)) { return $false }
+    $mins = if ($script:EpsForce -and $script:EpsForce.AliveMinutes) { [int]$script:EpsForce.AliveMinutes } else { 45 }
+    $since = $NowUtc.AddMinutes(-$mins)
+    $seen = $null
+    foreach ($v in "$($Mark.BeatUtc)", "$($Mark.ClaimedUtc)") {
+        if (-not $v.Trim()) { continue }
+        try { $seen = [datetime]::Parse($v, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal); break } catch { $seen = $null }
+    }
+    try {
+        $row = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ id = $rg } -Query "SELECT Status, EndedAtUtc, ProgressAtUtc FROM eps.Run WHERE RunId = @id")[0]
+        if (-not $row -or "$($row.Status)" -ne 'Running' -or ($row.EndedAtUtc -and $row.EndedAtUtc -isnot [DBNull])) { return $false }
+        if ($seen -and $seen -gt $since) { return $true }
+        # (round 8 AD L1: a progress dated in the future is no sign of life)
+        if ($row.ProgressAtUtc -and $row.ProgressAtUtc -isnot [DBNull] -and [datetime]::SpecifyKind([datetime]$row.ProgressAtUtc, 'Utc') -gt $since -and [datetime]::SpecifyKind([datetime]$row.ProgressAtUtc, 'Utc') -le $NowUtc) { return $true }
+        return $false
+    } catch { return $true }
+}
+
+function Test-EpsForceHold {
+    <#
+      UPDATE-NOW-FORCE-1: a forced update's run holds the order (claimed and alive), or the tick STARTED it in the last 10 minutes and the run the order names has not ended -> nothing new
+      starts (the update job's own hold takes over once it runs; framework: "HOLDS new run starts until its update is in").
+      Never throws: a failed read = no hold (the update job's own hold and its cancel still act).
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow)
+    # review round 4 N L5 / M L2: (a) the ORDER MARK - a claimed order with no outcome whose run is alive (Test-EpsForceClaimAlive);
+    # (b) the short window before the update job claims it: the tick's own schedule claim of the update job (eps.JobSchedule,
+    # which the support-read identity cannot write) within 10 min AND that check's record of a forced start, and no update run
+    # ended since. A row a support read could insert alone never holds the dispatch.
+    try {
+        # (a) round 6 V1: the state row says CLAIMED and the claiming run is alive
+        $st = Get-EpsForceState -ConnectionString $ConnectionString
+        if ($st.Read -and $st.Kind -eq 'claimed' -and (Test-EpsForceClaimAlive -ConnectionString $ConnectionString -Mark (Get-EpsForceClaimMark -ConnectionString $ConnectionString -State $st) -NowUtc $NowUtc)) { return $true }
+        # (b) round 5 U5: the tick's own forced start in the order's state row (eps.JobSchedule - the support-read identity cannot
+        # write it) within 10 min, and no update run ended since
+        if (-not $st.Read -or $st.Kind -ne 'open' -or -not $st.LastStartUtc -or [datetime]$st.LastStartUtc -le $NowUtc.AddMinutes(-10)) { return $false }
+        # round 7 AB L2: only an update run the order itself names (its mark's runId) ends the hold early - an ended Update row a
+        # support read inserted never does (no run named = the hold keeps its 10 min)
+        $mk = if (Get-Command Get-EpsForceOrderMark -ErrorAction SilentlyContinue) { Get-EpsForceOrderMark -ConnectionString $ConnectionString } else { @{ Read = $false } }
+        $rg = [guid]::Empty
+        if (-not ($mk.Read -and "$($mk.Version)" -eq "$($st.Version)" -and "$($mk.RaisedAt)" -eq "$($st.RaisedAt)" -and [guid]::TryParse("$($mk.RunId)", [ref]$rg))) { return $true }
+        $ended = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ a = [datetime]$st.LastStartUtc; id = $rg } -Query "SELECT COUNT(*) FROM eps.Run WHERE RunId = @id AND Job = N'Update' AND Status <> N'Running' AND EndedAtUtc IS NOT NULL AND EndedAtUtc >= @a")
+        return ($ended -eq 0)
+    } catch { return $false }
+}
+
+function Invoke-EpsForceHeldExit {
+    <#
+      UPDATE-NOW-FORCE-1 review rounds 2 R4 + 3 S2: a WORK job that a queue message started while a FORCED update holds the
+      dispatch (Test-EpsForceHold - never the normal or the image-only update hold, which keep today's behaviour) ends at once:
+      it never runs on the old image beside the forced update. What it puts back is only its OWN start: its request
+      (-RequestId) back to Pending, else a monitor's own schedule (eps.CaMonitor), else - when this execution was its
+      schedule's own start (no request, no monitor, not the directory-change trigger) - its schedule (due again). Only the
+      update itself, the support link and the wake check go on. Never throws: @{ Exit; Lines }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Job, [string]$AcaJobName, [string]$RequestId, [string]$Monitor, [string]$TagTrigger, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($Job -in 'Update', 'Uplink', 'Wake') { return @{ Exit = $false; Lines = @() } }
+    $held = try { [bool](Test-EpsForceHold -ConnectionString $ConnectionString -NowUtc $NowUtc) } catch { $false }
+    if (-not $held) { return @{ Exit = $false; Lines = @() } }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('an urgent update from Invardia support is being installed - this run does not start now')
+    $since = $NowUtc.AddMinutes(-30); $rg = [guid]::Empty
+    try {
+        $isParallel = [bool](@(Get-EpsDefaultJobSchedule | Where-Object { $_.Job -eq $Job -and $_.Parallel }).Count)
+        $back = 0
+        if ([guid]::TryParse("$RequestId", [ref]$rg)) {
+            $back = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $rg } -Query "UPDATE eps.JobRequest SET Status = 'Pending', UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = 'Dispatched'")
+            $lines.Add($(if ($back -gt 0) { "its request $rg waits again (Pending) - it starts after the update" } else { "its request $rg is no longer waiting for it (the urgent update's cancel closed it)" }))
+        } elseif (-not $isParallel) {
+            # review round 4 T5: a job that takes its OLDEST dispatched request (Config, tagging, backup ...) puts that one back -
+            # a configuration change is never left Dispatched for the 60-min sweep to fail
+            $back = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = $Job } -Query "UPDATE q SET Status = 'Pending', UpdatedAtUtc = SYSUTCDATETIME() FROM eps.JobRequest q WHERE q.RequestId = (SELECT TOP (1) r.RequestId FROM eps.JobRequest r WITH (UPDLOCK, READPAST) WHERE r.Job = @j AND r.Status = 'Dispatched' ORDER BY r.RequestedAtUtc) AND q.Status = 'Dispatched'")
+            if ($back -gt 0) { $lines.Add('its waiting request goes back to Pending - it starts after the update') }
+        }
+        # (its own request went back: nothing more to put back - round 8 AD L3)
+        if ($back -le 0 -and "$Monitor".Trim()) {
+            $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ m = "$Monitor"; t = $since } -Query 'UPDATE eps.CaMonitor SET LastStartedUtc = NULL WHERE Name = @m AND LastStartedUtc > @t')
+            if ($n -gt 0) { $lines.Add("monitor $Monitor is due again - it starts after the update") }
+        } elseif ($back -le 0 -and -not "$TagTrigger".Trim() -and "$AcaJobName".Trim()) {
+            $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ a = "$AcaJobName"; t = $since } -Query 'UPDATE eps.JobSchedule SET LastStartedUtc = NULL WHERE AcaJobName = @a AND LastStartedUtc > @t')
+            if ($n -gt 0) { $lines.Add('its schedule is due again - the full run after the update starts it') }
+        }
+    } catch { $lines.Add("what it started could not be put back: $((("$($_.Exception.Message)") -split "`n")[0]) - its schedule runs it at the next time") }
+    @{ Exit = $true; Lines = @($lines) }
+}
+
+function Get-EpsForceFullRunDecision {
+    <#
+      PURE. UPDATE-NOW-FORCE-1 (c): after a forced update that read back, the update job marks eps.Setting
+      'update.force-fullrun' { version; raisedAt; atUtc }; the tick then starts every scheduled work job ONCE (the full run).
+      Start only when the mark is readable, its version is the one this tick runs (the new image), it is younger than 24 h,
+      no update holds the dispatch, and no full run was started for that raisedAt (-AlreadyStarted). @{ Start; Version;
+      RaisedAt; Reason }.
+    #>
+    param([AllowEmptyString()][string]$Mark, [string]$RunningVersion = '', [bool]$AlreadyStarted = $false, [bool]$Held = $false, [datetime]$NowUtc = [datetime]::UtcNow)
+    $no = { param($w) @{ Start = $false; Version = ''; RaisedAt = ''; Reason = $w } }
+    if (-not "$Mark".Trim()) { return (& $no 'no urgent update waits for its full run') }
+    $m = try { "$Mark" | ConvertFrom-Json } catch { $null }
+    $at = [regex]::Match("$Mark", '"atUtc"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)"')
+    if (-not $m -or "$($m.version)" -notmatch '^\d+\.\d+\.\d+(\.\d+)?$' -or -not $at.Success) { return (& $no 'the urgent update''s full-run mark cannot be read - no full run') }
+    $atUtc = [datetime]::ParseExact($at.Groups[1].Value, "yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
+    # (the raisedAt is taken from the TEXT as well - ConvertFrom-Json would turn it into a local DateTime)
+    $rm = [regex]::Match("$Mark", '"raisedAt"\s*:\s*"([^"]{0,40})"'); $ra = if ($rm.Success) { $rm.Groups[1].Value } else { '' }
+    $r = @{ Start = $false; Version = "$($m.version)"; RaisedAt = $ra; Reason = '' }
+    if (($NowUtc.ToUniversalTime() - $atUtc).TotalHours -ge [int]$script:EpsForceTick.MarkHours) { $r.Reason = "the urgent update to $($r.Version) was marked more than $($script:EpsForceTick.MarkHours) h ago - the schedules run the jobs"; return $r }
+    if ($AlreadyStarted) { $r.Reason = "the full run after the urgent update to $($r.Version) was already started"; return $r }
+    if ("$RunningVersion" -ne $r.Version) { $r.Reason = "the full run after the urgent update to $($r.Version) waits for the engine check on that version (this one runs $RunningVersion)"; return $r }
+    if ($Held) { $r.Reason = "the full run after the urgent update to $($r.Version) waits: an update holds the dispatch"; return $r }
+    $r.Start = $true; $r.Reason = "$($script:EpsForceTick.FullRunText) $($r.Version) (raised $ra)"
+    $r
+}
+
 function Invoke-EpsTick {
     <#
     .SYNOPSIS
@@ -306,7 +560,11 @@ function Invoke-EpsTick {
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$Starter, [int]$RunLimitDays = 7,
           # UPD-03 (2.0.97): { param($AlreadyStarted) } -> the "update now" check (Invoke-EpsUpdateExpediteCheck); a test passes its own
-          [scriptblock]$UpdateNow)
+          [scriptblock]$UpdateNow,
+          # UPDATE-NOW-FORCE-1: the version this tick runs (default: the VERSION file) - a test passes its own
+          [string]$RunningVersion,
+          # UPDATE-NOW-FORCE-1 round 6 V2: { param($final) } -> @{ Ok; Reason } sends a forced order's final (default Send-EpsForceFinalReport); a test passes its own
+          [scriptblock]$ForceReport)
     if (-not $Starter) {
         # 2.0.9 (SEC-AUDIT-1 S4): a message on the job's queue, never an ARM start (2.0.10: the tick has no start right)
         $sa = $env:EPS_STORAGE_ACCOUNT
@@ -321,11 +579,14 @@ function Invoke-EpsTick {
         $impl = @{}; $parallel = @{}; $alwaysOn = @{}; $enDef = @{}; foreach ($d in Get-EpsDefaultJobSchedule) { $impl[$d.Job] = $d.Implemented; $parallel[$d.Job] = [bool]$d.Parallel; $alwaysOn[$d.Job] = [bool]$d.AlwaysOn; $enDef[$d.Job] = [bool]$d.EnabledDefault }
         $tz = [string](Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.TimeZone' -Default 'UTC')
         $master = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.JobsEnabled' -Default 'true')" -eq 'true'
-        $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT * FROM eps.JobSchedule')
+        $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ k = $script:EpsForceRow } -Query 'SELECT * FROM eps.JobSchedule WHERE Job <> @k')
         $byJob = @{}; foreach ($r in $rows) { $byJob[$r.Job] = $r }
         # UPD-HOLD (framework §8.18): an update waiting to install or installing goes FIRST - nothing new starts (requests wait,
         # never refused); it never blocks the update itself. Read once per check; a failed read = no hold (EPS-Updater.ps1).
         $updateHold = [bool]((Get-Command Test-EpsUpdateHold -ErrorAction SilentlyContinue) -and (Test-EpsUpdateHold -ConnectionString $ConnectionString))
+        # UPDATE-NOW-FORCE-1: a forced update started in the last 30 min whose update run has not ended holds the dispatch too
+        if (-not $updateHold -and (Test-EpsForceHold -ConnectionString $ConnectionString -NowUtc $NowUtc)) { $updateHold = $true }
+        if (-not $RunningVersion) { try { $vfr = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION'; if (Test-Path -LiteralPath $vfr) { $RunningVersion = (Get-Content -LiteralPath $vfr -Raw).Trim() } } catch { $RunningVersion = '' } }
 
         # a run still marked Running after the run limit is dead (framework JOB-RUN-LIMIT): closed, so it stops blocking
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ t = $NowUtc.AddDays(-$RunLimitDays) } `
@@ -377,6 +638,212 @@ function Invoke-EpsTick {
             @{ Job = $job; Action = $(if ($res.Ok) { 'Started' } else { 'StartFailed' }); Reason = $(if ($res.Ok) { $why } else { $res.Reason }); Execution = $res.Execution }
         }
 
+        # 0b. The 15-minute check (UPD-03 "update now", IMAGE-30MIN-1, and UPDATE-NOW-FORCE-1) is ASKED here, before any start:
+        # a forced update holds this check's starts too (review round 1 B L2 - work it would start now would only be cancelled
+        # minutes later). "update now" itself is still decided in step 4. Never fails the tick.
+        $un = $null; $forceStarted = $false
+        if ($byJob['Update']) {
+            $already = {
+                param($v)
+                # only a STARTED update-now decision carries this text (a skipped one says "... (update now waits)")
+                $p = '%"Reason":"update now for ' + ($v -replace '[\[\]%_]', '') + ':%'
+                # 2.1.75 review L3 + M1: an IMAGE PATCH counts as started by its OUTCOME (Get-EpsUpdateNowAlreadyDecision): a
+                # failed, stopped ("a normal update is rolling") or refused / lost try is started again, at most 3 times
+                $sr = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ p = $p } -Query "SELECT COUNT(*) AS N, MAX(StartedAtUtc) AS LastAt FROM eps.Run WHERE Job = 'Tick' AND SummaryJson LIKE @p")[0]
+                $ns = if ($sr) { [int]$sr.N } else { 0 }
+                if (-not (Get-Command Get-EpsUpdateNowAlreadyDecision -ErrorAction SilentlyContinue) -or $ns -lt 1) { return ($ns -gt 0) }
+                $runsSince = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $sr.LastAt } -Query "SELECT TOP (5) Status, HeldReason FROM eps.Run WHERE Job = 'Update' AND StartedAtUtc >= @t ORDER BY StartedAtUtc DESC")
+                $updRun = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = 'Update' AND Status = 'Running' AND StartedAtUtc > DATEADD(HOUR, -6, SYSUTCDATETIME())") -gt 0
+                [bool](Get-EpsUpdateNowAlreadyDecision -Version $v -Starts $ns -LastStartUtc $sr.LastAt -Runs $runsSince -UpdateRunning $updRun -NowUtc $NowUtc).Already
+            }
+            # UPDATE-NOW-FORCE-1 (review rounds 1 H1 + 5 U1/U4/U5 + 6 V1): the ORDER'S STATE ROW is the arbiter. Open = the tick
+            # saw / started it (the starts counted there); claimed = an update run took it (from then on the RUN reports, while it
+            # is alive); final = its ONE outcome. The tick never reads run records for an order's state.
+            $fbox = @{ GaveUp = $false; Reason = ''; Starts = 0; Claimed = $false; ClaimAlive = $true; ClaimMark = $null; Outcome = ''; Final = $false; State = $null }
+            $alreadyForced = {
+                param($v, $r)
+                $st = Get-EpsForceState -ConnectionString $ConnectionString; $fbox.State = $st
+                $mine = $st.Read -and $st.Version -eq "$v" -and $st.RaisedAt -eq "$r"; $fbox.Mine = [bool]$mine
+                if (-not $st.Read) { $fbox.Final = $true; $fbox.Reason = 'the order''s state could not be read - nothing done on a doubt'; return $true }
+                # a FINAL = used: never acted on or reported again (round 5 U1)
+                if ($mine -and $st.Kind -eq 'final') { $fbox.Final = $true; $fbox.Reason = "its final outcome was already reported ($($st.FinalKind))"; return $true }
+                $claimed = $mine -and $st.Kind -eq 'claimed'
+                $alive = $true; $runFinal = $false; $mk = $null
+                if ($claimed) {
+                    $mk = Get-EpsForceClaimMark -ConnectionString $ConnectionString -State $st; $fbox.ClaimMark = $mk
+                    # the run stored its own outcome (its final write on the row failed): a final exists - nothing more from the tick
+                    if ("$($mk.Outcome)".Trim()) { $fbox.Final = $true; $fbox.Reason = "the update run that took it reported its outcome ($($mk.Outcome))"; return $true }
+                    $alive = Test-EpsForceClaimAlive -ConnectionString $ConnectionString -Mark $mk -NowUtc $NowUtc
+                    # round 5 S L2: a claiming run that ENDED with its own final (in its run record) is not "ended without an outcome"
+                    $rg = [guid]::Empty
+                    if (-not $alive -and [guid]::TryParse("$($mk.RunId)", [ref]$rg)) {
+                        $hr0 = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ id = $rg } -Query "SELECT Status, HeldReason FROM eps.Run WHERE RunId = @id")[0]
+                        if ($hr0 -and "$($hr0.Status)" -ne 'Running' -and "$($hr0.HeldReason)" -match '^(forced|urgent) update to \S+ \(raised [^)]+\): (updated|NOT updated: )') { $runFinal = $true }
+                    }
+                }
+                $open = $mine -and $st.Kind -eq 'open'
+                $ns = if ($open) { [int]$st.Starts } else { 0 }
+                $last = if ($open -and $st.LastStartUtc -and $ns -gt 0) { $st.LastStartUtc } else { $null }
+                # (round 3 S5: with their start; round 6 V4: never a row dated in the future)
+                $runs = if ($ns -gt 0 -and $last) { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $last; n = $NowUtc } -Query "SELECT TOP (5) RunId, Status, HeldReason, StartedAtUtc FROM eps.Run WHERE Job = N'Update' AND StartedAtUtc >= @t AND StartedAtUtc <= @n ORDER BY StartedAtUtc DESC") } else { @() }
+                # round 7 AB L2: the give-up's WORDS quote only an update run the order names (the state row's claim, or the order
+                # mark's runId) - a row a support read inserted never puts its text into a final
+                $named = @("$($st.ClaimRunId)")
+                if (Get-Command Get-EpsForceOrderMark -ErrorAction SilentlyContinue) { $om = Get-EpsForceOrderMark -ConnectionString $ConnectionString; if ($om.Read -and "$($om.Version)" -eq "$v" -and "$($om.RaisedAt)" -eq "$r") { $named += "$($om.RunId)" } }
+                $named = @($named | Where-Object { "$_".Trim() })
+                $wordRuns = @($runs | Where-Object { $_ -and $named -contains "$($_.RunId)" })
+                $ad = Get-EpsForceAlreadyDecision -Claimed $claimed -ClaimOutcome '' -ClaimRunAlive $alive -ClaimRunFinal $runFinal -Starts $ns -LastStartUtc $last -RunsSince $runs -WordRuns $wordRuns -NowUtc $NowUtc
+                $fbox.GaveUp = [bool]$ad.GaveUp; $fbox.Reason = "$($ad.Reason)"; $fbox.Starts = $ns; $fbox.Claimed = [bool]$claimed; $fbox.ClaimAlive = [bool]$alive
+                [bool]$ad.Already
+            }
+            # (review rounds 4 T4 + 6 V4: alive = it started within the hold's 120 min, or the watchdog saw progress within 45 min;
+            # never a row dated in the future, never a request)
+            # (round 9 AF L3 + round 10 AH L2 / AG L4: while the order is OPEN - the tick started it and no claim followed - the
+            # forced run's OWN row (its RunId, which that run writes on the state row) is left out: the order's lost-start rules judge
+            # it (Get-EpsForceAlreadyDecision), so a forced run that crashed before its claim never holds the order as "an update
+            # run runs now"; any other Update row - a live normal run that began after the start too - still counts as running)
+            $updRunning = {
+                $fs = $fbox.State; $ex = ''
+                $pq = @{ t = $NowUtc.AddMinutes(-120); p = $NowUtc.AddMinutes(-45); n = $NowUtc }
+                $rgO = [guid]::Empty; if ($fbox.Mine -and $fs -and $fs.Read -and $fs.Kind -eq 'open' -and [int]$fs.Starts -gt 0 -and [guid]::TryParse("$($fs.StartRunId)", [ref]$rgO)) { $pq.own = $rgO; $ex = ' AND RunId <> @own' }
+                [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters $pq -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = N'Update' AND Status = N'Running' AND EndedAtUtc IS NULL AND StartedAtUtc <= @n AND (StartedAtUtc > @t OR (ProgressAtUtc > @p AND ProgressAtUtc <= @n))$ex") -gt 0 }   # (round 8 AD L1: never a progress dated in the future)
+            try {
+                if ($UpdateNow) { $un = & $UpdateNow $already $alreadyForced $updRunning }
+                elseif (Get-Command Invoke-EpsUpdateExpediteCheck -ErrorAction SilentlyContinue) {
+                    $vf = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION'
+                    $iv = if (Test-Path -LiteralPath $vf) { (Get-Content -LiteralPath $vf -Raw).Trim() } else { '' }
+                    # a Pro install's check sends its licence: the tick reads only its text (eps_schedule: SELECT(Id, LicenceText), 2.0.98)
+                    $licRead = { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT LicenceText FROM eps.License WHERE Id = 1' }
+                    $un = Invoke-EpsUpdateExpediteCheck -ConnectionString $ConnectionString -InstalledVersion $iv -NowUtc $NowUtc -AlreadyStarted $already -GetLicence $licRead -AlreadyForced $alreadyForced -UpdateRunning $updRunning
+                }
+            } catch { $un = $null }
+            # UPDATE-NOW-FORCE-1 (framework §8.18, owner 2026-11-29): the owner's forced update - the update job's Force mode
+            # (its message: EPS_UPDATE_MODE=Force + the version + raisedAt; it confirms the order with Invardia itself, claims
+            # it on the state row, and only then cancels the running work and the queue), and nothing else starts in this check
+            $fd = if ($un) { $un.Force } else { $null }
+            # review round 3 E L7: nothing in this step may fail the tick
+            try {
+                # round 6 V2 / V3: a FINAL goes out as an update run to Invardia (the same path the update job reports on) - the
+                # state row keeps its words and whether it went out: one that did not is sent again ONCE by a later check
+                $sendFinal = {
+                    param($st)
+                    if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Enabled' -Default 'true')" -ne 'true') { [void](Set-EpsForceState -ConnectionString $ConnectionString -Old $st.Raw -New "force-final:$($st.Version)|$($st.RaisedAt)|$($st.FinalKind)|off|$($st.Text)" -Exists $true); return ' (the Invardia support link is switched off at this install (Uplink.Enabled) - nothing leaves, by the customer''s choice)' }
+                    $sr = try { if ($ForceReport) { & $ForceReport @{ Version = $st.Version; RaisedAt = $st.RaisedAt; Kind = $st.FinalKind; Words = $st.Text; Installed = $RunningVersion } } else { Send-EpsForceFinalReport -ConnectionString $ConnectionString -Version $st.Version -RaisedAt $st.RaisedAt -Kind $st.FinalKind -Words $st.Text -InstalledVersion $RunningVersion } } catch { @{ Ok = $false; Reason = "$($_.Exception.Message)" } }
+                    $next = if ($sr.Ok) { 'sent' } elseif ($st.Sent -eq 'pending') { 'retry' } else { 'lost' }
+                    [void](Set-EpsForceState -ConnectionString $ConnectionString -Old $st.Raw -New "force-final:$($st.Version)|$($st.RaisedAt)|$($st.FinalKind)|$next|$($st.Text)" -Exists $true)
+                    if ($sr.Ok) { ' (reported to Invardia now)' } elseif ($next -eq 'retry') { " (it could not be sent: $($sr.Reason) - the next check sends it once more)" } else { " (it could not be sent again: $($sr.Reason))" }
+                }
+                if ($fd -and $fd.Force) {
+                    $handled = $false
+                    $st0 = if ($fbox.State) { $fbox.State } else { Get-EpsForceState -ConnectionString $ConnectionString }
+                    # round 6 V3: a final of THIS order that did not go out is sent once more
+                    if ($fbox.Final -and $st0.Read -and $st0.Kind -eq 'final' -and $st0.Version -eq "$($fd.Version)" -and $st0.RaisedAt -eq "$($fd.RaisedAt)" -and $st0.Sent -in 'pending', 'retry') {
+                        $sfx = & $sendFinal $st0
+                        $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'NotDue'; Reason = "the final of the urgent update to $($fd.Version) (raised $($fd.RaisedAt)) is sent again: $($st0.Text)$sfx" }); $handled = $true
+                    }
+                    elseif ($fbox.Final) { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'NotDue'; Reason = "$($fbox.Reason) - one outcome per raisedAt" }); $handled = $true }
+                    # round 6 V4: first sight of the order is kept on the state row (open, 0 starts) - the order's own clock
+                    $mine0 = $st0.Read -and $st0.Version -eq "$($fd.Version)" -and $st0.RaisedAt -eq "$($fd.RaisedAt)"
+                    # round 7 AA L4: ANOTHER order's claim whose run is alive is never overwritten - that run reports its own order,
+                    # and this one waits (nothing started, nothing given up) until it ends
+                    $otherLive = $false
+                    if (-not $handled -and $st0.Read -and -not $mine0 -and $st0.Kind -eq 'claimed') {
+                        $otherLive = [bool](Test-EpsForceClaimAlive -ConnectionString $ConnectionString -Mark (Get-EpsForceClaimMark -ConnectionString $ConnectionString -State $st0) -NowUtc $NowUtc)
+                        if ($otherLive) { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'Skipped'; Reason = "the urgent update to $($st0.Version) (raised $($st0.RaisedAt)) is being installed by its update run - the order for $($fd.Version) (raised $($fd.RaisedAt)) waits" }); $handled = $true }
+                    }
+                    # round 10 AH L5: a NEW order never drops the previous order's final that has not gone out yet - it is sent first
+                    if (-not $handled -and $st0.Read -and -not $mine0 -and $st0.Kind -eq 'final' -and $st0.Sent -in 'pending', 'retry') {
+                        $sfxP = & $sendFinal $st0
+                        $decisions.Add(@{ Job = 'ForcePrevFinal'; Action = 'NotDue'; Reason = "the final of the previous urgent update to $($st0.Version) (raised $($st0.RaisedAt)) is sent before the new order is taken: $($st0.Text)$sfxP" })
+                        $st0 = Get-EpsForceState -ConnectionString $ConnectionString; $fbox.State = $st0
+                    }
+                    if (-not $handled -and $st0.Read -and -not $mine0) {
+                        if (Set-EpsForceState -ConnectionString $ConnectionString -Old $st0.Raw -New "force-open:$($fd.Version)|$($fd.RaisedAt)|0|$(ConvertTo-EpsForceUtcText $NowUtc)" -Exists $st0.Exists -ClearStart) { $st0 = Get-EpsForceState -ConnectionString $ConnectionString; $fbox.State = $st0 }
+                    }
+                    # the final, by compare-and-set on the state row - from OPEN, or from CLAIMED only when the claiming run is dead;
+                    # a run that took the order and is alive reports its own (round 6 V1 / W H1)
+                    $finalNow = {
+                        param($kind, $words, $startedUtc = $null)
+                        $st = Get-EpsForceState -ConnectionString $ConnectionString
+                        if (-not $st.Read) { return $null }
+                        $isMine = $st.Version -eq "$($fd.Version)" -and $st.RaisedAt -eq "$($fd.RaisedAt)"
+                        if ($isMine -and $st.Kind -eq 'final') { return $null }
+                        if ($isMine -and $st.Kind -eq 'claimed' -and $fbox.ClaimAlive) { return $null }
+                        # round 7 AA L4: never over another order's claim that is alive (or that came after this check read the row)
+                        if (-not $isMine -and $st.Kind -eq 'claimed' -and ($otherLive -or $st.Raw -ne $st0.Raw)) { return $null }
+                        $new = "force-final:$($fd.Version)|$($fd.RaisedAt)|$kind|pending|$words"
+                        if (-not (Set-EpsForceState -ConnectionString $ConnectionString -Old $st.Raw -New $new -Exists $st.Exists -StartedUtc $startedUtc)) { return $null }
+                        & $sendFinal (Get-EpsForceState -ConnectionString $ConnectionString)
+                    }
+                    # round 6 V4: an order nothing could act on for 2 h (whatever reads as running) is given up
+                    $blockedLong = (-not $handled) -and $st0.Kind -eq 'open' -and $st0.FirstSeenUtc -and [datetime]$st0.FirstSeenUtc -lt $NowUtc.AddHours(-2) -and -not $fbox.Final
+                    if ($blockedLong -and -not $fd.Done) {
+                        # (2.1.82 AL2 L5: the words quote what really blocks it now - the guard's own reason when the order could start, else the signal's)
+                        $realBlock = if ($fd.Start) { "$(& $blocked 'Update')" } else { '' }
+                        if (-not "$realBlock".Trim()) { $realBlock = "$($fd.Reason)" }
+                        $fbox.GaveUp = $true; $fbox.Reason = "blocked since $((ConvertTo-EpsForceUtcText $st0.FirstSeenUtc)) by: $realBlock"
+                    }
+                    elseif (-not $handled -and $fd.Start) {
+                        $why = & $blocked 'Update'
+                        if ("$why" -match 'overlap guard') {
+                            # round 6 V4: for the force only a RUN counts as running (never a request), and never one dated in the future
+                            $runRows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ n = $NowUtc } -Query "SELECT TOP (5) RunId, StartedAtUtc FROM eps.Run WHERE Job = N'Update' AND Status = N'Running' AND EndedAtUtc IS NULL AND StartedAtUtc <= @n ORDER BY StartedAtUtc")
+                            if (-not $runRows.Count) { $why = $null }
+                            elseif (-not (& $updRunning)) {
+                                # round 8 X1 (a) (AC + AD M1): the tick NEVER closes an Update row - a quiet one may be a LIVE normal run in
+                                # a long build. A row that only LOOKS dead does not hold the start: the forced run asks ARM itself whether
+                                # another update execution is active, and only then closes a dead row and takes the order (else it waits:
+                                # the 2-h bound decides)
+                                $why = $null
+                            }
+                        }
+                        # review rounds 2 R2 + 3 E L3 (Invardia, framework UPDATE-NOW point 6, "build A" 2026-11-30): a force NEVER overrides
+                        # the customer's own updates-off switch, nor runs a job this install cannot run - one final; only a temporary
+                        # block (a live update run) waits
+                        if ($why -and "$why" -match 'no schedule row|not in this release') { $fbox.GaveUp = $true; $fbox.Reason = "this install cannot run the update job ($why)" }
+                        elseif ($why -and "$why" -notmatch 'overlap guard|update hold') { $fbox.GaveUp = $true; $fbox.Reason = "updates are switched off at this install ($why)" }
+                        elseif ($why) { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'Skipped'; Reason = "$why (the urgent update to $($fd.Version) waits)" }); $handled = $true }
+                        else {
+                            # rounds 5 U4 / U5: the start is counted on the state row by compare-and-set BEFORE it is sent
+                            $st = Get-EpsForceState -ConnectionString $ConnectionString
+                            $isOpen = $st.Kind -eq 'open' -and $st.Version -eq "$($fd.Version)" -and $st.RaisedAt -eq "$($fd.RaisedAt)"
+                            $n = if ($isOpen) { [int]$st.Starts + 1 } else { 1 }
+                            $first = if ($isOpen -and $st.FirstSeenUtc) { ConvertTo-EpsForceUtcText $st.FirstSeenUtc } else { ConvertTo-EpsForceUtcText $NowUtc }
+                            if (-not $st.Read -or ($st.Kind -in 'claimed', 'final' -and $st.Version -eq "$($fd.Version)" -and $st.RaisedAt -eq "$($fd.RaisedAt)") -or ($st.Kind -eq 'claimed' -and ($otherLive -or $st.Raw -ne $st0.Raw)) -or -not (Set-EpsForceState -ConnectionString $ConnectionString -Old $st.Raw -New "force-open:$($fd.Version)|$($fd.RaisedAt)|$n|$first" -Exists $st.Exists -StartedUtc $NowUtc)) {
+                                $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'Skipped'; Reason = "another engine check or update run has the urgent update to $($fd.Version)" }); $handled = $true
+                            } else {
+                                $fwhy = "$($script:EpsForceTick.StartText) $($fd.Version) (raised $($fd.RaisedAt)): $(if ("$($fd.ForceReason)") { $fd.ForceReason } else { 'no reason given' })"
+                                $d = & $start 'Update' $fwhy $false @{ EPS_UPDATE_MODE = 'Force'; EPS_FORCE_VERSION = "$($fd.Version)"; EPS_FORCE_RAISED_AT = "$($fd.RaisedAt)" }
+                                $d.Job = 'ForceUpdate'; $d.Mode = 'Force'
+                                if ($d.Action -eq 'Started') { $forceStarted = $true; $updateHold = $true; $d.Reason = $fwhy; $startedNow['Update'] = $true }
+                                $decisions.Add($d); $handled = $true
+                            }
+                        }
+                    }
+                    # (round 4 T2: DONE wins - an install that runs the ordered version is 'updated' - but never over a live claim: the
+                    # run that took the order reports its own, round 6 W H1)
+                    if (-not $handled -and $fd.Done -and -not ($fbox.Claimed -and $fbox.ClaimAlive)) {
+                        $sfx = & $finalNow 'done' "updated - this install runs $($fd.Installed)"
+                        if ($null -ne $sfx) { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'NotDue'; Reason = "$($script:EpsForceTick.DoneText) $($fd.Version) (raised $($fd.RaisedAt)): updated - this install runs $($fd.Installed)$sfx" }) }
+                        else { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'NotDue'; Reason = "$($fd.Reason)" }) }
+                    }
+                    elseif (-not $handled -and $fbox.GaveUp) {
+                        # round 6 X L5 + round 10 AH L3: a claiming run that died after its cancel stopped work - the final says so
+                        # ('given-up+fullrun', stamped with this check's time): the full-run step starts every stopped job once, as soon
+                        # as no update holds the dispatch (in this check or a later one - the tick never writes eps.Setting)
+                        $fr = $fbox.Claimed -and $fbox.ClaimMark -and $fbox.ClaimMark.Cancelled
+                        $sfx = & $finalNow $(if ($fr) { 'given-up+fullrun' } else { 'given-up' }) "NOT updated: $($fbox.Reason)" $(if ($fr) { $NowUtc } else { $null })
+                        if ($null -ne $sfx) {
+                            # (round 7 AA L7: the final goes out as an update run - a give-up never also makes this check PartlyFailed)
+                            $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'Skipped'; Reason = "$($script:EpsForceTick.GaveUpText) $($fd.Version) (raised $($fd.RaisedAt)): NOT updated: $($fbox.Reason)$sfx" })
+                        }
+                        else { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'NotDue'; Reason = "$($fbox.Reason) - reported" }) }
+                    }
+                    elseif (-not $handled) { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'NotDue'; Reason = "$($fd.Reason)" }) }
+                }
+            } catch { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'Skipped'; Reason = "the urgent update check failed: $((("$($_.Exception.Message)") -split "`n")[0]) - the next check decides again" }) }
+        }
+
         # 0. STALL-1 (framework 8.18): a run that keeps going without progress is marked, its execution ends itself, and it
         # is started once more (EPS-Watchdog.ps1). Never fails the tick.
         if (Get-Command Invoke-EpsStallWatch -ErrorAction SilentlyContinue) {
@@ -416,14 +883,59 @@ function Invoke-EpsTick {
             $d.RequestId = $q.RequestId; $decisions.Add($d)
         }
         # 2. the scheduled jobs
+        # (2.1.82 HEARTBEAT-CLOCK-1: the support link's clock = its last SENT heartbeat - read once, a failed read = as before)
+        $hbSlot = try { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = 'uplink.heartbeat-slot' } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n' } catch { $null }
         foreach ($r in $rows | Sort-Object Job) {
             if ($startedNow[$r.Job]) { continue }
-            $due = try { Test-EpsJobDue -Schedule $r.Schedule -NowUtc $NowUtc -LastStartedUtc $r.LastStartedUtc -TimeZone $tz } catch { @{ Due = $false; Reason = "schedule error: $($_.Exception.Message)" } }
+            $due = try { if ($r.Job -eq 'Uplink') { Test-EpsUplinkHeartbeatDue -Schedule $r.Schedule -NowUtc $NowUtc -LastStartedUtc $r.LastStartedUtc -HeartbeatSlotUtc $hbSlot } else { Test-EpsJobDue -Schedule $r.Schedule -NowUtc $NowUtc -LastStartedUtc $r.LastStartedUtc -TimeZone $tz } } catch { @{ Due = $false; Reason = "schedule error: $($_.Exception.Message)" } }
             if (-not $due.Due) { $decisions.Add(@{ Job = $r.Job; Action = 'NotDue'; Reason = $due.Reason }); continue }
             $why = & $blocked $r.Job
             if ($why) { $decisions.Add(@{ Job = $r.Job; Action = 'Skipped'; Reason = $why }); continue }
             $decisions.Add((& $start $r.Job $due.Reason $false))
         }
+        # 2-force. UPDATE-NOW-FORCE-1 (c): the FULL run after a forced update that read back - every scheduled work job started
+        # once, through the schedule's own start path and guards (a job switched off stays off), as soon as the tick runs on
+        # the new version and no update holds the dispatch. Never fails the tick. Review round 2 R9: "started once" is each
+        # job's OWN schedule claim (eps.JobSchedule.LastStartedUtc, compare-and-set in the start path) - a job that started
+        # after the mark was written is done; no run-record scan, so a failed write of this check's record never starts it again.
+        try {
+            $fmk = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = 'update.force-fullrun' } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')"
+            # round 10 AH L3: the tick's own give-up of a claimed run that had stopped work ('given-up+fullrun' on the state row, stamped
+            # with the give-up's time) is a full-run mark too - on the version this install runs (nothing was installed); the newer
+            # of the two marks is used
+            $stFr = Get-EpsForceState -ConnectionString $ConnectionString
+            if ($stFr.Read -and $stFr.Kind -eq 'final' -and "$($stFr.FinalKind)" -eq 'given-up+fullrun' -and $stFr.LastStartUtc -and "$RunningVersion".Trim()) {
+                $frAt = ConvertTo-EpsForceUtcText $stFr.LastStartUtc
+                $mAt = [regex]::Match($fmk, '"atUtc"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)"')
+                if (-not $mAt.Success -or [string]::CompareOrdinal($mAt.Groups[1].Value, $frAt) -lt 0) { $fmk = ([ordered]@{ version = "$RunningVersion"; raisedAt = "$($stFr.RaisedAt)"; atUtc = $frAt } | ConvertTo-Json -Compress) }
+            }
+            if ($fmk.Trim()) {
+                $fp = Get-EpsForceFullRunDecision -Mark $fmk -RunningVersion $RunningVersion -Held $updateHold -NowUtc $NowUtc
+                if ($fp.Start) {
+                    $fat = [regex]::Match($fmk, '"atUtc"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})Z"').Groups[1].Value
+                    $markAt = [datetime]::SpecifyKind([datetime]::ParseExact($fat, "yyyy-MM-dd'T'HH:mm:ss", [Globalization.CultureInfo]::InvariantCulture), 'Utc')
+                    $n = 0; $held = @()
+                    foreach ($r in $rows | Sort-Object Job) {
+                        if ($r.Job -in $script:EpsForceTick.NotInFullRun -or $startedNow[$r.Job] -or "$($r.Schedule)".Trim().ToLowerInvariant() -eq 'manual') { continue }
+                        if ($r.LastStartedUtc -and $r.LastStartedUtc -isnot [DBNull] -and [datetime]::SpecifyKind([datetime]$r.LastStartedUtc, 'Utc') -ge $markAt) { continue }   # started after the update: done
+                        if (@($decisions | Where-Object { $_.Job -eq $r.Job -and $_.Action -eq 'Started' }).Count) { $n++; continue }   # started by its schedule in this check
+                        $why = & $blocked $r.Job
+                        if ($why) { $held += "$($r.Job) ($why)"; continue }
+                        $d = & $start $r.Job "$($fp.Reason)" $false
+                        if ($d.Action -eq 'Started') { $n++; $startedNow[$r.Job] = $true }
+                        $decisions.Add($d)
+                    }
+                    if ($n -gt 0) {
+                        $decisions.Add(@{ Job = 'ForceFullRun'; Action = 'Started'; Reason = "$($fp.Reason): $n job(s) started$(if ($held.Count) { "; not started: $($held -join '; ')" })" })
+                        # review round 1 A L1: the support link reports the REAL start now (its heartbeat carries each job's state)
+                        if ($byJob['Uplink'] -and -not $startedNow['Uplink'] -and -not @($decisions | Where-Object { $_.Job -eq 'Uplink' -and $_.Action -eq 'Started' }).Count) {
+                            $whyU = & $blocked 'Uplink'
+                            if (-not $whyU) { $dU = & $start 'Uplink' "report the full run after the urgent update to $($fp.Version)" $false; if ($dU.Action -eq 'Started') { $startedNow['Uplink'] = $true }; $decisions.Add($dU) }
+                        }
+                    }
+                } elseif ($fp.Reason -match 'waits') { $decisions.Add(@{ Job = 'ForceFullRun'; Action = 'NotDue'; Reason = "$($fp.Reason)" }) }
+            }
+        } catch { $decisions.Add(@{ Job = 'ForceFullRun'; Action = 'Skipped'; Reason = "the full-run check failed: $($_.Exception.Message)" }) }
         # 2a. 2.1.78: the heartbeat right after an update run ends (Test-EpsUplinkAfterUpdate) - the schedule's start path,
         # so the 4-hour schedule counts from this start; never a second one in the same engine check
         $upl = @($rows | Where-Object { $_.Job -eq 'Uplink' })[0]
@@ -474,31 +986,7 @@ function Invoke-EpsTick {
         # an earlier tick's record of it (UpdateNow, "update now for <version>:") is the guard. Off when the update job is off or held
         # back by the usual reasons; never fails the tick.
         if (-not (@($decisions | Where-Object { $_.Job -eq 'Update' -and $_.Action -eq 'Started' }).Count) -and $byJob['Update']) {
-            $already = {
-                param($v)
-                # only a STARTED update-now decision carries this text (a skipped one says "... (update now waits)")
-                $p = '%"Reason":"update now for ' + ($v -replace '[\[\]%_]', '') + ':%'
-                # 2.1.75 review L3 + M1: an IMAGE PATCH counts as started by its OUTCOME (Get-EpsUpdateNowAlreadyDecision): a
-                # failed, stopped ("a normal update is rolling") or refused / lost try is started again, at most 3 times
-                $sr = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ p = $p } -Query "SELECT COUNT(*) AS N, MAX(StartedAtUtc) AS LastAt FROM eps.Run WHERE Job = 'Tick' AND SummaryJson LIKE @p")[0]
-                $ns = if ($sr) { [int]$sr.N } else { 0 }
-                if (-not (Get-Command Get-EpsUpdateNowAlreadyDecision -ErrorAction SilentlyContinue) -or $ns -lt 1) { return ($ns -gt 0) }
-                $runsSince = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $sr.LastAt } -Query "SELECT TOP (5) Status, HeldReason FROM eps.Run WHERE Job = 'Update' AND StartedAtUtc >= @t ORDER BY StartedAtUtc DESC")
-                $updRun = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = 'Update' AND Status = 'Running' AND StartedAtUtc > DATEADD(HOUR, -6, SYSUTCDATETIME())") -gt 0
-                [bool](Get-EpsUpdateNowAlreadyDecision -Version $v -Starts $ns -LastStartUtc $sr.LastAt -Runs $runsSince -UpdateRunning $updRun -NowUtc $NowUtc).Already
-            }
-            $un = $null
-            try {
-                if ($UpdateNow) { $un = & $UpdateNow $already }
-                elseif (Get-Command Invoke-EpsUpdateExpediteCheck -ErrorAction SilentlyContinue) {
-                    $vf = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION'
-                    $iv = if (Test-Path -LiteralPath $vf) { (Get-Content -LiteralPath $vf -Raw).Trim() } else { '' }
-                    # a Pro install's check sends its licence: the tick reads only its text (eps_schedule: SELECT(Id, LicenceText), 2.0.98)
-                    $licRead = { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT LicenceText FROM eps.License WHERE Id = 1' }
-                    $un = Invoke-EpsUpdateExpediteCheck -ConnectionString $ConnectionString -InstalledVersion $iv -NowUtc $NowUtc -AlreadyStarted $already -GetLicence $licRead
-                }
-            } catch { $un = $null }
-            if ($un -and $un.Checked) {
+            if ($un -and $un.Checked -and -not $forceStarted) {
                 if (-not $un.Start) { $decisions.Add(@{ Job = 'UpdateNow'; Action = 'NotDue'; Reason = "$($un.Reason)" }) }
                 else {
                     $why = & $blocked 'Update'
@@ -523,9 +1011,9 @@ function Invoke-EpsTick {
         }
         # 5. ROLL-RETRY-1 (2.1.3, framework §3.6): an update that gave up because jobs were running is started again by the
         # tick, at most once an hour, until an update run installs or says up to date (Get-EpsRollRetryDecision); never fails the tick
-        if (-not (@($decisions | Where-Object { $_.Job -in 'Update', 'UpdateNow' -and $_.Action -eq 'Started' }).Count) -and $byJob['Update'] -and (Get-Command Get-EpsRollRetryDecision -ErrorAction SilentlyContinue)) {
+        if (-not (@($decisions | Where-Object { $_.Job -in 'Update', 'UpdateNow', 'ForceUpdate' -and $_.Action -eq 'Started' }).Count) -and $byJob['Update'] -and (Get-Command Get-EpsRollRetryDecision -ErrorAction SilentlyContinue)) {
             try {
-                $ur = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (30) Status, HeldReason, StartedAtUtc, EndedAtUtc FROM eps.Run WHERE Job = 'Update' ORDER BY StartedAtUtc DESC")
+                $ur = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (30) Status, HeldReason, StartedAtUtc, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")
                 $rr = Get-EpsRollRetryDecision -Runs $ur -NowUtc $NowUtc
                 if ($rr.Start) {
                     $why = & $blocked 'Update'
@@ -536,7 +1024,7 @@ function Invoke-EpsTick {
         }
         # SEC-LANE-1 (owner via Invardia 2026-11-14: "when swap works we remove old"): an image-only swap waits for a job to
         # SUCCEED on the new image; once one did, the update job is started to remove the previous images (Get-EpsPruneProofDecision)
-        if (-not (@($decisions | Where-Object { $_.Job -in 'Update', 'UpdateNow', 'RollRetry' -and $_.Action -eq 'Started' }).Count) -and $byJob['Update'] -and (Get-Command Get-EpsPruneProofDecision -ErrorAction SilentlyContinue)) {
+        if (-not (@($decisions | Where-Object { $_.Job -in 'Update', 'UpdateNow', 'ForceUpdate', 'RollRetry' -and $_.Action -eq 'Started' }).Count) -and $byJob['Update'] -and (Get-Command Get-EpsPruneProofDecision -ErrorAction SilentlyContinue)) {
             try {
                 $pend = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.Setting WHERE Name = N'update.prune-pending'")"
                 if ($pend.Trim()) {

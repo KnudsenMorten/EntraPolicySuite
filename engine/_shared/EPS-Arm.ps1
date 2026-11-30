@@ -5,6 +5,13 @@
 Set-StrictMode -Off
 $script:EpsArmRoot = 'https://management.azure.com'
 
+# UPDATE-NOW-FORCE-1 review round 5 S L3: a forced update run is alive by its PROGRESS - every long wait (an ARM operation, the
+# image build, the database setup job, the roll) gives a beat here; a forced run sets $script:EpsWaitBeat (throttled to one
+# write per 2 min) and nothing else does, so for every other caller this is a no-op
+# (round 8 X1 (c) + round 9 AE L2: an UPDATE run's long ARM waits are progress for its watchdog in every mode - only the update
+# job sets $script:EpsWaitStepWatch (job-entry), so no other job's waits change; only the progress counter moves, which the
+# watchdog writes as ProgressAtUtc; the stall watch never stops an update run, so nothing else an update run does changes)
+function Invoke-EpsWaitBeat { if ($script:EpsWatchOn -and $script:EpsWaitStepWatch) { try { [EpsRunWatchdog]::Step() } catch { } }; if ($script:EpsWaitBeat) { try { & $script:EpsWaitBeat } catch { } } }
 function Get-EpsHeader($r, [string]$name) {
     if (-not $r.Headers) { return $null }
     foreach ($k in @($r.Headers.Keys)) { if ([string]::Equals([string]$k, $name, [StringComparison]::OrdinalIgnoreCase)) { return [string](@($r.Headers[$k])[0]) } }
@@ -81,7 +88,7 @@ function Invoke-EpsArm {
             $g = & $send 'GET' $uri $null -own
             $st = if ($g.Status -eq 200) { "$(try { ($g.Body | ConvertFrom-Json).properties.provisioningState } catch { '' })" } else { "HTTP $($g.Status)" }
             if ($st -in 'Succeeded', 'Failed', 'Canceled') { break }
-            Start-Sleep -Seconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { [math]::Max(1, $PollSeconds) })
+            Start-Sleep -Seconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { [math]::Max(1, $PollSeconds) }); Invoke-EpsWaitBeat
         }
         if ($st -eq 'Succeeded') { $line = "ARM $Method $($uri -replace '\?.*$', ''): the re-sent call answered 409 (the first one was still provisioning) - it finished, read back"; if ($script:EpsArmNotice) { try { & $script:EpsArmNotice $line } catch { Write-Warning $line } } else { Write-Warning $line }; return ($g.Body | ConvertFrom-Json -Depth 30) }
         $e = try { ($r.Body | ConvertFrom-Json).error } catch { $null }
@@ -98,7 +105,7 @@ function Invoke-EpsArm {
     if (($r.Status -eq 201 -and $async) -or ($r.Status -eq 202 -and ($async -or $loc))) {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         while ($sw.Elapsed.TotalSeconds -lt $WaitSeconds) {
-            Start-Sleep -Seconds $PollSeconds
+            Start-Sleep -Seconds $PollSeconds; Invoke-EpsWaitBeat
             $p = & $send 'GET' $(if ($async) { $async } else { $loc }) $null -own
             if ($loc -and -not $async) { if ($p.Status -eq 202) { continue }; if ($p.Status -ge 400) { throw "ARM $Method $($uri -replace '\?.*$', '') failed: $($p.Body)" }; break }
             $st = try { ($p.Body | ConvertFrom-Json).status } catch { '' }
@@ -148,7 +155,7 @@ function Invoke-EpsAcrBuild {
         if (-not $runId) { throw 'the registry returned no build run id' }
         $sw = [Diagnostics.Stopwatch]::StartNew(); $st = ''
         do {
-            Start-Sleep -Seconds $PollSeconds
+            Start-Sleep -Seconds $PollSeconds; Invoke-EpsWaitBeat
             $r = Invoke-EpsArm -Path "$RegistryId/runs/$runId" -ApiVersion $script:EpsAcrTasksApi
             $st = [string]$r.properties.status
         } while ($st -notin 'Succeeded', 'Failed', 'Canceled', 'Error', 'Timeout' -and $sw.Elapsed.TotalSeconds -lt ($TimeoutSeconds + 300))
@@ -180,7 +187,7 @@ function Set-EpsBuildPoolCount {
     [void](Invoke-EpsArm -Method PATCH -Path $PoolPath -ApiVersion $api -Body @{ properties = @{ count = $Count } })
     $max = [math]::Max(1, [int](($script:EpsBuildPool.WaitMinutes * 60) / [math]::Max(1, $PollSeconds)))
     $p = Invoke-EpsArm -Path $PoolPath -ApiVersion $api
-    for ($i = 0; "$($p.properties.provisioningState)" -notin 'Succeeded', 'Failed', 'Canceled' -and $i -lt $max; $i++) { Start-Sleep -Seconds $PollSeconds; $p = Invoke-EpsArm -Path $PoolPath -ApiVersion $api }
+    for ($i = 0; "$($p.properties.provisioningState)" -notin 'Succeeded', 'Failed', 'Canceled' -and $i -lt $max; $i++) { Start-Sleep -Seconds $PollSeconds; Invoke-EpsWaitBeat; $p = Invoke-EpsArm -Path $PoolPath -ApiVersion $api }
     if ("$($p.properties.provisioningState)" -ne 'Succeeded' -or [int]$p.properties.count -ne $Count) { throw "the build pool reads back '$($p.properties.provisioningState)', $($p.properties.count) instance(s) - not $Count" }
     @{ Ok = $true; Count = $Count }
 }

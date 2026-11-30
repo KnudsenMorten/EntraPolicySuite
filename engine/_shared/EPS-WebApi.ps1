@@ -329,7 +329,7 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
         @{ Method = 'GET'; Pattern = '^/api/jobs$'; Summary = 'The jobs with their schedule, on / off and last run, and the latest 200 job requests.'; Public = $true
            Role = 'Reader'; Handler = { param($c, $m)
             $impl = @{}; foreach ($d in Get-EpsDefaultJobSchedule) { $impl[$d.Job] = [bool]$d.Implemented }
-            $rows = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Query 'SELECT s.Job, s.Schedule, s.Enabled, s.LastStartedUtc, s.LastStartResult, r.Status AS LastStatus, r.StartedAtUtc AS LastRunUtc FROM eps.JobSchedule s OUTER APPLY (SELECT TOP (1) Status, StartedAtUtc FROM eps.Run WHERE Job = s.Job ORDER BY StartedAtUtc DESC) r ORDER BY s.Job'))
+            $rows = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Query 'SELECT s.Job, s.Schedule, s.Enabled, s.LastStartedUtc, s.LastStartResult, r.Status AS LastStatus, r.StartedAtUtc AS LastRunUtc FROM eps.JobSchedule s OUTER APPLY (SELECT TOP (1) Status, StartedAtUtc FROM eps.Run WHERE Job = s.Job ORDER BY StartedAtUtc DESC) r WHERE s.Job <> N''UpdateNowForce'' ORDER BY s.Job'))   # (UPDATE-NOW-FORCE-1 round 5: the forced order's state row is no job)
             # ADMIN-WALK: the next start per job (an off or manual job has none), in the install's time zone
             $tzn = "$(Get-EpsSetting -ConnectionString $c.Ctx.ConnectionString -Name 'Platform.TimeZone' -Default 'UTC')"; $now0 = [datetime]::UtcNow
             $tzo = try { [TimeZoneInfo]::FindSystemTimeZoneById($tzn) } catch { $tzn = 'UTC'; [TimeZoneInfo]::Utc }
@@ -1183,7 +1183,7 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
             $moves = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $cs -Query "SELECT TOP (50) MoveId, PolicyId, DisplayName, FromStage, ToStage, Result, RequestedBy, Reason, MovedAtUtc FROM eps.CaStageMove WHERE Result LIKE 'applied%' ORDER BY MovedAtUtc DESC"))
             $runs = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $cs -Query @'
 SELECT TOP (30) r.RunId, r.Job, r.Status, r.StartedAtUtc, r.Applied, (SELECT TOP (1) u.RunId FROM eps.Run u WHERE u.UndoOfRunId = r.RunId AND u.Mode = 'Undo' AND u.Status IN ('Succeeded', 'PartlyFailed')) AS UndoneBy
-FROM eps.Run r WHERE r.Job IN ('UserTagging', 'DeviceTagging') AND r.Mode = 'Apply' AND r.Status IN ('Succeeded', 'PartlyFailed') AND r.Applied > 0 ORDER BY r.StartedAtUtc DESC
+FROM eps.Run r WHERE r.Job IN ('UserTagging', 'DeviceTagging') AND r.Mode = 'Apply' AND (r.Status IN ('Succeeded', 'PartlyFailed') AND r.Applied > 0 OR r.Status = 'Cancelled' AND EXISTS (SELECT 1 FROM eps.TagChange c WHERE c.RunId = r.RunId AND c.Status = 'Applied')) ORDER BY r.StartedAtUtc DESC
 '@))
             $commits = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $cs -Query @'
 SELECT TOP (30) p.CommitId, MAX(p.CommittedBy) AS CommittedBy, MAX(p.CommittedAtUtc) AS CommittedAtUtc, COUNT(*) AS Changes, MIN(p.Summary) AS FirstChange,

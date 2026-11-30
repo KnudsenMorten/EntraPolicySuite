@@ -138,6 +138,7 @@ try {
         # are the only way in - anything set in the environment for them before is dropped.
         foreach ($k in 'EPS_REQUEST_ID', 'EPS_CA_MONITOR', 'EPS_TAG_TRIGGER') { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
         Remove-Item 'env:EPS_UPDATE_MODE' -ErrorAction SilentlyContinue   # SEC-PATCH-PIPELINE-1: the update job's mode, only from its checked message
+        foreach ($k in 'EPS_FORCE_VERSION', 'EPS_FORCE_RAISED_AT') { Remove-Item "env:$k" -ErrorAction SilentlyContinue }   # UPDATE-NOW-FORCE-1: only from the checked message
         $script:__noMsg = $false
         # WEB-NO-JOB-RIGHTS (2.1.32): the wake queue's sender is the internet-facing web identity - its messages older than
         # 15 min are refused by the reader, whatever TTL the sender set
@@ -152,6 +153,11 @@ try {
         elseif ($msg.Refused) { Say $msg.Refused; exit 0 }
         else { Say $msg.Note; foreach ($k in @($msg.Keys | Where-Object { $_ -ne 'Note' })) { Set-Item "env:$k" $msg[$k] } }
     }
+    # UPDATE-NOW-FORCE-1 review rounds 2 R4 + 3 S2: while a FORCED update holds the dispatch, a WORK job that a message started
+    # anyway ends at once and puts back only its own start (Invoke-EpsForceHeldExit); the normal and the image-only update hold
+    # keep today's behaviour (the update waits for the run)
+    $fx = Invoke-EpsForceHeldExit -ConnectionString $ConnectionString -Job $Job -AcaJobName "$env:EPS_ACA_JOB" -RequestId "$env:EPS_REQUEST_ID" -Monitor "$env:EPS_CA_MONITOR" -TagTrigger "$env:EPS_TAG_TRIGGER"
+    if ($fx.Exit) { foreach ($l in $fx.Lines) { Say $l }; exit 0 }
     if ($Job -eq 'Wake') {
         # FAST-START: the web app's wake-up - one normal engine check now (claims, guards and the run record as every tick)
         $t = Invoke-EpsTick -ConnectionString $ConnectionString
@@ -191,11 +197,22 @@ WHERE q.Job = 'Uplink' AND q.Status = 'Dispatched'
         # SEC-PATCH-PIPELINE-1 G3/G5: EPS_UPDATE_MODE=ImageOnly (only from the tick's checked message) = the SHORT image-only
         # path (Invoke-EpsImageOnlyUpdate); anything else = the normal update cycle, as before
         $imgMode = "$env:EPS_UPDATE_MODE" -eq 'ImageOnly'
+        # UPDATE-NOW-FORCE-1 (2.1.81): EPS_UPDATE_MODE=Force = the owner's forced update - a NORMAL update run that first reads
+        # Invardia's signal itself, then cancels the running work and the queue, installs, and marks the full run
+        $force = if ("$env:EPS_UPDATE_MODE" -eq 'Force' -and "$env:EPS_FORCE_VERSION" -and "$env:EPS_FORCE_RAISED_AT") { @{ Version = "$env:EPS_FORCE_VERSION"; RaisedAt = "$env:EPS_FORCE_RAISED_AT" } } else { $null }
         $runId = [guid]::NewGuid()
+        # (round 9 AF L2 + round 10 AG L6: the watchdog is pinned to THIS run's own row before its first look - never the first
+        # Running Update row it would find by itself)
+        Set-EpsWatchRun -RunId $runId
         # the run row only when this execution may run (the update job runs up to 2 executions at once, 2.1.74): a normal run
         # never next to another normal one, a start without a message never next to any update run (Get-EpsUpdateRunInsertSql)
-        $mine = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; img = [int]$imgMode; direct = [int][bool]$script:__noMsg } -Query (Get-EpsUpdateRunInsertSql))
-        if ($mine -ne 1) { Say 'another update run is running - this execution ends here (nothing to do)'; exit 0 }
+        # (round 8 X1: a Force-mode run always gets its row - it asks ARM itself whether another update execution is active)
+        $mine = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; img = [int]$imgMode; direct = [int][bool]$script:__noMsg } -Query (Get-EpsUpdateRunInsertSql -Force:([bool]$force -and -not $imgMode)))
+        # (a Force-mode message here is not used up: the running update run takes a live forced order at its next check, and the
+        # tick starts the order again when no run has taken it - UPDATE-NOW-FORCE-1 review round 1 H1 / M3)
+        if ($mine -ne 1) { Say 'another update run is running - this execution ends here (nothing to do)'; if ($force) { Say "the urgent update to $($force.Version) is left to the running update run or the next engine check" }; exit 0 }
+        # (round 8 X1 (c) / round 9 AE L2: an UPDATE run's long ARM waits are progress for its watchdog - only the update job's)
+        $script:EpsWaitStepWatch = $true
         $req = if (-not $imgMode) { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $runId } -Query @'
 UPDATE TOP (1) q SET Status = 'Running', RunId = @r, UpdatedAtUtc = SYSUTCDATETIME(), SignedToken = NULL
 OUTPUT INSERTED.RequestId, INSERTED.RequestedBy
@@ -205,16 +222,23 @@ WHERE q.Job = 'Update' AND q.Status = 'Dispatched'
         $script:__seq = 0
         $log = { param($level, $msg) if (-not (Test-EpsLogLine -Level $script:__logLevel -Line $level)) { return }; $script:__seq++; Say "$level $msg"; Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $runId; s = $script:__seq; l = $level; m = $msg } -Query 'INSERT INTO eps.RunLog (RunId, Seq, Level, Message) VALUES (@r, @s, @l, @m)' | Out-Null }
         $u = $null; $ok = $false
-        try { $u = if ($imgMode) { Invoke-EpsImageOnlyUpdate -ConnectionString $ConnectionString -Version $version -Log $log -RunId $runId } else { Invoke-EpsUpdateCheck -ConnectionString $ConnectionString -Version $version -Log $log -RunId $runId }; $ok = $u.State -notin 'refused', 'unreachable' -and -not ($u.Applied -and -not $u.Applied.Ok) }
+        try { $u = if ($imgMode) { Invoke-EpsImageOnlyUpdate -ConnectionString $ConnectionString -Version $version -Log $log -RunId $runId } else { Invoke-EpsUpdateCheck -ConnectionString $ConnectionString -Version $version -Log $log -RunId $runId -Force $force }; $ok = (Get-EpsUpdateRunStatus -Result $u -ForceMode ([bool]$force)) -eq 'Succeeded' }   # review round 5 U2: one rule (only a Force-mode try that CLAIMED and did not update fails)
         catch { & $log 'Error' "$($_.Exception.Message)" }
         $sum = if ($u) { "$($u.Summary)" } else { 'the check failed - see its log' }
         # 2.1.17: a mixed roll names every component - never longer than the columns (NVARCHAR(1000)), or the run stays Running
         if ($sum.Length -gt 1000) { $sum = $sum.Substring(0, 997) + '...' }
         # TRANSIENT-RETRY-1: a stop BEFORE the roll on a transient cause is kept on the run (SummaryJson.Retry) for the run record
         $retry = if (-not $ok -and $u -and $u.Applied -and -not $u.Applied.Ok) { Get-EpsUpdateRetry -Step "$($u.Applied.Step)" -Reason "$($u.Applied.Reason)" -RunningVersion $version }
-        Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; s = $(if ($ok) { 'Succeeded' } else { 'PartlyFailed' }); h = $sum; a = $(if ($u.Applied.Ok) { @($u.Applied.Rolled).Count } else { 0 }); js = $(if ($retry) { ([ordered]@{ Retry = $retry } | ConvertTo-Json -Compress) } else { [DBNull]::Value }) } `
-            -Query 'UPDATE eps.Run SET Status = @s, EndedAtUtc = SYSUTCDATETIME(), Applied = @a, HeldReason = @h, SummaryJson = COALESCE(@js, SummaryJson) WHERE RunId = @id' | Out-Null
-        if ($req) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $req.RequestId; s = $(if ($ok) { 'Done' } else { 'Failed' }); t = $sum } -Query 'UPDATE eps.JobRequest SET Status = @s, StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id' | Out-Null }
+        # (round 8 X1 (d): only while this run's row still reads Running - a row a forced run closed as dead is never overwritten)
+        $endN = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; s = (Get-EpsUpdateRunStatus -Result $u -ForceMode ([bool]$force)); h = $sum; a = $(if ($u.Applied.Ok) { @($u.Applied.Rolled).Count } else { 0 }); js = $(if ($retry) { ([ordered]@{ Retry = $retry } | ConvertTo-Json -Compress) } else { [DBNull]::Value }) } `
+            -Query "UPDATE eps.Run SET Status = @s, EndedAtUtc = SYSUTCDATETIME(), Applied = @a, HeldReason = @h, SummaryJson = COALESCE(@js, SummaryJson) WHERE RunId = @id AND Status = N'Running'")
+        if ($endN -ne 1) { Say "this run's row ($runId) no longer reads Running (it was closed meanwhile) - its outcome is not written over it: $sum" }
+        # (round 10 AG L2 + 2.1.82 AL2 L6: a Force-mode run that did nothing never uses up a person's update request - it goes back to Pending, so the engine check dispatches it again)
+        if ($req -and $force -and $u -and $u.ForceIdle) {
+            $back = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $req.RequestId; r = $runId } -Query "UPDATE eps.JobRequest SET Status = 'Pending', RunId = NULL, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = 'Running' AND RunId = @r")
+            Say "the update request $($req.RequestId) $(if ($back -eq 1) { 'waits again (Pending) - the engine check starts the next update run for it' } else { 'could not be put back' }) - this forced run did nothing"
+        }
+        elseif ($req) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $req.RequestId; s = $(if ($ok) { 'Done' } else { 'Failed' }); t = $sum } -Query 'UPDATE eps.JobRequest SET Status = @s, StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id' | Out-Null }
         exit $(if ($ok) { 0 } else { 1 })
     }
     if ($Job -eq 'CAPolicyAnalyzer') {

@@ -1,5 +1,33 @@
 # What's new in Entra Policy Suite
 
+## 2.1.82 · 2026-11-30 · Feature update
+
+The support read job runs with fewer rights, the 4-hourly status report keeps its rhythm, and a re-run of the install explains at once what it leaves unchanged.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Support read job with fewer rights** - The support read job now records its own finished runs through a fixed database step, with only the rights it needs.
+- **Status report every 4 hours** - The 4-hourly status report now counts from the last report sent, so an extra run of the support link no longer delays the next one.
+- **Clearer install re-run** - A re-run of the install now says at once why it leaves the user and device write rights unchanged, instead of retrying for about three minutes.
+- **Urgent update details** - Waiting requests stopped by an urgent update now say to ask again after the update, and removing the hybrid worker also deletes its settings file.
+
+## 2.1.81 · 2026-11-30 · Feature update
+
+An update Invardia support orders reaches the install at once, and the hybrid worker's messages and script reference say exactly what the scripts do.
+
+### New features
+
+- **Urgent update on Invardia support's request** - When Invardia support asks for an urgent update, the install stops its running work, installs that version or newer from its ring's signed release, starts a full run and reports the result at once. Updates you switched off stay off.
+
+### Fixes
+
+- **Cancelled runs shown as cancelled** - A run stopped by an urgent update shows as Cancelled, keeps its undo, raises no tamper alarm and does not count as a failure.
+- **Clearer hybrid worker texts** - The worker's messages, help and script reference now say what each script changes and what removing the worker leaves behind.
+
 ## 2.1.80 · 2026-11-30 · Feature update
 
 The hybrid worker sets up its own way to the database, and installs are more reliable on new subscriptions and private networks.

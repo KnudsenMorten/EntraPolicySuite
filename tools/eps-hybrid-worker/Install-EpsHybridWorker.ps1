@@ -18,12 +18,12 @@
     (every 5 minutes, as the gMSA) and runs it once; registers the task 'EntraPolicySuite Hybrid Worker Update' (every hour, as
     SYSTEM: Update-EpsHybridWorker.ps1 - the worker follows the version the install runs, only from Invardia's signed
     release, switched back automatically when the new version fails its self-test).
-    -WhatIf: every step it would take, nothing changed. -Remove: the two tasks, the group membership, <Root>\app and <Root>\versions go
+    -WhatIf: every step it would take, nothing changed. -Remove: the two tasks, the group membership, <Root>\app, <Root>\versions, <Root>\host and <Root>\worker.json go
     (the logs stay; the gMSA, the machine and its domain membership are not touched).
-    -AsGuestOf pim: sharing a server with another product's worker is NOT available - it is refused. -Remove always works.
-    THE HOST SLOT (HYBRID-WORKER-1 G5): Entra Policy Suite's own worker marks the server as a host - C:\ProgramData\
-    HybridWorkerHost\host.json - where another product registers as a guest (guests\<product>.json). -Guests lists them (read only);
-    -Remove refuses while one is registered and deletes host.json after.
+    Sharing a server with another product's worker is not available: install the Entra Policy Suite worker on a server of
+    its own. -Remove always works; on a server that already holds another product's registration it refuses until that one is
+    removed, and it deletes the worker's own marker C:\ProgramData\HybridWorkerHost\host.json after. -Guests lists such
+    registrations (read only).
     -Network Auto|Public|Private (HYBRID-WORKER-1 G3): before anything changes, the database name is resolved and TCP 1433 is
     tried from this server; Private also requires the private endpoint's address (the zone link and the DCs' forwarder:
     Grant-EpsHybridWorkerAccess.ps1 -PrivateDnsLinkVnetId). A worker outside Azure with a public database needs its egress
@@ -62,8 +62,8 @@ $guestFile = 'C:\ProgramData\HybridWorkerHost\guests\eps.json'
 # HYBRID-WORKER-1 G5: the shared host registry (the same path and format as PIM's and the shared host scripts)
 $hostFile = 'C:\ProgramData\HybridWorkerHost\host.json'; $guestDir = 'C:\ProgramData\HybridWorkerHost\guests'
 if ($AsGuestOf -and -not $PSBoundParameters.ContainsKey('Root')) { $Root = 'C:\EPS' }   # a sibling of C:\PIM, never inside it
-# 2.1.80 (Invardia 2026-11-30, the owner's decision 04c4191c open): a shared server is not offered yet - a guest install or
-# re-run is refused unless the lab switch is set; -Remove and the read-only -Guests always work
+# 2.1.80: a shared server is not offered - a guest install or re-run is refused (a test environment variable enables it for
+# testing only); -Remove and the read-only -Guests always work
 if ($AsGuestOf -and -not $Remove -and -not $Guests -and "$env:EPS_HYBRIDWORKER_LAB" -ne '1') {
     throw 'Sharing a server with another product''s hybrid worker is not supported yet - install the Entra Policy Suite worker on a server of its own. Nothing was changed.'
 }
@@ -367,12 +367,15 @@ if ($Remove) {
         Step "the guest has left: delete $leftFlag" { Remove-Item -LiteralPath $leftFlag -Force -ErrorAction SilentlyContinue }
     }
     if ($isArc) { Step "remove $GmsaName from the local group '$arcGroup'" { Remove-LocalGroupMember -Group $arcGroup -Member $GmsaName -ErrorAction SilentlyContinue } }
-    Step "delete $Root\app and $Root\versions (the logs stay)" {
+    # (2.1.82 HWLAB-2-2: everything but the logs goes - also <Root>\host and worker.json)
+    Step "delete $Root\app, $Root\versions, $Root\host and $Root\worker.json (the logs stay)" {
         if (-not (Test-Path -LiteralPath $Root)) { Write-Host "  $Root is not there - nothing to delete"; return }
         if (-not (Test-EpsRootShape $Root)) { Write-Warning "$Root is not an Entra Policy Suite worker folder - its app and versions are NOT deleted"; return }
         $a = Join-Path $Root 'app'
         if (Test-Path -LiteralPath $a) { $i = Get-Item -LiteralPath $a -Force; if ($i.LinkType -and $i.LinkType -ne 'HardLink') { $i.Delete() } else { Remove-Item -LiteralPath $a -Recurse -Force -ErrorAction SilentlyContinue } }
         Remove-Item -LiteralPath (Join-Path $Root 'versions') -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Join-Path $Root 'host') -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath (Join-Path $Root 'worker.json') -Force -ErrorAction SilentlyContinue
     }
     if (-not $wasGuest) {
         $hf = Read-EpsHostRegistryFile $hostFile
@@ -412,9 +415,9 @@ if ($AsGuestOf -eq 'pim') {
     if ($Root -like 'C:\PIM*') { throw "-Root $Root is inside PIM's folder - a guest has its own root beside it (C:\EPS)" }
 } else {
     # Entra Policy Suite's OWN worker: this server must not already be another product's host
-    if ($hostProduct -and $hostProduct -ne 'entrapolicysuite') { Stop-EpsCheck "$hostFile names the host product '$hostProduct' - this server already hosts another product's worker; install Entra Policy Suite as its guest (-AsGuestOf), or on another server" }
+    if ($hostProduct -and $hostProduct -ne 'entrapolicysuite') { Stop-EpsCheck "$hostFile names the host product '$hostProduct' - this server already hosts another product's worker - install the Entra Policy Suite worker on a server of its own. Nothing else was changed." }
     # review W round 6: an own worker installed here BEFORE (its worker.json in an EPS root) is still upgraded / repaired
-    if ($pimFile -and $hostProduct -ne 'entrapolicysuite' -and -not ((Test-Path -LiteralPath $Root) -and (Test-EpsRootShape $Root))) { Stop-EpsCheck "PIM's hybrid worker is on this server (C:\PIM\bin\worker.json) - install Entra Policy Suite as its guest (-AsGuestOf pim), or on another server. Nothing else was changed." }
+    if ($pimFile -and $hostProduct -ne 'entrapolicysuite' -and -not ((Test-Path -LiteralPath $Root) -and (Test-EpsRootShape $Root))) { Stop-EpsCheck "PIM's hybrid worker is on this server (C:\PIM\bin\worker.json) - install the Entra Policy Suite worker on a server of its own. Nothing else was changed." }
 }
 if (-not (Test-EpsRootPath $Root)) { throw "-Root '$Root' is not a plain local folder below a drive's root" }
 if (-not $SqlServer) { throw '-SqlServer is required (the Entra Policy Suite SQL server: <name>.database.windows.net)' }

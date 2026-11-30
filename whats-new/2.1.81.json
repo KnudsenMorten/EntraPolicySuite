@@ -1,0 +1,22 @@
+{
+  "version": "2.1.81",
+  "date": "2026-11-30",
+  "type": "feature",
+  "summary": "An update Invardia support orders reaches the install at once, and the hybrid worker's messages and script reference say exactly what the scripts do.",
+  "new": [
+    {
+      "title": "Urgent update on Invardia support's request",
+      "text": "When Invardia support asks for an urgent update, the install stops its running work, installs that version or newer from its ring's signed release, starts a full run and reports the result at once. Updates you switched off stay off."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Cancelled runs shown as cancelled",
+      "text": "A run stopped by an urgent update shows as Cancelled, keeps its undo, raises no tamper alarm and does not count as a failure."
+    },
+    {
+      "title": "Clearer hybrid worker texts",
+      "text": "The worker's messages, help and script reference now say what each script changes and what removing the worker leaves behind."
+    }
+  ]
+}

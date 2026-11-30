@@ -2,6 +2,17 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.82 - The support read job runs with fewer rights, the 4-hourly status report keeps its rhythm, and a re-run of the install explains at once what it leaves unchanged
+- Fix: the support read job now records its own finished runs through a fixed database step, with only the rights it needs.
+- Fix: the 4-hourly status report now counts from the last report sent, so an extra run of the support link no longer delays the next one.
+- Fix: a re-run of the install now says at once why it leaves the user and device write rights unchanged, instead of retrying for about three minutes.
+- Fix: waiting requests stopped by an urgent update now say to ask again after the update, and removing the hybrid worker also deletes its settings file.
+
+## 2.1.81 - An update Invardia support orders reaches the install at once, and the hybrid worker's messages and script reference say exactly what the scripts do
+- New: when Invardia support asks for an urgent update, the install stops its running work, installs that version or newer from its ring's signed release, starts a full run and reports the result at once. Updates you switched off stay off.
+- Fix: a run stopped by an urgent update shows as Cancelled, keeps its undo, raises no tamper alarm and does not count as a failure.
+- Fix: the worker's messages, help and script reference now say what each script changes and what removing the worker leaves behind.
+
 ## 2.1.80 - The hybrid worker sets up its own way to the database, and installs are more reliable on new subscriptions and private networks
 - New: the access setup adds the database firewall rule for a worker reaching a public database, and links the private DNS zone for a private install. The worker install checks the way to the database before it installs anything.
 - New: only administrators can write to the worker's program folder, and its logs are kept in a protected folder of their own.

@@ -236,7 +236,7 @@ function Invoke-EpsRevisionConverge {
             $r = & $read $ap
             # N1: the new revision is not ready yet - wait for it (the old one keeps answering meanwhile, as Single mode does)
             $waited = 0
-            while ($r.V.Pending -and $waited -lt $WaitSeconds) { & $Sleep $PollSeconds; $waited += [Math]::Max(1, $PollSeconds); $r = & $read $ap }
+            while ($r.V.Pending -and $waited -lt $WaitSeconds) { & $Sleep $PollSeconds; if (Get-Command Invoke-EpsWaitBeat -ErrorAction SilentlyContinue) { Invoke-EpsWaitBeat }; $waited += [Math]::Max(1, $PollSeconds); $r = & $read $ap }
             if ($r.V.Pending) {
                 if ($r.V.Active -gt $maxAct) { $maxAct = $r.V.Active }
                 $allSingle = $false; $bad.Add("$($a.name) (its new revision $($r.V.Latest) is not ready after $([int]($waited / 60)) min - nothing deactivated)"); continue
@@ -530,7 +530,7 @@ function Invoke-EpsUpdateApply {
             $gSleep = if ($RollGuard.Sleep) { $RollGuard.Sleep } else { { param($s) Start-Sleep -Seconds $s } }
             while ((& $RollGuard.OtherActive) -and $gWait -lt $gMax) {
                 if (-not $gWait) { & $Log 'Info' 'roll guard: an image-only swap is moving images now - waiting for it to end before anything of this update moves' }
-                & $gSleep $gPoll; $gWait += [Math]::Max(1, $gPoll)
+                & $gSleep $gPoll; if (Get-Command Invoke-EpsWaitBeat -ErrorAction SilentlyContinue) { Invoke-EpsWaitBeat }; $gWait += [Math]::Max(1, $gPoll)
             }
             # 2.1.75 re-review L-a: the swap still holds its mark after the wait = FAIL here (nothing of this update moved;
             # the roll retry runs it again) - never go on next to a swap
@@ -923,6 +923,212 @@ function Stop-EpsRunningWorkForSecurity {
         }
     } catch { $failed++; $lines.Add("WARNING the running work could not be listed: $((("$($_.Exception.Message)") -split "`n")[0]) - the update waits as usual") }
     @{ Stopped = $stopped; Failed = $failed; Lines = @($lines) }
+}
+
+function Test-EpsExecutionRecent {
+    # PURE. An execution's startTime (text / DateTime / empty) is within the last 7 days (the jobs' longest timeout); none = $true
+    param($StartTime, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Days = 7)
+    if (-not "$StartTime".Trim()) { return $true }
+    $st = [datetimeoffset]::MinValue
+    if ($StartTime -is [datetime]) { return (([datetime]$StartTime).ToUniversalTime() -gt $NowUtc.ToUniversalTime().AddDays(-$Days)) }
+    if (-not [datetimeoffset]::TryParse("$StartTime", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$st)) { return $true }
+    $st.UtcDateTime -gt $NowUtc.ToUniversalTime().AddDays(-$Days)
+}
+function Get-EpsArmPaged {
+    # Every item of an ARM list through an -Arm { param($method, $path) } seam, following nextLink (Get-EpsArmAll's rule: its
+    # api-version is dropped - the seam adds it). Throws when a page fails or the list does not end after 50 pages.
+    param([Parameter(Mandatory)][scriptblock]$Arm, [Parameter(Mandatory)][string]$Path)
+    $out = [System.Collections.Generic.List[object]]::new(); $p = $Path; $pages = 0
+    while ($p) {
+        if (++$pages -gt 50) { throw "the list $Path did not end after 50 pages" }
+        $b = & $Arm 'GET' $p
+        foreach ($x in @($b.value)) { if ($x) { $out.Add($x) } }
+        $p = if ("$($b.nextLink)" -match '^https://') { [regex]::Replace("$($b.nextLink)", '([?&])api-version=[^&]*&?', '$1').TrimEnd('?', '&') } else { $null }
+    }
+    $out.ToArray()   # (enumerated: the callers collect it with @())
+}
+
+function Get-EpsForceOtherUpdateRuns {
+    <#
+      UPDATE-NOW-FORCE-1 review round 8 X1 (b): before a forced run takes the order it asks ARM - as the updater identity, the
+      list read IN FULL - whether ANOTHER execution of the update job is active (any status but Stopped / Succeeded / Failed,
+      no endTime, started within 7 days). -Self = this execution's own name ($env:CONTAINER_APP_JOB_EXECUTION_NAME); not known
+      = not read (it cannot tell itself from another). Never throws: @{ Read; Active (names); Reason }.
+    #>
+    param([Parameter(Mandatory)][string]$JobsPath, [Parameter(Mandatory)][string]$ApiVersion, [string]$Self = "$env:CONTAINER_APP_JOB_EXECUTION_NAME",
+          [Parameter(Mandatory)][string[]]$UpdateJob, [scriptblock]$Arm, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not "$Self".Trim()) { return @{ Read = $false; Active = @(); Reason = 'this execution''s own name is not known (CONTAINER_APP_JOB_EXECUTION_NAME)' } }
+    if (-not $Arm) { $Arm = { param($m, $p) Invoke-EpsArm -Method $m -Path $p -ApiVersion $ApiVersion }.GetNewClosure() }
+    $ended = @('Stopped', 'Succeeded', 'Failed')
+    # round 10 AG L1: every name given (the standard AND the legacy update job - a half-renamed install has both) is read and the
+    # executions merged; a job that is not there (404 / not found) is skipped. Not read = a list failed, or no name exists at all.
+    $ex = [System.Collections.Generic.List[object]]::new(); $found = @()
+    foreach ($uj in @($UpdateJob | Where-Object { "$_".Trim() } | Select-Object -Unique)) {
+        try { foreach ($x in @(Get-EpsArmPaged -Arm $Arm -Path "$JobsPath/$uj/executions")) { $ex.Add($x) }; $found += $uj }
+        catch {
+            $em = (("$($_.Exception.Message)") -split "`n")[0]
+            if ($em -match '(?i)\b404\b|ResourceNotFound|NotFound') { continue }
+            return @{ Read = $false; Active = @(); Reason = "the executions of $uj could not be read in full: $em" }
+        }
+    }
+    if (-not $found.Count) { return @{ Read = $false; Active = @(); Reason = "no update job was found ($(@($UpdateJob) -join ', '))" } }
+    $act = @($ex | Where-Object { $_ -and "$($_.name)" -ne "$Self" -and "$($_.properties.status)" -notin $ended -and -not "$($_.properties.endTime)".Trim() -and (Test-EpsExecutionRecent -StartTime $_.properties.startTime -NowUtc $NowUtc) } | ForEach-Object { "$($_.name) ($($_.properties.status))" })
+    @{ Read = $true; Active = $act; Reason = $(if ($act.Count) { "another update execution is active: $($act -join ', ')" } else { "no other update execution is active ($($ex.Count) read from $($found -join ' + '))" }) }
+}
+
+function Get-EpsForceUpdateExecutions {
+    <#
+      Round 9 AF H1: the forced run's ARM read at its REAL call site - the update job's Azure resource name resolved per install
+      exactly as every other updater ARM call does (Get-EpsAcaJobResourceName -Key 'caj-eps-update' over Resolve-EpsInstallNames:
+      'caj-eps-updater' since 2.0.55, the legacy name on older installs); 'caj-eps-update' is the queue key only. -Names / -Arm
+      are seams. Never throws: Get-EpsForceOtherUpdateRuns's answer, or Read = $false when the names cannot be resolved.
+    #>
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, $Names, [scriptblock]$Arm, [string]$Self = "$env:CONTAINER_APP_JOB_EXECUTION_NAME")
+    try { $n = if ($Names) { $Names } else { Resolve-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup } }
+    catch { return @{ Read = $false; Active = @(); Reason = "the update job's name could not be resolved: $((("$($_.Exception.Message)") -split "`n")[0])" } }
+    $api = if ($script:EpsApi -and "$($script:EpsApi.acajob)") { "$($script:EpsApi.acajob)" } else { '2024-03-01' }
+    $p = @{ JobsPath = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs"; ApiVersion = $api; UpdateJob = @((Get-EpsAcaJobResourceName -Names $n -Key 'caj-eps-update'), 'caj-eps-updater', 'caj-eps-update'); Self = $Self }
+    if ($Arm) { $p.Arm = $Arm }
+    Get-EpsForceOtherUpdateRuns @p
+}
+
+function Close-EpsForceDeadUpdateRuns {
+    <#
+      Round 8 X1 (b) + AC L1 + AD L2: ONLY after ARM showed no other active update execution - the Update rows that still read
+      Running and show no life (started 120 min or more ago, no progress for 45 min or more, never this run's own) are closed
+      by their RunId, each a compare-and-set that re-checks all of that. They end 'Cancelled' with the words
+      $script:EpsForce.DeadRunText: never counted as a failed update run (the roll retry, the uplink's update LastRun and the
+      stop alert leave that text out; a Cancelled run never counts in a failure streak). @{ Closed; Lines }. Never throws.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, $Self, [datetime]$NowUtc = [datetime]::UtcNow)
+    $lines = [System.Collections.Generic.List[string]]::new(); $closed = 0
+    $h = if ($script:EpsForce -and $script:EpsForce.DeadRunText) { "$($script:EpsForce.DeadRunText)" } else { 'stalled: died with no progress - closed for an urgent update from Invardia support' }
+    $sg = [guid]::Empty; [void][guid]::TryParse("$Self", [ref]$sg)
+    $p = @{ me = $sg; t = $NowUtc.AddMinutes(-120); q = $NowUtc.AddMinutes(-45); n = $NowUtc }
+    $cond = "Job = N'Update' AND Status = N'Running' AND EndedAtUtc IS NULL AND RunId <> @me AND StartedAtUtc <= @t AND (ProgressAtUtc IS NULL OR ProgressAtUtc <= @q OR ProgressAtUtc > @n)"
+    try {
+        foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters $p -Query "SELECT TOP (5) RunId, StartedAtUtc FROM eps.Run WHERE $cond ORDER BY StartedAtUtc")) {
+            $pp = $p.Clone(); $pp.id = $r.RunId; $pp.h = $h
+            $c = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $pp -Query "UPDATE eps.Run SET Status = N'Cancelled', EndedAtUtc = @n, HeldReason = @h WHERE RunId = @id AND $cond") } catch { 0 }
+            if ($c -eq 1) { $closed++; $lines.Add("update run $($r.RunId) read Running since $(([datetime]$r.StartedAtUtc).ToString('yyyy-MM-dd HH:mm'))Z with no update execution behind it and no progress - closed ($h)") }
+        }
+    } catch { $lines.Add("WARNING the dead update runs could not be read: $((("$($_.Exception.Message)") -split "`n")[0])") }
+    @{ Closed = $closed; Lines = @($lines) }
+}
+
+function Invoke-EpsForceCancel {
+    <#
+      UPDATE-NOW-FORCE-1 (framework §8.18 "a forced update is DONE only when ..."): the owner's "stop the run and update",
+      through EPS's own cancel path, as the updater identity (Contributor on the resource group - no new right). Called only
+      after the order is confirmed with Invardia and the ring's release checked. Each round:
+        1. every queued request of a work job (Pending / Dispatched) is closed 'Refused' "cancelled by a forced update" - a
+           queued run would start the moment the running one is stopped (a configuration change's queued request is kept);
+        2. every ACTIVE execution of a work job is stopped once (Stop-EpsStuckJobExecution's call). Active = any status
+           but Stopped, Succeeded or Failed (Running, Processing, Degraded, Unknown ... still run - as ROLL-HUNG-1);
+        3. the executions are READ BACK; a job whose executions all read back ended gets its Running eps.Run rows closed
+           'Cancelled' "cancelled by a forced update" (2.1.81, Invardia: reported as cancelled, never failed);
+        4. once EVERY work execution reads back ended (and the job list was read), every Running run row of a non-kept job
+           is closed 'Cancelled' too (rows without a job of their own: TamperRestore from caj-eps-tamper, Undo, orphans),
+           and every Running request of a stopped job (the Config job's included) is closed at once with that text;
+      until no work execution and no work run row runs, at most -WaitMinutes. The update hold (set before this) keeps the
+      engine from starting anything new. Kept, as for every update: the update job itself, the database setup job, the
+      tick / wake, the support jobs and the Invardia support link (framework UPLINK-SLOT-1).
+      Never throws: @{ Ok; Stopped; Requests; Rows; Running (what still runs); Lines }. -Arm { param($method, $path) },
+      -Sleep, -Now are seams.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$JobsPath, [Parameter(Mandatory)][string]$ApiVersion,
+          [string]$Why = '', [scriptblock]$Arm, [int]$WaitMinutes = $(if ($script:EpsForce) { [int]$script:EpsForce.CancelWaitMinutes } else { 10 }),
+          [int]$PollSeconds = $(if ($script:EpsForce) { [int]$script:EpsForce.CancelPollSeconds } else { 15 }),
+          [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s }, [scriptblock]$Now = { [datetime]::UtcNow }, [scriptblock]$Log = { param($l, $m) },
+          # review round 4 M L5: the order's raisedAt - only the CURRENT work's rows (started within 12 h before it, or after) are
+          # closed Cancelled and waited for; an older dead row keeps the existing dead-row handling (the stall watch, the run limit)
+          [string]$RaisedAt = '')
+    if (-not $Arm) { $Arm = { param($m, $p) Invoke-EpsArm -Method $m -Path $p -ApiVersion $ApiVersion }.GetNewClosure() }
+    # round 7 W2 (AB M2; framework §8.18 point 8 - ARM pages job lists at 20): every list is read IN FULL, following nextLink
+    # (Get-EpsArmAll's rule, through the -Arm seam). A page that fails, or a list that does not end, throws - the caller then
+    # counts the list as not read: nothing is closed Cancelled on it and "nothing runs" is never said
+    $armAll = { param($p0) Get-EpsArmPaged -Arm $Arm -Path $p0 }
+    # N L3 (Invardia accepted, round 4): the hybrid worker's QUEUED AD writes (eps.WorkPackage) of a cancelled tagging run are left
+    # as they are - the engine holds no UPDATE on eps.WorkPackage and no new right is added; they were decided before the
+    # cancel, and the worker applies them as EPS's own writes (the tamper monitor reads them as such)
+    $rowFrom = try { [datetime]::Parse("$RaisedAt", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal).AddHours(-12) } catch { (& $Now).AddHours(-12) }
+    $keepAca = @('caj-eps-updater', 'caj-eps-update', 'caj-eps-dbinit', 'caj-eps-uplink', 'caj-eps-tick', 'caj-eps-wake', 'caj-eps-engine', 'caj-eps-support', 'caj-eps-supportread')
+    $keepJob = @('Update', 'Tick', 'Wake', 'Uplink', 'DbInit', 'SupportAccess', 'SupportRead', 'Support')
+    $ended = @('Stopped', 'Succeeded', 'Failed')
+    $base = if ($script:EpsForce) { "$($script:EpsForce.Text)" } else { 'cancelled by an urgent update from Invardia support' }
+    $text = "$base$(if ("$Why".Trim()) { ": $("$Why".Trim())" })"; if ($text.Length -gt 900) { $text = $text.Substring(0, 897) + '...' }
+    $lines = [System.Collections.Generic.List[string]]::new(); $stopped = 0; $requests = 0; $rows = 0; $told = @{}
+    $byAca = @{}; foreach ($d in @(Get-EpsDefaultJobSchedule)) { $byAca["$($d.AcaJobName)"] = "$($d.Job)" }
+    $kj = ($keepJob | ForEach-Object { "N'$_'" }) -join ', '
+    $start = & $Now; $running = @(); $lastDispatched = $null; $cfgStopped = $false
+    while ($true) {
+        $running = [System.Collections.Generic.List[string]]::new(); $execActive = $false; $listed = $true
+        # 1. the queue first - a DISPATCHED request's message is on its job's queue already: the job-entry hold rule ends the run it
+        # starts, and this cancel keeps reading the executions for 2 queue polls (60 s) after it (review round 2 R4)
+        try {
+            $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ t = "$text - ask again after the update" } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE Status = 'Pending' AND Job NOT IN ($kj, N'Config')")
+            $nd = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ t = "$text - ask again after the update" } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE Status = 'Dispatched' AND Job NOT IN ($kj, N'Config')")
+            if ($nd -gt 0) { $lastDispatched = & $Now }
+            if (($n + $nd) -gt 0) { $requests += ($n + $nd); $lines.Add("$($n + $nd) queued request(s) cancelled$(if ($nd -gt 0) { " ($nd already handed to their job's queue)" })") }
+        } catch { $lines.Add("WARNING the queued requests could not be cancelled: $((("$($_.Exception.Message)") -split "`n")[0])") }
+        # 2 + 3. the executions, read back per job
+        $jobs = @()
+        try { $jobs = @(@(& $armAll $JobsPath) | ForEach-Object { "$($_.name)" } | Where-Object { $_ -like 'caj-eps-*' -and $keepAca -notcontains $_ }) }
+        catch { $listed = $false; $lines.Add("WARNING the jobs could not be listed: $((("$($_.Exception.Message)") -split "`n")[0])"); $running.Add('(the jobs could not be listed)') }
+        foreach ($j in $jobs) {
+            $ex = $null
+            # review round 2 D L1: active = not ended by its status, no endTime, started within the jobs' longest timeout (7 days) -
+            # an old Unknown / Degraded entry in the history never fails a force
+            try { $ex = @(@(& $armAll "$JobsPath/$j/executions") | Where-Object { $_ -and "$($_.properties.status)" -notin $ended -and -not "$($_.properties.endTime)".Trim() -and (Test-EpsExecutionRecent -StartTime $_.properties.startTime -NowUtc (& $Now)) }) }
+            catch { $listed = $false; $running.Add("$j (its executions could not be read)"); continue }
+            foreach ($e in $ex) {
+                $en = "$($e.name)"; $execActive = $true
+                $running.Add("$j/$en ($("$($e.properties.status)"))")
+                if ($told.ContainsKey("$j/$en")) { continue }
+                $told["$j/$en"] = $true
+                # review round 2 C L1: a refused stop is sent once more
+                $sent = $false; $err = ''
+                foreach ($try in 1, 2) { try { [void](& $Arm 'POST' "$JobsPath/$j/executions/$en/stop"); $sent = $true; break } catch { $err = (("$($_.Exception.Message)") -split "`n")[0] } }
+                if ($sent -and $j -eq 'caj-eps-config') { $cfgStopped = $true }
+                if ($sent) { $stopped++; $lines.Add("stopped $j execution $en") } else { $lines.Add("WARNING could not stop $j execution $en (2 tries): $err") }
+            }
+            # the job's run rows only once NONE of its executions is active (read back, not assumed)
+            if (-not $ex.Count -and $byAca.ContainsKey($j) -and $keepJob -notcontains $byAca[$j]) {
+                try {
+                    $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = $byAca[$j]; t = $text; f = $rowFrom } -Query "UPDATE eps.Run SET Status = 'Cancelled', EndedAtUtc = SYSUTCDATETIME(), HeldReason = @t WHERE Job = @j AND Status = 'Running' AND EndedAtUtc IS NULL AND StartedAtUtc >= @f")
+                    if ($n -gt 0) { $rows += $n; $lines.Add("$($byAca[$j]): $n run(s) cancelled - its executions read back ended") }
+                } catch { $lines.Add("WARNING the runs of $($byAca[$j]) could not be closed: $((("$($_.Exception.Message)") -split "`n")[0])") }
+            }
+        }
+        # 4. every work execution read back ended: the rows no job of their own stands behind, and the stopped jobs' requests
+        if ($listed -and -not $execActive) {
+            try {
+                $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ t = $text; f = $rowFrom } -Query "UPDATE eps.Run SET Status = 'Cancelled', EndedAtUtc = SYSUTCDATETIME(), HeldReason = @t WHERE Status = 'Running' AND EndedAtUtc IS NULL AND Job NOT IN ($kj) AND StartedAtUtc >= @f")
+                if ($n -gt 0) { $rows += $n; $lines.Add("$n other run(s) cancelled (no execution of theirs runs)") }
+                # round 6 X L4 + round 7 AB L3: the configuration changes a stopped Config execution had taken (Running) or not taken
+                # yet (Dispatched) go back to Pending - applied after the update, never refused
+                if ($cfgStopped) { $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query "UPDATE eps.JobRequest SET Status = 'Pending', UpdatedAtUtc = SYSUTCDATETIME() WHERE Job = N'Config' AND Status IN ('Dispatched', 'Running')"); if ($n -gt 0) { $lines.Add("$n configuration change(s) of the stopped Config run wait again (Pending)") }; $cfgStopped = $false }
+                $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ t = "$text - ask again after the update" } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE Status = 'Running' AND Job NOT IN ($kj, N'Config')")   # (2.1.81 AJ L1: a configuration change is kept - never refused)   # review round 3 E L1: cancelled (Refused with the cancel text), never Failed
+                if ($n -gt 0) { $lines.Add("$n running request(s) of the stopped executions closed") }
+            } catch { $lines.Add("WARNING the remaining runs could not be closed: $((("$($_.Exception.Message)") -split "`n")[0])") }
+        }
+        # a run row of a work job that still reads Running
+        try {
+            foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ f = $rowFrom } -Query "SELECT DISTINCT Job FROM eps.Run WHERE Status = 'Running' AND EndedAtUtc IS NULL AND Job NOT IN ($kj) AND StartedAtUtc >= @f")) {
+                if ("$($r.Job)") { $running.Add("$($r.Job) (run record)") }
+            }
+        } catch { $running.Add('(the run records could not be read)') }
+        if (-not $running.Count -and $lastDispatched -and ((& $Now) - $lastDispatched).TotalSeconds -lt 60) { $running.Add('(a cancelled request''s message may still start its job - read again after the queue''s next poll)') }
+        if (-not $running.Count) {
+            $lines.Add("nothing runs any more ($stopped execution(s) stopped, $rows run(s) and $requests request(s) cancelled)")
+            return @{ Ok = $true; Stopped = $stopped; Requests = $requests; Rows = $rows; Running = @(); Lines = @($lines) }
+        }
+        if (((& $Now) - $start).TotalMinutes -ge $WaitMinutes) {
+            $lines.Add("WARNING still running after $WaitMinutes min: $(@($running | Select-Object -Unique) -join ', ')")
+            return @{ Ok = $false; Stopped = $stopped; Requests = $requests; Rows = $rows; Running = @($running | Select-Object -Unique); Lines = @($lines) }
+        }
+        & $Sleep $PollSeconds
+    }
 }
 
 function Test-EpsImageOnlyMarker {

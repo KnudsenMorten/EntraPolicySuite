@@ -1081,6 +1081,9 @@ function Invoke-EpsInstallStep {
             # the settings cannot be read (never on a guess). A database this run created has every feature off.
             $wn = $null
             if ($Ctx.NewDatabase -eq $true -and (Get-Command Get-EpsGraphWriteNeed -ErrorAction SilentlyContinue)) { $wn = Get-EpsGraphWriteNeed -Row ([pscustomobject]@{ UserTagging = 'false'; TamperMonitor = 'false'; DeviceTagging = 'false' }) }
+            # 2.1.82 HWLAB-2-3: where the database is administered through the setup job's group (SEC-08), the signed-in person holds
+            # NO SQL login - the read as that person is refused every time (8 tries, ~3 min). Said plainly at once, nothing changed
+            elseif ((Test-EpsSetupSqlAsPersonRefused -Ctx $Ctx) -and (Get-Command Get-EpsGraphWriteNeed -ErrorAction SilentlyContinue)) { $wn = @{ Known = $false; Roles = @{}; Why = (Get-EpsSetupSqlAsPersonWhy -Ctx $Ctx) } }
             elseif (Get-Command Get-EpsGraphWriteNeed -ErrorAction SilentlyContinue) {
                 try {
                     $r = Invoke-EpsSetupSql -Ctx $Ctx -Script $script:EpsGraphWriteNeedSql -Rows
@@ -1122,6 +1125,7 @@ function Invoke-EpsInstallStep {
             $need = $null
             # SEC-08: a database this run CREATED has every feature off - known without a SQL read (the person may hold no SQL right)
             if ($Ctx.NewDatabase -eq $true) { $need = @{ Known = $true; Needed = $false; Why = 'a new database: every feature is off' } }
+            elseif ((Test-EpsSetupSqlAsPersonRefused -Ctx $Ctx) -and (Get-Command Get-EpsExchangeNeed -ErrorAction SilentlyContinue)) { $need = @{ Known = $false; Needed = $false; Why = (Get-EpsSetupSqlAsPersonWhy -Ctx $Ctx) } }   # (2.1.82 HWLAB-2-3)
             elseif (Get-Command Get-EpsExchangeNeed -ErrorAction SilentlyContinue) {
                 try {
                     $r = Invoke-EpsSetupSql -Ctx $Ctx -Script $script:EpsExchangeNeedSql -Rows
@@ -1203,6 +1207,18 @@ function Invoke-EpsInstallStep {
         }
         default { throw "unknown install step '$Id'" }
     }
+}
+
+function Test-EpsSetupSqlAsPersonRefused {
+    # 2.1.82 HWLAB-2-3: $true = this run administers the database through the setup job's group (SEC-08: the job's identity is
+    # the server admin's ONLY member) and no other runner is given - the signed-in person has no SQL login, so a read as that
+    # person is refused ("Login failed") on every try. Unknown (the step that sets it did not run) = $false (tried as before).
+    param([Parameter(Mandatory)]$Ctx)
+    [bool]($Ctx.DbJob -and $Ctx.DbJob.Use -and -not $global:EPS_SetupSqlOverride)
+}
+function Get-EpsSetupSqlAsPersonWhy {
+    param([Parameter(Mandatory)]$Ctx)
+    "the settings are read only by the database setup job's identity - you hold no SQL right on this database (its admin is the group $(if ($Ctx.SqlAdminGroup -and $Ctx.SqlAdminGroup.Name) { $Ctx.SqlAdminGroup.Name } else { $Ctx.Names.SqlAdminGroup }), by design), so the write rights are left as they are"
 }
 
 function Invoke-EpsSetupSql {

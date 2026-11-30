@@ -480,7 +480,14 @@ function Test-EpsTagRunUndoable {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Run)
     if ("$($Run.Job)" -notin 'UserTagging', 'DeviceTagging') { return 'only a tagging run is undone here' }
     if ("$($Run.Mode)" -ne 'Apply') { return "a $($Run.Mode) run wrote nothing - nothing to undo" }
-    if ("$($Run.Status)" -notin 'Succeeded', 'PartlyFailed') { return "the run is $($Run.Status) - it applied nothing to undo" }
+    # UPDATE-NOW-FORCE-1 review round 2 R6: a run a forced update CANCELLED may have applied changes before it was stopped -
+    # it is undone like a finished one; whether there is anything to undo is decided by its APPLIED changes
+    if ("$($Run.Status)" -notin 'Succeeded', 'PartlyFailed', 'Cancelled') { return "the run is $($Run.Status) - it applied nothing to undo" }
+    # (round 5 T L3: the applied-change check only for a Cancelled run - a finished one keeps the old rule)
+    if ("$($Run.Status)" -eq 'Cancelled') {
+        $nApplied = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ r = $Run.RunId } -Query "SELECT COUNT(*) FROM eps.TagChange WHERE RunId = @r AND Status = 'Applied'")
+        if ($nApplied -lt 1) { return "the run is Cancelled and applied no change - nothing to undo" }
+    }
     $done = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $Run.RunId } -Query "SELECT TOP 1 RunId, Status FROM eps.Run WHERE UndoOfRunId = @r AND Mode = 'Undo' AND Status IN ('Succeeded', 'PartlyFailed') ORDER BY StartedAtUtc DESC")[0]
     if ($done) { return "it was undone already (run $($done.RunId))" }
     $null
