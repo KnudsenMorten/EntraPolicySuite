@@ -1,5 +1,21 @@
 # What's new in Entra Policy Suite
 
+## 2.1.80 · 2026-11-30 · Feature update
+
+The hybrid worker sets up its own way to the database, and installs are more reliable on new subscriptions and private networks.
+
+### New features
+
+- **Hybrid worker access in one script** - The access setup adds the database firewall rule for a worker reaching a public database, and links the private DNS zone for a private install. The worker install checks the way to the database before it installs anything.
+- **Worker folders locked down** - Only administrators can write to the worker's program folder, and its logs are kept in a protected folder of their own.
+
+### Fixes
+
+- **Web app start after sign-in setup** - After the sign-in setup, the install waits until the web app runs, restarts it once if it does not start, and says so if it still does not.
+- **New subscriptions** - The install registers the storage service on a subscription that never used it, and waits while Entra ID finishes creating a new app.
+- **Build pool wait** - A private install waits up to 45 minutes for Azure to create the registry's build pool, and says to run it again if Azure takes longer.
+- **AD without Exchange attributes** - The AD setup says clearly when your AD schema has no extension attributes, instead of failing with a raw error.
+
 ## 2.1.79 · 2026-11-28 · Fix-only
 
 The rights check names a job queue an older installation never got.

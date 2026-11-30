@@ -455,7 +455,8 @@ function Get-EpsOptionalComponentView {
        reads it: its own script reads it back). Missing = held by nobody while the component is on. Reads only; nothing is
        granted or removed from here (framework RIGHTS-1.7 points 3 and 5). #>
     param([Parameter(Mandatory)]$Catalog, [hashtable]$Settings = @{}, [object[]]$CheckRows = @(), [int]$Workers = 0, [int]$MailboxConditions = 0)
-    $allRights = @(@($Catalog.identities.rights) + @($Catalog.invardiaSupportApp.rights) + @($Catalog.onPremises.identities.rights))
+    # 2.1.80: 'operator' rows are what the PERSON running a setup script needs - never a right the component holds
+    $allRights = @(@($Catalog.identities.rights) + @($Catalog.invardiaSupportApp.rights) + @($Catalog.onPremises.identities.rights) | Where-Object { "$($_.kind)" -ne 'operator' })
     $find = { param($step, $item) @($CheckRows | Where-Object { "$($_.Step)" -eq $step -and "$($_.Item)" -eq $item })[0] }
     $stateOf = {
         param($entry)

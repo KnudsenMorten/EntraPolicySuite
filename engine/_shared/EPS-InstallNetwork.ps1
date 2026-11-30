@@ -784,14 +784,24 @@ function Invoke-EpsAgentPoolStep {
         while ($have -and "$($have.properties.provisioningState)" -eq 'Deleting' -and $sw.Elapsed.TotalMinutes -lt $script:EpsBuildPool.WaitMinutes -and $n++ -lt 1000) {
             Start-Sleep -Seconds $poll; $have = Invoke-EpsArm -Path $p -ApiVersion $script:EpsNetApi.acrPool -AllowNotFound }
         if ($have -and "$($have.properties.provisioningState)" -eq 'Deleting') { throw "the registry's build pool $($Ctx.Names.AgentPool) is still being deleted after $($script:EpsBuildPool.WaitMinutes) min - run the install again; it finishes making the pool again" } }
-    $tierWrong = $have -and "$($have.properties.tier)" -ne $script:EpsBuildPool.Tier
+    $tierWrong = $have -and "$($have.properties.tier)" -ne $script:EpsBuildPool.Tier; $sw = $null
     if ($tierWrong -and "$($have.properties.provisioningState)" -notin 'Failed', 'Canceled') { [void](Invoke-EpsArm -Method DELETE -Path $p -ApiVersion $script:EpsNetApi.acrPool -PollSeconds ($Ctx.PollSeconds ?? 10) -WaitSeconds ($script:EpsBuildPool.WaitMinutes * 60)) }
     if (-not $have -or $tierWrong -or "$($have.properties.virtualNetworkSubnetResourceId)" -ne $Ctx.Network.EndpointsSubnetId -or "$($have.properties.provisioningState)" -in 'Failed', 'Canceled') {
         # framework 11g update: Azure refuses to CREATE a pool at count 0 (AgentPoolInvalidCount) - made at 1, then set to
         # 0 below (PATCH, read back) once it is Succeeded
-        $have = Invoke-EpsArm -Method PUT -Path $p -ApiVersion $script:EpsNetApi.acrPool -Body @{ location = $Ctx.Location; tags = @{ product = 'EntraPolicySuite' }; properties = @{ count = $script:EpsBuildPool.CreateCount; tier = $script:EpsBuildPool.Tier; os = 'Linux'; virtualNetworkSubnetResourceId = $Ctx.Network.EndpointsSubnetId } }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        try { $have = Invoke-EpsArm -Method PUT -Path $p -ApiVersion $script:EpsNetApi.acrPool -Body @{ location = $Ctx.Location; tags = @{ product = 'EntraPolicySuite' }; properties = @{ count = $script:EpsBuildPool.CreateCount; tier = $script:EpsBuildPool.Tier; os = 'Linux'; virtualNetworkSubnetResourceId = $Ctx.Network.EndpointsSubnetId } } -WaitSeconds ([int]$script:EpsBuildPool.CreateWaitMinutes * 60) -PollSeconds ($Ctx.PollSeconds ?? 10) }
+        catch {
+            if ("$($_.Exception.Message)" -notmatch 'still running after') { throw }
+            throw "the registry's build pool $($Ctx.Names.AgentPool) is still being made by Azure (after $([int]$sw.Elapsed.TotalMinutes) min; it can take more than 30 minutes) - run the install again later, it resumes here"
+        }
     }
-    for ($i = 0; "$($have.properties.provisioningState)" -notin 'Succeeded', 'Failed', 'Canceled' -and $i -lt 60; $i++) { Start-Sleep -Seconds ($Ctx.PollSeconds ?? 10); $have = Invoke-EpsArm -Path $p -ApiVersion $script:EpsNetApi.acrPool }
+    # HWLAB-1 (found live 2026-11-29): creating a pool can take more than 30 minutes - a pool still being made (this run's PUT
+    # or an earlier run's) is waited for up to CreateWaitMinutes IN ALL (one clock with the PUT's own wait), then the run
+    # stops with "run again, it resumes"
+    if (-not $sw) { $sw = [Diagnostics.Stopwatch]::StartNew() }; $n = 0
+    while ("$($have.properties.provisioningState)" -notin 'Succeeded', 'Failed', 'Canceled' -and $sw.Elapsed.TotalMinutes -lt [int]$script:EpsBuildPool.CreateWaitMinutes -and $n++ -lt 1000) { Start-Sleep -Seconds ($Ctx.PollSeconds ?? 10); $have = Invoke-EpsArm -Path $p -ApiVersion $script:EpsNetApi.acrPool }
+    if ("$($have.properties.provisioningState)" -notin 'Succeeded', 'Failed', 'Canceled') { throw "the registry's build pool $($Ctx.Names.AgentPool) is still being made by Azure ('$($have.properties.provisioningState)' after $([int]$sw.Elapsed.TotalMinutes) min; it can take more than 30 minutes) - run the install again later, it resumes here" }
     if ("$($have.properties.provisioningState)" -ne 'Succeeded') { throw "the registry's build pool $($Ctx.Names.AgentPool) is '$($have.properties.provisioningState)' - without it the image cannot be built in a private registry" }
     # idle between builds: a pool found running (an earlier run stopped part way) is set back to 0, read back
     if ([int]$have.properties.count -ne $script:EpsBuildPool.IdleCount) { [void](Set-EpsBuildPoolCount -PoolPath $p -Count $script:EpsBuildPool.IdleCount -PollSeconds ($Ctx.PollSeconds ?? 10)) }
@@ -809,9 +819,13 @@ foreach ($h in ($env:EPS_CHECK_HOSTS -split ',' | Where-Object { $_ })) {
     $a = try { @([Net.Dns]::GetHostAddresses($h) | ForEach-Object { $_.IPAddressToString }) } catch { @() }
     if (-not @($a | Where-Object { $_ -match '^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)' }).Count) { $bad += "dns $h -> $($a -join ' ')" }
 }
-$hc = [Net.Http.HttpClient]::new([Net.Http.HttpClientHandler]@{ AllowAutoRedirect = $false }); $hc.Timeout = [TimeSpan]::FromSeconds(20)
+# HWLAB-1 (live 2026-11-29): the web app scales from zero - the FIRST request waits for a replica to start (well over
+# 20 s), so the first call gets 90 s and one more try (also after a 5xx while it starts) before it counts as failed
+$hc = [Net.Http.HttpClient]::new([Net.Http.HttpClientHandler]@{ AllowAutoRedirect = $false }); $hc.Timeout = [TimeSpan]::FromSeconds(90)
 # 2.1.35: Microsoft's built-in sign-in stands in front of every path - an API call without a token = 401 (the sign-in answered)
-try { $r = $hc.GetAsync("https://$env:EPS_CHECK_WEB/api/me").GetAwaiter().GetResult(); if ([int]$r.StatusCode -ne 401) { $bad += "web /api/me without a token $([int]$r.StatusCode) (expected 401)" } } catch { $bad += "web /api/me $($_.Exception.GetBaseException().Message)" }
+$meErr = ''
+foreach ($try in 1, 2) { try { $r = $hc.GetAsync("https://$env:EPS_CHECK_WEB/api/me").GetAwaiter().GetResult(); $meErr = $(if ([int]$r.StatusCode -ne 401) { "web /api/me without a token $([int]$r.StatusCode) (expected 401)" } else { '' }); if ([int]$r.StatusCode -ge 500 -and $try -eq 1) { continue }; break } catch { $meErr = "web /api/me $($_.Exception.GetBaseException().Message)" } }
+if ($meErr) { $bad += $meErr }
 $hc.DefaultRequestHeaders.TryAddWithoutValidation('Accept', 'text/html') | Out-Null; $hc.DefaultRequestHeaders.TryAddWithoutValidation('User-Agent', 'Mozilla/5.0 (Entra Policy Suite inside check)') | Out-Null
 try { $r = $hc.GetAsync("https://$env:EPS_CHECK_WEB/").GetAwaiter().GetResult(); if ([int]$r.StatusCode -ne 302 -or "$($r.Headers.Location)" -notmatch '^https://login\.microsoftonline\.com/') { $bad += "web / $([int]$r.StatusCode) $($r.Headers.Location)" } } catch { $bad += "web / $($_.Exception.GetBaseException().Message)" }
 $tok = try { (Invoke-RestMethod -Uri "$($env:IDENTITY_ENDPOINT)?api-version=2019-08-01&resource=https://storage.azure.com/&client_id=$($env:EPS_ManagedIdentityClientId)" -Headers @{ 'X-IDENTITY-HEADER' = $env:IDENTITY_HEADER }).access_token } catch { $bad += "token $($_.Exception.Message)"; '' }
@@ -850,6 +864,13 @@ function Invoke-EpsInsideCheckStep {
     param([Parameter(Mandatory)]$Ctx)
     $n = $Ctx.Names; $rg = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)"; $jp = "$rg/providers/Microsoft.App/jobs/$($n.InsideCheckJob)"
     $fqdn = $Ctx.Web.Fqdn
+    # HWLAB-1 finding 8: a RESUMED install skips the done web step, so the web app's revision is made to run HERE, before
+    # the check that needs it (restarted once when it reads failed) - else a failed revision fails this check for ever
+    # (a failure here is said and the check goes on with its own fallbacks: the inside job judges)
+    if (Get-Command Wait-EpsWebRevisionReady -ErrorAction SilentlyContinue) {
+        try { [void](Wait-EpsWebRevisionReady -AppPath "$rg/providers/Microsoft.App/containerApps/$($n.WebApp)" -PollSeconds ($Ctx.PollSeconds ?? 15)) }
+        catch { Write-Host "  WARNING  the web app: $($_.Exception.Message) - the inside check judges it" -ForegroundColor Yellow }
+    }
     $job = @{ Ran = $false; Status = ''; Reason = '' }
     try {
         [void](Invoke-EpsArm -Method PUT -Path $jp -ApiVersion $script:EpsApi.acajob -Body (New-EpsInsideCheckJobBody -Ctx $Ctx -WebFqdn $fqdn))
@@ -977,4 +998,75 @@ function Invoke-EpsLockdownStep {
     }
     if ($open) { throw "public network access is still on for $($open -join ', ') after the change" }
     @{ Closed = 4 }
+}
+
+# --------------------------------------------------------- HYBRID-WORKER-1 G2 + G3: the hybrid worker's way to the database
+# G2 (public SQL, an Arc / on-premises worker): Azure's "allow Azure services" rule does not cover a server outside Azure -
+# one SQL firewall rule per egress IP, named as PIM names its own (epshybridwrk-arc-<worker>-<n>; PIM: pimhybridwrk-arc-...),
+# parameter -SqlAllowedPublicIp as PIM's, so a customer sees one way. G3 (private SQL): the standard privatelink zone linked
+# to the worker's VNet (or the DCs' / the DNS resolver's), and the DCs' conditional forwarder PRINTED - EPS never writes AD DNS.
+function Get-EpsWorkerSqlRuleName {
+    # PURE. The rule's name: epshybridwrk-arc-<worker, lower case, only a-z 0-9 ->-<n> (an Azure SQL rule name has no \ / : * ?)
+    param([Parameter(Mandatory)][string]$WorkerName, [Parameter(Mandatory)][int]$Index)
+    # reviews M/N: the server's computer name as it is - letters, digits, hyphens, at most 60 - never changed, so two names never share rules
+    if ($WorkerName -notmatch '^[A-Za-z0-9][A-Za-z0-9-]{0,59}$') { throw "-WorkerName '$WorkerName': give the worker server's computer name (letters, digits and hyphens, at most 60 characters)" }
+    "epshybridwrk-arc-$($WorkerName.ToLowerInvariant())-$Index"
+}
+function Get-EpsWorkerSqlRulePlan {
+    <# PURE. -> @{ Put = @(@{ Name; Ip }); Delete = @(names); Keep = @(names) }. The worker's rules are exactly one per -Ip
+       (a single address each, IPv4 only - Azure SQL firewall rules are IPv4); a rule of this worker no longer wanted is
+       deleted; -Remove deletes every rule of this worker. Rules of other workers and other names are never touched. #>
+    param([Parameter(Mandatory)][string]$WorkerName, [string[]]$Ip = @(), $Existing = @(), [switch]$Remove)
+    $prefix = (Get-EpsWorkerSqlRuleName -WorkerName $WorkerName -Index 0) -replace '-0$', '-'
+    $mine = @(@($Existing) | Where-Object { "$($_.name)" -match "^$([regex]::Escape($prefix))\d+$" })
+    $want = [System.Collections.Generic.List[object]]::new()
+    if (-not $Remove) {
+        $i = 0
+        foreach ($x in @($Ip | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)) {
+            $a = $null
+            # four dotted octets only, normalised (reviews M/N: 010.1.2.3, 1.2.3 and 3232235777 parse too, and slipped past the range check)
+            if ($x -notmatch '^\d{1,3}(\.\d{1,3}){3}$' -or -not [System.Net.IPAddress]::TryParse($x, [ref]$a) -or $a.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { throw "-SqlAllowedPublicIp '$x' is not an IPv4 address a.b.c.d (an Azure SQL firewall rule takes IPv4)" }
+            $n4 = $a.ToString()
+            if ($n4 -ne $x) { throw "-SqlAllowedPublicIp '$x' is not written as '$n4' - give it without leading zeros" }
+            if ($n4 -match '^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|127\.|169\.254\.|0\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|22[4-9]\.|2[3-5]\d\.|198\.1[89]\.|192\.0\.[02]\.|198\.51\.100\.|203\.0\.113\.)') { throw "-SqlAllowedPublicIp '$x' is a private, local, shared or multicast address - give the PUBLIC address the worker's traffic leaves from (its NAT / proxy)" }
+            $i++; $want.Add(@{ Name = (Get-EpsWorkerSqlRuleName -WorkerName $WorkerName -Index $i); Ip = $n4 })
+        }
+    }
+    $put = @(foreach ($w in $want) { $have = @($mine | Where-Object { "$($_.name)" -eq $w.Name }); if (-not $have.Count -or "$($have[0].properties.startIpAddress)" -ne $w.Ip -or "$($have[0].properties.endIpAddress)" -ne $w.Ip) { $w } })
+    $wantNames = @($want | ForEach-Object { $_.Name })
+    @{ Put = $put; Delete = @($mine | Where-Object { "$($_.name)" -notin $wantNames } | ForEach-Object { "$($_.name)" }); Keep = @($wantNames | Where-Object { $_ -notin @($put | ForEach-Object { $_.Name }) }) }
+}
+function Get-EpsWorkerSqlZoneId {
+    # PURE. The zone to link: -PrivateSqlDnsZoneId (only the standard privatelink.database.windows.net), else the install's own
+    param([string]$ZoneId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
+    $ZoneId = "$ZoneId".Trim().TrimEnd('/')
+    if ($ZoneId) {
+        if ($ZoneId -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Network/privateDnsZones/([^/]+)$') { throw "-PrivateSqlDnsZoneId is not a private DNS zone resource id: '$ZoneId'" }
+        if ($Matches[1] -ne 'privatelink.database.windows.net') { throw "-PrivateSqlDnsZoneId names zone '$($Matches[1])' - only the standard 'privatelink.database.windows.net' is accepted" }
+        return $ZoneId
+    }
+    "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Network/privateDnsZones/privatelink.database.windows.net"
+}
+function Get-EpsWorkerZoneLinkName {
+    # PURE. A WORKER link's name: link-epshw-<network>-<hash of its id> - never the name of the install's own links
+    # (Get-EpsZoneLinkName, link-<network>-<hash>), so -Remove can never delete the install's own link
+    param([Parameter(Mandatory)][string]$VnetId)
+    $h = -join ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($VnetId.ToLowerInvariant()))[0..3] | ForEach-Object { $_.ToString('x2') })
+    $vn = ($VnetId -split '/')[-1]
+    "link-epshw-$($vn.Substring(0, [math]::Min(55, $vn.Length)))-$h"
+}
+function Get-EpsWorkerDnsForwarderNote {
+    <# PURE. The lines to PRINT for the DNS administrator (EPS never writes AD or on-premises DNS): ONE conditional forwarder
+       for privatelink.database.windows.net on the DCs. Azure VM DCs: 168.63.129.16 (Azure DNS; the zone linked to the DCs'
+       VNet). DCs or a worker on-premises: an Azure DNS Private Resolver INBOUND endpoint (-DnsForwarderIp). #>
+    param([Parameter(Mandatory)][ValidateSet('AzureVm', 'Arc')][string]$HostType, [string]$ForwarderIp = '', [Parameter(Mandatory)][string]$SqlServer)
+    $z = 'privatelink.database.windows.net'
+    $ip = if ("$ForwarderIp".Trim()) { "$ForwarderIp".Trim() } elseif ($HostType -eq 'AzureVm') { '168.63.129.16' } else { '<the Private Resolver inbound endpoint IP>' }
+    @(
+        "PRIVATE SQL - DNS. The worker asks its DNS servers (normally the DCs). EPS never writes your DNS: the DNS administrator adds ONE conditional forwarder:"
+        # review N 4: stored only where every DNS server can reach that address - 168.63.129.16 answers only inside Azure
+        $(if ($HostType -eq 'AzureVm' -and -not "$ForwarderIp".Trim()) { "  on each DC that is an Azure VM (not replicated - 168.63.129.16 does not answer on-premises): Add-DnsServerConditionalForwarderZone -Name '$z' -MasterServers $ip" } else { "  Add-DnsServerConditionalForwarderZone -Name '$z' -MasterServers $ip -ReplicationScope Forest   (Forest only when every DNS server in it reaches $ip; else per server, without -ReplicationScope)" })
+        $(if ($HostType -eq 'AzureVm') { "  168.63.129.16 answers only inside Azure, from the zones linked to the VNet of the DNS server that ASKS - link the zone to the DCs' VNet too (-PrivateDnsLinkVnetId <dc-vnet-id>)." } else { "  168.63.129.16 does NOT answer on-premises: forward to an Azure DNS Private Resolver INBOUND endpoint reachable over your VPN / ExpressRoute, in a VNet the zone is linked to (-PrivateDnsLinkVnetId <resolver-vnet-id>; -DnsForwarderIp <its ip>)." })
+        "  Check on the worker: Resolve-DnsName $SqlServer -> CNAME $(($SqlServer -split '\.')[0]).$z -> a PRIVATE address. Install-EpsHybridWorker.ps1 reads it back (name + TCP 1433)."
+    )
 }

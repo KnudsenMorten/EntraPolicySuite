@@ -9,7 +9,7 @@
     that ring, checks the signature, the sequence, the archive's SHA-256 and size and the VERSION inside, unpacks it next
     to the running version, switches <Root>\app to it, sets the folder permissions again and runs the new version's
     self-test - and switches back to the previous version when the test fails. The outcome is written to the worker's
-    heartbeat (the Hybrid worker page) and to <Root>\logs\update-<yyyyMMdd>.log.
+    heartbeat (the Hybrid worker page) and to <Root>\system-logs\update-<yyyyMMdd>.log (since HYBRID-WORKER-1; was <Root>\logs).
     Exit 0 = updated, already current or waiting; 1 = refused, switched back or failed; 2 = misconfigured.
 .PARAMETER Root
     The worker's folder (Install-EpsHybridWorker.ps1 -Root; C:\EntraPolicySuite, or C:\EPS as a guest of PIM's worker).
@@ -31,7 +31,14 @@ if ($SelfTest) {
     Write-Output "EPS-WORKER-SELFTEST $(@{ ok = [bool]$r.Ok; reason = "$($r.Reason)" } | ConvertTo-Json -Compress)"
     exit $(if ($r.Ok) { 0 } else { 1 })
 }
-$logDir = Join-Path $Root 'logs'; New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+# This runs as SYSTEM: its log lives in <Root>\system-logs, locked like <Root>. The worker's account writes only <Root>\logs.
+$logDir = Join-Path $Root 'system-logs'
+if (-not (Test-Path -LiteralPath $logDir)) { New-Item -ItemType Directory -Path $logDir | Out-Null }
+$ldi = Get-Item -LiteralPath $logDir -Force
+if (($ldi.LinkType -and $ldi.LinkType -ne 'HardLink') -or ($ldi.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "$logDir is a link - the update refuses to write its log through it" }
+# review X round 6: and only a system-logs owned by SYSTEM / Administrators (one another account made before the lock is refused)
+$ldo = "$(([System.IO.FileSystemAclExtensions]::GetAccessControl([System.IO.DirectoryInfo]$ldi)).GetOwner([System.Security.Principal.SecurityIdentifier]).Value)"
+if ($ldo -notin 'S-1-5-18', 'S-1-5-32-544') { throw "$logDir is owned by $ldo, not SYSTEM or Administrators - the update refuses to write its log there (reinstall the worker)" }
 $log = Join-Path $logDir "update-$([datetime]::UtcNow.ToString('yyyyMMdd')).log"
 function Say($m) { $l = "[$([datetime]::UtcNow.ToString('u'))] $m"; Add-Content -LiteralPath $log -Value $l; Write-Host $l }
 Get-ChildItem -LiteralPath $logDir -Filter 'update-*.log' | Where-Object LastWriteTimeUtc -lt ([datetime]::UtcNow.AddDays(-90)) | Remove-Item -ErrorAction SilentlyContinue
@@ -54,6 +61,13 @@ $acl = {
 # every run: the folder's permissions are read back; anything but SYSTEM + Administrators able to write is set right again
 # (an install from before 2.1.74, or a change by hand) - the worker refuses to run until it is
 try {
+    # review AC round 8: logs exists, protected and the gMSA's (made again when it is gone; an older one moved aside)
+    if ($gmsa) {
+        try {
+            $lgs = Initialize-EpsWorkerLogs -Root $Root -WorkerSid (([Security.Principal.NTAccount]$gmsa).Translate([Security.Principal.SecurityIdentifier]).Value)
+            if (-not $lgs.Ok -or $lgs.Retired) { Say "logs: $($lgs.Reason)" }
+        } catch { Say "logs: could not be checked ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    }
     $lk = Test-EpsWorkerFolderLocked -Root $Root
     if (-not $lk.Ok) { Say "permissions: not locked down ($($lk.Reason)) - set again"; & $acl $Root; Say 'permissions: locked down (read back)' }
 } catch { Say "permissions: could not be set ($($_.Exception.Message)) - the worker refuses to run until they are" }
@@ -61,7 +75,8 @@ $runSelfTest = {
     param($a, $v)
     # the NEW version's own self-test, in its own process (nothing of it loads here)
     $s = Join-Path $a 'tools\eps-hybrid-worker\Update-EpsHybridWorker.ps1'
-    $px = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
+    # HYBRID-WORKER-1 review R 2: the pwsh.exe THIS SYSTEM process runs (the installer's pinned, trusted one) - never a PATH lookup
+    $px = [Environment]::ProcessPath
     $out = @(& $px -NoProfile -NonInteractive -File $s -SelfTest -Version $v 2>&1 | ForEach-Object { "$_" })
     $line = @($out | Where-Object { $_ -like 'EPS-WORKER-SELFTEST *' } | Select-Object -Last 1)
     if (-not $line.Count) { return @{ Ok = $false; Reason = "no answer (exit $LASTEXITCODE): $((@($out | Select-Object -Last 2)) -join ' ')" } }

@@ -13,7 +13,7 @@
 #   5. unpacked next to the running version (<Root>\versions\<v>); <Root>\app is a JUNCTION switched to it - the worker's
 #      task path never changes; the previous version is kept
 #   6. the ACLs again; the NEW version's self-test; on a failure the junction goes BACK to the previous version
-#   7. the outcome on the heartbeat (eps.WorkerHeartbeat UpdateResult / UpdateAtUtc) and in <Root>\logs\update-<date>.log
+#   7. the outcome on the heartbeat (eps.WorkerHeartbeat UpdateResult / UpdateAtUtc) and in <Root>\system-logs\update-<date>.log
 # Dot-source EPS-SqlStore.ps1, InvardiaUpdate.verify.ps1 and EPS-Updater.ps1 (Get-EpsUpdateTarget) first.
 
 Set-StrictMode -Off
@@ -301,16 +301,28 @@ $script:EpsWorkerAclWriteMask = [int64](0x2 -bor 0x4 -bor 0x10 -bor 0x40 -bor 0x
 
 function Get-EpsWorkerAclPlan {
     <# PURE. The icacls calls that lock <Root> down, each one argument list (string[]): inheritance off + SYSTEM and
-       Administrators full control (+ the worker's account read and execute), Administrators the owner, the worker's account
-       modify on <Root>\logs only. -WorkerSid '' = no worker account (SYSTEM and Administrators only). #>
-    param([Parameter(Mandatory)][string]$Root, [AllowEmptyString()][string]$WorkerSid = '')
+       Administrators full control (+ the worker's account read and execute), Administrators the owner. <Root>\logs is NOT
+       in the plan (HYBRID-WORKER-1 review AB round 7): it is its own PROTECTED folder - SYSTEM + Administrators full control,
+       the worker's account modify - made once by Initialize-EpsWorkerLogs, so no entry set on <Root> is ever pushed into it
+       (or onto what a link in it points at). -WorkerSid '' = no worker account (SYSTEM and Administrators only). #>
+    param([Parameter(Mandatory)][string]$Root, [AllowEmptyString()][string]$WorkerSid = '',
+          # HYBRID-WORKER-1 reviews W/X round 6: the children of <Root> as they are (Name, Link) - each but logs is re-owned
+          [object[]]$Children = @())
     if ($WorkerSid -and $WorkerSid -notmatch '^S-1-5-[0-9-]+$') { throw "'$WorkerSid' is not a SID" }
     $grant = @("*$($script:EpsWorkerAclSystemSid):(OI)(CI)F", "*$($script:EpsWorkerAclAdminsSid):(OI)(CI)F")
     if ($WorkerSid) { $grant += "*${WorkerSid}:(OI)(CI)RX" }
     $plan = [System.Collections.Generic.List[object]]::new()
     $plan.Add([string[]](@($Root, '/inheritance:r', '/grant:r') + $grant))
+    # HYBRID-WORKER-1 reviews U/V round 5 + W/X round 6 + AA round 7: Administrators the owner of <Root> and of everything in
+    # it EXCEPT the gMSA's logs - <Root> itself without /T; a FOLDER child with /T /L (icacls never goes through a link); a FILE
+    # child with /L only (with /T icacls looks for that file name in every folder below, logs included); the app / app.next
+    # junction itself with /L only; any other link in <Root> is refused (only this product makes those two)
+    $r0 = $Root.TrimEnd('\', '/')
     $plan.Add([string[]]@($Root, '/setowner', "*$($script:EpsWorkerAclAdminsSid)"))
-    if ($WorkerSid) { $plan.Add([string[]]@(("$($Root.TrimEnd('\', '/'))\logs"), '/grant', "*${WorkerSid}:(OI)(CI)M")) }
+    foreach ($c in @($Children | Where-Object { $_ -and "$($_.Name)" -and "$($_.Name)" -ne 'logs' })) {
+        if ($c.Link -and "$($c.Name)" -notin 'app', 'app.next') { throw "$r0\$($c.Name) is a link - only the app junction may be one; refused (look at it and delete it)" }
+        $plan.Add([string[]]$(if ($c.Link -or -not $c.IsDir) { @("$r0\$($c.Name)", '/setowner', "*$($script:EpsWorkerAclAdminsSid)", '/L') } else { @("$r0\$($c.Name)", '/setowner', "*$($script:EpsWorkerAclAdminsSid)", '/T', '/L') }))
+    }
     $plan.ToArray()
 }
 
@@ -346,7 +358,8 @@ function Get-EpsWorkerAclFacts {
         $sid = $r.IdentityReference.Value; $rights = [int64][int]$r.FileSystemRights
         # the name only for a rule the check will name (a writer that is not SYSTEM / Administrators)
         $name = if ($script:EpsWorkerAclWriters -notcontains $sid -and ($rights -band $script:EpsWorkerAclWriteMask)) { try { ([System.Security.Principal.SecurityIdentifier]$sid).Translate([System.Security.Principal.NTAccount]).Value } catch { '' } } else { '' }
-        @{ Sid = $sid; Name = $name; Rights = $rights; Inherited = [bool]$r.IsInherited; Allow =($r.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow) }
+        @{ Sid = $sid; Name = $name; Rights = $rights; Inherited = [bool]$r.IsInherited; Allow =($r.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow)
+           InheritOnly = [bool]($r.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly); Flags = [int]$r.InheritanceFlags }
     }
     @{ Path = $i.FullName; IsRoot = [bool]$IsRoot; Protected = [bool]$sec.AreAccessRulesProtected; Owner = "$($sec.GetOwner($sidType).Value)"; Rules = @($rules) }
 }
@@ -432,7 +445,10 @@ function Set-EpsWorkerFolderAcl {
        @{ Exit; Output }, -ReadBack { param($Root) } -> Test-EpsWorkerFolderLocked's answer. #>
     param([Parameter(Mandatory)][string]$Root, [AllowEmptyString()][string]$WorkerSid = '',
           [scriptblock]$Icacls = { param([string[]]$a) $o = @(& icacls @a 2>&1 | ForEach-Object { "$_" }); @{ Exit = $LASTEXITCODE; Output = (@($o | Where-Object { $_.Trim() }) -join ' ') } },
-          [scriptblock]$ReadBack = { param($r) Test-EpsWorkerFolderLocked -Root $r })
+          [scriptblock]$ReadBack = { param($r) Test-EpsWorkerFolderLocked -Root $r },
+          # review AB round 7: <Root>\logs protected and ours BEFORE any entry on <Root> changes (Initialize-EpsWorkerLogs)
+          [scriptblock]$Logs = { param($r, $sid) Initialize-EpsWorkerLogs -Root $r -WorkerSid $sid },
+          [scriptblock]$RootFacts = { param($r) Get-EpsWorkerAclFacts -Path $r -IsRoot })
     $run = {
         param([string[]]$a)
         $x = & $Icacls $a
@@ -440,14 +456,296 @@ function Set-EpsWorkerFolderAcl {
         ''
     }
     try {
-        foreach ($step in @(Get-EpsWorkerAclPlan -Root $Root -WorkerSid $WorkerSid)) { $e = & $run $step; if ($e) { return @{ Ok = $false; Reason = $e } } }
+        $lg = & $Logs $Root $WorkerSid
+        $rf = try { & $RootFacts $Root } catch { $null }
+        $rootRight = [bool]($rf -and (Test-EpsWorkerRootEntriesRight -Facts $rf -WorkerSid $WorkerSid))
+        # logs not right AND the root's entries to rewrite = refused (they would be pushed into logs); logs not right but the
+        # root already right = go on without touching the root's entries (logs is replaced on a later run)
+        if (-not $lg.Ok -and -not $rootRight) { return @{ Ok = $false; Reason = "$($lg.Reason) - nothing else was changed" } }
+        $logNote = "$(if (-not $lg.Ok) { " (logs not replaced yet: $($lg.Reason))" })$(if ($lg.Retired) { " (an older logs was moved into $($lg.Retired) - an administrator deletes it with the worker task stopped, without changing its permissions first)" })"
+        $kids = @($(if (Test-Path -LiteralPath $Root) { Get-ChildItem -LiteralPath $Root -Force -ErrorAction Stop }) | ForEach-Object { @{ Name = $_.Name; IsDir = [bool]$_.PSIsContainer; Link = [bool]($_.LinkType -and $_.LinkType -ne 'HardLink') -or [bool]($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } })
+        $steps = @(Get-EpsWorkerAclPlan -Root $Root -WorkerSid $WorkerSid -Children $kids)
+        $logsIsLink = { $li = try { Get-Item -LiteralPath (Join-Path $Root 'logs') -Force -ErrorAction Stop } catch { $null }; [bool]($li -and ($li.Attributes -band [IO.FileAttributes]::ReparsePoint)) }
+        if ($rootRight) { $steps = @($steps | Select-Object -Skip 1) }   # step 1 = the root's entries: already exactly right
+        elseif (& $logsIsLink) { return @{ Ok = $false; Reason = "$Root\logs became a link - nothing was changed" } }
+        foreach ($step in $steps) { $e = & $run $step; if ($e) { return @{ Ok = $false; Reason = $e } } }
         $chk = & $ReadBack $Root
         if (-not $chk.Ok -and @($chk.Writers).Count) {
             # an inherited rule goes with its parent's: only an item's OWN rules are removed
             foreach ($w in @($chk.Writers | Where-Object { -not $_.Inherited })) { $e =& $run ([string[]]@($w.Path, '/remove:g', "*$($w.Sid)")); if ($e) { return @{ Ok = $false; Reason = $e } } }
             $chk = & $ReadBack $Root
         }
+        if (-not $chk.Ok -and $rootRight -and $lg.Ok -and -not (& $logsIsLink)) {
+            # review AF round 9: step 1 skipped, but a child still reads back wrong (an inherited entry of a folder moved in) -
+            # the root's entries once more (logs is protected, nothing reaches it), then read back
+            $e = & $run (@(Get-EpsWorkerAclPlan -Root $Root -WorkerSid $WorkerSid -Children @())[0]); if ($e) { return @{ Ok = $false; Reason = $e } }
+            $chk = & $ReadBack $Root
+        }
         if (-not $chk.Ok) { return @{ Ok = $false; Reason = "the permissions read back are not locked down: $($chk.Reason)" } }
-        @{ Ok = $true; Reason = $chk.Reason }
+        @{ Ok = $true; Reason = "$($chk.Reason)$logNote" }
     } catch { @{ Ok = $false; Reason = "the permissions could not be set: $((("$($_.Exception.Message)") -split "`n")[0])" } }
+}
+
+# ------------------------------------------------------------- HYBRID-WORKER-1 G1: a guest on PIM's host (framework §12.26)
+# PIM's VM firewall rule 'PIM Hybrid Worker - metadata service access' blocks the instance metadata service (the managed
+# identity token) for every account it does not name; it names SYSTEM, PIM's gMSAs and each registered guest's gMSA
+# (C:\ProgramData\HybridWorkerHost\guests\*.json). A guest that registers or unregisters runs PIM's
+# C:\PIM\bin\Install-PimHybridWorker.ps1 -Phase MetadataAccess as SYSTEM right after (PIM Install-PimHybridWorker.ps1:41-46),
+# then reads the rule back: its gMSA is exempt (a DENY ACE in the rule's LocalUser) after it registered, not after it left.
+$script:EpsHostMetadataRule = [pscustomobject]@{ HostScript = 'C:\PIM\bin\Install-PimHybridWorker.ps1'; RuleName = 'PIM-HybridWorker-MetadataAccess'; TaskName = 'EntraPolicySuite Host MetadataAccess' }
+function Get-EpsHostMetadataAccessScript {
+    <# PURE. The script the one-shot SYSTEM task runs (as -EncodedCommand - no quoting through Task Scheduler): PIM's
+       -Phase MetadataAccess, its whole output to -LogFile; exit 0 only when it ended without an error or a non-zero exit. #>
+    param([Parameter(Mandatory)][string]$HostScript, [Parameter(Mandatory)][string]$LogFile)
+    foreach ($p in $HostScript, $LogFile) { if ($p -notmatch '^[A-Za-z]:\\[^''"\u2018-\u201F\r\n]+$') { throw "not a plain local path (no quote - ASCII or typographic - no line break): '$p'" } }
+    @(
+        "`$ErrorActionPreference = 'Stop'"
+        '$global:LASTEXITCODE = 0'
+        "try { & '$HostScript' -Phase MetadataAccess *>&1 | Out-File -LiteralPath '$LogFile' -Encoding utf8; if (`$LASTEXITCODE) { `"exit `$LASTEXITCODE`" | Out-File -LiteralPath '$LogFile' -Append -Encoding utf8; exit 2 }; exit 0 }"
+        "catch { `$_.ToString() | Out-File -LiteralPath '$LogFile' -Append -Encoding utf8; exit 1 }"
+    ) -join "`n"
+}
+function Get-EpsHostMetadataAccessArgument {
+    # PURE. pwsh's argument for that task: the script above as UTF-16LE base64 (-EncodedCommand)
+    param([Parameter(Mandatory)][string]$HostScript, [Parameter(Mandatory)][string]$LogFile)
+    "-NoProfile -NonInteractive -EncodedCommand $([Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-EpsHostMetadataAccessScript -HostScript $HostScript -LogFile $LogFile))))"
+}
+function Test-EpsHostMetadataRule {
+    <# PURE. Is -Sid exempt in the rule's LocalUser (PIM: one DENY ACE per exempt SID, then ALLOW Everyone)? -Expect
+       Present after a guest registered, Absent after it left. An empty LocalUser = no rule: Absent holds, Present does not. #>
+    param([string]$Sddl, [Parameter(Mandatory)][string]$Sid, [Parameter(Mandatory)][ValidateSet('Present', 'Absent')][string]$Expect)
+    if ($Sid -notmatch '^S-1-\d+(-\d+)+$') { return @{ Ok = $false; Reason = "'$Sid' is not a SID" } }
+    $deny = @([regex]::Matches("$Sddl", '\(D;[^;]*;[^;]*;[^;]*;[^;]*;(S-1-[\d-]+)\)') | ForEach-Object { $_.Groups[1].Value })
+    $has = $deny -contains $Sid
+    if ($Expect -eq 'Present') {
+        if (-not "$Sddl".Trim()) { return @{ Ok = $false; Reason = "PIM's metadata-service rule is not there - run C:\PIM\bin\Install-PimHybridWorker.ps1 -Phase MetadataAccess as SYSTEM and read its warnings" } }
+        if (-not $has) { return @{ Ok = $false; Reason = "PIM's metadata-service rule does not exempt $Sid (the guest's gMSA) - its managed identity token is blocked; read PIM's -Phase MetadataAccess output (a guest file it ignored, or an account it could not resolve)" } }
+        return @{ Ok = $true; Reason = "the guest's gMSA $Sid is exempt from PIM's metadata-service block" }
+    }
+    if ($has) { return @{ Ok = $false; Reason = "PIM's metadata-service rule still exempts $Sid after the guest left - run PIM's -Phase MetadataAccess again" } }
+    @{ Ok = $true; Reason = "$Sid is no longer exempt from PIM's metadata-service block" }
+}
+
+# ------------------------------------------------------------- HYBRID-WORKER-1 G3: the worker reads back its way to SQL
+function Get-EpsWorkerSqlPathVerdict {
+    <# PURE. What Install-EpsHybridWorker.ps1 found on THIS server: -Addresses (what the database name resolved to) and
+       -Connected (TCP 1433 answered within 10 s). -Network Private: every address must be private (the privatelink path -
+       the DCs' conditional forwarder and the zone link are in place); Public: any address; Auto: either, reported.
+       -> @{ Ok; Kind ('none' | 'private' | 'public' | 'mixed'); Reason }. TCP alone does not prove a public database's
+       firewall lets this server in - the worker's first run signs in and shows that. #>
+    param([string[]]$Addresses = @(), [bool]$Connected, [ValidateSet('Auto', 'Public', 'Private')][string]$Network = 'Auto', [Parameter(Mandatory)][string]$SqlServer)
+    $a = @($Addresses | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    # private = RFC 1918 or 100.64.0.0/10 (shared address space some VNets use - review N 5)
+    $priv = @($a | Where-Object { $_ -match '^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)' })
+    $kind = if (-not $a.Count) { 'none' } elseif ($priv.Count -eq $a.Count) { 'private' } elseif (-not $priv.Count) { 'public' } else { 'mixed' }
+    if (-not $a.Count) { return @{ Ok = $false; Kind = $kind; Reason = "$SqlServer does not resolve on this server - check its DNS servers (a private database: the DCs need the conditional forwarder for privatelink.database.windows.net that Grant-EpsHybridWorkerAccess.ps1 -PrivateDnsLinkVnetId prints)" } }
+    if ($Network -eq 'Private' -and $kind -ne 'private') { return @{ Ok = $false; Kind = $kind; Reason = "$SqlServer resolves to $($a -join ', ') - not only the private endpoint: the DCs need the conditional forwarder for privatelink.database.windows.net, and the zone must be linked to the VNet of the DNS server that asks (Grant-EpsHybridWorkerAccess.ps1 -PrivateDnsLinkVnetId)" } }
+    if (-not $Connected) {
+        $why = if ($kind -eq 'private') { 'no route to the private endpoint (peering / VPN / ExpressRoute), or an NSG / firewall blocks 1433' } else { 'outbound TCP 1433 is blocked (a proxy or firewall); a server outside Azure also needs the SQL firewall rule for its egress IP (Grant-EpsHybridWorkerAccess.ps1 -SqlAllowedPublicIp -WorkerName)' }
+        return @{ Ok = $false; Kind = $kind; Reason = "$SqlServer ($($a -join ', ')) does not answer on TCP 1433 from this server - $why" }
+    }
+    # reviews M/N: -Network Auto cannot know the database is private - a public answer then WARNS (the gateway accepts TCP even
+    # with public access off); a public path from inside Azure may be redirected to ports 11000-11999
+    $warn = if ($kind -ne 'private' -and $Network -eq 'Auto') { "$SqlServer resolves to a PUBLIC address: if this database is private (a private install), the DCs' forwarder or the zone link is missing - run again with -Network Private to check it. If it is public: outbound TCP 1433 AND 11000-11999 (the redirect inside Azure) must be open." } elseif ($kind -ne 'private') { "a public path: outbound TCP 1433 and 11000-11999 (the redirect inside Azure) must be open" } else { '' }
+    @{ Ok = $true; Kind = $kind; Reason = "$SqlServer -> $($a -join ', ') ($kind), TCP 1433 answers"; Warning = $warn }
+}
+
+# ------------------------------------------- HYBRID-WORKER-1 (reviews O/P 2026-11-29): what an installer may TRUST on a host
+# C:\ProgramData lets every user create files and folders, and C:\ lets them create folders: a host.json, a guests\*.json,
+# a C:\PIM\bin\*.ps1 is trusted (read, deleted under, run as SYSTEM) only when it - and each folder given with it - is owned by
+# SYSTEM, Administrators or TrustedInstaller, is no link, and gives no write right to anyone else (as PIM's guest-file check).
+$script:EpsTrustedOwnerSids = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+function Test-EpsAdminOnlyFacts {
+    <# PURE. -Items: @{ Path; Owner (SID); Link ($true for a symbolic link / junction / mount point); Rules = @(@{ Sid; Name;
+       Rights; Allow }) }. Ok only when every item is no link, owned by SYSTEM / Administrators / TrustedInstaller, and no
+       ALLOW rule gives a write right to anyone but those. @{ Ok; Reason } #>
+    param([object[]]$Items = @())
+    $why = [System.Collections.Generic.List[string]]::new()
+    foreach ($it in @($Items | Where-Object { $_ })) {
+        if ($it.Link) { $why.Add("$($it.Path) is a link"); continue }
+        if ($script:EpsTrustedOwnerSids -notcontains "$($it.Owner)") { $why.Add("$($it.Path) is owned by $(if ($it.OwnerName) { "$($it.OwnerName) ($($it.Owner))" } elseif ($it.Owner) { $it.Owner } else { 'nobody known' }), not SYSTEM / Administrators / TrustedInstaller") }
+        foreach ($r in @($it.Rules | Where-Object { $_ })) {
+            if (-not $r.Allow -or $script:EpsTrustedOwnerSids -contains "$($r.Sid)") { continue }
+            # reviews S/T round 4: CREATOR OWNER / CREATOR GROUP never match a real token (a child made later gets its creator
+            # instead, judged by its own owner) - PowerShell 7's folder carries CREATOR OWNER:(OI)(CI)(IO)(F) from Program Files
+            # review V round 5: ONLY these two - an inherit-only write of a real account reaches every file made later (a
+            # PowerShell 7 update's DLLs), so it still counts as a writer
+            if ("$($r.Sid)" -in 'S-1-3-0', 'S-1-3-1') { continue }
+            if (([int64]$r.Rights -band $script:EpsWorkerAclWriteMask) -eq 0) { continue }
+            $why.Add("$(if ($r.Name) { "$($r.Name) ($($r.Sid))" } else { "$($r.Sid)" }) can write $($it.Path)")
+        }
+    }
+    if (-not $why.Count) { return @{ Ok = $true; Reason = 'only SYSTEM / Administrators / TrustedInstaller own and write it' } }
+    @{ Ok = $false; Reason = (@($why | Select-Object -First 3) -join '; ') + $(if ($why.Count -gt 3) { " (and $($why.Count - 3) more)" } else { '' }) }
+}
+function Test-EpsAdminOnlyPath {
+    # Windows. Test-EpsAdminOnlyFacts over these paths as they are on disk; a path that does not exist = not trusted
+    param([Parameter(Mandatory)][string[]]$Path, [scriptblock]$Reader = { param($p) $i = Get-Item -LiteralPath $p -Force; $fx = Get-EpsWorkerAclFacts -Path $p; $on = try { ([System.Security.Principal.SecurityIdentifier]$fx.Owner).Translate([System.Security.Principal.NTAccount]).Value } catch { '' }; @{ Path = $fx.Path; Owner = $fx.Owner; OwnerName = $on; Link = [bool]($i.LinkType -and $i.LinkType -ne 'HardLink') -or [bool]($i.Attributes -band [IO.FileAttributes]::ReparsePoint); Rules = $fx.Rules } })
+    # review Q 6: a "return" inside "$items = foreach" would be captured, never returned - collect first, answer after the loop
+    $items = [System.Collections.Generic.List[object]]::new()
+    foreach ($p in $Path) {
+        if (-not (Test-Path -LiteralPath $p)) { return @{ Ok = $false; Reason = "$p does not exist" } }
+        $fx = $null
+        try { $fx = & $Reader $p } catch { return @{ Ok = $false; Reason = "$p cannot be read: $((("$($_.Exception.Message)") -split "`n")[0])" } }
+        $items.Add($fx)
+    }
+    Test-EpsAdminOnlyFacts -Items $items.ToArray()
+}
+function Get-EpsHostRegistryAclPlan {
+    <# PURE. The icacls calls that lock a shared host registry folder (C:\ProgramData\HybridWorkerHost and its guests\):
+       inheritance off, SYSTEM + Administrators full control, Users read and execute, Administrators the owner. #>
+    param([Parameter(Mandatory)][string]$Folder)
+    $plan = [System.Collections.Generic.List[object]]::new()
+    $plan.Add([string[]]@($Folder, '/inheritance:r', '/grant:r', "*$($script:EpsWorkerAclSystemSid):(OI)(CI)F", "*$($script:EpsWorkerAclAdminsSid):(OI)(CI)F", '*S-1-5-32-545:(OI)(CI)RX'))
+    $plan.Add([string[]]@($Folder, '/setowner', "*$($script:EpsWorkerAclAdminsSid)"))
+    $plan.ToArray()
+}
+function Invoke-EpsIcaclsPlan {
+    <# Runs icacls argument lists (well-known SIDs only), every exit code checked. -> '' on success, else the reason.
+       Seam (tests): -Icacls { param([string[]]$Arguments) } -> @{ Exit; Output } #>
+    param([Parameter(Mandatory)][object[]]$Plan,
+          [scriptblock]$Icacls = { param([string[]]$a) $o = @(& icacls @a 2>&1 | ForEach-Object { "$_" }); @{ Exit = $LASTEXITCODE; Output = (@($o | Where-Object { $_.Trim() }) -join ' ') } })
+    foreach ($step in $Plan) {
+        $x = & $Icacls ([string[]]$step)
+        if ($null -eq $x -or $x.Exit -ne 0) { return "icacls $($step -join ' ') failed (exit $(if ($null -ne $x) { $x.Exit } else { 'none' })): $(if ($x) { $x.Output })" }
+    }
+    ''
+}
+
+# ------------------------------------------------ HYBRID-WORKER-1 reviews U/V round 5: a root nobody else can have prepared
+function Get-EpsForeignOwnedItems {
+    <# Windows. Every item under -Root (links are not followed; <Root>\logs is the worker's own and left out) whose owner is
+       not SYSTEM / Administrators / TrustedInstaller -> @(@{ Path; Owner }). An item another account made keeps that account
+       as owner - and with it the right to change its ACL, also through a handle opened before the install - so the installer
+       refuses such a root instead of re-owning it in place. -Reader { param($Path) } -> the owner SID (tests). #>
+    param([Parameter(Mandatory)][string]$Root, [scriptblock]$Reader = { param($p) "$((Get-EpsWorkerAclFacts -Path $p).Owner)" })
+    $out = [System.Collections.Generic.List[object]]::new()
+    $ok = Get-EpsAcceptedOwnerSids
+    $stack = [System.Collections.Generic.Stack[string]]::new(); $stack.Push($Root)
+    while ($stack.Count) {
+        $d = $stack.Pop()
+        foreach ($c in @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue)) {
+            if ($d -eq $Root -and $c.Name -eq 'logs') { continue }
+            $isLink = [bool]($c.LinkType -and $c.LinkType -ne 'HardLink') -or [bool]($c.Attributes -band [IO.FileAttributes]::ReparsePoint)
+            # review W/X round 6: a link other than the app junction is refused outright (its owner cannot be read without following it)
+            if ($isLink -and -not ($d -eq $Root -and $c.Name -in 'app', 'app.next')) { $out.Add(@{ Path = $c.FullName; Owner = 'a link' }); continue }
+            if ($isLink) { continue }
+            $own = & $Reader $c.FullName
+            if ($ok -notcontains "$own") { $out.Add(@{ Path = $c.FullName; Owner = "$own" }) }
+            if ($c.PSIsContainer -and -not ($c.LinkType -and $c.LinkType -ne 'HardLink') -and -not ($c.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($c.FullName) }
+        }
+    }
+    $out.ToArray()
+}
+function New-EpsLockedDirectory {
+    <# Windows. Creates -Path with its protected ACL IN THE SAME CALL (SYSTEM + Administrators full control, inheritance off,
+       Administrators the owner) - there is no moment in which another account can create something inside it (review V 1). #>
+    param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][string]$ModifySid = '')
+    if ($ModifySid -and $ModifySid -notmatch '^S-1-5-[0-9-]+$') { throw "'$ModifySid' is not a SID" }
+    $ds = [System.Security.AccessControl.DirectorySecurity]::new()
+    $ds.SetAccessRuleProtection($true, $false)
+    $inh = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    foreach ($s in $script:EpsWorkerAclSystemSid, $script:EpsWorkerAclAdminsSid) {
+        $ds.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new($s), [System.Security.AccessControl.FileSystemRights]::FullControl, $inh, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow))
+    }
+    if ($ModifySid) { $ds.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]::new($ModifySid), [System.Security.AccessControl.FileSystemRights]::Modify, $inh, [System.Security.AccessControl.PropagationFlags]::None, [System.Security.AccessControl.AccessControlType]::Allow)) }
+    $ds.SetOwner([System.Security.Principal.SecurityIdentifier]::new($script:EpsWorkerAclAdminsSid))
+    # review W nit: Create() also makes missing PARENT folders with this descriptor - the parent must exist
+    $parent = Split-Path -Parent $Path
+    if (-not $parent -or -not (Test-Path -LiteralPath $parent)) { throw "the parent folder of $Path does not exist - create it first (or choose a -Root under an existing folder)" }
+    [void][System.IO.FileSystemAclExtensions]::Create([System.IO.DirectoryInfo]::new($Path), $ds)
+    # review X round 6: Create() treats "already exists" as success - a folder another account made in the moment before is
+    # NOT ours: it must read back owned by Administrators, protected, and empty
+    $di = [System.IO.DirectoryInfo]::new($Path); $di.Refresh()
+    if ($di.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Path is a link made in the moment before - refused; look at it and delete it, then run this again" }
+    $got = [System.IO.FileSystemAclExtensions]::GetAccessControl($di)
+    $own = $got.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($own -ne $script:EpsWorkerAclAdminsSid -or -not $got.AreAccessRulesProtected -or @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue).Count) {
+        throw "$Path was made by someone else in the moment before (owner $own) - refused; look at it and delete it, then run this again"
+    }
+}
+
+function Get-EpsAcceptedOwnerSids {
+    # the owners an existing item may have: SYSTEM / Administrators / TrustedInstaller, and the administrator running this now
+    # (review W round 6: with "default owner = object creator" what an earlier install made is that administrator's)
+    @($script:EpsTrustedOwnerSids) + @(try { [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } catch { })
+}
+
+# --------------------------------------------- HYBRID-WORKER-1: <Root>\logs is its own protected folder
+# logs is PROTECTED (it inherits nothing from <Root>): SYSTEM + Administrators full control, the worker's account modify,
+# Administrators the owner - made in one call, read back. A logs folder that is not exactly that is not changed in place:
+# it is moved out of <Root> unchanged and a new one is made.
+function Test-EpsWorkerLogsFacts {
+    <# PURE. -Facts: Get-EpsWorkerAclFacts of <Root>\logs + Link. Ok only when it is no link, protected, owned by SYSTEM /
+       Administrators, has no inherited entry, every entry is SYSTEM / Administrators / the worker's account, and the worker's
+       account is allowed. @{ Ok; Reason } #>
+    param([Parameter(Mandatory)]$Facts, [AllowEmptyString()][string]$WorkerSid = '')
+    if ($Facts.Link) { return @{ Ok = $false; Reason = "$($Facts.Path) is a link" } }
+    if (-not $Facts.Protected) { return @{ Ok = $false; Reason = "$($Facts.Path) takes entries from its parent (not protected)" } }
+    if ($script:EpsWorkerAclWriters -notcontains "$($Facts.Owner)") { return @{ Ok = $false; Reason = "$($Facts.Path) is owned by $($Facts.Owner), not SYSTEM / Administrators" } }
+    $okSids = @($script:EpsWorkerAclWriters) + @($WorkerSid | Where-Object { $_ })
+    foreach ($r in @($Facts.Rules)) {
+        if ($r.Inherited) { return @{ Ok = $false; Reason = "$($Facts.Path) has an inherited entry" } }
+        if ($okSids -notcontains "$($r.Sid)") { return @{ Ok = $false; Reason = "$($Facts.Path) has an entry for $($r.Sid)" } }
+    }
+    if ($WorkerSid -and -not @($Facts.Rules | Where-Object { "$($_.Sid)" -eq $WorkerSid -and $_.Allow }).Count) { return @{ Ok = $false; Reason = "$($Facts.Path) does not let the worker's account write" } }
+    if ($WorkerSid -and @($Facts.Rules | Where-Object { "$($_.Sid)" -eq $WorkerSid -and ([int64]$_.Rights -band 0x100C0000) }).Count) { return @{ Ok = $false; Reason = "$($Facts.Path) gives the worker's account more than modify (permissions / ownership)" } }
+    @{ Ok = $true; Reason = "$($Facts.Path) is protected and ours" }
+}
+function Initialize-EpsWorkerLogs {
+    <# Windows. <Root>\logs as Test-EpsWorkerLogsFacts wants it: kept when it is; else the old one is MOVED (renamed) out of
+       <Root> into a new protected container <parent>\EpsRetiredLogs-<root>-<time>-<random>\logs with its entries untouched,
+       NEVER deleted here (reviews AD round 8 / AF round 9), and a new one made locked in the same call. A link / a file named
+       logs is removed itself (the name only). -WorkerSid '' (no worker account): only an existing protected logs is accepted.
+       @{ Ok; Reason; Retired } #>
+    param([Parameter(Mandatory)][string]$Root, [AllowEmptyString()][string]$WorkerSid = '')
+    $p = Join-Path $Root.TrimEnd('\') 'logs'; $retired = ''
+    try {
+        $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+        if ($it) {
+            $isLink = [bool]($it.LinkType -and $it.LinkType -ne 'HardLink') -or [bool]($it.Attributes -band [IO.FileAttributes]::ReparsePoint)
+            if (-not $isLink -and $it.PSIsContainer) {
+                $fx = Get-EpsWorkerAclFacts -Path $p; $fx.Link = $false
+                $t = Test-EpsWorkerLogsFacts -Facts $fx -WorkerSid $WorkerSid
+                if ($t.Ok) { return @{ Ok = $true; Reason = $t.Reason; Retired = '' } }
+            }
+            if (-not $WorkerSid) { return @{ Ok = $false; Reason = "$p is not protected and the worker's account is not known - run Install-EpsHybridWorker.ps1 again"; Retired = '' } }
+            if (-not $it.PSIsContainer) { [IO.File]::Delete($p) }       # a file, or a link to a file: that name only
+            elseif ($isLink) { [IO.Directory]::Delete($p, $false) }      # a folder link itself, never what it points at
+            else {
+                # NEVER deleted here (review AD round 8: SYSTEM / the administrator deleting a tree the gMSA can still change is a
+                # race with a link it plants) - moved beside <Root> unchanged; an administrator deletes it
+                # review AF round 9: INTO a new PROTECTED container beside <Root> - no entry set on the parent later reaches it
+                $leaf = (Split-Path -Leaf $Root.TrimEnd('\')) -replace '[^A-Za-z0-9_-]', '_'
+                $box = Join-Path (Split-Path -Parent $Root.TrimEnd('\')) ("EpsRetiredLogs-$leaf-$([datetime]::UtcNow.ToString('yyyyMMddHHmmss'))-$([guid]::NewGuid().ToString('N').Substring(0, 6))")
+                New-EpsLockedDirectory -Path $box
+                try { [IO.Directory]::Move($p, (Join-Path $box 'logs')) } catch { try { [IO.Directory]::Delete($box, $false) } catch { }; return @{ Ok = $false; Reason = "the old $p could not be moved aside (a log in use?): $((("$($_.Exception.Message)") -split "`n")[0])"; Retired = '' } }
+                $retired = $box
+            }
+        }
+        if (-not $WorkerSid) { return @{ Ok = $false; Reason = "$p does not exist and the worker's account is not known"; Retired = '' } }
+        New-EpsLockedDirectory -Path $p -ModifySid $WorkerSid
+        $fx = Get-EpsWorkerAclFacts -Path $p; $fx.Link = $false
+        $t = Test-EpsWorkerLogsFacts -Facts $fx -WorkerSid $WorkerSid
+        if (-not $t.Ok) { return @{ Ok = $false; Reason = "the new $p does not read back right: $($t.Reason)"; Retired = $retired } }
+        @{ Ok = $true; Reason = "$p made protected$(if ($retired) { " (the old one is in $retired - an administrator deletes it with the worker task stopped, without changing its permissions first)" })"; Retired = $retired }
+    } catch { @{ Ok = $false; Reason = "$p could not be made right: $((("$($_.Exception.Message)") -split "`n")[0])"; Retired = $retired } }
+}
+
+function Test-EpsWorkerRootEntriesRight {
+    <# PURE. -Facts: Get-EpsWorkerAclFacts of <Root> (with Flags). $true only when <Root> is protected and its entries are
+       EXACTLY the lock's: SYSTEM + Administrators full control and (with -WorkerSid) the worker's account read + execute, each
+       explicit, allow, for this folder + sub-folders + files. Then the lock's first step (which rewrites them, and which Windows
+       pushes onto every child that is not protected) is skipped - review AD round 8. #>
+    param([Parameter(Mandatory)]$Facts, [AllowEmptyString()][string]$WorkerSid = '')
+    if (-not $Facts.Protected) { return $false }
+    $want = @{ 'S-1-5-18' = 0x1F01FF; 'S-1-5-32-544' = 0x1F01FF }
+    if ($WorkerSid) { $want[$WorkerSid] = 0x1200A9 }
+    $rules = @($Facts.Rules)
+    if ($rules.Count -ne $want.Count -or @($rules | ForEach-Object { "$($_.Sid)" } | Sort-Object -Unique).Count -ne $want.Count) { return $false }
+    foreach ($r in $rules) {
+        if ($r.Inherited -or -not $r.Allow -or $r.InheritOnly -or [int]$r.Flags -ne 3) { return $false }
+        if (-not $want.ContainsKey("$($r.Sid)") -or [int64]$r.Rights -ne [int64]$want["$($r.Sid)"]) { return $false }
+    }
+    $true
 }

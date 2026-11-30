@@ -193,7 +193,9 @@ function Invoke-EpsWithRetry {
     while ($true) {
         try { return (& $Action) }
         catch {
-            if ($i -ge $Waits.Count -or "$_" -notmatch '(?i)404|ResourceNotFound|does not exist|PrincipalNotFound|not found') { throw }
+            # HWLAB-1 (found live 2026-11-29): a service principal made right after its application answers 400 "does not
+            # reference a valid application object" while Entra replicates - the same "not visible yet" case
+            if ($i -ge $Waits.Count -or "$_" -notmatch '(?i)404|ResourceNotFound|does not exist|PrincipalNotFound|not found|does not reference a valid application object') { throw }
             Start-Sleep -Seconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { $Waits[$i] }); $i++
         }
     }
@@ -457,6 +459,8 @@ function Invoke-EpsWebAppStep {
         [void](Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { 10 }))
         [void](Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path "$appPath/authConfigs/current" -ApiVersion $script:EpsWeb.AuthApi -Body $authBody })
     }
+    # HWLAB-1 finding 8: the revision must really run (restarted once when the sign-in config left it failed)
+    [void](Wait-EpsWebRevisionReady -AppPath $appPath -SettlePolls 8 -PollSeconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { 15 }))
     if (-not $app.properties.configuration.ingress.fqdn) { $app = Invoke-EpsArm -Path $appPath -ApiVersion $script:EpsApi.aca }
     $fqdn = "$($app.properties.configuration.ingress.fqdn)".Trim().ToLowerInvariant()
     if (-not $fqdn) { throw "the web app $($n.WebApp) has no address yet (provisioning $($app.properties.provisioningState))" }
@@ -618,6 +622,81 @@ function Wait-EpsWebAppSucceeded {
         if ($i -lt $MaxPolls) { Start-Sleep -Seconds $PollSeconds }
     }
     throw "the web app is still '$($a.properties.provisioningState)' after $($MaxPolls * $PollSeconds) s - not changed now"
+}
+
+function Wait-EpsWebRevisionReady {
+    <# HWLAB-1 finding 8 (2026-11-29, a private install): a NEW app's sign-in config lands while its first replica still
+       starts; the platform changes that revision in place (a second pod spec with the sign-in sidecar), the new pod sat in
+       ImagePullBackOff and the revision ended ActivationFailed (read live through api 2024-03-01) after the platform's
+       10-minute deadline - the web app gave 503 although every job pulled the same image. So the step waits for the
+       latest revision to RUN, and NEVER throws (the verify / inside check judges the web app; an existing install is never
+       stopped by this wait):
+       - ready = Healthy, or 'idle' (scaled to zero: no failed state, not Unhealthy, not still starting, no replica);
+       - FAILED = ActivationFailed / Failed at once, or - after PullGracePolls polls in a row - Degraded, Unhealthy (not
+         starting), or a replica waiting on an image pull (a pull right still spreading in Azure clears by itself);
+       - a failed revision is restarted ONCE; after GracePolls polls (the restart is asynchronous) a failure still there
+         returns 'failed'; any other state returns 'timeout' after MaxPolls. A revision, its replicas or the restart that
+         cannot be read / is refused returns 'unknown' / 'failed' with the reason in the run log.
+       -SettlePolls: after the step's own write, Healthy / idle are believed only from that poll on (the first reads can
+       still show the old pod). Returns healthy | idle | restarted | failed | timeout | unknown. #>
+    param([Parameter(Mandatory)][string]$AppPath, [int]$PollSeconds = 15, [int]$MaxPolls = 40, [int]$PullGracePolls = 12, [int]$GracePolls = 12, [int]$SettlePolls = 0)
+    $restartedAt = -1; $badSeen = 0; $lastRn = ''; $cleanSeen = 0
+    for ($i = 0; $i -le $MaxPolls; $i++) {
+        try {
+            $a = Invoke-EpsArm -Path $AppPath -ApiVersion $script:EpsApi.aca -AllowNotFound
+            $rn = "$($a.properties.latestRevisionName)"
+            if (-not $rn) { return 'unknown' }
+            $rv = Invoke-EpsArm -Path "$AppPath/revisions/$rn" -ApiVersion $script:EpsApi.aca -AllowNotFound
+            if (-not $rv) { return 'unknown' }
+            # a NEW latest revision (the step's own write made one) starts with fresh counters and its own one restart (review G)
+            if ($lastRn -and $rn -ne $lastRn) { $restartedAt = -1; $badSeen = 0; $cleanSeen = 0 }
+            $lastRn = $rn
+            $run = "$($rv.properties.runningState)"; $health = "$($rv.properties.healthState)"
+            $final = $run -in 'ActivationFailed', 'Failed'
+            $starting = $run -in 'Provisioning', 'Activating', 'Processing', 'Deprovisioning'
+            # the replicas are ALWAYS read, also when the revision reads Healthy: the OLD pod can read Healthy while the
+            # changed pod waits on an image pull (finding 8's shape; review H)
+            $reps = if ($final) { @{ value = @() } } else { Invoke-EpsArm -Path "$AppPath/revisions/$rn/replicas" -ApiVersion $script:EpsApi.aca -AllowNotFound }
+        } catch { Write-Host "  note     the web app's revision could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the verify step judges it" -ForegroundColor Yellow; return 'unknown' }
+        if ($null -eq $reps) {
+            # the replicas cannot be read (404): never hold the install on it - Healthy is believed after the settle polls
+            if ($i -lt $SettlePolls) { if ($i -lt $MaxPolls) { Start-Sleep -Seconds $PollSeconds }; continue }   # (review K: the settle holds here too)
+            if ($health -eq 'Healthy' -and -not $final -and $run -ne 'Degraded') { return $(if ($restartedAt -ge 0) { 'restarted' } else { 'healthy' }) }
+            Write-Host "  note     the replicas of $rn could not be read - the verify step judges the web app" -ForegroundColor Yellow; return 'unknown'
+        }
+        $repList = @(@($reps.value) | Where-Object { $_ })
+        $conts = @($repList | ForEach-Object { @($_.properties.containers) } | Where-Object { $_ })
+        $pull = [bool]@($conts | Where-Object { "$($_.runningStateDetails)" -match 'ImagePullBackOff|ErrImagePull' }).Count
+        # a replica still being made (a container not Running yet, e.g. ContainerCreating) is NEITHER clean nor bad: the wait
+        # goes on - the old pod's Healthy must not pass while the changed pod has not started (review K)
+        $notUp = [bool]@($repList | Where-Object { "$($_.properties.runningState)" -and "$($_.properties.runningState)" -ne 'Running' }).Count -or [bool]@($conts | Where-Object { "$($_.runningState)" -and "$($_.runningState)" -ne 'Running' }).Count
+        # right after a write the first reads can still show the OLD pod: Healthy / idle count only after SettlePolls (review D);
+        # after the restart (asynchronous) a stale GOOD read is not believed either: at least max(SettlePolls, 4) polls after
+        # it and 2 clean Healthy reads in a row (review J); a failed / Degraded revision is never clean, whatever its health
+        # still reads (review K)
+        $clean = $health -eq 'Healthy' -and -not $pull -and -not $notUp -and -not $final -and $run -ne 'Degraded'
+        $cleanSeen = if ($clean) { $cleanSeen + 1 } else { 0 }
+        if ($clean) { $badSeen = 0 }
+        if ($clean -and $restartedAt -lt 0 -and $i -ge $SettlePolls) { return 'healthy' }
+        if ($clean -and $restartedAt -ge 0 -and $i - $restartedAt -ge [math]::Max($SettlePolls, 4) -and $cleanSeen -ge 2) { return 'restarted' }
+        if ($clean -or ($notUp -and -not $pull -and -not $final -and $run -ne 'Degraded' -and $health -ne 'Unhealthy')) { if ($i -lt $MaxPolls) { Start-Sleep -Seconds $PollSeconds }; continue }
+        if (-not $final -and -not $starting -and $health -ne 'Unhealthy' -and $health -ne 'Healthy' -and $run -ne 'Degraded' -and -not $pull -and -not $repList.Count -and $i -ge $SettlePolls) { return 'idle' }
+        $soft = $pull -or $run -eq 'Degraded' -or ($health -eq 'Unhealthy' -and -not $starting)   # (review F: Unhealthy with 0 replicas too)
+        $badSeen = if ($soft) { $badSeen + 1 } else { 0 }
+        $bad = $final -or $badSeen -ge $PullGracePolls
+        if ($bad -and $restartedAt -lt 0) {
+            Write-Host "  restart  $rn (it read $run / $health$(if ($pull) { '; a replica waits on an image pull' })) - once" -ForegroundColor Yellow
+            try { [void](Invoke-EpsArmOn409 { Invoke-EpsArm -Method POST -Path "$AppPath/revisions/$rn/restart" -ApiVersion $script:EpsApi.aca -Body @{} }) }
+            catch { Write-Host "  WARNING  the restart of $rn was refused ($((("$($_.Exception.Message)") -split "`n")[0])) - run the install again" -ForegroundColor Yellow; return 'failed' }
+            $restartedAt = $i; $badSeen = 0
+        } elseif ($bad -and $i - $restartedAt -gt $GracePolls) {
+            Write-Host "  WARNING  the web app's revision $rn is still not running after one restart ($run / $health) - a restart does not help: see the web app's log (ContainerAppSystemLogs / ContainerAppConsoleLogs in the install's Log Analytics), fix the cause, then run the install again" -ForegroundColor Yellow
+            return 'failed'
+        }
+        if ($i -lt $MaxPolls) { Start-Sleep -Seconds $PollSeconds }
+    }
+    Write-Host "  WARNING  the web app's revision is still not running after $($MaxPolls * $PollSeconds) s - the verify step judges it" -ForegroundColor Yellow
+    'timeout'
 }
 
 function Invoke-EpsArmOn409 {

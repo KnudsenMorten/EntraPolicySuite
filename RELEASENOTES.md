@@ -2,6 +2,14 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.80 - The hybrid worker sets up its own way to the database, and installs are more reliable on new subscriptions and private networks
+- New: the access setup adds the database firewall rule for a worker reaching a public database, and links the private DNS zone for a private install. The worker install checks the way to the database before it installs anything.
+- New: only administrators can write to the worker's program folder, and its logs are kept in a protected folder of their own.
+- Fix: after the sign-in setup, the install waits until the web app runs, restarts it once if it does not start, and says so if it still does not.
+- Fix: the install registers the storage service on a subscription that never used it, and waits while Entra ID finishes creating a new app.
+- Fix: a private install waits up to 45 minutes for Azure to create the registry's build pool, and says to run it again if Azure takes longer.
+- Fix: the AD setup says clearly when your AD schema has no extension attributes, instead of failing with a raw error.
+
 ## 2.1.79 - The rights check names a job queue an older installation never got
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Fix: the rights check no longer reports a job queue that an older installation never got as a missing right. It names the queue and says to re-run the install.

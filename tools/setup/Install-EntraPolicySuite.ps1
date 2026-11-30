@@ -241,7 +241,9 @@ if (-not $subInfo) {
     $subInfo = [pscustomobject]@{ tenantId = "$TenantId"; displayName = "(rights on $ResourceGroup only)" }
 }
 if ("$($subInfo.tenantId)" -ne "$TenantId") { Finish 2 "Subscription $SubscriptionId belongs to tenant $($subInfo.tenantId), not $TenantId - refused." }
-$need = 'Microsoft.App', 'Microsoft.ContainerRegistry', 'Microsoft.Sql', 'Microsoft.OperationalInsights', 'Microsoft.ManagedIdentity', 'Microsoft.KeyVault'
+# HWLAB-1 (found live 2026-11-29): every resource provider the install creates resources of - Microsoft.Storage too (the
+# queues' storage account; a subscription that never used Storage stopped at "409 MissingSubscriptionRegistration")
+$need = 'Microsoft.App', 'Microsoft.ContainerRegistry', 'Microsoft.Sql', 'Microsoft.OperationalInsights', 'Microsoft.ManagedIdentity', 'Microsoft.KeyVault', 'Microsoft.Storage'
 if ($netPlan.Private) { $need += 'Microsoft.Network' }
 $unregistered = if ($rgOnly) { @() } else { @(foreach ($p in $need) { $r = Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/providers/$p" -ApiVersion '2021-04-01'; if ($r.registrationState -ne 'Registered') { $p } }) }
 if ($rgOnly) { Write-Host "Rights on resource group $ResourceGroup only: the resource providers ($($need -join ', ')) are taken as registered (they cannot be checked or registered without a subscription right)." -ForegroundColor Yellow }

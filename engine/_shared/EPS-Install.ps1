@@ -1194,6 +1194,9 @@ function Invoke-EpsInstallStep {
             # private: the web app has no public address - it is proven from INSIDE the network by the next step
             if ($priv) { return $r }
             & $loadWeb
+            # HWLAB-1 finding 8 (review F): a RESUMED public install skips the done web step - its revision is made to run
+            # here, before the check that needs it (one restart when it reads failed; it never throws, the check judges)
+            if (Get-Command Wait-EpsWebRevisionReady -ErrorAction SilentlyContinue) { [void](Wait-EpsWebRevisionReady -AppPath "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.App/containerApps/$($n.WebApp)" -PollSeconds ($Ctx.PollSeconds ?? 15)) }
             $w = Test-EpsBuiltInSigninAnswers -Fqdn $Ctx.Web.Fqdn -PollSeconds ($Ctx.PollSeconds ?? 10)
             if (-not $w.Ok) { throw $w.Reason }
             $r.Web = $Ctx.Web.Url; $r

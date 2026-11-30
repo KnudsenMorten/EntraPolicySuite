@@ -33,6 +33,12 @@ function Get-EpsAdDelegationPlan {
     param([Parameter(Mandatory)]$Directory, [Parameter(Mandatory)][string]$Gmsa, [Parameter(Mandatory)][string[]]$Attributes,
           [ValidateSet('user', 'computer')][string[]]$ObjectClasses = @('user'), [string]$Scope, [switch]$Remove, [string]$ProtectedHolderDn)
     foreach ($a in $Attributes) { if ($a -notmatch '^extensionAttribute([1-9]|1[0-5])$') { throw "refused: '$a' is not an extensionAttribute (the worker writes the tag attributes only)" } }
+    # HWLAB-1 (found live 2026-11-29): extensionAttribute1-15 come with the Exchange schema extension - a forest that was never
+    # extended does not have them; refused up front with every missing attribute and what to do (never the raw exception)
+    if (-not $Remove) {
+        $missing = @(foreach ($a in $Attributes) { try { [void]$Directory.GetAttributeGuid($a) } catch { if ("$($_.Exception.Message)" -match 'not? attribute|AD schema') { $a } else { throw } } })
+        if ($missing.Count) { throw "refused: your AD schema has no $($missing -join ', ') - extensionAttribute1-15 come with the Exchange schema extension (Exchange Server setup /PrepareSchema, also when your mailboxes are in Exchange Online). Extend the schema, then run this again." }
+    }
     $gmsaSid = $Directory.GetSid($Gmsa)
     if (-not $gmsaSid) { throw "no gMSA '$Gmsa' in AD - your AD admin creates it first (with its <gMSA>-PrincipalsAllowedAccess group)" }
     $groupName = Get-EpsAdPermissionGroupName -Gmsa $Gmsa
