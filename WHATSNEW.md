@@ -1,5 +1,17 @@
 # What's new in Entra Policy Suite
 
+## 2.1.83 · 2026-12-01 · Feature update
+
+Your installation now takes its updates on the ring Invardia has on record for it, and a private install recognises a hub peering that already exists.
+
+### New features
+
+- **Updates follow the ring on record** - An installation with an install key now takes its updates on the update ring Invardia has on record for it. It uses its own ring setting only when Invardia cannot be reached.
+
+### Fixes
+
+- **Existing hub peering recognised** - A private install now sees a peering to your hub that already exists under another name: the network hand-off list says it is done, and no second peering is made.
+
 ## 2.1.82 · 2026-11-30 · Feature update
 
 The support read job runs with fewer rights, the 4-hourly status report keeps its rhythm, and a re-run of the install explains at once what it leaves unchanged.

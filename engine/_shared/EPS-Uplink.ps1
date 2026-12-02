@@ -371,6 +371,16 @@ function ConvertFrom-EpsUplinkRevisions {
     } catch { return $null }
 }
 
+function ConvertFrom-EpsUplinkRingCheck {
+    <# PURE. RING-AUTHORITY-1 (2.1.83): eps.Setting 'update-head-check' (the update job's JSON) -> @{ Ring (0-3); Source
+       ('record' | 'own' | '' for a row from before 2.1.83) } or $null when absent / unreadable / no 0-3 ring. #>
+    param([AllowEmptyString()][AllowNull()][string]$Text)
+    if (-not "$Text".Trim()) { return $null }
+    $j = try { "$Text" | ConvertFrom-Json -ErrorAction Stop } catch { return $null }
+    if ("$($j.ring)" -notmatch '^[0-3]$') { return $null }
+    @{ Ring = [int]"$($j.ring)"; Source = $(if ("$($j.ringSource)" -in 'record', 'own') { "$($j.ringSource)" } else { '' }) }
+}
+
 function ConvertFrom-EpsUplinkRunningImages {
     <#
       PURE. SEC-LANE-1 point 9: the stored running images (eps.UplinkState 'update.runningImages', JSON written by the update
@@ -502,7 +512,10 @@ function New-EpsUplinkHeartbeat {
                Update = @{ Installed }; Mail = @{ Mode; LastSentUtc; Sender; Check; Notices = @{ GivenUp; OldestUtc }; AlertsGivenUp = @{ GivenUp; OldestUtc }; IdentityReportFailedUtc }; SignIn = @{ Layer; Version }; Database = @{ Tier; Stats = @{ StatsTotal; StatsStale; AsyncOn }; StatsRefreshedUtc } }
     #>
     param([Parameter(Mandatory)]$Facts, [string]$Version, [string]$TenantId, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$WithoutNewFields, [string[]]$Drop = @())
-    $o = New-EpsUplinkEnvelope -Kind 'heartbeat' -Version $Version -TenantId $TenantId -NowUtc $NowUtc
+    # RING-AUTHORITY-1 (2.1.83, framework point 4(d)): Ring = the EFFECTIVE ring (the one the update job last took its update
+    # from, Invardia's record or the own fallback) and Update.ringSource; no stored check yet = the install's own ring as before
+    $rc = ConvertFrom-EpsUplinkRingCheck -Text "$($Facts.Update.RingCheck)"
+    $o = if ($rc) { New-EpsUplinkEnvelope -Kind 'heartbeat' -Version $Version -TenantId $TenantId -NowUtc $NowUtc -Ring "$($rc.Ring)" } else { New-EpsUplinkEnvelope -Kind 'heartbeat' -Version $Version -TenantId $TenantId -NowUtc $NowUtc }
     if ($WithoutNewFields) { $o.Remove('Ring') }   # the liveness-only resend carries the oldest field set
     $o.Outcome = 'ok'
     $c = Limit-EpsUplinkCounts $Facts.Counts
@@ -526,6 +539,7 @@ function New-EpsUplinkHeartbeat {
         if ($jobs.Count) { $o.Jobs = @($jobs) }
         if ("$($Facts.Update.Installed)" -match '^[0-9A-Za-z.+-]{1,50}$') {
             $o.Update = [ordered]@{ installed = "$($Facts.Update.Installed)" }
+            if ($rc -and $rc.Source) { $o.Update.ringSource = $rc.Source }
             # UPD-07: lastUpdaterRunUtc + lastUpdaterResult (succeeded = it installed a release, nothing-to-do = current, failed)
             $lr = Get-EpsUplinkUpdaterRun -Run $Facts.Update.LastRun
             if ($lr) { $o.Update.lastUpdaterRunUtc = $lr.At; $o.Update.lastUpdaterResult = $lr.Result }
@@ -849,7 +863,9 @@ function Get-EpsUplinkHeartbeatFacts {
         # UPD-HOLD: the last update run's give-up line ("... waited 45 min for running jobs ..., retries next night"), only
         # while it is the LATEST update run and under 26 h old - so it shows in Invardia's fleet view, never fails silently
         # UPD-07 (2.1.2): the updater's LAST run (time + outcome) - the alignment check "the updater reaches every install"
-        Update = @{ Installed = $Version; LastRun = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) Status, Applied, EndedAtUtc FROM eps.Run WHERE Job = N'Update' AND Status <> N'Running' AND EndedAtUtc IS NOT NULL AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")[0] } catch { $null }); Waited = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) CASE WHEN HeldReason LIKE N'%waited % min for running jobs%' AND StartedAtUtc > DATEADD(HOUR, -26, SYSUTCDATETIME()) THEN HeldReason END AS Text, EndedAtUtc AS AtUtc FROM eps.Run WHERE Job = N'Update' AND Status <> N'Running' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")[0] } catch { $null }); RunningImages = $(try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'update.runningImages'")" } catch { '' }); Revisions = $(try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'update.revisions'")" } catch { '' }) }
+        Update = @{ Installed = $Version; LastRun = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) Status, Applied, EndedAtUtc FROM eps.Run WHERE Job = N'Update' AND Status <> N'Running' AND EndedAtUtc IS NOT NULL AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")[0] } catch { $null }); Waited = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) CASE WHEN HeldReason LIKE N'%waited % min for running jobs%' AND StartedAtUtc > DATEADD(HOUR, -26, SYSUTCDATETIME()) THEN HeldReason END AS Text, EndedAtUtc AS AtUtc FROM eps.Run WHERE Job = N'Update' AND Status <> N'Running' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")[0] } catch { $null }); RunningImages = $(try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'update.runningImages'")" } catch { '' }); Revisions = $(try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'update.revisions'")" } catch { '' })
+                   # RING-AUTHORITY-1 (2.1.83): the ring the update job last took its update from + where it came from
+                   RingCheck = $(try { "$(& $q "SELECT Value FROM eps.Setting WHERE Name = N'update-head-check'")" } catch { '' }) }
         # ONE-SENDER-1 D: the engine's last check of its send right (eps.UplinkState 'mail.restriction', the Backup job and
         # the first send of a process) and the one key it must match
         Mail = $(if ($null -ne $mailMode) { @{ Mode = $mailMode; LastSentUtc = $(if ($lastMail -isnot [DBNull]) { $lastMail })

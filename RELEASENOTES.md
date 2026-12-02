@@ -2,6 +2,10 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.83 - Your installation now takes its updates on the ring Invardia has on record for it, and a private install recognises a hub peering that already exists
+- New: an installation with an install key now takes its updates on the update ring Invardia has on record for it. It uses its own ring setting only when Invardia cannot be reached.
+- Fix: a private install now sees a peering to your hub that already exists under another name: the network hand-off list says it is done, and no second peering is made.
+
 ## 2.1.82 - The support read job runs with fewer rights, the 4-hourly status report keeps its rhythm, and a re-run of the install explains at once what it leaves unchanged
 - Fix: the support read job now records its own finished runs through a fixed database step, with only the rights it needs.
 - Fix: the 4-hourly status report now counts from the last report sent, so an extra run of the support link no longer delays the next one.

@@ -85,18 +85,64 @@ function Get-EpsUpdateHead {
           # INSTALL-PRO: a Pro install asks for its Pro channel (kind 'code') with the licence in the body (PIM / SI's head)
           [AllowEmptyString()][string]$LicenceText = '',
           # UPD-03 (2.0.97): the tick asks without the licence, for its channel ('code' / 'community') as PIM's tick does
-          [ValidateSet('', 'code', 'community')][string]$Kind = '')
+          [ValidateSet('', 'code', 'community')][string]$Kind = '',
+          # RING-AUTHORITY-1 (2.1.83): ask WITHOUT a ring - Invardia answers for the ring it has on record for this install
+          # (RecordRing); -Ring is then not sent (Resolve-EpsUpdateRing decides what a failure means)
+          [switch]$FollowRecord)
     if (-not "$InstallKey".Trim()) { return @{ Status = 0; Version = ''; Expedite = $null; Reason = 'no install key: "update now" is not asked' } }
     if ("$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') { return @{ Status = 0; Version = ''; Expedite = $null; Reason = 'the install key is not in the expected format: "update now" is not asked' } }
     $url = "$("$BaseUrl".Trim().TrimEnd('/'))/api/updates/$($script:EpsUpdateProduct)/head"
     $h = @{ 'X-Invardia-Install-Key' = "$InstallKey".Trim() }
     $b = if ("$LicenceText".Trim()) { [ordered]@{ ring = $Ring; kind = 'code'; licence = "$LicenceText" } } else { [ordered]@{ ring = $Ring; kind = $(if ($Kind) { $Kind } else { $script:EpsUpdateKind }) } }
+    if ($FollowRecord) { $b.Remove('ring') }
     $r = if ($Http) { & $Http 'POST' $url $b $h } else { Invoke-EpsUpdateHttp -Method POST -Url $url -Body $b -Headers $h }
     $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
-    if ($st -ne 200) { return @{ Status = $st; Version = ''; Expedite = $null; Reason = $(if ($st -eq 403 -and $r.body.ringOnRecord -ne $null) { "Invardia has this install on ring $($r.body.ringOnRecord), not ring $Ring" } else { Get-InvardiaPullReason -Status $st -Body $r.body -ErrorText "$($r.error)" }) } }
+    if ($st -ne 200) {
+        $err = try { "$($r.body.error)" } catch { '' }; $fields = try { @(@($r.body.fields) | ForEach-Object { "$_" }) } catch { @() }
+        return @{ Status = $st; Version = ''; Expedite = $null; Error = $err; Fields = $fields; RecordRing = $null
+                  Reason = $(if ($st -eq 403 -and $r.body.ringOnRecord -ne $null) { "Invardia has this install on ring $($r.body.ringOnRecord), not ring $Ring" } else { Get-InvardiaPullReason -Status $st -Body $r.body -ErrorText "$($r.error)" }) }
+    }
     $ex = $null
     if ($r.body.expedite -and "$($r.body.expedite.apply)" -in 'now', 'window') { $ex = @{ Apply = "$($r.body.expedite.apply)"; Until = "$($r.body.expedite.until)"; Reason = "$($r.body.expedite.reason)" } }
-    return @{ Status = 200; Version = "$($r.body.version)"; Expedite = $ex; Reason = $(if ($ex) { "update now asked ($($ex.Apply)): $($ex.Reason)" } else { 'no "update now" for this install' }) }
+    # the ring Invardia answered for: only a whole 0-3 (a 2.5, a text or a null is no ring)
+    $rr = $null; $rv = $r.body.ring
+    if ($FollowRecord -and $null -ne $rv -and ($rv -is [int] -or $rv -is [long]) -and [int64]$rv -ge 0 -and [int64]$rv -le 3) { $rr = [int]$rv }
+    return @{ Status = 200; Version = "$($r.body.version)"; Expedite = $ex; RecordRing = $rr; Error = ''; Fields = @()
+              Reason = $(if ($ex) { "update now asked ($($ex.Apply)): $($ex.Reason)" } else { 'no "update now" for this install' }) }
+}
+
+function Resolve-EpsUpdateRing {
+    <#
+      RING-AUTHORITY-1 (framework; owner 2026-11-30 "Invardia's record (Recommended)"): the ring this install updates from is
+      Invardia's RECORD of the install - /head with the install key (+ the licence for Pro) and NO ring. The install's own
+      ring (EPS_RING, else 3) is used ONLY when: there is no install key (an anonymous Community install: out of scope),
+      Invardia was not reached (network, timeout, 408 / 429, 5xx), it answered 409 noRingOnRecord, an older Invardia answered
+      422 { fields: ['ring'] }, or a 200 named no usable ring - then the call is made again WITH the own ring (the old
+      contract). Any other answer (401 / 403 / 404 / another 4xx) is a REFUSAL, never a reason to fall back: Refused, nothing
+      is installed this run. Never throws. @{ Ring; Source ('record' | 'own' | ''); Refused; Head; Reason } - Head = the
+      answer the ring came from (the ring-less one, or the repeat with the own ring).
+    #>
+    param([AllowEmptyString()][AllowNull()][string]$InstallKey, [AllowEmptyString()][AllowNull()][string]$OwnRing = $env:EPS_RING,
+          [scriptblock]$Http, [AllowEmptyString()][string]$LicenceText = '', [ValidateSet('', 'code', 'community')][string]$Kind = '')
+    $own = Get-EpsUpdateRing -Ring $OwnRing
+    $ha = @{ InstallKey = "$InstallKey"; Ring = $own; LicenceText = "$LicenceText"; Kind = $Kind }; if ($Http) { $ha.Http = $Http }
+    if ("$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') {
+        return @{ Ring = $own; Source = 'own'; Refused = $false; Head = (Get-EpsUpdateHead @ha); Reason = "ring $own, this install's own setting (no install key: Invardia's record is not asked)" }
+    }
+    $h = Get-EpsUpdateHead @ha -FollowRecord
+    $st = [int]$h.Status
+    if ($st -eq 200 -and $null -ne $h.RecordRing) {
+        $rg = [int]$h.RecordRing
+        return @{ Ring = $rg; Source = 'record'; Refused = $false; Head = $h; Reason = "ring $rg, Invardia's record of this install$(if ($rg -ne $own) { " (the install's own setting, ring $own, is not used)" })" }
+    }
+    $why = if ($st -eq 200) { 'Invardia named no ring' } elseif ($st -eq 0 -or $st -in 408, 429 -or $st -ge 500) { "Invardia was not reached ($(if ($st) { "HTTP $st" } else { $h.Reason }))" }
+           elseif ($st -eq 409 -and "$($h.Error)" -eq 'noRingOnRecord') { 'Invardia has no ring on record for this install' }
+           elseif ($st -eq 422 -and @($h.Fields) -contains 'ring') { 'this Invardia asks for the ring (the older contract)' } else { '' }
+    if (-not $why) {
+        return @{ Ring = $own; Source = ''; Refused = $true; Head = $h; Reason = "Invardia refused the ring check (HTTP $st`: $($h.Reason)) - nothing is installed this run; the install's own ring is never used on a refusal" }
+    }
+    $h2 = Get-EpsUpdateHead @ha
+    @{ Ring = $own; Source = 'own'; Refused = $false; Head = $h2; Reason = "ring $own, this install's own setting: $why" }
 }
 
 # ---- UPDATE-NOW-FORCE-1 (2.1.81; framework §8.18 UPDATE-NOW, owner 2026-11-29 "yes, add it to framework now": "A forced
@@ -751,6 +797,12 @@ function Invoke-EpsImageOnlyUpdate {
     if ($null -eq $InstallKey) { $k = Get-EpsUplinkKey; $InstallKey = "$($k.Key)" }
     # the ring's signed release, as the normal update reads it (a Pro install: its Pro channel with the STORED licence)
     $lic = if ($LicenceReader) { & $LicenceReader } else { Get-EpsImageOnlyLicence -ConnectionString $ConnectionString }
+    # RING-AUTHORITY-1 (2.1.83): the ring from Invardia's record, as the normal update reads it; a refusal swaps nothing
+    $isPro = "$($lic.Edition)" -and "$($lic.Edition)" -ne 'community'
+    $rr = Resolve-EpsUpdateRing -InstallKey "$InstallKey" -OwnRing "$ringN" -Http $Http -LicenceText $(if ($isPro) { "$($lic.Text)" } else { '' })
+    $ringN = [int]$rr.Ring
+    & $Log $(if ($rr.Refused) { 'Warning' } else { 'Info' }) "update ring: $($rr.Reason)"
+    if ($rr.Refused) { return (& $out 'refused' '' "image-only: nothing swapped - $($rr.Reason)" $null $null) }
     $t = $null
     if ("$($lic.Edition)" -and "$($lic.Edition)" -ne 'community' -and (Get-Command Get-EpsProUpdateTarget -ErrorAction SilentlyContinue)) {
         $licHttp = if ($Http) { $Http } else { { param($m, $u, $b, $hd) Invoke-EpsUpdateHttp -Method $m -Url $u -Body $b -Headers $hd } }
@@ -943,7 +995,13 @@ function Invoke-EpsUpdateExpediteCheck {
             $lic = if ($GetLicence) { "$(& $GetLicence)".Trim() } else { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT LicenceText FROM eps.License WHERE Id = 1')".Trim() }
             if (-not $lic) { return (& $off 'a Pro install without a stored licence (the update job asks for it)') }
         }
-        $h = if ($lic) { Get-EpsUpdateHead -InstallKey "$($k.Key)" -Ring ([int]$ring) -LicenceText $lic -Http $Http } else { Get-EpsUpdateHead -InstallKey "$($k.Key)" -Ring ([int]$ring) -Kind $kind -Http $Http }
+        # RING-AUTHORITY-1 (2.1.83): the same ring rule as the update job - Invardia's record first (a record moved since the
+        # night's run is followed at once), the install's own ring (ownRing; older rows: ring) only on the named fallbacks;
+        # a refusal starts nothing
+        $own = if ("$($hc.ownRing)" -match '^[0-3]$') { "$($hc.ownRing)" } else { $ring }
+        $rr = if ($lic) { Resolve-EpsUpdateRing -InstallKey "$($k.Key)" -OwnRing $own -LicenceText $lic -Http $Http } else { Resolve-EpsUpdateRing -InstallKey "$($k.Key)" -OwnRing $own -Kind $kind -Http $Http }
+        if ($rr.Refused) { return (& $off "$($rr.Reason)") }
+        $h = $rr.Head
         $done = $false
         if ($h.Status -eq 200 -and "$($h.Version)" -and $AlreadyStarted) { $done = [bool](& $AlreadyStarted "$($h.Version)") }
         $d = Get-EpsUpdateExpediteDecision -Head $h -InstalledVersion $InstalledVersion -AlreadyStarted $done -NowUtc $NowUtc
@@ -1188,10 +1246,8 @@ function Invoke-EpsUpdateCheck {
           # UPDATE-NOW-FORCE-1: the tick's Force-mode message @{ Version; RaisedAt } - acted on only when the signal this run
           # reads itself still orders it; -ForceCancel { param($why) } -> Invoke-EpsForceCancel's answer (a test passes its own)
           [hashtable]$Force, [scriptblock]$ForceCancel)
-    $ringN = Get-EpsUpdateRing -Ring $Ring
-    & $Log 'Info' "update cycle: running $Version, ring $ringN"
-    $t = Get-EpsUpdateTarget -RunningVersion $Version -Ring $ringN -Http $Http -TrustedKeys $TrustedKeys
-    & $Log $(if ($t.State -in 'refused', 'unreachable') { 'Warning' } else { 'Info' }) "release for ring $ringN`: $($t.State) - $($t.Reason)"
+    $ownRing = Get-EpsUpdateRing -Ring $Ring; $ringN = $ownRing
+    & $Log 'Info' "update cycle: running $Version, own ring setting $ownRing"
     # [object], not [string]: a [string] parameter turns $null into '' and the vault was never read (found live 2026-11-04)
     if ($null -eq $InstallKey) { $k = Get-EpsUplinkKey; $InstallKey = "$($k.Key)"; if (-not $InstallKey) { & $Log 'Info' "no install key ($($k.Reason)): update now and the update run report are skipped" } }
     $updater = if ($null -ne $UpdaterClientId) { "$UpdaterClientId" } else { "$env:EPS_UPDATER_CLIENT_ID" }
@@ -1208,24 +1264,35 @@ function Invoke-EpsUpdateCheck {
         $lc = Invoke-EpsLicenceCycle -ConnectionString $ConnectionString -Version $Version -Http $licHttp -InstallKey "$InstallKey" -WriteSecret $write -Log $Log
         if ($lc.InstallKey) { $InstallKey = "$($lc.InstallKey)" }
         $proLicence = "$($lc.LicenceText)"; $proEdition = "$($lc.Edition)"
-        if ($proEdition -ne 'community') {
+    }
+    # RING-AUTHORITY-1 (2.1.83): the ring comes from Invardia's record (/head without a ring); the own ring only on the
+    # fallbacks Resolve-EpsUpdateRing names; a refusal installs nothing. The head answer is the one "update now" reads.
+    $rr = Resolve-EpsUpdateRing -InstallKey "$InstallKey" -OwnRing "$ownRing" -Http $Http -LicenceText $proLicence
+    $h = $rr.Head; $ringN = [int]$rr.Ring; $ringSource = "$($rr.Source)"
+    & $Log $(if ($rr.Refused) { 'Warning' } else { 'Info' }) "update ring: $($rr.Reason)"
+    if ($rr.Refused) { $t = @{ State = 'refused'; Version = ''; Sequence = 0; Reason = "$($rr.Reason)"; Size = 0; Sha256 = '' } }
+    else {
+        $t = Get-EpsUpdateTarget -RunningVersion $Version -Ring $ringN -Http $Http -TrustedKeys $TrustedKeys
+        & $Log $(if ($t.State -in 'refused', 'unreachable') { 'Warning' } else { 'Info' }) "release for ring $ringN`: $($t.State) - $($t.Reason)"
+        if ($proEdition -ne 'community' -and (Get-Command Get-EpsProUpdateTarget -ErrorAction SilentlyContinue)) {
             $pt = Get-EpsProUpdateTarget -RunningVersion $Version -Ring $ringN -Http $licHttp -InstallKey $InstallKey -LicenceText $proLicence -Edition $proEdition -TrustedKeys $TrustedKeys
             & $Log $(if ($pt.State -in 'refused', 'unreachable') { 'Warning' } else { 'Info' }) "Pro channel for ring $ringN`: $($pt.State) - $($pt.Reason)"
             if ($pt.State -ne 'community') { $t = $pt; $fromPro = $true }
         }
     }
-    $h = Get-EpsUpdateHead -InstallKey $InstallKey -Ring $ringN -Http $Http -LicenceText $proLicence
     # UPD-03 (2.0.97): what the tick needs to ask "update now" every 15 minutes - the ring, the channel, the vault (no key,
     # no licence: the tick reads the key from the vault itself). Never fails the update.
     # WORKER-UPD (2.0.102, framework §5.5): + the version this install RUNS - the hybrid worker's daily update follows it
-    try {
-        $hcv = [ordered]@{ ring = $ringN; kind = $(if ($proEdition -ne 'community') { 'code' } else { 'community' }); vault = "$(Get-EpsUplinkVaultName)"; version = "$Version" } | ConvertTo-Json -Compress
+    # RING-AUTHORITY-1: + ringSource ('record' | 'own': the heartbeat reports it as Update.ringSource) and ownRing (the
+    # tick's fallback); a refused ring check keeps the last stored values (nothing was decided by this run)
+    if (-not $rr.Refused) { try {
+        $hcv = [ordered]@{ ring = $ringN; ringSource = $ringSource; ownRing = $ownRing; kind = $(if ($proEdition -ne 'community') { 'code' } else { 'community' }); vault = "$(Get-EpsUplinkVaultName)"; version = "$Version" } | ConvertTo-Json -Compress
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsUpdateHeadSetting; v = $hcv } -Query @'
 MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name
 WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)'
 WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Update', @v, N'engine (update job)');
 '@ | Out-Null
-    } catch { & $Log 'Warning' "update now: the tick's check could not be prepared ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    } catch { & $Log 'Warning' "update now: the tick's check could not be prepared ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
     # always said (found live 2026-11-04: a silent skip hid why no head call was made)
     & $Log $(if ($InstallKey -and $h.Status -ne 200) { 'Warning' } else { 'Info' }) "update now: $($h.Reason)$(if ($h.Status) { " (HTTP $($h.Status))" })"
     $g = Get-EpsUpdateRunGate -ConnectionString $ConnectionString

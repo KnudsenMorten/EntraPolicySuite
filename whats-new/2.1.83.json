@@ -1,0 +1,18 @@
+{
+  "version": "2.1.83",
+  "date": "2026-12-01",
+  "type": "feature",
+  "summary": "Your installation now takes its updates on the ring Invardia has on record for it, and a private install recognises a hub peering that already exists.",
+  "new": [
+    {
+      "title": "Updates follow the ring on record",
+      "text": "An installation with an install key now takes its updates on the update ring Invardia has on record for it. It uses its own ring setting only when Invardia cannot be reached."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Existing hub peering recognised",
+      "text": "A private install now sees a peering to your hub that already exists under another name: the network hand-off list says it is done, and no second peering is made."
+    }
+  ]
+}

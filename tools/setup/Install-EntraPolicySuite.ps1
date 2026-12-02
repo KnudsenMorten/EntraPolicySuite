@@ -74,8 +74,8 @@
 .PARAMETER SqlAdminGroupName
     The display name of that group (shown as the SQL admin).
 .PARAMETER Ring
-    The update ring this install belongs to (0-3 in use; framework §3 allows up to 10), reported on the heartbeat (TEL-01). Invardia tells you
-    the ring. Empty: a re-run keeps the ring the install has; a first install reports none.
+    The update ring to use only when Invardia cannot be reached (0-3 in use). An install with an install key takes its updates on the ring
+    Invardia has on record for it, and reports that ring on the heartbeat. Empty: a re-run keeps the ring the install has.
 .PARAMETER ExcludeGraphRole
     A Graph role of the engine your approver did not approve. It is never granted; the feature that needs it reports
     its data as unavailable (Organization.Read.All: the licence lookup of the Teams Rooms rule condition).

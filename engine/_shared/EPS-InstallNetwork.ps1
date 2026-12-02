@@ -507,6 +507,19 @@ function Invoke-EpsEnvironmentDnsStep {
     $net.EnvZoneId = $zid
 }
 
+function Find-EpsHubPeering {
+    <# PURE. The spoke's peering whose remote network IS the hub (any name; ids compared case-insensitive, no trailing '/') ->
+       @{ Name; State } or $null. #>
+    param([object[]]$Peerings = @(), [Parameter(Mandatory)][string]$HubVnetId)
+    $want = "$HubVnetId".Trim().TrimEnd('/').ToLowerInvariant()
+    foreach ($p in @($Peerings)) {
+        if (-not $p) { continue }
+        $rid = "$($p.properties.remoteVirtualNetwork.id)".Trim().TrimEnd('/').ToLowerInvariant()
+        if ($rid -and $rid -eq $want) { return @{ Name = "$($p.name)"; State = "$($p.properties.peeringState)" } }
+    }
+    $null
+}
+
 function Invoke-EpsHubStep {
     <#
       Optional, both off by default (the hub owner does them, or runs the generated prepare-hub script). -PeerToHub: both
@@ -521,7 +534,15 @@ function Invoke-EpsHubStep {
     $api = $script:EpsNetApi.net; $spoke = Get-EpsSpokeVnetId $Ctx; $hub = $net.HubVnetId
     $pn = Get-EpsPeeringNames -SpokeVnetId $spoke -HubVnetId $hub
     $body = { param($remote) @{ properties = @{ remoteVirtualNetwork = @{ id = $remote }; allowVirtualNetworkAccess = $true; allowForwardedTraffic = $true; allowGatewayTransit = $false; useRemoteGateways = $false } } }
-    if ($net.PeerToHub) {
+    # 2.1.83 (a customer report, 2026-11-30): a spoke already peered with the hub under ANOTHER name (the customer's own peering) is done -
+    # the hand-off list says so, and -PeerToHub makes no second one (Azure allows one peering per remote network). A list
+    # that cannot be read changes nothing (the step goes on as before).
+    $ex = $null
+    try { $ex = Find-EpsHubPeering -Peerings @((Invoke-EpsArm -Path "$spoke/virtualNetworkPeerings" -ApiVersion $api -AllowNotFound).value) -HubVnetId $hub } catch { $ex = $null }
+    if ($ex -and $ex.State -eq 'Connected') { $out.Peering = "Connected (the existing peering '$($ex.Name)')" }
+    # (EPS's OWN peering name that is not Connected - e.g. the hub side deleted - is repaired by -PeerToHub as before)
+    elseif ($net.PeerToHub -and $ex -and $ex.Name -ne $pn.Spoke) { $out.Peering = "not made - the spoke already has the peering '$($ex.Name)' to the hub, state $($ex.State) (on the hand-off list)" }
+    elseif ($net.PeerToHub) {
         $need = @('Microsoft.Network/virtualNetworks/virtualNetworkPeerings/write', 'Microsoft.Network/virtualNetworks/peer/action')
         $rs = Test-EpsArmActions -Scope $spoke -Actions $need; $rh = Test-EpsArmActions -Scope $hub -Actions $need
         if (-not $rs.Ok -or -not $rh.Ok) { $out.Peering = "not made - $(@($rs, $rh | Where-Object { -not $_.Ok } | ForEach-Object Reason) -join '; ') (on the hand-off list)" }

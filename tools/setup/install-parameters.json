@@ -126,7 +126,7 @@
       "page": "advanced",
       "type": "string",
       "default": "",
-      "help": "The update ring this install belongs to (0-3), reported on the heartbeat. Invardia tells you the ring. Empty: a re-run keeps the install's ring."
+      "help": "The update ring to use only when Invardia cannot be reached (0-3). Normally an install with an install key takes its updates on the ring Invardia has on record for it. Empty: a re-run keeps the install's ring."
     },
     {
       "key": "excludeGraphRole",
