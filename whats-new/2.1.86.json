@@ -1,0 +1,13 @@
+{
+  "version": "2.1.86",
+  "date": "2026-12-03",
+  "type": "fix-only",
+  "summary": "What's new for 2.1.84 is corrected.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "What's new for 2.1.84 corrected",
+      "text": "What's new for 2.1.84 no longer says that 2.1.82 is listed as fixes only. 2.1.82 is listed as a feature update."
+    }
+  ]
+}

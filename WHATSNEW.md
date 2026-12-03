@@ -1,5 +1,29 @@
 # What's new in Entra Policy Suite
 
+## 2.1.86 · 2026-12-03 · Fix-only
+
+What's new for 2.1.84 is corrected.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **What's new for 2.1.84 corrected** - What's new for 2.1.84 no longer says that 2.1.82 is listed as fixes only. 2.1.82 is listed as a feature update.
+
+## 2.1.85.1 · 2026-12-03 · Fix-only
+
+A security update from Microsoft.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security update from Microsoft** - Your installation runs on Microsoft's newest security update (.NET 10.0.15). Nothing else changes.
+
 ## 2.1.85 · 2026-12-03 · Fix-only
 
 Two help page sentences say plainly what happens.
@@ -25,7 +49,7 @@ None in this version.
 
 - **Prepare the hybrid worker server** - The hybrid worker page now says how to build a server for the worker, and how to join it to your domain by hand.
 - **Help pages corrected** - The Settings, Jobs and runs, and Install pages are corrected where they did not match the product.
-- **What's new reworded** - What's new for 2.1.75 to 2.1.82 is reworded to say what changed, and lists 2.1.82 as fixes only.
+- **What's new reworded** - What's new for 2.1.75 to 2.1.81 is reworded to say what changed.
 
 ## 2.1.83.2 · 2026-12-02 · Fix-only
 

@@ -2,6 +2,15 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.86 - What's new for 2.1.84 corrected
+FIX-ONLY: defects only - no feature, right, setting or schema change
+- Fix: What's new for 2.1.84 no longer says that 2.1.82 is listed as fixes only. 2.1.82 is listed as a feature update.
+
+## 2.1.85.1 - Security update: Microsoft's newest base image (IMAGE-PATCH)
+FIX-ONLY: defects only - no feature, right, setting or schema change
+- Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.85.
+- Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
+
 ## 2.1.85 - Two help page sentences say plainly what happens
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Fix: the hybrid worker page and the Jobs and runs page are reworded in two places.
@@ -12,6 +21,7 @@ FIX-ONLY: defects only - no feature, right, setting or schema change
 - Fix: the hybrid worker page now has a Prepare the server section: how to build a server for the worker, and how to join it to your domain by hand.
 - Fix: the Settings, Jobs and runs, and Install pages are corrected where they did not match the product.
 - Fix: What's new for 2.1.75 to 2.1.82 is reworded to say what changed, and lists 2.1.82 as fixes only.
+- Correction in 2.1.86: 2.1.82 is listed as a feature update, because it also changed the database; this item covers 2.1.75 to 2.1.81.
 
 ## 2.1.83.2 - Security update: Microsoft's newest base image (IMAGE-PATCH)
 FIX-ONLY: defects only - no feature, right, setting or schema change
