@@ -2,6 +2,22 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.85 - Two help page sentences say plainly what happens
+FIX-ONLY: defects only - no feature, right, setting or schema change
+- Fix: the hybrid worker page and the Jobs and runs page are reworded in two places.
+- Fix: What's new lists 2.1.82 as a feature update again, because it also changed the database.
+
+## 2.1.84 - The help pages and What's new say exactly what the product does
+FIX-ONLY: defects only - no feature, right, setting or schema change
+- Fix: the hybrid worker page now has a Prepare the server section: how to build a server for the worker, and how to join it to your domain by hand.
+- Fix: the Settings, Jobs and runs, and Install pages are corrected where they did not match the product.
+- Fix: What's new for 2.1.75 to 2.1.82 is reworded to say what changed, and lists 2.1.82 as fixes only.
+
+## 2.1.83.2 - Security update: Microsoft's newest base image (IMAGE-PATCH)
+FIX-ONLY: defects only - no feature, right, setting or schema change
+- Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.83.
+- Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
+
 ## 2.1.83 - Your installation now takes its updates on the ring Invardia has on record for it, and a private install recognises a hub peering that already exists
 - New: an installation with an install key now takes its updates on the update ring Invardia has on record for it. It uses its own ring setting only when Invardia cannot be reached.
 - Fix: a private install now sees a peering to your hub that already exists under another name: the network hand-off list says it is done, and no second peering is made.
@@ -32,18 +48,15 @@ FIX-ONLY: defects only - no feature, right, setting or schema change
 
 ## 2.1.78 - Identity rights are checked on each job queue
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "Yes - panel for fix-only" (2026-11-10, form 80638e7a)
 - Fix: the rights check reads each job queue separately, so a right missing on one queue is reported for that queue.
 - Fix: after an update, its result and the rights check reach Invardia support within minutes instead of at the next 4-hourly report.
 
-## 2.1.77 - Public releases are published only after the owner's approval
+## 2.1.77 - Every public release is checked before it is published
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "yes go ahead" (2026-11-27)
 - Fix: the public GitHub release of a version is published only through Invardia's approval, from exactly the approved code.
 - Fix: the example server names in the scripts are now neutral.
 
 ## 2.1.76 - Updates keep only the images that run, every identity's rights are checked on each update, and alert mail through a relay is clearer
-Builds on the owner's decision: "current only, no previous, ever" (2026-11-16)
 - New: after an update, the images that are no longer used are removed from your registry once a job has run on the new version, so security scans show only what runs.
 - New: each update reads the rights every Entra Policy Suite identity holds and compares them with its approved list. A missing or extra right is reported to Invardia support; nothing is changed.
 - New: the alert mail settings say which address mail comes from while your SMTP relay still sends from the old one, until a test mail from the new address passes; the sender mailbox's help text says what happens through a relay.
@@ -52,7 +65,6 @@ Builds on the owner's decision: "current only, no previous, ever" (2026-11-16)
 - Fix: a normal update and a security image update can no longer move the web app at the same time, and an update run that finds nothing to install puts back its setting for running two at once.
 
 ## 2.1.75 - Security image updates install faster and on their own, a new overview of them, and failed alert mails are sent again
-Builds on the owner's decision: "all installs upd separately to normal updater" (2026-11-26)
 - New: Security image release overview - a page that lists each security image release for this install: when the new base image was detected, when work started, and when each update ring got it. A time Invardia holds no record of is shown as such, never estimated.
 - Security: a security update of the base image now installs on its own short path within 15 minutes - images only, no database or settings step, and never waiting for a running update. A running job keeps its image until it ends. The update job may now run two at a time: one normal update and one image update.
 - Security: Invardia support's read access no longer includes sign-in tokens, and its settings view shows addresses, names and lists only as set or empty.
@@ -67,20 +79,17 @@ Builds on the owner's decision: "all installs upd separately to normal updater" 
 
 ## 2.1.74 - Mail through an SMTP relay keeps the From address the relay accepts
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "Fix all 3, next release" (2026-11-25)
 - Fix: with an SMTP relay, the From address the relay already accepts stays the From. Since 2.1.72, an install that also had a different sender saved could send from that sender instead, which the relay may refuse. The saved sender becomes the From only when its test mail passes (Settings > Alert mail > Send a test mail).
 - The status report this installation sends to Invardia support now shows whether mail goes through Microsoft Graph or an SMTP relay, and when the last mail was sent or could not be sent.
 - Nothing else changes: no permission, setting or database change. Your installation updates by itself.
 
 ## 2.1.73 - Break-glass accounts can always sign in, and a mail sender change is proven before it switches
-Builds on the owner's decision: "Test tenant, ship 2.1.73" (2026-11-26, relayed by Invardia; with his rule "break glass must access from any locations" and "ca095 blocks mfa auth from outside, that is by design. no chg")
 - Security: a Conditional Access change that would stop a break-glass account from signing in is refused - when it is deployed, moved to a stage, edited, copied, promoted or rolled back. Only the break-glass templates may include the break-glass accounts, and only with a control they can meet: MFA for the MFA accounts, the FIDO authentication strength for the FIDO accounts. CA095 - the block of the MFA break-glass accounts outside your trusted locations - is unchanged, as designed. A policy that is off or report-only is never refused, so CA095 deploys in every group method.
 - Security: changes the web app hands to the engine are checked again by the engine - who may make them and what they change - before they run.
 - Security: Initialize-EpsMailSender.ps1 switches the sender only after Entra Policy Suite itself may send as the new mailbox, and puts the old rights back when anything fails (also a send right for the whole tenant it removed). The daily report to Invardia support shows a change still waiting for Exchange as pending, and names the sender.
 - No new permission, setting or database change. Your installation updates by itself.
 
 ## 2.1.72 - Every mail comes from one sender, changing the sender works, and the send right is checked every day
-Builds on the owner's decision: "Fix all 3, next release" (2026-11-25, relayed by Invardia: framework ONE-SENDER-1, the one standard for SI, PIM and Entra Policy Suite)
 - Security: every mail from Entra Policy Suite now comes from the one sender mailbox (Mail.Sender) - also through an SMTP relay. The separate SMTP from address is gone from the settings and the v1 import; an existing one is moved into the sender once (and, when the relay signs in, into the new setting SMTP user name), so no install stops sending.
 - Security: changing the sender works. Initialize-EpsMailSender.ps1 gives the right for the new mailbox first, checks with Exchange that it works (Exchange can take up to 2 hours), and only then switches the sender and removes the right for the old mailbox. If the new right does not work in time, it is removed again and the old sender stays. With -SmtpRelay it sets up mail through your SMTP relay.
 - Security: once a day, and before the first mail of each run, Entra Policy Suite checks - without sending anything - that it may send as the sender mailbox and as no other one, and that it holds no tenant-wide send right. The result is in the daily report to Invardia support.
@@ -88,40 +97,34 @@ Builds on the owner's decision: "Fix all 3, next release" (2026-11-25, relayed b
 
 ## 2.1.71 - A quieter change notice, and admins through PIM for Groups are counted again
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "the popup that comes up when i make a change in EPS is anonynoying and worthless" (2026-11-24, his choice: Quiet bar)
 - Fix: after you make a change, the notice bar shows one plain line - "Sent - the engine applies it within 5 minutes" - and never technical request text. Once you close it, it stays closed until your next change; the result is shown in the status line at the bottom.
 - Fix: the Identity report reads Privileged Identity Management for Groups per role group, as Microsoft Graph requires. Before, the read failed ("PIM for Groups could not be read") and people who reach an admin role only through PIM for Groups were not counted as admins.
 - Nothing else changes: no permission, setting or database change. Your installation updates by itself.
 
 ## 2.1.70 - Copying, deploying and removing a Conditional Access policy no longer reports a false error
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "we need to make sure, that we dont kill things" (2026-11-25, relayed by Invardia: SEC-CHANGE-1 - a defect found by the live check before release is fixed at once)
 - Fix: right after Entra Policy Suite creates a Conditional Access policy (Clone, Deploy from a template), Microsoft can take a few seconds before the new policy can be read. The check that reads it back now waits for it, up to a minute, instead of reporting an error - before, the copy was created (off) but not recorded, and the page showed an error.
 - Fix: after Remove, the check that the policy is gone waits up to a minute for Microsoft to confirm it, so a removed policy is no longer reported as still there.
 - Fix: Edit and moving a policy between stages also wait for Microsoft before they report.
 - Nothing else changes: no permission, setting or database change. Your installation updates by itself.
 
 ## 2.1.68 - The support access check completes again
-Builds on the owner's decision: "customers cannot trust it" (2026-11-24, relayed by Invardia: tickets SUP-2026-00688 / -00689 from the automatic run monitor)
 - Fix: since 2.1.66 the support access check stored the level Setup in a database field that did not yet allow it, so every check ended as failed. The support access itself was applied as you chose. The database now allows the level; the update makes that change by itself.
 - Nothing else changes: no feature or permission change. Your installation updates by itself.
 
 ## 2.1.67 - A first install is checked against Invardia's signature, and every page states the same security facts
-Builds on the owner's decision: "customers cannot trust it" (2026-11-24, relayed by Invardia: the three-reviewer check, round 2)
 - Fix (security): the Community launcher installs only the release Invardia signed for your ring and checks its size and SHA-256 against the signed ones, as every update does. A -Version that is not that release is refused; leave it out, and the installation updates by itself.
 - Docs: the security page, the security pack, the settings and the product pages now state the same facts as the architecture page - the highly privileged rights (also the update job's and the database setup job's), the support levels Troubleshoot and Setup, what the Key Vault holds and who reads it, the append-only audit trail and its limit, and one sentence on updates: a security update within 15 minutes, other releases at the nightly run.
 - Nothing else changes: no feature, permission or database change, and no setting is added or changed - only the description of the Updates settings group says when an update installs. Your installation updates by itself.
 
 ## 2.1.66 - Invardia support uses the shared levels: Troubleshoot reads only, Setup adds a time-boxed admin session
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "customers cannot trust it" (2026-11-24, relayed by Invardia: the three-reviewer check; the shared support levels decided by Invardia)
 - Fix (security): an installation that chose Troubleshoot for Invardia's Support app now gives it read access only; to let Invardia support use database admin during a support session, choose Setup in the Invardia customer portal. Setup gives read, plus database admin only during a session you open, for at most 8 hours.
 - Docs: the support pages, the architecture page and the install parameters use the levels Troubleshoot and Setup; two wording fixes in the install guide; the architecture page names the Support app's credential plainly.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.65 - The architecture page lists the highly privileged rights and says where each claim stops
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "it must be checked as agreed upon by 3 agents" (2026-11-24, relayed by Invardia: the three-reviewer check of the product pages)
 - Docs: the architecture page has a section on the highly privileged rights - the engine's Conditional Access, group, administrative unit and authentication method write rights, the update job's Contributor right on the resource group and the database setup job's admin role - with what each could do and how it is limited. The Conditional Access gate is enforced by the engine.
 - Docs: the append-only audit trail says its limit (the database server's admin is outside it) and points to Azure SQL auditing; the managed-identity sign-in names the two keys that do exist (the Invardia connection key and the Support app's credential); support access says who can ask for a read, what it reads and how you stop it.
 - Docs: the architecture page covers Community and Pro and says that a security update installs within 15 minutes; the database network (firewall, private network); the install ring is 0-3; the docs overview no longer says Community only; a Pro Business line says nothing stops working above the user limit.
@@ -129,74 +132,62 @@ Builds on the owner's decision: "it must be checked as agreed upon by 3 agents" 
 
 ## 2.1.64 - Security updates install within 15 minutes, not at night
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "goal is to get img upd faster when security cve detected in img" (2026-11-24, relayed by Invardia, framework IMAGE-30MIN-1)
 - Fix: a security update released to your installation's ring (a new base image on the version it runs) is found within 15 minutes and installed at once. Before, it waited for the nightly update at 03:00 unless Invardia asked for an update now.
 - Docs: Jobs and runs says when a security update installs.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.63 - The install guide shows each part's standard and earlier name
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "but documentation will be a mesh" (2026-11-09, existing installs keep their names - framework DOC-NAMES-1)
 - Docs: the install guide's table of names has the columns Role, Standard name, Earlier name and Identity. The earlier names of the engine job and the update job (installs made before 2.0.55) are in the table, not only in the text below it.
 - Docs: the 2.1.59 release notes and What's new now say what 2.1.59 fixed: it completed the 2.1.58 fix for the 4-hour reports to Invardia.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.62.2 - Security update: Microsoft's newest base image (IMAGE-PATCH)
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "i want the scanning of any new images from ms to scan every 4 hr and then it must instruct all solutions to build new and deploy to ring 0-3 without my approval" (2026-11-11, relayed by Invardia, framework IMAGE-PATCH-1)
 - Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.62.1.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.62.1 - Security update: Microsoft's newest base image (IMAGE-PATCH)
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "i want the scanning of any new images from ms to scan every 4 hr and then it must instruct all solutions to build new and deploy to ring 0-3 without my approval" (2026-11-11, relayed by Invardia, framework IMAGE-PATCH-1)
 - Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.62.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.62 - The security pack lists only the product's own identities
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "it should not mention an account that is NOT part of the solution" (2026-11-23, the documentation of identities and rights)
 - Docs: the security pack's identities table lists only the identities Entra Policy Suite creates and uses - its managed identities, the web sign-in registration and the hybrid worker's gMSA. The person who runs the install is now described as a requirement of the install (Owner on the subscription and Global Administrator or Privileged Role Administrator), not as an identity.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.61 - The Jobs docs say when an update stops a job run
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "dont kill the large 4 installs except if they died" (2026-11-08, long job runs)
 - Docs: the Jobs and runs page's Update row now says what 2.1.60 does - a job run that has stopped working is stopped so the update can go on; a run that still writes to its log is never stopped.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.60.1 - Security update: Microsoft's newest base image (IMAGE-PATCH)
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "i want the scanning of any new images from ms to scan every 4 hr and then it must instruct all solutions to build new and deploy to ring 0-3 without my approval" (2026-11-11, relayed by Invardia, framework IMAGE-PATCH-1)
 - Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.60.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.60 - A job run that stopped working no longer holds an update back
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "dont kill the large 4 installs except if they died" (2026-11-08, long job runs)
 - Fix: an update waits for running jobs. When a job run has gone more than 10 times past its usual length, has run for at least 2 hours and has written nothing to its log since it started, the update now stops that one run, checks that it stopped, records it on the run (support code eps-run-0103, reported to Invardia) and goes on. Before, such a run held the update back until it timed out.
 - A run that writes to its log, or whose progress moved in the last hour, is never stopped, however long it takes.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.59 - The 4-hour reports to Invardia stay on schedule in every case
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "make it every 4 hr" (2026-10-10, the heartbeat to Invardia)
 - Fix: completes the fix of 2.1.58. When the report right after an update came at a time a regular report was also due, it still moved the 4-hour schedule, so the next regular report came about an hour early and the one after it late. Now only a regular report sets the schedule.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.58 - The connection to Invardia reports every 4 hours, also after an update
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "make it every 4 hr" (2026-10-10, the heartbeat to Invardia)
 - Fix: after an update, the Invardia support link reports the new version at once, and that report no longer moves the 4-hour schedule. Before, the next regular report could be skipped and Invardia heard nothing from the installation for up to 8 hours.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.57 - The security pack names each part by its role, with one table of names
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "rip of the bandage and chg the job + MI so it aligns to framework" (2026-11-09, relayed by Invardia, framework DOC-NAMES-1)
 - Docs: the security pack has one table of names (Role, Standard name, Earlier name, Identity) - the one place it names the Azure resources and identities; the rest of the pack names each part by its role.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 ## 2.1.56 - The earlier sign-in's code removed, a support code on every failed run, corrected docs
-Builds on the owner's decision: "some of the solutions are right now implementing the old design we dont use anymore" (2026-11-19, relayed by Invardia, framework SECURE-WEB-1)
 - Fix: the code of the earlier sign-in front, unused since 2.1.37 (Microsoft's built-in Container Apps sign-in), is removed from the install and the update. Nothing changes for a running installation: it already runs Microsoft's built-in sign-in.
 - Fix: every job run that does not end OK now carries a stable error code for Invardia support - an update that stopped (by the step where it stopped), a CA Policy Analyzer run that reached its sign-in cap, and any other run - so support can name the cause and the next step.
 - Fix: the install steps and the settings texts name the scheduler job by its role ("the scheduler job", "the next scheduler check").
@@ -204,12 +195,10 @@ Builds on the owner's decision: "some of the solutions are right now implementin
 - Not changed: features, permissions, settings and the database.
 ## 2.1.55.1 - Security update: Microsoft's newest base image (IMAGE-PATCH)
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "i want the scanning of any new images from ms to scan every 4 hr and then it must instruct all solutions to build new and deploy to ring 0-3 without my approval" (2026-11-11, relayed by Invardia, framework IMAGE-PATCH-1)
 - Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.55.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.55 - Security: the API for scripts and the MCP server are switched off
-Builds on the owner's decision: "close it down so it is not enabled at any ring 0 1 2 3 env" (2026-11-16, relayed by Invardia, framework §12.35: internal's MCP closed now)
 - Fix (security): the MCP server (/mcp), the API for scripts (/mcp/api/*) and their sign-in information
   (/.well-known/oauth-protected-resource) are switched off on every install and on new installs, whatever the license:
   404 before any sign-in is read. Administration > API and MCP says they are off and shows no way in; the License page
@@ -220,7 +209,6 @@ Builds on the owner's decision: "close it down so it is not enabled at any ring 
 - Not changed: sign-in to the web app and its pages, the connection to Invardia.
 
 ## 2.1.53 - Security: the API for applications is switched off
-Builds on the owner's decision: "close it down so it is not enabled at any ring 0 1 2 3 env" (2026-11-16, relayed by Invardia, framework §12.35)
 - Fix (security): the API for applications (/api/app/* - settings by code and Support fixes, new in 2.1.52) is switched
   off on every install and on new installs. The address answers 404 before any sign-in is read. The install and the
   update no longer add what that API needs to the app registration (its app role and sign-in settings), the update enrols no Support
@@ -229,7 +217,6 @@ Builds on the owner's decision: "close it down so it is not enabled at any ring 
   to Invardia.
 
 ## 2.1.52 - The API for applications: settings by code, Support fixes on request
-Builds on the owner's decision: "it should be possible to manage settings using code, not only gui" (2026-11-16, relayed by Invardia)
 - New: an API for applications (/api/app/*). An application your administrator assigns the EPS.Api.Call role in Entra
   (Set-EpsApiAuth.ps1) and a SuperAdmin lists under Settings > Security > API applications (Reader or Admin) can export
   the settings, check an import (preview, nothing written) and import. The product's own settings are applied; a
@@ -244,75 +231,62 @@ Builds on the owner's decision: "it should be possible to manage settings using 
   are missing. An example program (certificate or managed identity, no module) is in tools/examples.
 ## 2.1.51 - Fix-only: the hybrid worker page counts only real AD writes
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "build pending so we close all today" (2026-11-15)
 - Fix: on the hybrid worker page, the daily count of written AD changes no longer includes changes the worker skipped
   because a newer value for the same user came; those show in their own column.
 ## 2.1.50 - Optional rights are marked by feature
-Builds on the owner's decision: "make sure all installs are config the same" (2026-11-15, relayed by Invardia)
 - New: each right that only an optional feature needs (user or device tagging, Exchange, the shared mailbox, Log
   Analytics, the hybrid worker, support access) names that feature in a fixed form, so a check of an install only
   expects the right while the feature is switched on. No right was added or removed.
 ## 2.1.49 - Fix-only: the Key Vault check is right again
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "security, including leftovers" (2026-11-15, relayed by Invardia)
 - Fix: the check that every secret is kept in Key Vault counted the web app's public sign-in id (the client id
   Microsoft's built-in sign-in needs) as a secret. It no longer does; any real secret outside Key Vault still counts.
 ## 2.1.48 - Fix-only: the new version is reported right after an update
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "it must run 24x7 so my customers are protected" (2026-11-14, relayed by Invardia)
 - Fix: after an update, the support link tells Invardia support the new version within minutes instead of at its next
   four-hourly report; an update no longer holds the support link back or waits for it.
 ## 2.1.47 - Fix-only: each job report says when the job finished
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "it must run 24x7 so my customers are protected" (2026-11-14, relayed by Invardia)
 - Fix: each report to Invardia support names when the job finished, not only when the report was sent, so an old
   problem is never mistaken for a new one.
 ## 2.1.46 - Fix-only: a passing hiccup during an update is reported as one
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "it must run 24x7 so my customers are protected" (2026-11-14, relayed by Invardia)
 - Fix: when an update stops before it changes anything because Azure or a download did not answer in time, the
   report to Invardia support says it will be tried again, so support waits for the next try instead of opening a
   ticket. A real failure (for example a build that cannot succeed) is reported as before.
 ## 2.1.45 - Fix-only: only recent job reports go to Invardia support
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "it must run 24x7 so my customers are protected" (2026-11-14, relayed by Invardia)
 - Fix: the support link sends the reports of jobs that finished in the last 24 hours only. Older reports are not sent,
   so a problem solved long ago is never reported as a new one.
 ## 2.1.44 - Fix-only: the job reports reach Invardia support again
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "it must run 24x7 so my customers are protected" (2026-11-14, relayed by Invardia)
 - Fix: since 8 November the support link sent only its regular status, not the reports of finished jobs - an old
   marker from a renamed job held the reading back. It now sends them again, oldest first, and its count of reports
   still to send is right.
 ## 2.1.43 - The sign-in check proves itself at start; the documentation's release is reported
-Builds on the owner's decision: "any security must go out without any dependency to my approval" / "tell them all to update docs" (2026-11-14 / 2026-11-15, relayed by Invardia)
 - Fix: when the web app starts, it loads Microsoft's sign-in library and runs the same check a sign-in takes on made-up
   input (one accepted, two refused). If that fails, the web app does not start - a problem shows right after an update,
   not at someone's first sign-in.
 - Fix: the regular report to Invardia support names the release the shipped documentation describes, so documentation
   that falls behind the releases is noticed automatically.
 ## 2.1.42 - Security update: sign-ins checked with Microsoft's own library
-Builds on the owner's decision: "ms standard authn, not our own code, no more defender alerts where our own code is unsafe" (2026-11-15, relayed by Invardia)
 - Security update: the web app and the engine now check each person's Microsoft sign-in with Microsoft's own library
   (Microsoft.IdentityModel), pinned and checked in the image, instead of code of ours. Microsoft's built-in sign-in
   still stands in front of the web app; proven: it refuses a missing, forged or foreign token before the app.
 - Fix: once the last of the earlier sign-in front's images is removed, the registry clean-up reports it as empty
   instead of a warning.
 ## 2.1.41 - Security update: the earlier sign-in's leftovers cleared, and the web session renewed in time
-Builds on the owner's decision: "security, including leftovers" / "is token signin problem fixed" (2026-11-14 / 2026-11-15, relayed by PIM and Invardia)
 - Security update: once the web app uses Microsoft's built-in sign-in, the update removes the earlier sign-in front's
   images from your container registry and checks they are gone. An install run also removes the front's old Key Vault
   key when the person running it may (no product identity is given a Key Vault right for it).
 - Change you will see: the web app renews your sign-in a few minutes before it ends, so you are not asked to sign in
   again while you work. An expired sign-in is still never accepted.
 ## 2.1.40 - Security update: the last traces of the earlier sign-in removed
-Builds on the owner's decision: "make sure all installs are config the same" / "security, including leftovers" (2026-11-14, relayed by PIM and Invardia)
 - Security update: where the web app uses Microsoft's built-in sign-in, the database setup removes the tables the
   earlier sign-in front kept, and the web app's right to create tables. It is checked afterwards.
 - Change: the web app's sign-in registration now needs only the address of Microsoft's built-in sign-in; the earlier
   address is reported as a leftover and never added back.
 ## 2.1.39 - Security update: the engine's Exchange right cut down to the tag attributes
-Builds on the owner's decision: "remember any security must go out without any dependency to my approval" (2026-11-14, relayed by Invardia)
 - Security update: the new setup script Initialize-EpsExchangeTagRole.ps1 (run once by an Exchange administrator)
   gives the engine an Exchange role that can only read recipients and write CustomAttribute1 to CustomAttribute15 -
   no forwarding, no mailbox permissions, no other setting. Its second step then removes the engine's
@@ -320,21 +294,18 @@ Builds on the owner's decision: "remember any security must go out without any d
 - Change: once that role group is in place, the install and the engine-permission script no longer grant the
   Exchange Recipient Administrator role again.
 ## 2.1.38 - Security update: fewer rights for the update job, and security updates install at once
-Builds on the owner's decision: "remember any security must go out without any dependency to my approval" / "stop and update the moment each release passes ring 0" (2026-11-14, relayed by Invardia)
 - Security update: the update job no longer holds any right to change the membership of the database's admin group.
   The installation makes the database setup identity a permanent member; the update job only checks that membership
   and reports it when it is gone. An update that needs the database setup then stops before anything moves.
 - Security update: a security update now stops the jobs that are running and installs at once instead of waiting up to
   45 minutes for them. The stopped jobs run again on their next schedule. Other updates still wait.
 ## 2.1.37 - Security update: every public address behind Microsoft's sign-in
-Builds on the owner's decision: "anything having public exposure like api mcp must be protected with similar" (2026-11-15, relayed by Invardia)
 - Security update: each update run now checks every address of your installation that the internet can reach - the
   web app, its scripting interface and its AI-assistant interface (MCP) - and reports any that is not behind
   Microsoft's sign-in, lets requests through without one, or leaves a path open.
 - Change: the release no longer carries the earlier sign-in front; your web app already uses Microsoft's built-in
   sign-in since 2.1.35.
 ## 2.1.36 - Security update: a safer move to Microsoft's sign-in, and one standard for every install
-Builds on the owner's decision: "make sure all installs are config the same" / "security, including leftovers" (2026-11-14, relayed by PIM and Invardia)
 - Security update: the move to Microsoft's built-in sign-in now prepares the web app first, then turns the sign-in on,
   and only then changes the app. It waits while Azure is still busy with the app and tries again when Azure asks it to.
   A move that cannot finish leaves the earlier sign-in working and says why.
@@ -342,7 +313,6 @@ Builds on the owner's decision: "make sure all installs are config the same" / "
   Microsoft's sign-in with no secret, the account picker, the sign-in sessions in one storage container, no Key Vault
   right for the web app) and lists anything the earlier sign-in left behind. It only reports - nothing is removed.
 ## 2.1.35 - Security update: Microsoft's built-in sign-in in front of the web app
-Builds on the owner's decision: "are we only exposing entra + azure auth now to internet and no custom auth code ? give me certaintity that we follow ms best practice so i dont get another hit by defender" (2026-11-14, relayed by Invardia)
 - Security update: Microsoft's own Container Apps sign-in now stands in front of the web app. A request without a
   sign-in never reaches the app: a browser goes to the Microsoft sign-in page, anything else is refused. No secret is
   used - the web app's own identity is the sign-in's credential - and the app still checks each person's sign-in itself.
@@ -354,23 +324,19 @@ Builds on the owner's decision: "are we only exposing entra + azure auth now to 
 - Your update switches the web app by itself once the setup it needs is in place; until then it keeps the earlier
   sign-in and says what is missing.
 ## 2.1.34 - Security update: ready for Microsoft's built-in sign-in
-Builds on the owner's decision: "give me certaintity that we follow ms best practice so i dont get another hit by defender" (2026-11-14, relayed by Invardia)
 - Security update: the web app's sign-in registration now also holds the address that Microsoft's built-in Container Apps
   sign-in uses. Your update adds it by itself. Nothing changes for you today; the coming move to Microsoft's sign-in then
   needs no step from an admin.
 ## 2.1.33 - Security update: closing a tamper alarm needs the admin's own sign-in
-Builds on the owner's decision: "remember any security must go out without any dependency to my approval" (2026-11-14, relayed by Invardia)
 - Security update: when an admin accepts a change on the Tamper page, the engine now checks that admin's own sign-in
   before it closes the alarm - the same check a restore already has. The web app itself can no longer close a tamper
   alarm, and it can no longer change the stored licence (only reset a refused licence claim).
 - Change you will see: an accepted change closes at the next monitor run (within minutes), not at once.
 ## 2.1.32 - Security update: the web app's start requests expire
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "remember any security must go out without any dependency to my approval" (2026-11-14, relayed by Invardia)
 - Security update: when the web app asks the engine to check for work right away, the engine now ignores a request
   older than 15 minutes, whatever expiry the request carries. Accepted and ignored requests are written to the job's log.
 ## 2.1.31 - Security updates from Microsoft install faster
-Builds on the owner's decision: "we need to fix images in fast lane" (2026-11-14, relayed by Invardia, framework SEC-LANE-1)
 - New: a security update that only moves your installation onto Microsoft's newest images (the same code) installs at once:
   it does not wait for running jobs and has no database step. A job that is running keeps going and the next run uses the
   new image.
@@ -380,24 +346,20 @@ Builds on the owner's decision: "we need to fix images in fast lane" (2026-11-14
 - Fix: the image build no longer fails when the version file ends with a line break.
 ## 2.1.30 - A stopped update is reported to Invardia support at once
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: when an update stops while preparing the new version, your installation now tells Invardia support right away.
   Before, it waited for its next scheduled report, up to four hours later.
 - Fix: a security update numbered with a fourth part (for example 2.1.28.2) is recognised by the update check the same way in every Invardia product.
 ## 2.1.28.2 - Security update for the sign-in page
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "Approve 2.1.28.1 for rings 2/3" (2026-11-14, relayed by Invardia, framework SEC-LANE-1)
 - Security update: the web app's sign-in front moves to 2.1.2 - its ASP.NET Core packages are on Microsoft's security release 10.0.15. The same engine code as 2.1.28.
 - Fix: 2.1.28.1 could not be installed - the update stopped while preparing the new version and the installation kept running 2.1.28. This version installs.
 ## 2.1.28.1 - Security update: Microsoft's newest base image (IMAGE-PATCH)
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "Approve 2.1.28.1 for rings 2/3" (2026-11-14, relayed by Invardia, framework SEC-LANE-1)
 - Security update: the web app's sign-in front moves to 2.1.2 - its ASP.NET Core packages are on Microsoft's security release 10.0.15. The same engine code as 2.1.28.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
 ## 2.1.28 - A group-scoped test run never quietly covers fewer people
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: a tagging run limited to the members of an Entra group now stops with the reason when that group name matches
   more than one group (or its remembered group was deleted) - nothing is evaluated or written - instead of running on
   fewer people than asked and saying the group is not in the tenant.
@@ -407,41 +369,34 @@ Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12
   asks it to slow down in between.
 ## 2.1.27 - An update that cannot prepare the new version is reported at once
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: when an update stops while preparing the new version, your installation keeps running its current version and
   Invardia support is now told at once, instead of only after the same problem repeated several times.
 ## 2.1.26 - Pro installations update to the newest version again
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: a Pro installation could not install 2.1.24 or 2.1.25 - its update stopped while preparing the new version and
   the installation kept running the version before. Pro installations now update again, straight to this version.
   Community installations were not affected.
 - Fix: the release notes describe each fix by what you see, in plain words.
 ## 2.1.25 - An update that could not check its release again says so, and tries again
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: just before it installs, an update checks its release once more. When Invardia does not answer that check, it
   now asks again once, a few seconds later, instead of stopping at once.
 - Fix: when the update still cannot confirm its release, its run now says exactly that and it tries again within the
   hour. Before, it said it had waited for running jobs, even when none were running.
 ## 2.1.24 - What's new in the app
-Builds on the owner's decision: "all solutions have a whats new which is human friendly info from release notes. structure in fix and new features must be in gui" / "include all releases. newest first" (2026-11-13, relayed by Invardia, framework WHATS-NEW-1)
 - New: Help > What's new shows every release of Entra Policy Suite, newest first, in plain words: what is new and what was
   fixed, with anything you need to do shown first. A "New" badge on the menu shows after an update until you open the page.
 - New: the same text is on GitHub (WHATSNEW.md) and on invardia.com.
 ## 2.1.23 - The hybrid worker catches up with an update sooner
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: when the hybrid worker checks for its update while your installation is still updating, it now checks again 10
   minutes later instead of an hour later. It still only takes the version your installation runs.
 ## 2.1.22 - The admin views say when the admin list may be incomplete
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: when the identity report could not read some role groups, the admin views and the Admin column now say "May be
   incomplete" with how many groups could not be read, instead of looking complete.
 ## 2.1.21 - AD tag changes are never left waiting without work for the hybrid worker
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: when recording the outcome of a large tagging run stopped part way, the AD changes already marked as waiting for
   the hybrid worker could be left without the work the worker takes, so they were never written. They now always get it,
   and a change is never queued twice.
@@ -451,7 +406,6 @@ Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12
   page says why.
 ## 2.1.20 - The hybrid worker never leaves an older tag value in AD
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: the hybrid worker now writes tag changes to on-premises AD in the order they were queued. When a newer value for
   the same user and attribute is already written or waiting, the older one is skipped and never written, so an older
   value can no longer end up in AD after a newer one. The worker page shows why it was skipped.
@@ -460,7 +414,6 @@ Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12
 - Fix: two hybrid workers taking work at the same time no longer risk blocking each other.
 ## 2.1.19 - A dropped connection no longer fails a report, and a tag restore goes through the right directory
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: when a read from Microsoft Graph or Exchange Online gets no answer at all (for example a connection that could
   not be set up), it is sent once more after a few seconds instead of failing the whole run. Only reads are sent again,
   never a change.
@@ -472,7 +425,6 @@ Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12
   change, as tagging does.
 ## 2.1.18 - Finishing an interrupted update no longer rebuilds it
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: when an update that stopped part way is finished, it only moves the parts left behind. The image is not built
   again and the database step is not repeated, because both were already done.
 - Fix: when Azure is still busy with a request that was sent once more, the update waits for it (at most 5 minutes)
@@ -481,7 +433,6 @@ Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12
   summary.
 ## 2.1.17 - An update that is interrupted by Azure finishes within minutes
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12, relayed by Invardia)
 - Fix: when Azure does not answer a request during an update, the update sends that request once more instead of
   stopping. Starting a job is never sent twice.
 - Fix: when an update still stops part way, the next check (within minutes) finishes it, instead of leaving some parts
@@ -489,7 +440,6 @@ Builds on the owner's decision: "stability + data quality is prio 1" (2026-11-12
   parts are on which version, and which part it stopped at.
 ## 2.1.16 - Undo and restore are recorded before they change anything, and a repeating analyzer problem is reported once
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "only send in data for the latest collection that completed" / "it should be possible to include new rules and it must never break the pipeline" (2026-11-12, relayed by Invardia, framework TRUST-1)
 - Fix: undoing a tagging run and restoring a tampered tag now record each change before it is made, then its outcome -
   as tagging itself does since 2.1.15 - so a change is never made without a record of it.
 - Fix: when the CA Policy Analyzer cannot evaluate some users, the run says how many, and when that repeats run after run
@@ -497,7 +447,6 @@ Builds on the owner's decision: "only send in data for the latest collection tha
 - Fix: whether a partial CA Policy Analyzer run is only partial because of its sign-in limit is now recorded as such,
   instead of being read from the wording of its log.
 ## 2.1.15 - Reports never show partial results as complete, and tagging changes are recorded before they are made
-Builds on the owner's decision: "only send in data for the latest collection that completed" / "it should be possible to include new rules and it must never break the pipeline" (2026-11-12, relayed by Invardia, framework TRUST-1)
 - Fix: a CA Policy Analyzer run that could not evaluate every user, or that reached its sign-in limit, is now marked as
   partial. Its results are kept, but each policy page keeps showing the last complete analysis with its date. Its alert
   mail still goes out and says in its first line that the run is partial and how many sign-ins were read - the number of
@@ -521,7 +470,6 @@ Builds on the owner's decision: "only send in data for the latest collection tha
   Microsoft has started to refuse mails whose text has characters such as æ, ø or å when they were not sent that way.
 ## 2.1.14 - A source that cannot be read never changes a tag, and a check that cannot run never clears a finding
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "only send in data for the latest collection that completed" / "it should be possible to include new rules and it must never break the pipeline" (2026-11-12, relayed by Invardia, framework TRUST-1)
 - Fix: when user or device tagging could not read a source a rule needs (for example AD group membership from the
   hybrid worker, Entra group membership, Exchange recipients or the licence list), the rule was treated as "no match"
   and the next rule or the fallback value was written. Now such a tag is left exactly as it is - no new value and no
@@ -534,12 +482,10 @@ Builds on the owner's decision: "only send in data for the latest collection tha
 - These cases are reported with a stable warning code in the run's report to Invardia support, so they are followed up.
 ## 2.1.13 - The image clean-up keeps the scan results and signatures of the images it keeps
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "prune images must be part of the framework" / "we cannot loose a single row of data. stability + data quality is prio 1" (2026-11-12, relayed by Invardia, framework IMAGE-PRUNE CONTRACT)
 - Fix: Microsoft Defender for Cloud attaches its scan results (and a signature on them) to each image in your registry.
   The clean-up now keeps these for every image it keeps, instead of treating them as old leftovers. Images that are
   removed take their own scan results with them.
 ## 2.1.12 - The image clean-up keeps everything your installation runs or needs, and says what it does as it does it
-Builds on the owner's decision: "prune images must be part of the framework" / "we cannot loose a single row of data. stability + data quality is prio 1" (2026-11-12, relayed by Invardia, framework IMAGE-PRUNE CONTRACT)
 - What is kept is now decided from what your installation records, not from version numbers: every image a job, the
   web app or an active revision ran before the update and runs after it, the images named in the last update's
   release record, every part of a multi-platform image and every image another kept image is built on. If any of this
@@ -555,7 +501,6 @@ Builds on the owner's decision: "prune images must be part of the framework" / "
 - Note: the clean-up runs in the update job that installs the next version, so this behaviour starts with the update
   after 2.1.12.
 ## 2.1.11 - Old images are removed from your registry after each update
-Builds on the owner's decision: "why woud we need to keep old images" - "agreed" (2026-11-12, relayed by Invardia, framework IMAGE-PATCH-1 IMAGE-PRUNE)
 - After an update has installed and every job and the web app read back healthy on the new version, the update job
   deletes the older Entra Policy Suite images from your installation's own container registry. It keeps the image you
   run now and the one before it (for a rollback one version down); an older version is rebuilt from its release when
@@ -565,12 +510,10 @@ Builds on the owner's decision: "why woud we need to keep old images" - "agreed"
   deleted before the new version reads back healthy. The run and the audit trail say how many were deleted and kept.
 ## 2.1.10 - Mails name the environment by its handle
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "What eng is this" (2026-11-12, relayed by Invardia, framework MAIL-ENV 12.11a)
 - Fix: 2.1.9 named the environment by its display name, which can be just "PROD". Every mail now names it by its handle,
   as Invardia holds it - for example "[PROD] contoso-prod - Warning: ..." - and adds the display name only when it says
   more than the handle.
 ## 2.1.9 - Every mail says which environment sent it
-Builds on the owner's decision: "What eng is this" (2026-11-12, relayed by Invardia, framework MAIL-ENV 12.11a)
 - Every mail Entra Policy Suite sends (tamper alerts, CA monitor and CA Policy Analyzer alerts, the identity report, the
   passkey rollout, the test mail) now starts with its environment: the subject reads for example
   "[PROD] internal - Warning: ..." and the first line of the mail names the environment and the tenant (name and id).
@@ -579,7 +522,6 @@ Builds on the owner's decision: "What eng is this" (2026-11-12, relayed by Invar
 - The Invardia support link now also reports how healthy the database statistics are (whether they refresh in the
   background, the share that is out of date, and when they were last refreshed), so a slow page is caught early.
 ## 2.1.8 - Connect a Community installation to Invardia, only if you say yes
-Builds on the owner's decision: "Ask at install (opt-in)" (2026-11-11, relayed by Invardia)
 - The install asks once: "Connect this install to Invardia: health reports + updates on request?" The answer is no
   unless you type y. Answer it ahead with `-ConnectToInvardia yes` or `-ConnectToInvardia no`; a re-run keeps a yes,
   and `-ConnectToInvardia no` takes it back.
@@ -589,7 +531,6 @@ Builds on the owner's decision: "Ask at install (opt-in)" (2026-11-11, relayed b
 - No (the default): nothing changes - the installation stays anonymous.
 ## 2.1.7 - A Community installation sends Invardia nothing unless you say yes
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "Ask at install (opt-in)" (2026-11-11, relayed by Invardia)
 - Fix: 2.1.6 let a Community installation check its edition with Invardia once a day (tenant id, install id and
   version) without asking you. A Community installation now sends nothing for it - it simply runs the free features -
   unless you said yes at install to connect it to Invardia. Pro installations are unchanged.
@@ -597,7 +538,6 @@ Builds on the owner's decision: "Ask at install (opt-in)" (2026-11-11, relayed b
   update job run right after the install.
 
 ## 2.1.6 - Pro and Community installations are set up the same way
-Builds on the owner's decision: "it must be same pro community, dont get it" (2026-11-11, relayed by Invardia, framework PRO-COMMUNITY-SAME)
 - Fix: every installation's resource group was tagged edition=community, Pro included. It now carries the real edition.
 - Fix: a Community installation prepares the Invardia support link the same way as Pro (the place for its key and the
   engine's right to read it are made at install), so the link works without running the install again.
@@ -608,7 +548,6 @@ Builds on the owner's decision: "it must be same pro community, dont get it" (20
 - Only the licensed features and where the package comes from differ between Pro and Community.
 
 ## 2.1.5 - Ready for same-day security patches of Microsoft's base images
-Builds on the owner's decision: "make sure it is consistent cross all solutions" (2026-11-11, relayed by Invardia, framework IMAGE-PATCH-1)
 - Your installation, its update and its hybrid worker now accept a security patch numbered with four parts (for
   example 2.1.5.1). When Microsoft publishes a new base image with security fixes, Invardia releases it as such a patch
   - the same code on the new image - and it reaches your installation within a day, without waiting for the next release.
@@ -616,7 +555,6 @@ Builds on the owner's decision: "make sure it is consistent cross all solutions"
 
 ## 2.1.4 - Security fix: the engine and the sign-in front run on .NET 10.0.15
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "this is very critical and approved. each solution must move to .net 10 + latest ps you mentioned" (2026-11-10, relayed by Invardia, framework IMAGE-PATCH-1 point 0)
 - Security fix: the engine's container image moves to .NET 10.0.15 (Microsoft's image of 10 November 2026). It carries
   Microsoft's latest security fixes for the .NET runtime.
 - Security fix: the web app's sign-in front moves to 2.1.1 - the same fix, on .NET 10.0.15, the front every Invardia product
@@ -625,7 +563,6 @@ Builds on the owner's decision: "this is very critical and approved. each soluti
 
 ## 2.1.3 - An update held back by running jobs is tried again within the hour
 FIX-ONLY: defects only - no feature, right, setting or schema change
-Builds on the owner's decision: "alignment is crucial" (2026-11-10)
 - Fix: when the nightly update had to wait for running jobs and gave up, it waited a whole day for the next night.
   Now the installation tries again every hour until the update is installed, for at most 24 hours. If it has to give up
   3 times in a row, Invardia support is told at once. Nothing changes while a job runs - the update still installs only
@@ -636,7 +573,6 @@ Builds on the owner's decision: "alignment is crucial" (2026-11-10)
   unless added). Get started now shows that attribute as missing, with what to do, and checks the others.
 
 ## 2.1.2 - Key Vault and updater checks in Get started
-Builds on the owner's decision: "alignment is crucial" (2026-11-10)
 - New in Get started: two checks of your installation's Key Vault, read by the update job every night - purge protection
   is on, and every secret Entra Policy Suite uses is in Key Vault (none in app settings or job definitions). The check
   names a count, never a secret.
@@ -644,7 +580,6 @@ Builds on the owner's decision: "alignment is crucial" (2026-11-10)
   failed - so an installation that stopped updating is noticed.
 
 ## 2.1.1 - The hybrid worker keeps up with your installation
-Builds on the owner's decision: "alignment is crucial" (2026-11-10)
 - Fix: the hybrid worker could stay on an old version. Its update followed the version your installation ran BEFORE its
   last nightly update, so after every update night it waited another day. The installation now keeps its running
   version current for the worker every 5 minutes.
@@ -654,7 +589,6 @@ Builds on the owner's decision: "alignment is crucial" (2026-11-10)
   Get started step shows ok or missing instead of unknown.
 
 ## 2.1.0 - Entra Policy Suite 2.1
-Builds on the owner's decision: "maybe it is time to move version, we had it in the framework. we did large upd today" (2026-11-10)
 Entra Policy Suite 2.1 is a minor release: nothing breaks and there is nothing to do. Your installation updates from
 2.0 by itself, on its ring, like every update.
 - New since 2.0.120: the engine runs on .NET 10 and PowerShell 7.6 on Microsoft's own container image, and the web
@@ -670,13 +604,11 @@ Entra Policy Suite 2.1 is a minor release: nothing breaks and there is nothing t
   themselves on your ring.
 
 ## 2.0.125 - The Invardia support link name in the run log and the on/off setting
-Builds on the owner's decision: "must go into all solutions" (2026-11-10, the Invardia support link rule)
 - The run log of the Invardia support link now names it that way ("Invardia support link: ..."), not "uplink".
 - Its on/off setting is labelled Invardia support link and says what turning it off means: it stops all reports to
   Invardia support.
 
 ## 2.0.124 - The Invardia support link: its own name, and no alarm for one missed report
-Builds on the owner's decision: "must go into all solutions" (2026-11-10, the Invardia support link rule)
 - The job that reports to Invardia is now called the Invardia support link on the Jobs page, the overview, the settings
   and in the documentation. It sends Entra Policy Suite's health and run results to Invardia support, so support can see
   problems and updates can roll out. It is not a link to another tenant.
@@ -686,7 +618,6 @@ Builds on the owner's decision: "must go into all solutions" (2026-11-10, the In
 - You are never mailed when a report cannot be delivered; Invardia sees a missing report itself.
 
 ## 2.0.123 - A job that hangs is caught, stopped and started again
-Builds on the owner's decision: "build the stall watchdog now" (2026-11-10)
 - New: every job now reports its progress while it runs. A run that makes no progress for 60 minutes, or runs more
   than twice its usual length (at least 30 minutes) without progress, is stopped and started once more. Before, a
   hanging job ran until its time limit.
@@ -696,21 +627,18 @@ Builds on the owner's decision: "build the stall watchdog now" (2026-11-10)
   itself after the next good run of the job.
 
 ## 2.0.121 - The update brings the web app's sign-in front to .NET 10
-Builds on the owner's decision: "this is very critical and approved. each solution must move to .net 10 + latest ps you mentioned" (2026-11-10, relayed by Invardia, framework IMAGE-PATCH-1 point 0)
 - Fix: an install that was already up to date did not move its web app's sign-in front to the version the release
   pins (the update stopped with "Cannot bind argument to parameter 'Path'"). It now does, on its next update run.
 - Security fix: the sign-in front is version 2.1.0 on .NET 10 LTS - the same front every Invardia product runs.
 - Signing in works as before: the same Microsoft Entra sign-in, the same roles, nothing to change in your tenant.
 
 ## 2.0.120 - .NET 10 for the web app's sign-in front too
-Builds on the owner's decision: "this is very critical and approved. each solution must move to .net 10 + latest ps you mentioned" (2026-11-10, relayed by Invardia, framework IMAGE-PATCH-1 point 0)
 - Security fix: the web app's sign-in front moves to version 2.0.0 on .NET 10 LTS (a small Ubuntu chiseled runtime, no
   shell or package manager) with its libraries on their current patched versions. With 2.0.119 every part of Entra
   Policy Suite now runs on .NET 10 LTS and PowerShell 7.6 LTS.
 - Signing in works as before: the same Microsoft Entra sign-in, the same roles, nothing to change in your tenant.
 
 ## 2.0.119 - .NET 10 and PowerShell 7.6: the product moves off the versions whose support ended
-Builds on the owner's decision: "this is very critical and approved. each solution must move to .net 10 + latest ps you mentioned" (2026-11-10, relayed by Invardia, framework IMAGE-PATCH-1 point 0)
 - Security fix: .NET 8 and PowerShell 7.4 reached the end of Microsoft's support on 10 November 2026 and receive no
   more security fixes. Every job and the web app's pages now run on .NET 10 LTS and PowerShell 7.6 LTS (both supported
   to November 2028), from Microsoft's .NET 10 image, which the .NET team rebuilds on every security update.
@@ -721,7 +649,6 @@ Builds on the owner's decision: "this is very critical and approved. each soluti
 - Nothing in your directory, the database, the rights or the settings changes. The update installs like any other.
 
 ## 2.0.118 - Security patch: the container images on today's patched base images
-Builds on the owner's decision: "we need to include this in the framework so we immediately patch images when this happens" (2026-11-10, relayed by Invardia, framework IMAGE-PATCH-1)
 - Security fix: the engine image (every job and the web app's pages) is built on the current .NET SDK base and takes
   the operating system's security updates when it is built, with the latest security fixes. Nothing else in the
   product changes.
@@ -732,7 +659,6 @@ Builds on the owner's decision: "we need to include this in the framework so we 
   the install, every identity and its rights, all jobs and settings, every install parameter and script.
 
 ## 2.0.117 - Optional components, rights are never taken away by themselves, the AD step finishes itself
-Builds on the owner's decision: "i have not approved any removal of graph rights" (2026-11-09, direct; optional components per the rights rule relayed by Invardia 2026-11-09)
 - Turning a feature off no longer takes its rights away: the install reports the right as not needed and keeps it.
   Nothing is removed by itself; you can take a right away with Grant-EpsEnginePermissions.ps1 -Remove.
 - New page Administration > Optional components: each optional part (writing to users, writing to devices, Exchange,

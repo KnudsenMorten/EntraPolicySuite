@@ -1,5 +1,44 @@
 # What's new in Entra Policy Suite
 
+## 2.1.85 · 2026-12-03 · Fix-only
+
+Two help page sentences say plainly what happens.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Help pages reworded** - The hybrid worker page and the Jobs and runs page are reworded in two places.
+- **2.1.82 listed as a feature update** - What's new lists 2.1.82 as a feature update again, because it also changed the database.
+
+## 2.1.84 · 2026-12-03 · Fix-only
+
+The help pages and What's new say exactly what the product does.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Prepare the hybrid worker server** - The hybrid worker page now says how to build a server for the worker, and how to join it to your domain by hand.
+- **Help pages corrected** - The Settings, Jobs and runs, and Install pages are corrected where they did not match the product.
+- **What's new reworded** - What's new for 2.1.75 to 2.1.82 is reworded to say what changed, and lists 2.1.82 as fixes only.
+
+## 2.1.83.2 · 2026-12-02 · Fix-only
+
+A security update from Microsoft.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security update from Microsoft** - Your installation runs on Microsoft's newest security update (.NET 10.0.15). Nothing else changes.
+
 ## 2.1.83 · 2026-12-01 · Feature update
 
 Your installation now takes its updates on the ring Invardia has on record for it, and a private install recognises a hub peering that already exists.
@@ -22,10 +61,10 @@ None in this version.
 
 ### Fixes
 
-- **Support read job with fewer rights** - The support read job now records its own finished runs through a fixed database step, with only the rights it needs.
+- **Support read job with fewer rights** - The support read job now needs fewer rights to record its finished runs.
 - **Status report every 4 hours** - The 4-hourly status report now counts from the last report sent, so an extra run of the support link no longer delays the next one.
-- **Clearer install re-run** - A re-run of the install now says at once why it leaves the user and device write rights unchanged, instead of retrying for about three minutes.
-- **Urgent update details** - Waiting requests stopped by an urgent update now say to ask again after the update, and removing the hybrid worker also deletes its settings file.
+- **Clearer install re-run** - A re-run of the install now says at once why it leaves the rights to change users and devices as they are, instead of retrying for about three minutes.
+- **Urgent update details** - Waiting requests stopped by an urgent update now say to ask again after the update, and removing the hybrid worker also deletes its settings.
 
 ## 2.1.81 · 2026-11-30 · Feature update
 
@@ -66,7 +105,7 @@ None in this version.
 
 ### Fixes
 
-- **Missing job queues named** - The rights check names a job queue an older installation never got and says to re-run the install, instead of reporting a missing right.
+- **Rights check names a missing queue** - If an older install never got a job queue, the rights check names it and tells you to re-run the install, instead of reporting a missing right.
 - **One update report** - The report after an update is sent once.
 
 ## 2.1.78 · 2026-11-28 · Fix-only
@@ -84,7 +123,7 @@ None in this version.
 
 ## 2.1.77 · 2026-11-28 · Fix-only
 
-Public releases are published only after the owner's approval.
+Smaller fixes and improvements.
 
 ### New features
 
@@ -92,12 +131,12 @@ None in this version.
 
 ### Fixes
 
-- **Approved releases only** - A public release is published only after it is approved, from exactly the approved code.
+- **Checked releases only** - Every public release is checked before it is published.
 - **Neutral examples** - The example server names in the scripts are now neutral.
 
 ## 2.1.76 · 2026-11-27 · Feature update
 
-Updates keep only the images that run, every identity's rights are checked on each update, and alert mail through a relay is clearer.
+Unused images are removed after updates, and every identity's rights are checked.
 
 ### New features
 
@@ -107,8 +146,8 @@ Updates keep only the images that run, every identity's rights are checked on ea
 
 ### Fixes
 
-- **Break-glass strength checked by id** - A break-glass policy that requires an authentication strength is exempt only when that strength is the FIDO strength set for this install.
-- **Changing the mail sender** - Changing the sender mailbox now waits correctly while Microsoft still uses an older sign-in, keeps a scope another role still uses, and refuses to start on an engine too old to check it.
+- **Break-glass exemption needs the right sign-in strength** - A break-glass policy that requires an authentication strength is exempt only when it is the FIDO strength set for this install.
+- **Changing the mail sender** - Changing the sender mailbox now waits while Microsoft still uses an older sign-in, and will not start if the check cannot run.
 - **Safer updates** - A normal update and a security image update can no longer move the web app at the same time, and an update run that finds nothing to install puts back its setting for running two at once.
 
 ## 2.1.75 · 2026-11-26 · Feature update
@@ -125,8 +164,8 @@ Security image updates install faster and on their own, a new overview of them, 
 
 - **Analyzer results kept for the log time** - Conditional Access analyzer results older than the log keep time (90 days by default) are now removed every hour. Run records and the audit trail are kept.
 - **Passkey summary inside your tenant** - The passkey summary is now sent only to owners whose address is in one of your tenant's verified domains.
-- **Hybrid worker folder locked down** - The hybrid worker's folder can now be changed only by SYSTEM and administrators; an update sets this before the new worker starts.
-- **Support access reads less** - Invardia support's read access no longer includes sign-in tokens, and its settings view shows addresses and names only as set or empty.
+- **Hybrid worker folder locked down** - The hybrid worker's folder can now be changed only by Windows itself and administrators; an update sets this before the new worker starts.
+- **Support access reads less** - Invardia support's read access no longer includes anything used to sign in, and its settings view shows addresses and names only as set or empty.
 - **Smaller fixes** - Once a day the Overview page shows how many people are permanent members of the database admin group (never who). A break-glass policy that is off or report-only is shown as such, not as missing.
 
 ## 2.1.74 · 2026-11-26 · Fix-only

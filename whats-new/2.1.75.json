@@ -28,11 +28,11 @@
     },
     {
       "title": "Hybrid worker folder locked down",
-      "text": "The hybrid worker's folder can now be changed only by SYSTEM and administrators; an update sets this before the new worker starts."
+      "text": "The hybrid worker's folder can now be changed only by Windows itself and administrators; an update sets this before the new worker starts."
     },
     {
       "title": "Support access reads less",
-      "text": "Invardia support's read access no longer includes sign-in tokens, and its settings view shows addresses and names only as set or empty."
+      "text": "Invardia support's read access no longer includes anything used to sign in, and its settings view shows addresses and names only as set or empty."
     },
     {
       "title": "Smaller fixes",

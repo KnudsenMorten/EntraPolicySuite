@@ -1,0 +1,21 @@
+{
+  "version": "2.1.84",
+  "date": "2026-12-03",
+  "type": "fix-only",
+  "summary": "The help pages and What's new say exactly what the product does.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Prepare the hybrid worker server",
+      "text": "The hybrid worker page now says how to build a server for the worker, and how to join it to your domain by hand."
+    },
+    {
+      "title": "Help pages corrected",
+      "text": "The Settings, Jobs and runs, and Install pages are corrected where they did not match the product."
+    },
+    {
+      "title": "What's new reworded",
+      "text": "What's new for 2.1.75 to 2.1.82 is reworded to say what changed, and lists 2.1.82 as fixes only."
+    }
+  ]
+}

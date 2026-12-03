@@ -1,0 +1,17 @@
+{
+  "version": "2.1.85",
+  "date": "2026-12-03",
+  "type": "fix-only",
+  "summary": "Two help page sentences say plainly what happens.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Help pages reworded",
+      "text": "The hybrid worker page and the Jobs and runs page are reworded in two places."
+    },
+    {
+      "title": "2.1.82 listed as a feature update",
+      "text": "What's new lists 2.1.82 as a feature update again, because it also changed the database."
+    }
+  ]
+}

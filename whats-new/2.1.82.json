@@ -7,7 +7,7 @@
   "fixes": [
     {
       "title": "Support read job with fewer rights",
-      "text": "The support read job now records its own finished runs through a fixed database step, with only the rights it needs."
+      "text": "The support read job now needs fewer rights to record its finished runs."
     },
     {
       "title": "Status report every 4 hours",
@@ -15,11 +15,11 @@
     },
     {
       "title": "Clearer install re-run",
-      "text": "A re-run of the install now says at once why it leaves the user and device write rights unchanged, instead of retrying for about three minutes."
+      "text": "A re-run of the install now says at once why it leaves the rights to change users and devices as they are, instead of retrying for about three minutes."
     },
     {
       "title": "Urgent update details",
-      "text": "Waiting requests stopped by an urgent update now say to ask again after the update, and removing the hybrid worker also deletes its settings file."
+      "text": "Waiting requests stopped by an urgent update now say to ask again after the update, and removing the hybrid worker also deletes its settings."
     }
   ]
 }
