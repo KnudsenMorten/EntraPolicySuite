@@ -1,0 +1,17 @@
+{
+  "version": "2.1.87",
+  "date": "2026-12-03",
+  "type": "fix-only",
+  "summary": "A Pro install connects to Invardia support again, and the first SuperAdmin can be named by Invardia support.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Pro install connects to Invardia support",
+      "text": "A Pro install now stores the connection key Invardia sends when the licence is installed. Before, the key was not stored, so the install did not send its health reports."
+    },
+    {
+      "title": "First SuperAdmin named by Invardia support",
+      "text": "Invardia support can now name the first SuperAdmin of the web app for you. Before, the setup script for this stopped when Invardia support ran it."
+    }
+  ]
+}

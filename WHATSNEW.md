@@ -1,5 +1,18 @@
 # What's new in Entra Policy Suite
 
+## 2.1.87 · 2026-12-03 · Fix-only
+
+A Pro install connects to Invardia support again, and the first SuperAdmin can be named by Invardia support.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Pro install connects to Invardia support** - A Pro install now stores the connection key Invardia sends when the licence is installed. Before, the key was not stored, so the install did not send its health reports.
+- **First SuperAdmin named by Invardia support** - Invardia support can now name the first SuperAdmin of the web app for you. Before, the setup script for this stopped when Invardia support ran it.
+
 ## 2.1.86 · 2026-12-03 · Fix-only
 
 What's new for 2.1.84 is corrected.

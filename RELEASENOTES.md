@@ -2,6 +2,11 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.87 - A Pro install connects to Invardia support again
+FIX-ONLY: defects only - no feature, right, setting or schema change
+- Fix: a Pro install now stores the connection key Invardia sends when the licence is installed. Before, the key was not stored, so the install did not send its health reports.
+- Fix: Invardia support can now name the first SuperAdmin of the web app for you. Before, the setup script for this stopped when Invardia support ran it.
+
 ## 2.1.86 - What's new for 2.1.84 corrected
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Fix: What's new for 2.1.84 no longer says that 2.1.82 is listed as fixes only. 2.1.82 is listed as a feature update.

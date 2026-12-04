@@ -257,11 +257,23 @@ function Test-EpsLicenceForThisInstall {
 }
 
 # ---------------------------------------------------------------------------------------------------- the claim + the Pro pull
+function Get-EpsClaimAnswerKey {
+    <# CLAIM-201-1 (2026-12-03; Invardia updates.ts:1132): POST /api/install-keys/claim answers
+       201 { key, environment, environmentId, telemetryEnabled, uplink, updates } - the 200 { installKey } shape is the
+       ENROLLMENT route's. 2.1.86 and before took only 200 + installKey, so a key Invardia issued with 201 was dropped.
+       Both shapes are taken: 201 or 200, the key in .key or .installKey. PURE; never logs the key. #>
+    param([AllowNull()][object]$Answer)
+    $st = 0; try { $st = [int]$Answer.status } catch { $st = 0 }
+    if ($st -notin 200, 201 -or -not $Answer.body) { return '' }
+    foreach ($k in @("$($Answer.body.key)", "$($Answer.body.installKey)")) { if ($k -match '^inv-[A-Za-z0-9_-]{20,100}$') { return $k } }
+    ''
+}
+
 function Invoke-EpsInstallKeyClaim {
     <#
       LIC-01 (PIM's Invoke-PimInstallKeyClaimCycle): with a Pro licence for this tenant, claim the install key -
         POST <base>/api/install-keys/claim { product; tenantId (the REAL one); licence (the file text) }
-      -> 200 { installKey } -> -SetKey { param($key) } stores it (the install's Key Vault secret uplink-key); 403 = refused
+      -> 201 { key, ... } (Invardia's shape; 200 { installKey } also taken - Get-EpsClaimAnswerKey) -> -SetKey { param($key) } stores it (the install's Key Vault secret uplink-key); 403 = refused
       with Invardia's reason and not asked again until the licence changes; anything else = asked again next run.
       No Pro licence = nothing is sent. -Http { param($method, $url, $body, $headers) } -> @{ status; body; error }.
       Returns @{ action = none | claimed | refused | retry; message }. The key is never in a message.
@@ -275,11 +287,12 @@ function Invoke-EpsInstallKeyClaim {
     $base = "$BaseUrl".Trim().TrimEnd('/'); if ($base -notmatch '^(?i)https://') { return @{ action = 'retry'; message = 'the claim address is not https'; hash = $lh } }
     $r = & $Http 'POST' "$base/api/install-keys/claim" ([ordered]@{ product = $script:EpsLicenceClaimProduct; tenantId = "$TenantId".ToLowerInvariant(); licence = "$LicenceText" }) @{}
     $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
-    if ($st -eq 200 -and "$($r.body.installKey)" -match '^inv-[A-Za-z0-9_-]{20,100}$') {
-        $k = "$($r.body.installKey)"
+    $k = Get-EpsClaimAnswerKey -Answer $r
+    if ($k) {
         if ($SetKey) { $sk = & $SetKey $k; if ($sk -and -not $sk.Ok) { return @{ action = 'retry'; message = "claimed, but not stored: $($sk.Reason)"; hash = $lh; key = $k } } }
         return @{ action = 'claimed'; message = 'the install key was claimed and stored'; hash = $lh; key = $k }
     }
+    if ($st -eq 201) { return @{ action = 'retry'; message = 'Invardia answered without a usable install key'; hash = $lh } }
     if ($st -eq 200 -and $r.body.alreadyInstalled) { return @{ action = 'claimed'; message = 'Invardia has this tenant installed with a key already (the key in the install''s Key Vault stays)'; hash = $lh } }
     if ($st -eq 200) { return @{ action = 'retry'; message = 'Invardia answered without a usable install key'; hash = $lh } }
     if ($st -eq 403) { return @{ action = 'refused'; message = "Invardia refused the licence ($("$($r.body.reason)$($r.body.error)".Trim())) - the claim needs a valid Invardia-issued Pro licence for this tenant"; hash = $lh } }
@@ -306,12 +319,12 @@ function Invoke-EpsCommunityKeyClaim {
     $r = & $Http 'POST' "$base/api/install-keys/claim" ([ordered]@{ product = $script:EpsLicenceClaimProduct; tenantId = "$TenantId".ToLowerInvariant(); edition = 'community' }) @{}
     $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
     $why = "$($r.body.error)$(if ($r.body.reason) { " $($r.body.reason)" })".Trim()
-    if ($st -eq 200 -and "$($r.body.installKey)" -match '^inv-[A-Za-z0-9_-]{20,100}$') {
-        $k = "$($r.body.installKey)"
+    $k = Get-EpsClaimAnswerKey -Answer $r
+    if ($k) {
         if ($SetKey) { $sk = & $SetKey $k; if ($sk -and -not $sk.Ok) { return @{ action = 'retry'; message = "claimed, but not stored: $($sk.Reason)"; hash = $h; key = $k } } }
         return @{ action = 'claimed'; message = 'the Community install key was claimed and stored (you said yes to connect this install to Invardia)'; hash = $h; key = $k }
     }
-    if ($st -eq 200) { return @{ action = 'retry'; message = 'Invardia answered without a usable install key'; hash = $h } }
+    if ($st -in 200, 201) { return @{ action = 'retry'; message = 'Invardia answered without a usable install key'; hash = $h } }
     if ($st -eq 409 -and $why -match 'tenantKnown') { return @{ action = 'refused'; message = 'Invardia knows this tenant as a licensed customer - the install key is claimed with the licence, not as Community'; hash = $h } }
     if ($st -eq 409 -and $why -match 'keyExists') { return @{ action = 'refused'; message = 'Invardia issued this install''s key already, but it is not in the install''s Key Vault - ask Invardia support, then use Claim again'; hash = $h } }
     if ($st -eq 429) { return @{ action = 'retry'; message = 'Invardia''s claim limit was reached - asked again next run'; hash = $h } }
