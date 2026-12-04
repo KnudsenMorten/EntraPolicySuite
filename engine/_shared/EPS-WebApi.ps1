@@ -273,7 +273,7 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
             $run = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Parameters $p -Query 'SELECT * FROM eps.Run WHERE RunId = @id'))[0]
             if (-not $run) { return New-EpsWebError 404 'no such run' }
             New-EpsWebResponse -Body @{ run = $run
-                log = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Parameters $p -Query 'SELECT TOP (5000) Seq, AtUtc, Level, Message FROM eps.RunLog WHERE RunId = @id ORDER BY Seq'))
+                log = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Parameters $p -Query 'SELECT TOP (5000) Seq, AtUtc, Level, Message FROM eps.RunLog WHERE RunId = @id ORDER BY AtUtc, Seq'))   # (the watchdog's lines have a Seq range of their own: time first)
                 changes = @(Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Parameters $p -Query 'SELECT Status, COUNT(*) AS Count FROM eps.TagChange WHERE RunId = @id GROUP BY Status') } } }
         @{ Method = 'GET'; Pattern = '^/api/changes$'; Summary = 'The tag changes the jobs made or planned, newest first, one page at a time.'; Body = 'runId, status, q (search in name, values and persona); page, pageSize'; Public = $true
            Role = 'Reader'; Handler = { param($c, $m)
@@ -441,9 +441,10 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
            Role = 'Admin'; Action = 'job.test.request'; Handler = { param($c, $m)
             $ot = $m.ot; $job = if ($ot -eq 'User') { 'UserTagging' } else { 'DeviceTagging' }; $t = "TestRun|$job"; $cs = $c.Ctx.ConnectionString
             $no = { param($s, $e) New-EpsWebResponse -Status $s -Body @{ error = $e } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = $e } }
-            if ("$(Get-EpsSetting -ConnectionString $cs -Name "$job.Enabled" -Default 'false')" -ne 'true') { return & $no 400 "$job is switched off (Settings)" }
             $how = if ("$($c.Body.how)") { "$($c.Body.how)" } else { 'Test' }
             if ($how -notin 'Test', 'Apply') { return & $no 400 'how: Test (nothing is written) or Apply (to this scope only)' }
+            # PREVIEW-WHEN-OFF (2.1.88): a Test writes nothing and runs while the feature is off; Apply to the scope needs it on
+            if ($how -eq 'Apply' -and "$(Get-EpsSetting -ConnectionString $cs -Name "$job.Enabled" -Default 'false')" -ne 'true') { return & $no 400 "$job is switched off (Settings)" }
             if ($how -eq 'Apply' -and -not "$($c.Body.reason)".Trim()) { return & $no 400 'Apply to this scope writes tags: give a reason' }
             # ADMIN-WALK: "Test these staged changes" - the commit queue's waiting rule changes, in memory; a TEST only (tags are
             # never written from rules that are not committed)
@@ -678,7 +679,7 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
                 $files = @(@($c.Body.files) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ name = [IO.Path]::GetFileName("$($_.name)"); text = "$($_.text)" } })
                 if (@($files | Where-Object { $_.text.Length -gt 900000 }).Count) { return New-EpsWebResponse -Status 413 -Body @{ error = 'a file is larger than 900 KB' } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = 'too large' } }
                 $mode = if ("$($c.Body.mode)" -eq 'replace-imported') { 'replace-imported' } else { 'append' }
-                $p = ConvertFrom-EpsV1Upload -Files $files -ObjectType $m.ot -Context $x -Current $cur -Mode $mode -AddValues:([bool]$c.Body.addValues)
+                $p = ConvertFrom-EpsV1Upload -Files $files -ObjectType $m.ot -Context $x -Current $cur -Mode $mode -AddValues:([bool]$c.Body.addValues) -V1Order $(if ("$($c.Body.v1Order)" -eq 'InputOrder') { 'InputOrder' } else { 'Pwsh7Sorted' }) -V1Culture ("$($c.Body.v1Culture)".Trim())
                 if ($p.Error) { return New-EpsWebResponse -Status 400 -Body @{ error = $p.Error } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = $p.Error } }
                 $ops = @($p.Ops); $info = $p.Info
             } else { return New-EpsWebResponse -Status 400 -Body @{ error = 'format is v2 (this app''s export) or v1 (Identity_Tagging / Device_Tagging)' } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = "format '$fmt'" } }
@@ -694,19 +695,22 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
         # ---- Import v1 (SEC-08 row 8, 2.0.69: no person needs database rights to import v1): the page uploads the v1 files,
         # the check shows what would be added / changed (nothing is saved), a SuperAdmin approves and the ENGINE writes it
         # from the signed request (Apply = 'Engine') - the web role has no write right on any table the import fills
-        @{ Method = 'POST'; Pattern = '^/api/v1import/check$'; Summary = 'Read the uploaded v1 files and show what an import would add or change. Nothing is saved.'; Body = 'files: [ { name, text } ] - v1''s DATA files (and Entra-ID-User-Tagging.ps1 for the attribute per tag type)'; Public = $false
+        @{ Method = 'POST'; Pattern = '^/api/v1import/check$'; Summary = 'Read the uploaded v1 files and show what an import would add or change. Nothing is saved.'; Body = 'files: [ { name, text } ] - v1''s DATA files (and Entra-ID-User-Tagging.ps1 for the attribute per tag type); v1Order: Pwsh7Sorted (v1 runs on PowerShell 7, the default) or InputOrder (Windows PowerShell 5.1); v1Culture: the v1 server''s culture, e.g. da-DK (empty = invariant)'; Public = $false
            Role = 'SuperAdmin'; Action = 'v1import.plan'; Handler = { param($c, $m)
-            $u = Read-EpsV1Upload -Files @($c.Body.files)
+            # V1-ORDER-1 (2.1.88): v1Order = 'Pwsh7Sorted' (v1 runs on PowerShell 7, the default) or 'InputOrder' (Windows PowerShell 5.1)
+            $u = Read-EpsV1Upload -Files @($c.Body.files) -V1Order $(if ("$($c.Body.v1Order)" -eq 'InputOrder') { 'InputOrder' } else { 'Pwsh7Sorted' }) -V1Culture ("$($c.Body.v1Culture)".Trim())
             if ($u.Error) { return New-EpsWebResponse -Status 400 -Body @{ error = $u.Error } -Audit @{ Target = 'V1Import'; Outcome = 'refused'; OutcomeText = $u.Error } }
             $p = Get-EpsV1ImportPlan -ConnectionString $c.Ctx.ConnectionString -Model $u.Model
             New-EpsWebResponse -Body ([ordered]@{ files = @($u.Files); plan = $p }) -Audit @{ Target = 'V1Import'; After = @{ files = @($u.Files); summary = $p.summary }; WhatIf = $true } } }
-        @{ Method = 'POST'; Pattern = '^/api/v1import$'; Summary = 'Import the v1 files as checked: the engine writes their rules, tag types and values, settings and Conditional Access inputs.'; Body = 'files: the files as checked; reason'; Public = $false
+        @{ Method = 'POST'; Pattern = '^/api/v1import$'; Summary = 'Import the v1 files as checked: the engine writes their rules, tag types and values, settings and Conditional Access inputs.'; Body = 'files: the files as checked; v1Order, v1Culture: as checked; reason (user and device tagging are switched off until a Preview is checked)'; Public = $false
            Role = 'SuperAdmin'; Apply = 'Engine'; Action = 'v1import.apply'; NeedsReason = $true; Handler = { param($c, $m)
-            $u = Read-EpsV1Upload -Files @($c.Body.files)
+            $u = Read-EpsV1Upload -Files @($c.Body.files) -V1Order $(if ("$($c.Body.v1Order)" -eq 'InputOrder') { 'InputOrder' } else { 'Pwsh7Sorted' }) -V1Culture ("$($c.Body.v1Culture)".Trim())
             if ($u.Error) { return New-EpsWebResponse -Status 400 -Body @{ error = $u.Error } -Audit @{ Target = 'V1Import'; Outcome = 'refused'; OutcomeText = $u.Error } }
             $p = Get-EpsV1ImportPlan -ConnectionString $c.Ctx.ConnectionString -Model $u.Model
-            $n = Write-EpsV1Import -ConnectionString $c.Ctx.ConnectionString -Model $u.Model -Actor $c.Caller.identity
-            New-EpsWebResponse -Body @{ ok = $true; imported = $n; text = "Imported from v1: $($n.UserRules) user rule(s), $($n.DeviceRules) device rule(s), $($n.TagTypes) tag type(s), $($n.Settings) setting(s), $($n.BreakGlassAccounts) break-glass account(s), $($n.AdminUnits) administrative unit(s), $($n.TargetGroups) target group(s), $($n.ServiceTags) service tag(s). Nothing in the tenant changed." } `
+            # V1-PARITY-1 (2.1.88): the page's import switches user and device tagging OFF - nothing is written until a
+            # Preview has been checked against the v1 tags (the page says so)
+            $n = Write-EpsV1Import -ConnectionString $c.Ctx.ConnectionString -Model $u.Model -Actor $c.Caller.identity -TaggingOff
+            New-EpsWebResponse -Body @{ ok = $true; imported = $n; text = "Imported from v1: $($n.UserRules) user rule(s), $($n.DeviceRules) device rule(s), $($n.TagTypes) tag type(s), $($n.Settings) setting(s), $($n.BreakGlassAccounts) break-glass account(s), $($n.AdminUnits) administrative unit(s), $($n.TargetGroups) target group(s), $($n.ServiceTags) service tag(s). Nothing in the tenant changed.$(if ($n.TaggingSwitchedOff) { ' Tagging is off until you check it: run a Preview of User tagging and Device tagging - it should show 0 changes against your v1 tags. Switch tagging on when it does.' })$(if (@($n.TagTypesOff).Count) { " Shipped tag type(s) v1 did not use are off: $(@($n.TagTypesOff) -join ', ')." })"; taggingOff = [bool]$n.TaggingSwitchedOff; tagTypesOff = @($n.TagTypesOff) } `
                 -Audit @{ Target = "V1Import ($(@($u.Files) -join ', '))"; Before = @{ plan = $p.summary }; After = $n } } }
 
         # ---- tag types and their values (DESIGN §5.6a) ----
@@ -1887,12 +1891,11 @@ function New-EpsWebRuleRefusal {
 
 function Request-EpsAutoPreview {
     # DESIGN §5.8 step 1: a changed rule set is previewed on everyone automatically - one waiting preview covers every
-    # change made before it starts, so a burst of edits queues ONE. Not while the feature is off (the tick would refuse it).
+    # change made before it starts, so a burst of edits queues ONE. PREVIEW-WHEN-OFF (2.1.88): also while the feature is off - a preview writes nothing (only Apply needs the feature on).
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType)
     # a commit from the queue requests the real run itself, once for the whole commit (Invoke-EpsCommitQueue)
     if ($Ctx.Replay) { return @{ queued = $false; text = '' } }
     $job = if ($ObjectType -eq 'User') { 'UserTagging' } else { 'DeviceTagging' }
-    if ("$(Get-EpsSetting -ConnectionString $Ctx.Ctx.ConnectionString -Name "$job.Enabled" -Default 'false')" -ne 'true') { return @{ queued = $false; text = "No preview queued: $job is switched off (Settings)." } }
     $waiting = [int](Invoke-EpsSql -ConnectionString $Ctx.Ctx.ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(*) FROM eps.JobRequest WHERE Job = @j AND Mode = 'Preview' AND Scope IS NULL AND Status = 'Pending'")
     if ($waiting) { return @{ queued = $false; text = 'A preview on everyone is already waiting and will include this change.' } }
     $id = New-EpsSignedJobRequest -Ctx $Ctx -Job $job -Mode 'Preview'
@@ -2027,8 +2030,9 @@ function Invoke-EpsCommitQueue {
     $runs = [System.Collections.Generic.List[object]]::new()
     foreach ($ot in @($types.Keys | Sort-Object)) {
         $job = "${ot}Tagging"
-        if ("$(Get-EpsSetting -ConnectionString $cs -Name "$job.Enabled" -Default 'false')" -ne 'true') { $runs.Add([ordered]@{ job = $job; requested = $false; text = "$job is switched off (Settings): no run requested." }); continue }
         $mode = [string](Get-EpsSetting -ConnectionString $cs -Name "$job.Mode" -Default 'Preview'); if ($mode -notin 'Preview', 'Apply') { $mode = 'Preview' }
+        # PREVIEW-WHEN-OFF (2.1.88): a Preview writes nothing and is requested while the feature is off; an Apply is not
+        if ($mode -eq 'Apply' -and "$(Get-EpsSetting -ConnectionString $cs -Name "$job.Enabled" -Default 'false')" -ne 'true') { $runs.Add([ordered]@{ job = $job; requested = $false; text = "$job is switched off (Settings): no Apply run requested." }); continue }
         $c2 = @{ Ctx = $Commit.Ctx; Caller = $Commit.Caller; Correlation = $Commit.Correlation; Body = [pscustomobject]@{ reason = "commit $commitId`: $Reason" } }
         $rq = New-EpsSignedJobRequest -Ctx $c2 -Job $job -Mode $mode
         $runs.Add([ordered]@{ job = $job; requested = $true; mode = $mode; requestId = $rq; text = "$job $mode on everyone requested: the scheduler starts it within 5 minutes." })

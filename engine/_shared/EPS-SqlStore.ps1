@@ -260,24 +260,51 @@ function Write-EpsV1Import {
         (Source = 'v1-import') and leaves rules made in the GUI alone; tag types, settings and the CA inputs are upserted.
         Every entity written is journaled in eps.ConfigChange (Action = Import), so the import can be seen and undone.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Model, [string]$Actor = 'v1-import')
+    # -TaggingOff (V1-PARITY-1, 2.1.88; the Import v1 page's apply passes it): UserTagging.Enabled and DeviceTagging.Enabled
+    # are set to 'false' in the same transaction and journaled, so nothing is written until a Preview has been checked
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Model, [string]$Actor = 'v1-import', [switch]$TaggingOff)
     $conn = New-EpsSqlConnection -ConnectionString $ConnectionString
     Open-EpsSqlConnection $conn
     $tx = $conn.BeginTransaction()
     $n = @{}
     $q = { param($sql, $p) Invoke-EpsSql -Transaction $tx -Query $sql -Parameters $p -NonQuery }
     try {
+        # V1-PARITY-1: a SHIPPED tag type no v1 rule names (Read-EpsV1Data marks it V1Unused, Enabled = false) is written,
+        # or left, switched OFF - v1 never wrote it, so EPS does not either until someone switches it on
+        # review A/B: a type a rule MADE IN THE APP uses (Source <> 'v1-import') counts as used; and a type that already has its
+        # row is left as the customer has it (switched on after an earlier import = stays on) - only a NEW row is created off
+        $n.TagTypesOff = [System.Collections.Generic.List[string]]::new()
         foreach ($t in $Model.TagTypes) {
+            $off = $false
+            if ([bool]$t.V1Unused) {
+                $exists = [int](Invoke-EpsSql -Transaction $tx -Scalar -Parameters @{ o = $t.ObjectType; n = $t.Name } -Query 'SELECT COUNT(*) FROM eps.TagType WHERE ObjectType = @o AND Name = @n')
+                $appRules = [int](Invoke-EpsSql -Transaction $tx -Scalar -Parameters @{ o = $t.ObjectType; n = $t.Name } -Query "SELECT CASE WHEN @o = 'User' THEN (SELECT COUNT(*) FROM eps.UserTagRule WHERE TagType = @n AND ISNULL(Source, '') <> 'v1-import') ELSE (SELECT COUNT(*) FROM eps.DeviceTagRule WHERE TagType = @n AND ISNULL(Source, '') <> 'v1-import') END")
+                $off = -not $exists -and -not $appRules
+                if ($off) {
+                    $n.TagTypesOff.Add("$($t.ObjectType)/$($t.Name)")
+                    & $q 'INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (@a, ''TagType'', @k, ''Create'', NULL, @j, ''v1-import'')' @{ a = $Actor; k = "$($t.ObjectType):$($t.Name)"; j = (@{ enabled = $false; why = 'a shipped tag type v1 did not use' } | ConvertTo-Json -Compress) } | Out-Null
+                }
+            }
             & $q @'
 MERGE eps.TagType AS d USING (SELECT @ObjectType AS ObjectType, @Name AS Name) AS s ON d.ObjectType = s.ObjectType AND d.Name = s.Name
 WHEN MATCHED THEN UPDATE SET Attribute = @Attribute, ValueMode = @ValueMode, AllowMultiple = @AllowMultiple, FallbackAD = @FallbackAD,
-     FallbackCloud = @FallbackCloud, FallbackFromProperty = @FallbackFromProperty, Description = @Description, UpdatedAtUtc = SYSUTCDATETIME()
+     FallbackCloud = @FallbackCloud, FallbackFromProperty = @FallbackFromProperty, Description = @Description,
+     Enabled = CASE WHEN @Off = 1 THEN 0 ELSE d.Enabled END, UpdatedAtUtc = SYSUTCDATETIME()
 WHEN NOT MATCHED THEN INSERT (Name, ObjectType, Description, Attribute, ValueMode, AllowMultiple, FallbackAD, FallbackCloud, FallbackFromProperty, Enabled, Shipped)
-     VALUES (@Name, @ObjectType, @Description, @Attribute, @ValueMode, @AllowMultiple, @FallbackAD, @FallbackCloud, @FallbackFromProperty, 1, @Shipped);
+     VALUES (@Name, @ObjectType, @Description, @Attribute, @ValueMode, @AllowMultiple, @FallbackAD, @FallbackCloud, @FallbackFromProperty, CASE WHEN @Off = 1 THEN 0 ELSE 1 END, @Shipped);
 '@ @{ Name = $t.Name; ObjectType = $t.ObjectType; Description = $t.Description; Attribute = $t.Attribute; ValueMode = $t.ValueMode
-     AllowMultiple = [bool]$t.AllowMultiple; FallbackAD = $t.FallbackAD; FallbackCloud = $t.FallbackCloud; FallbackFromProperty = $t.FallbackFromProperty; Shipped = [bool]$t.Shipped } | Out-Null
+     AllowMultiple = [bool]$t.AllowMultiple; FallbackAD = $t.FallbackAD; FallbackCloud = $t.FallbackCloud; FallbackFromProperty = $t.FallbackFromProperty; Shipped = [bool]$t.Shipped; Off = $off } | Out-Null
         }
         $n.TagTypes = @($Model.TagTypes).Count
+        $n.TaggingSwitchedOff = $false
+        if ($TaggingOff) {
+            foreach ($k in 'UserTagging.Enabled', 'DeviceTagging.Enabled') {
+                $was = Invoke-EpsSql -Transaction $tx -Scalar -Parameters @{ n = $k } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n'
+                & $q "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = N'false', UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = @a WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, @f, N'false', @a);" @{ n = $k; f = $k.Split('.')[0]; a = $Actor } | Out-Null
+                & $q 'INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (@a, ''Setting'', @k, ''Update'', @b, @j, ''v1-import'')' @{ a = $Actor; k = $k; b = $(if ($null -eq $was -or $was -is [DBNull]) { $null } else { (@{ value = "$was" } | ConvertTo-Json -Compress) }); j = (@{ value = 'false'; why = 'switched off by the v1 import until a Preview is checked' } | ConvertTo-Json -Compress) } | Out-Null
+            }
+            $n.TaggingSwitchedOff = $true
+        }
         foreach ($v in $Model.TagValues) {
             & $q "IF NOT EXISTS (SELECT 1 FROM eps.TagValue WHERE ObjectType = @o AND TagType = @t AND Value = @v) INSERT INTO eps.TagValue (ObjectType, TagType, Value, IsPattern) VALUES (@o, @t, @v, @p)" @{ o = $v.ObjectType; t = $v.TagType; v = $v.Value; p = [bool]$v.IsPattern } | Out-Null
         }

@@ -35,6 +35,7 @@ public static class EpsRunWatchdog {
     static volatile bool _stop;
     static Type _connType;
     static string _cs, _job, _token;
+    static string _logSql = "";   // review C / gate 2: the run-log statement, given ONLY by a job whose role may write the run log
     static DateTime _startedUtc, _tokenExp;
     static bool _mayStop;
     static int _interval = 60;
@@ -47,7 +48,9 @@ public static class EpsRunWatchdog {
     public static void Pin(Guid runId) { RunId = runId; }
     public static bool Alive { get { return _thread != null && _thread.IsAlive; } }
 
-    public static void Start(Type connType, string connectionString, string job, DateTime startedUtc, bool mayStop, int intervalSeconds) {
+    public static void Start(Type connType, string connectionString, string job, DateTime startedUtc, bool mayStop, int intervalSeconds) { Start(connType, connectionString, job, startedUtc, mayStop, intervalSeconds, ""); }
+    public static void Start(Type connType, string connectionString, string job, DateTime startedUtc, bool mayStop, int intervalSeconds, string runLogSql) {
+        _logSql = runLogSql ?? "";
         if (_thread != null) return;
         _connType = connType; _cs = connectionString; _job = job; _startedUtc = startedUtc; _mayStop = mayStop;
         _interval = Math.Max(5, intervalSeconds);
@@ -87,11 +90,21 @@ public static class EpsRunWatchdog {
     }
     static void Add(DbCommand c, string n, object v) { var p = c.CreateParameter(); p.ParameterName = n; p.Value = v ?? DBNull.Value; c.Parameters.Add(p); }
 
+    // JOB-PROGRESS (2.1.88, owner via Invardia 2026-12-04: a CA Policy Analyzer run was silent for an hour although its
+    // first line said "watchdog on (progress every 60 s)" - the progress went only to the run row): every look is ALSO
+    // printed, so the job's own log shows it is alive, and says plainly when nothing moved since the last look
+    static long _printed = -1;
+    static int _looks;
+    static void Say(string m) { try { Console.Out.WriteLine("[" + DateTime.UtcNow.ToString("u") + "] [eps watchdog] " + m); Console.Out.Flush(); } catch { } }
     static void Loop() {
         while (!_stop) {
             for (int i = 0; i < _interval * 10 && !_stop; i++) Thread.Sleep(100);
             if (_stop) break;
-            try { LastResult = Once(); LastError = ""; } catch (Exception e) { LastError = e.Message; }
+            LastError = ""; try { LastResult = Once(); } catch (Exception e) { LastError = e.Message; }   // (review D: a run-log error Once() noted is kept)
+            long p = Progress;
+            if (LastError != "") Say("the run row could not be updated: " + LastError + " (progress " + p + ")");
+            else Say(LastResult + (p == _printed ? " - NO progress since the last look (" + _interval + " s): the job waits on one step" : ""));
+            _printed = p;
         }
     }
 
@@ -107,6 +120,16 @@ public static class EpsRunWatchdog {
                 RunId = (Guid)r;
             }
             long p = Progress;
+            // JOB-PROGRESS (review B): each look is ALSO a line of the run's own log (the Runs page), in a Seq range of its own
+            // (1,000,000,000 + n) so it never collides with the job's numbering; a failed write never stops the watchdog. The
+            // statement comes from the job (job-entry.ps1, the engine's role) - none = no run-log line (the scheduler's role)
+            if (_logSql != "") try {
+                var l = c.CreateCommand();
+                l.CommandText = _logSql;
+                Add(l, "@r", RunId); Add(l, "@s", 1000000000 + Interlocked.Increment(ref _looks));
+                Add(l, "@m", "[watchdog] progress " + p + (p == _written ? " - NO progress since the last look (" + _interval + " s): the job waits on one step" : ""));
+                l.ExecuteNonQuery();
+            } catch (Exception e) { LastError = "run log: " + e.Message; }
             if (p != _written) {
                 var u = c.CreateCommand();
                 u.CommandText = "UPDATE eps.Run SET Progress = @p, ProgressAtUtc = SYSUTCDATETIME() WHERE RunId = @r AND Status = 'Running'";
@@ -135,9 +158,12 @@ function Start-EpsRunWatchdog {
     # The job's side: the background thread for this execution. Never throws (a job runs without it - the tick then judges
     # it by its length only, as before STALL-1).
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Job, [Parameter(Mandatory)][datetime]$StartedUtc,
-          [switch]$MayStop, [int]$IntervalSeconds = 60)
+          [switch]$MayStop, [int]$IntervalSeconds = 60,
+          # review C / gate 2: the statement that writes one watchdog line to the run log (@r, @s, @m) - only from a job whose role holds
+          # RunLog INSERT and whose log level is not Off; none = the watchdog prints its lines only
+          [string]$RunLogSql = '')
     try {
-        [EpsRunWatchdog]::Start((Resolve-EpsSqlClientType), $ConnectionString, $Job, $StartedUtc.ToUniversalTime(), [bool]$MayStop, $IntervalSeconds)
+        [EpsRunWatchdog]::Start((Resolve-EpsSqlClientType), $ConnectionString, $Job, $StartedUtc.ToUniversalTime(), [bool]$MayStop, $IntervalSeconds, $RunLogSql)
         $script:EpsWatchOn = $true
         "watchdog on (progress every $IntervalSeconds s$(if (-not $MayStop) { ', never stops this job' }))"
     } catch { "watchdog not started: $($_.Exception.Message)" }

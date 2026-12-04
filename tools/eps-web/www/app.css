@@ -438,3 +438,27 @@ a.btn-link.secondary { background:var(--surface-card); color:var(--accent); bord
 dl.kv { display:grid; grid-template-columns:max-content 1fr; gap:6px 18px; margin:12px 0 16px; }
 dl.kv dt { color:var(--text-muted, inherit); font-weight:600; }
 dl.kv dd { margin:0; overflow-wrap:anywhere; }
+/* MENU-2 (2.1.88): "Get Started" is a direct main-menu link; its open setup steps in the PENDING-1 red count style */
+a.tab { display:inline-block; text-decoration:none; }
+.nav-setup-count { display:inline-block; min-width:18px; height:18px; line-height:18px; padding:0 5px; margin-left:6px; border-radius:9px;
+  background:#cf222e; color:#fff; font-size:12px; font-weight:700; text-align:center; box-shadow:0 0 0 2px #fff, 0 0 0 3px #cf222e; vertical-align:middle; }
+.nav-setup-count[hidden] { display:none; }
+/* TAGTYPES-PAGE-1 (2.1.88): User / Device sections, the 15 extension attributes, one card per tag type */
+.tt-section { margin-top:18px; }
+.tt-attrs { display:flex; flex-wrap:wrap; gap:4px; margin:6px 0 10px; }
+.tt-slot { display:inline-flex; align-items:baseline; gap:4px; border:1px solid var(--border); border-radius:5px; padding:2px 6px; font-size:12px; background:var(--surface-card); }
+.tt-slot-n { font-weight:700; color:var(--text-muted); }
+.tt-slot-active { border-color:var(--good); background:var(--good-bg); }
+.tt-slot-off { opacity:.75; background:var(--surface-alt); }
+.tt-slot-free .tt-slot-t { color:var(--text-muted); font-style:italic; }
+.tt-slot-s { font-size:12px; color:var(--text-muted); }
+.tt-cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(340px, 1fr)); gap:10px; }
+.tt-card { margin:0; display:flex; flex-direction:column; gap:6px; }
+.tt-card .sacts { gap:6px; }
+.tt-attr { display:inline-block; font-family:ui-monospace, Consolas, monospace; font-size:12.5px; padding:1px 8px; border-radius:10px; border:1px solid var(--accent); color:var(--accent); background:var(--surface-alt); }
+.tt-state { display:inline-block; font-size:12px; font-weight:700; padding:1px 8px; border-radius:10px; }
+.tt-state.tt-on { background:var(--good-bg); color:var(--good); border:1px solid var(--good); }
+.tt-state.tt-off { background:var(--surface-alt); color:var(--text-muted); border:1px solid var(--border); }
+.tt-facts { color:var(--text-secondary); }
+.tt-more > summary { cursor:pointer; color:var(--link); }
+@media (max-width:700px) { .tt-cards { grid-template-columns:minmax(0, 1fr); } }

@@ -597,8 +597,18 @@ function Invoke-EpsTick {
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery `
             -Query "UPDATE q SET Status = 'Failed', StatusText = 'the job ended without finishing this request - closed by the engine', UpdatedAtUtc = SYSUTCDATETIME() FROM eps.JobRequest q WHERE q.Status IN ('Dispatched', 'Running') AND q.UpdatedAtUtc < DATEADD(MINUTE, -60, SYSUTCDATETIME()) AND NOT EXISTS (SELECT 1 FROM eps.Run r WHERE r.Job = q.Job AND r.Status = 'Running')" | Out-Null
 
+        # PREVIEW-WHEN-OFF (2.1.88, reviews A + C): while <Job>.Enabled is off a REQUEST runs ONLY from this ALLOW-LIST - a
+        # tagging Preview (UserTagging / DeviceTagging, Mode exactly 'Preview': a preview or a test run writes nothing), Back
+        # up now (the catalog: "Back up now still works") and the CA analyzer's read of the policy list (listOnly). Every other
+        # job ignores Mode (NamedLocations writes, TamperMonitor's test mail runs its cycle, Update / Uplink act) - refused as
+        # in 2.1.87. The schedule itself still needs the feature on.
+        $writesNothing = { param($job, $mode)
+            if ("$job" -ceq 'Backup') { return $true }
+            if ("$job" -ceq 'CAPolicyAnalyzer') { return "$mode" -ceq 'Preview' }   # gate 2: the tick may not read Scope - the analyzer job refuses all but listOnly itself (job-entry.ps1)
+            if ("$job" -cin 'UserTagging', 'DeviceTagging') { return "$mode" -ceq 'Preview' }
+            $false }
         $blocked = {
-            param($job)
+            param($job, [bool]$NoFeatureCheck = $false)
             $r = $byJob[$job]
             if (-not $r) { return 'no schedule row' }
             if (-not $impl[$job]) { return 'not in this release' }
@@ -609,7 +619,7 @@ function Invoke-EpsTick {
             if (-not $master) { return 'all jobs are switched off (Platform.JobsEnabled)' }
             if (-not $r.Enabled) { return 'the job is switched off' }
             # every feature is off until the customer switches it on - except a job whose default is on (the uplink, inert without its key)
-            if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$job.Enabled" -Default $(if ($enDef[$job]) { 'true' } else { 'false' }))" -ne 'true') { return "the feature is switched off ($job.Enabled)" }
+            if (-not $NoFeatureCheck -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$job.Enabled" -Default $(if ($enDef[$job]) { 'true' } else { 'false' }))" -ne 'true') { return "the feature is switched off ($job.Enabled)" }
             if ($parallel[$job]) { return $null }   # several executions side by side: the guard is per monitor (below)
             $running = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = @j AND Status = 'Running'"
             $dispatched = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(RequestId) FROM eps.JobRequest WHERE Job = @j AND Status IN ('Dispatched', 'Running')"
@@ -868,7 +878,7 @@ function Invoke-EpsTick {
                 }
                 $decisions.Add(@{ Job = $q.Job; Action = 'Waiting'; Reason = 'an earlier request for this job was started in this engine check'; RequestId = $q.RequestId }); continue
             }
-            $why = & $blocked $q.Job
+            $why = & $blocked $q.Job (& $writesNothing $q.Job $q.Mode)
             if ($why -and $why -notmatch 'overlap|update hold') {
                 Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId; t = $why } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id" | Out-Null
                 $decisions.Add(@{ Job = $q.Job; Action = 'Refused'; Reason = $why; RequestId = $q.RequestId }); continue

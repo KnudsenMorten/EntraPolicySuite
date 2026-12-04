@@ -1275,8 +1275,11 @@ function Update-EpsCaInventory {
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Policies = @(), [string]$Version = '2.0.0', [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
     $notes = [System.Collections.Generic.List[string]]::new()
+    # JOB-PROGRESS (2.1.88): each longer step says it starts, so a hang is placed by the log
+    & $Log 'Info' 'resolving the names the policies use (users, groups, roles, apps, locations) ...'
     $names = Resolve-EpsCaDirectoryNames -Policies $Policies -Notes $notes
     $cat = Get-EpsCaTemplateCatalog
+    & $Log 'Info' "reviewing $(@($Policies).Count) policies against the template library ..."
     $ctx = Get-EpsCaContext -ConnectionString $ConnectionString -Names $names -Notes $notes -Catalog $cat
     $reviews = @{}
     foreach ($p in @($Policies)) {
@@ -1288,6 +1291,7 @@ function Update-EpsCaInventory {
     & $Log 'Info' "Conditional Access review (read only): $(@($Policies).Count) policies, $matched matched to a template, $(@($reviews.Values | Where-Object { $_.inLibrary -and $_.matches }).Count) as the template, $(@($reviews.Values | Where-Object { $_.breakGlass.ok -eq $false }).Count) without the break-glass exclusion"
     foreach ($n in $notes) { & $Log 'Warning' "  $n" }
     $mon = $null
+    & $Log 'Info' 'the Conditional Access monitor check (adopted policies) ...'
     try { $mon = Invoke-EpsCaMonitorCheck -ConnectionString $ConnectionString -Policies $Policies -Reviews $reviews -Names $names -Version $Version -Log $Log }
     catch { & $Log 'Error' "eps-rule-0102: the CA monitor failed (nothing was cleared): $($_.Exception.Message)"; $mon = @{ Enabled = $true; Failed = $true; Codes = @('eps-rule-0102') } }
     @{ Reviews = $reviews; Names = $names; Notes = @($notes); Monitor = $mon }

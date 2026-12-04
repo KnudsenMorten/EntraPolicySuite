@@ -2,6 +2,17 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.88 - Buttons say what happens, tag types are clearer, and a v1 import keeps v1's tags
+- Fix: Save on a job schedule now saves the new schedule. Before, after a dialog was closed with Esc, the next OK could also send the earlier action instead.
+- Fix: after you start a run or save a change, the page follows it and shows when it is done, refused or failed, with the reason. A button for a feature that is switched off now says so when you click it, with a link to the setting.
+- Fix: when you switch a feature on and the engine is missing a permission it needs, the page now says which one and which script adds it.
+- Fix: Read the policy list now reads and stores the list only. Before, it could run on without storing the list.
+- Fix: a v1 import now gives the rules the order v1 really used, so the tags match v1. Tag types v1 did not use are imported switched off, and tagging stays off until you have checked a Preview.
+- New: the Tag types page is split into users and devices. Each tag type shows its extension attribute and whether it is active, with real buttons; the values are under More info. An overview shows which extension attributes are in use.
+- New: Get Started is the first item in the main menu, with the number of open steps. The security image releases are under a new Security menu, as Release timeline.
+- New: the time zone setting is a list to pick from.
+- New: the scheduler's own runs show what it did with each job and why.
+
 ## 2.1.87 - A Pro install connects to Invardia support again
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Fix: a Pro install now stores the connection key Invardia sends when the licence is installed. Before, the key was not stored, so the install did not send its health reports.

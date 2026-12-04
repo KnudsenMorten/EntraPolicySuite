@@ -912,6 +912,15 @@ function Get-EpsCaSummary {
                 NotImpacted = @($r | Where-Object { -not $_.Impacted -and $_.Classification -ne 'ERROR' }).Count; Errors = @($r | Where-Object Classification -eq 'ERROR').Count; ByClass = $by }
 }
 
+function Get-EpsCaRequestOffRefusal {
+    # PURE. PREVIEW-WHEN-OFF (2.1.88, gate 2): while CAPolicyAnalyzer.Enabled is off only the read of the policy list
+    # (listOnly) runs; any other request is refused with this text ($null = it runs). job-entry.ps1 asks it BEFORE a run row
+    # or a Graph call (the tick lets an analyzer Preview request through: it may not read the request's scope).
+    param([Parameter(Mandatory)][hashtable]$Request, [bool]$FeatureOn)
+    if ($FeatureOn -or [bool]$Request.ListOnly) { return $null }
+    'the feature is switched off (CAPolicyAnalyzer.Enabled)'
+}
+
 function Invoke-EpsCaPolicyAnalyzer {
     <#
     .SYNOPSIS
@@ -926,8 +935,13 @@ function Invoke-EpsCaPolicyAnalyzer {
     # read-only review (EPS-CaManage: template, stage, diff, break-glass, the monitor) needs the rest
     $policies = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies' -All)
     & $Log 'Info' "read $($policies.Count) Conditional Access policies (read only - nothing is changed)"
+    # LISTONLY-1 (2.1.88, owner at a customer: "why does read the policy list not work" - the list was read, the review
+    # written, then the run hung for an hour and the list was never stored): the list is STORED AT ONCE, before any longer
+    # step (a policy whose body did not change keeps its last review); the reviews are stored again once they are made
+    Save-EpsCaPolicyList -ConnectionString $ConnectionString -Policies $policies
+    & $Log 'Info' "stored the policy list ($($policies.Count) policies) - the review of each policy comes next"
     $inv = try { Update-EpsCaInventory -ConnectionString $ConnectionString -Policies $policies -Version $Version -Log $Log } catch { & $Log 'Warning' "the Conditional Access review failed (the analysis goes on): $($_.Exception.Message)"; $null }
-    Save-EpsCaPolicyList -ConnectionString $ConnectionString -Policies $policies -Reviews $(if ($inv) { $inv.Reviews } else { @{} })
+    if ($inv) { Save-EpsCaPolicyList -ConnectionString $ConnectionString -Policies $policies -Reviews $inv.Reviews; & $Log 'Info' 'stored the review of each policy' }
     # the personas (CA-PERSONA): imported ONCE from the template library against the real policies, then read from
     # eps.CaPersona at each run - a change to a persona joins; the catalog is not read again
     try { $seeded = Initialize-EpsCaPersonas -ConnectionString $ConnectionString -Policies $policies; if ($seeded) { & $Log 'Info' "the persona list starts with $seeded personas imported once from the template library (edit them on the analyzer page)" } }
@@ -935,7 +949,8 @@ function Invoke-EpsCaPolicyAnalyzer {
     # TEMPLATE-UPDATES: the library this install imported is recorded ONCE as taken (a newer library is then only SHOWN)
     try { $base = Initialize-EpsCaTemplateBaseline -ConnectionString $ConnectionString; if ($base) { & $Log 'Info' "recorded the template library $((Get-EpsCaTemplateCatalog).library) as taken ($base templates): a newer library is shown under Conditional Access > Template updates, nothing changes by itself" } }
     catch { & $Log 'Warning' "the template baseline could not be recorded: $($_.Exception.Message)" }
-    if ($Request.ListOnly) { return @{ Analyses = @(); Impacted = 0; Codes = @(if ($inv -and $inv.Monitor) { @($inv.Monitor.Codes) } elseif (-not $inv) { 'eps-rule-0102' }) } }
+    # LISTONLY-1: "Read the policy list" ends HERE - no policy selection, no sign-in log, no analysis
+    if ($Request.ListOnly) { & $Log 'Info' "the policy list only: done ($($policies.Count) policies stored; no sign-ins read, nothing analysed)"; return @{ Analyses = @(); Impacted = 0; ListOnly = $true; Policies = $policies.Count; Codes = @(if ($inv -and $inv.Monitor) { @($inv.Monitor.Codes) } elseif (-not $inv) { 'eps-rule-0102' }) } }
     $plist = if (@($Request.Policies.Personas).Count) { @(Get-EpsCaEffectivePersonaList -ConnectionString $ConnectionString -Policies $policies) } else { @() }
     # the older series of a monitor (policyPrefixes / policyPatterns, before 2.0.24) are still honoured; the monitor's own
     # "left out" policies (excludePolicyIds, CA-LIMITS) are taken out at each run

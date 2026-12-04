@@ -1,5 +1,24 @@
 # What's new in Entra Policy Suite
 
+## 2.1.88 · 2026-12-04 · Feature update
+
+Buttons now say what happens, the Tag types page is clearer, and a v1 import keeps the tags v1 set.
+
+### New features
+
+- **Tag types by users and devices** - The Tag types page is split into users and devices. Each tag type shows its extension attribute, whether it is active, and real buttons. Values are under More info, and an overview shows the attributes in use.
+- **Get Started and Security in the menu** - Get Started is the first item in the main menu, with the number of open steps. The security image releases are under a new Security menu, as Release timeline.
+- **Time zone list** - The time zone setting is a list to pick from.
+- **What the scheduler did** - The scheduler's own runs show what it did with each job and why.
+
+### Fixes
+
+- **Schedule saves** - Save on a job schedule now saves the new schedule. Before, after a dialog was closed with Esc, the next OK could also send the earlier action instead.
+- **Every action shows its result** - After you start a run or save a change, the page shows when it is done, refused or failed, and why. A button for a switched-off feature says so when you click it.
+- **Missing permissions named** - When you switch a feature on and the engine is missing a permission it needs, the page now says which one and which script adds it.
+- **Read the policy list** - Read the policy list now reads and stores the list only. Before, it could run on without storing the list.
+- **v1 import keeps v1's tags** - A v1 import now gives the rules the order v1 really used, so the tags match v1. Tag types v1 did not use are imported switched off, and tagging stays off until you have checked a Preview.
+
 ## 2.1.87 · 2026-12-03 · Fix-only
 
 A Pro install connects to Invardia support again, and the first SuperAdmin can be named by Invardia support.

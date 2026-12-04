@@ -21,6 +21,11 @@
     Also save the plan as JSON (for review, or to hand to support).
 .PARAMETER Apply
     Print how to import: the files to upload on the web app's Import v1 page. Nothing is written.
+.PARAMETER V1Order
+    Pwsh7Sorted (the default): v1 runs on PowerShell 7, whose Group-Object hands the rule groups back sorted - the rules get
+    that order. InputOrder: v1 runs on Windows PowerShell 5.1 - the rules keep the CSV order.
+.PARAMETER V1Culture
+    The v1 server's culture (e.g. da-DK) - PowerShell 7 sorts in it. Empty (the default): the invariant culture.
 .PARAMETER ConnectionString
     No longer used (2.0.69): the script never connects to the database. Accepted so older command lines still run.
 .EXAMPLE
@@ -38,6 +43,8 @@ param(
     [string]$UserTaggingScript,
     [string]$OutFile,
     [switch]$Apply,
+    [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'Pwsh7Sorted',
+    [string]$V1Culture = '',
     [string]$ConnectionString,
     [switch]$Quiet
 )
@@ -49,7 +56,7 @@ $engine = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'eng
 . (Join-Path $engine 'EPS-Conditions.ps1')
 . (Join-Path $engine 'EPS-V1Import.ps1')
 
-$model = Read-EpsV1Data -Path $Path -UserTaggingScript $UserTaggingScript
+$model = Read-EpsV1Data -Path $Path -UserTaggingScript $UserTaggingScript -V1Order $V1Order -V1Culture $V1Culture
 
 function Show-EpsImportPlan($m) {
     Write-Host ''

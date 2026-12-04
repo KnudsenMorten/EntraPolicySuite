@@ -653,7 +653,9 @@ function ConvertFrom-EpsV1Upload {
     # the GUI's v1 import: the customer's Identity_Tagging*.csv / Device_Tagging*.csv (never a demo file - owner
     # 2026-10-29) -> the v1 cards (v1's grouping 1:1, ConvertTo-EpsRuleCards), their hints, the values this install's tag
     # types do not list yet, and a batch that adds them (append, or replace the rules an earlier v1 import made)
-    param([object[]]$Files, [Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType, [Parameter(Mandatory)]$Context, [object[]]$Current, [ValidateSet('append', 'replace-imported')][string]$Mode = 'append', [switch]$AddValues)
+    param([object[]]$Files, [Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType, [Parameter(Mandatory)]$Context, [object[]]$Current, [ValidateSet('append', 'replace-imported')][string]$Mode = 'append', [switch]$AddValues,
+          # V1-ORDER-1 (review B): the SAME v1 order as the Import v1 page - PowerShell 7 sorted (default) or the CSV order (5.1), in the v1 server's culture
+          [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'Pwsh7Sorted', [string]$V1Culture = '')
     $files =@(@($Files) | Where-Object { $null -ne $_ })
     if (-not $files.Count) { return @{ Error = 'choose the v1 CSV file(s) to read' } }
     if ($files.Count -gt 4) { return @{ Error = 'at most 4 files at a time' } }
@@ -678,7 +680,8 @@ function ConvertFrom-EpsV1Upload {
         foreach ($h in $vm.Hints) { $hints.Add($h.Message) }
         foreach ($k in $vm.Modes.Keys) { $tt = $Context.TagTypes["User:$k"]; if ($tt -and "$($tt.ValueMode)" -ne $vm.Modes[$k]) { $hints.Add("v1 sets ValueMode $($vm.Modes[$k]) for $k; this install uses $($tt.ValueMode) - change it on the Tag types page if v1 is right") } }
     }
-    $cards = @(ConvertTo-EpsRuleCards -Rows $rows -ObjectType $ObjectType)
+    $ordered = try { Get-EpsV1OrderedCards -Cards @(ConvertTo-EpsRuleCards -Rows $rows -ObjectType $ObjectType) -ObjectType $ObjectType -V1Order $V1Order -V1Culture $V1Culture } catch { return @{ Error = "$($_.Exception.Message)" } }
+    $cards = @($ordered.Cards); foreach ($h in @($ordered.Hints)) { if ($h) { $hints.Add($h.Message) } }
     if ($ObjectType -eq 'Device') { foreach ($c in $cards) { $c.TagValue = $c.TagValueAD } }
     foreach ($h in @(Get-EpsRuleHints -Cards $cards -Catalog $Context.Catalog -TagTypes $Context.TagTypes)) { $hints.Add($h.Message) }
     # a value the rules set that this install's tag type does not list: the save refuses it - add it on the Tag types page
@@ -733,6 +736,56 @@ function ConvertTo-EpsRuleCards {
     }
     $i = 0
     foreach ($c in $cards.Values) { $i++; $c.RuleId = "$($ObjectType.Substring(0,1))$i"; $c }
+}
+
+function Get-EpsV1Culture {
+    # V1-ORDER-1 (review A): PowerShell 7's Group-Object compares with the CURRENT culture of the v1 server, ignoring case
+    # ('da-DK' sorts 'Aarhus' after 'Zeta'). Empty = the invariant culture. An unknown name is refused, never guessed.
+    param([string]$Name)
+    if (-not "$Name".Trim()) { return [Globalization.CultureInfo]::InvariantCulture }
+    if ("$Name".Trim() -notmatch '^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8}){0,3}$') { throw "'$Name' is not a culture name (e.g. da-DK, en-US)" }
+    try { [Globalization.CultureInfo]::GetCultureInfo("$Name".Trim()) } catch { throw "'$Name' is not a culture this server knows (e.g. da-DK, en-US)" }
+}
+
+function Get-EpsV1OrderedCards {
+    <#
+      V1-ORDER-1 (2.1.88, framework V1-PARITY-1): the order v1 REALLY evaluates its rule groups in. v1 builds them with
+      Group-Object -Property Persona,TagType,TagValueAD,TagValueCloud,ConditionGroup (users) / TagType,TagValue,ConditionGroup
+      (devices) and, per object, the FIRST matching group of a tag type wins. On PowerShell 7 Group-Object hands its groups
+      back SORTED by those values (each compared in turn, as text, case-insensitive); on Windows PowerShell 5.1 in the order
+      they first appear. -V1Order Pwsh7Sorted (the default: what v1 on PowerShell 7 does) sorts the cards so; InputOrder keeps
+      the CSV order (5.1). A blank ConditionGroup is a random name in v1, so its place among groups that are otherwise equal is
+      random there: the CSV order is kept for those and a hint says so. PURE. Returns @{ Cards; Hints }.
+    #>
+    param([object[]]$Cards, [ValidateSet('User', 'Device')][string]$ObjectType, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'Pwsh7Sorted', [string]$V1Culture = '')
+    $list = @(@($Cards) | Where-Object { $_ })
+    $hints = [System.Collections.Generic.List[object]]::new()
+    if ($V1Order -eq 'Pwsh7Sorted' -and $list.Count -gt 1) {
+        $keys = if ($ObjectType -eq 'User') { @('Persona', 'TagType', 'TagValueAD', 'TagValueCloud') } else { @('TagType', 'TagValueAD') }
+        $ci = Get-EpsV1Culture -Name $V1Culture
+        $cmpText = { param($a, $b) [string]::Compare("$a", "$b", $ci, [Globalization.CompareOptions]::IgnoreCase) }
+        $random = [System.Collections.Generic.HashSet[string]]::new()
+        # a stable insertion sort (a few hundred cards at most): the CSV order decides every tie
+        $sorted = [System.Collections.Generic.List[object]]::new()
+        foreach ($c in $list) {
+            $at = $sorted.Count
+            for ($i = 0; $i -lt $sorted.Count; $i++) {
+                $o = $sorted[$i]; $d = 0
+                foreach ($k in $keys) { $d = & $cmpText $c[$k] $o[$k]; if ($d) { break } }
+                if (-not $d) {
+                    if ($c.V1ConditionGroup -and $o.V1ConditionGroup) { $d = & $cmpText $c.V1ConditionGroup $o.V1ConditionGroup }
+                    elseif ([string]::IsNullOrEmpty($c.V1ConditionGroup) -or [string]::IsNullOrEmpty($o.V1ConditionGroup)) { [void]$random.Add("$($o.TagType) = $(if ($o.TagValueCloud) { $o.TagValueCloud } else { $o.TagValueAD })$(if ($ObjectType -eq 'User') { " ($($o.Persona))" })") }
+                }
+                if ($d -lt 0) { $at = $i; break }
+            }
+            $sorted.Insert($at, $c)
+        }
+        $list = @($sorted)
+        foreach ($r in $random) { $hints.Add(@{ Code = 'V1OrderRandom'; Message = "${ObjectType} rules '$r': v1 gives a blank ConditionGroup a random name, so on PowerShell 7 its place among equal groups changes from run to run - the CSV order is kept; give the rows a ConditionGroup to fix the order" }) }
+    }
+    $i = 0
+    foreach ($c in $list) { $i++; $c.Order = 10 * $i; $c.RuleId = "$($ObjectType.Substring(0,1))$i" }
+    @{ Cards = @($list); Hints = @($hints) }
 }
 
 function Resolve-EpsV1ValueModes {

@@ -6,6 +6,18 @@
 
 Set-StrictMode -Off
 
+function Get-EpsTagRunOffRefusal {
+    # PURE. PREVIEW-WHEN-OFF (2.1.88, review D): the tick lets a tagging Preview REQUEST run while <Job>.Enabled is off. A
+    # tagging execution therefore checks itself before anything runs: a Preview request (Mode exactly 'Preview') runs; a run
+    # WITHOUT a request (it lost its request, or a late start) and any Apply need <Job>.Enabled and Platform.JobsEnabled on.
+    # Returns the reason it does not run, or $null.
+    param([Parameter(Mandatory)][string]$Job, [string]$Mode, [bool]$HasRequest, [bool]$FeatureOn, [bool]$JobsOn = $true)
+    if ($HasRequest -and "$Mode" -ceq 'Preview') { return $null }
+    if (-not $JobsOn) { return 'all jobs are switched off (Platform.JobsEnabled)' }
+    if (-not $FeatureOn) { return "the feature is switched off ($Job.Enabled)" }
+    $null
+}
+
 function Read-EpsTagTypes {
     param([Parameter(Mandatory)][string]$ConnectionString)
     $out = @{}

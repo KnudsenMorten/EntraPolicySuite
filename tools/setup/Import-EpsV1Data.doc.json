@@ -14,6 +14,8 @@
     { "name": "UserTaggingScript", "required": false, "default": "<Path>\\Entra-Policy-Suite\\Entra-ID-User-Tagging.ps1", "help": "for the attribute per tag type" },
     { "name": "OutFile", "required": false, "default": null, "help": "also save the plan as JSON" },
     { "name": "Apply", "required": false, "default": false, "help": "list the files to upload on the Import v1 page (nothing is written)" },
+    { "name": "V1Order", "required": false, "default": "Pwsh7Sorted", "help": "Pwsh7Sorted: v1 runs on PowerShell 7 (its rule groups sorted); InputOrder: Windows PowerShell 5.1 (the CSV order)" },
+    { "name": "V1Culture", "required": false, "default": "", "help": "the v1 server's culture, e.g. da-DK (empty = the invariant culture)" },
     { "name": "ConnectionString", "required": false, "default": null, "help": "no longer used - the script never connects to the database" }
   ],
   "readsOnly": [ "the v1 folder (never changed)" ],

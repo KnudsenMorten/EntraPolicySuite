@@ -117,7 +117,8 @@ function Read-EpsV1Data {
     .PARAMETER UserTaggingScript
         v1's Entra-ID-User-Tagging.ps1, for the attribute per tag type. Default: <root>\Entra-Policy-Suite\.
     #>
-    param([Parameter(Mandatory)][string]$Path, [string]$UserTaggingScript, [string]$DefaultVariablesPath, [hashtable]$Catalog)
+    # -V1Order (V1-ORDER-1): Pwsh7Sorted = v1 runs on PowerShell 7 (its groups sorted - the default); InputOrder = Windows PowerShell 5.1
+    param([Parameter(Mandatory)][string]$Path, [string]$UserTaggingScript, [string]$DefaultVariablesPath, [hashtable]$Catalog, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'Pwsh7Sorted', [string]$V1Culture = '')
     $data = if (Test-Path -LiteralPath (Join-Path $Path 'DATA') -PathType Container) { Join-Path $Path 'DATA' } else { $Path }
     if (-not (Test-Path -LiteralPath $data -PathType Container)) { throw "v1 folder not found: $Path" }
     $root = Split-Path -Parent $data
@@ -144,8 +145,10 @@ function Read-EpsV1Data {
     foreach ($h in $vm.Hints) { $hints.Add($h) }
     foreach ($k in $vm.Modes.Keys) { $t = $tagTypes["User:$k"]; if ($t) { $t.ValueMode = $vm.Modes[$k] } }
 
-    $userCards = @(ConvertTo-EpsRuleCards -Rows $userRows -ObjectType 'User')
-    $deviceCards = @(ConvertTo-EpsRuleCards -Rows $deviceRows -ObjectType 'Device')
+    $uo = Get-EpsV1OrderedCards -Cards @(ConvertTo-EpsRuleCards -Rows $userRows -ObjectType 'User') -ObjectType 'User' -V1Order $V1Order -V1Culture $V1Culture
+    $do = Get-EpsV1OrderedCards -Cards @(ConvertTo-EpsRuleCards -Rows $deviceRows -ObjectType 'Device') -ObjectType 'Device' -V1Order $V1Order -V1Culture $V1Culture
+    $userCards = @($uo.Cards); $deviceCards = @($do.Cards)
+    foreach ($h in @($uo.Hints) + @($do.Hints)) { if ($h) { $hints.Add($h) } }
     foreach ($h in (Get-EpsRuleHints -Cards ($userCards + $deviceCards) -Catalog $Catalog -TagTypes $tagTypes)) { $hints.Add($h) }
 
     # the closed value list per tag type = every value the rules use + the fallback; generated Exchange values as a pattern
@@ -161,6 +164,11 @@ function Read-EpsV1Data {
         if (-not $values[$k]) { $values[$k] = [System.Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase) }
         foreach ($v in @($t.FallbackAD, $t.FallbackCloud)) { if ($v) { [void]$values[$k].Add($v) } }
     }
+    # V1-PARITY-1 (2.1.88): a SHIPPED tag type no v1 rule names (e.g. Company, which copies companyName when no rule
+    # matches) was never written by v1 - it is imported switched OFF, so the first run writes nothing v1 did not write
+    $usedTypes = @{}; foreach ($c in $userCards + $deviceCards) { $usedTypes["$($c.ObjectType):$($c.TagType)".ToLowerInvariant()] = $true }
+    foreach ($k in @($tagTypes.Keys)) { $t = $tagTypes[$k]; if ($t.Shipped -and -not $usedTypes[$k.ToLowerInvariant()]) { $t.Enabled = $false; $t.V1Unused = $true } }
+
     $tagValues = foreach ($k in $values.Keys) { foreach ($v in $values[$k]) {
         @{ ObjectType = $k.Split(':')[0]; TagType = $k.Split(':')[1]; Value = $v; IsPattern = ($v -match '[*?]') } } }
 
@@ -197,7 +205,7 @@ function Read-EpsV1Data {
     if ($serviceTags.Count) { $settings['NamedLocations.Region'] = 'westeurope' }   # v1 hard-coded it (D4: today's value is the default)
 
     [pscustomobject]@{
-        Source = $data; Files = $files; AttributeMap = $attrMap
+        Source = $data; Files = $files; AttributeMap = $attrMap; V1Order = $V1Order; V1Culture = $V1Culture
         TagTypes = @($tagTypes.Values); TagValues = @($tagValues)
         UserRules = $userCards; DeviceRules = $deviceCards
         UserRowCount = $userRows.Count; DeviceRowCount = $deviceRows.Count
@@ -223,7 +231,7 @@ function Read-EpsV1Upload {
         a private temporary folder in v1's layout (DATA + Entra-Policy-Suite), read there, and the folder is removed. The
         user tagging script is only searched for its attribute lines - never run. Returns @{ Model; Files } or @{ Error }.
     #>
-    param([object[]]$Files)
+    param([object[]]$Files, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'Pwsh7Sorted', [string]$V1Culture = '')
     $files = @(@($Files) | Where-Object { $null -ne $_ })
     if (-not $files.Count) { return @{ Error = 'choose the v1 files to read (from v1''s DATA folder)' } }
     if ($files.Count -gt $script:EpsV1UploadNames.Count) { return @{ Error = "at most $($script:EpsV1UploadNames.Count) files" } }
@@ -245,7 +253,7 @@ function Read-EpsV1Upload {
         foreach ($d in $data, $scr, $fn) { [void](New-Item -ItemType Directory -Path $d -Force) }
         foreach ($k in $seen.Keys) { [IO.File]::WriteAllText((Join-Path $(if ($k -like '*.ps1') { $scr } elseif ($k -like '*.psm1') { $fn } else { $data }) $k), $seen[$k], [Text.UTF8Encoding]::new($false)) }
         try {
-            $m = Read-EpsV1Data -Path $root -UserTaggingScript (Join-Path $scr 'Entra-ID-User-Tagging.ps1') -DefaultVariablesPath (Join-Path $fn 'Automation-DefaultVariables.psm1')
+            $m = Read-EpsV1Data -Path $root -UserTaggingScript (Join-Path $scr 'Entra-ID-User-Tagging.ps1') -DefaultVariablesPath (Join-Path $fn 'Automation-DefaultVariables.psm1') -V1Order $V1Order -V1Culture $V1Culture
             $m.Source = 'upload: ' + (@($seen.Keys) -join ', ')
             $out = @{ Model = $m; Files = @($seen.Keys) }
         } catch { $out = @{ Error = "the files could not be read: $($_.Exception.Message.Replace($root, 'upload'))" } }
@@ -307,5 +315,14 @@ function Get-EpsV1ImportPlan {
     $sv = @{}; foreach ($r in (& $q 'SELECT Tag FROM eps.ServiceTagLocation')) { $sv[([string]$r.Tag).ToLowerInvariant()] = $true }
     & $area 'Service tags' @(foreach ($t in $Model.ServiceTags) { [ordered]@{ key = $t.Tag; state = $(if ($sv[([string]$t.Tag).ToLowerInvariant()]) { 'same' } else { 'add' }); text = '' } })
     $sum = @(foreach ($a in $areas) { "$($a.area): $($a.add) new, $($a.change) changed$(if ($a.Contains('replaces')) { ", replaces $($a.replaces) from an earlier v1 import, keeps $($a.keeps) made in the app" })" }) -join '; '
-    [ordered]@{ source = "$($Model.Source)"; areas = @($areas); hints = @(foreach ($h in @($Model.Hints)) { "$($h.Message)" }); notMoved = @($Model.NotMigrated); summary = $sum }
+    # V1-PARITY-1 (2.1.88): the shipped tag types no v1 rule names are imported OFF - named before anything is written
+    # (the same rule as the write: a type that already has its row stays as it is; one a rule made in the app uses is used)
+    $appUsed = @{}; foreach ($r in (& $q "SELECT 'User' AS ObjectType, TagType FROM eps.UserTagRule WHERE ISNULL(Source, '') <> 'v1-import' UNION SELECT 'Device', TagType FROM eps.DeviceTagRule WHERE ISNULL(Source, '') <> 'v1-import'")) { $appUsed["$($r.ObjectType):$($r.TagType)".ToLowerInvariant()] = $true }
+    $off = @(@($Model.TagTypes) | Where-Object { $_.V1Unused -and -not $tt["$($_.ObjectType):$($_.Name)"] -and -not $appUsed["$($_.ObjectType):$($_.Name)".ToLowerInvariant()] } | ForEach-Object { "$($_.ObjectType)/$($_.Name)$(if ($_.FallbackFromProperty) { " (it would copy $($_.FallbackFromProperty))" })" })
+    # V1-ORDER-1 (2.1.88): which order of v1's rule groups the plan uses
+    $cult = if ("$($Model.V1Culture)".Trim()) { "the culture $("$($Model.V1Culture)".Trim())" } else { 'the invariant culture' }
+    $order = if ("$($Model.V1Order)" -eq 'InputOrder') { 'Windows PowerShell 5.1: the rules keep the order of the CSV rows' } else { "PowerShell 7: the rules are in the order v1's Group-Object gives them there (sorted by persona, tag type, values and ConditionGroup, compared in $cult, ignoring case) - the first matching rule per tag type wins, as in v1" }
+    [ordered]@{ source = "$($Model.Source)"; areas = @($areas); hints = @(foreach ($h in @($Model.Hints)) { "$($h.Message)" }); notMoved = @($Model.NotMigrated); summary = $sum
+        v1Order = "$(if ($Model.V1Order) { $Model.V1Order } else { 'Pwsh7Sorted' })"; v1Culture = "$($Model.V1Culture)".Trim(); orderText = $order; tagTypesOff = @($off)
+        taggingOff = 'After the import user and device tagging are switched OFF until you check a Preview against your v1 tags.' }
 }

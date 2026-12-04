@@ -1126,7 +1126,7 @@ function Get-EpsUpdateRunningWork {
                             $ej = $epsJobOf[$j]
                             # its run row = the job's run that started with it (the watchdog's own match: from 2 min before)
                             $rr = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $ej; s = $st.AddMinutes(-2) } -Query "SELECT TOP (1) RunId, ProgressAtUtc FROM eps.Run WHERE Job = @j AND StartedAtUtc >= @s ORDER BY StartedAtUtc")[0]
-                            $lines = if ($rr) { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ r = $rr.RunId } -Query 'SELECT COUNT(*) FROM eps.RunLog WHERE RunId = @r') } else { 0 }
+                            $lines = if ($rr) { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ r = $rr.RunId } -Query 'SELECT COUNT(*) FROM eps.RunLog WHERE RunId = @r AND Seq < 1000000000') } else { 0 }   # (review C: the watchdog's own lines, Seq 1,000,000,000+, are not the job's log - they never count as alive)
                             $dur = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $ej } -Query "SELECT TOP 10 DATEDIFF(second, StartedAtUtc, EndedAtUtc) / 60.0 AS M FROM eps.Run WHERE Job = @j AND EndedAtUtc IS NOT NULL AND Status IN ('Succeeded', 'PartlyFailed') ORDER BY StartedAtUtc DESC" | ForEach-Object { [double]$_.M })
                             $hv = Get-EpsHungExecutionVerdict -StartedUtc $st -Durations $dur -LogLines $lines -ProgressAtUtc $(if ($rr) { $rr.ProgressAtUtc }) -NowUtc $NowUtc
                             if ($hv.Hung -and (& $OnHung $j "$($e.name)" $st $hv $ej $(if ($rr) { $rr.RunId }))) {

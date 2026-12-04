@@ -47,7 +47,12 @@ Say "start$(if ($env:CONTAINER_APP_REPLICA_NAME) { " ($env:CONTAINER_APP_REPLICA
 # STALL-1 (framework 8.18): the work jobs report their progress, and end themselves when the engine marks the run stalled
 # (EPS-Watchdog.ps1); the jobs without a running run row (the checks, the setup, the GUI) have nothing to watch
 if ($Job -notin 'Tick', 'Wake', 'Web', 'DbInit', 'SupportAccess', 'SupportRead', 'Config', 'MailProbe') {
-    Say (Start-EpsRunWatchdog -ConnectionString $ConnectionString -Job $Job -StartedUtc $script:__started -MayStop:($Job -notin $script:EpsStallNeverStop))
+    # JOB-PROGRESS (2.1.88, reviews B-D): the watchdog's look is also a line of the run's log - written as THIS job (the
+    # engine's role holds RunLog INSERT; the scheduler's does not, so the statement lives here, never in EPS-Watchdog.ps1),
+    # in its own Seq range, and not at all when the job's log level is Off (the line is still printed)
+    $wdLogOff = try { $Job -in $script:EpsLogFeatures -and (Get-EpsLogLevel -ConnectionString $ConnectionString -Feature $Job) -eq 'Off' } catch { $false }
+    $wdLogSql = if ($wdLogOff) { '' } else { "INSERT INTO eps.RunLog (RunId, Seq, Level, Message) SELECT @r, @s, N'Info', @m WHERE EXISTS (SELECT 1 FROM eps.Run WHERE RunId = @r AND Status = 'Running')" }
+    Say (Start-EpsRunWatchdog -ConnectionString $ConnectionString -Job $Job -StartedUtc $script:__started -MayStop:($Job -notin $script:EpsStallNeverStop) -RunLogSql $wdLogSql)
 }
 # V1-PARITY P16: this job's log level (Log.Level.<Job>: Off / Normal / Verbose); warnings and errors are always kept
 $script:__logLevel = if ($Job -in $script:EpsLogFeatures) { Get-EpsLogLevel -ConnectionString $ConnectionString -Feature $Job } else { 'Normal' }
@@ -263,13 +268,22 @@ WHERE q.RequestId = @id AND q.Job = 'CAPolicyAnalyzer' AND q.Status = 'Dispatche
         $v = ConvertTo-EpsCaRequest -Body $body
         if (-not $v.Ok) { Say "$label`: $($v.Error)"; if ($reqId) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [guid]$reqId; t = $v.Error } -Query "UPDATE eps.JobRequest SET Status = 'Failed', StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id" | Out-Null }; exit 2 }
         if ($monitor) { $v.Request.Monitor = $monitor }
+        # PREVIEW-WHEN-OFF (2.1.88, gate 2): the tick lets an analyzer request through while CAPolicyAnalyzer.Enabled is off
+        # (it may not read the request's scope) - HERE only the read of the policy list (listOnly) runs then; anything else is
+        # refused, before a run row, a Graph call or anything else
+        $offWhy = if ($reqId) { Get-EpsCaRequestOffRefusal -Request $v.Request -FeatureOn ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CAPolicyAnalyzer.Enabled' -Default 'false')" -eq 'true') }
+        if ($offWhy) {
+            Say "$label`: refused - $offWhy (only the read of the policy list runs while it is off)"
+            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [guid]$reqId; t = $offWhy } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id" | Out-Null
+            exit 0
+        }
         $scope = ([ordered]@{ monitor = $(if ($monitor) { $monitor } else { $null }); request = $(if ($reqId) { $reqId } else { $null }) } | ConvertTo-Json -Compress)   # the tick matches this text (overlap guard per monitor)
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; s = $scope } -Query "INSERT INTO eps.Run (RunId, Job, Mode, Scope) VALUES (@id, 'CAPolicyAnalyzer', 'Preview', @s)" | Out-Null
         $script:__seq = 0
         $log = { param($level, $msg) if (-not (Test-EpsLogLine -Level $script:__logLevel -Line $level)) { return }; $script:__seq++; Say "$level $msg"; Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $runId; s = $script:__seq; l = $level; m = $msg } -Query 'INSERT INTO eps.RunLog (RunId, Seq, Level, Message) VALUES (@r, @s, @l, @m)' | Out-Null }
         $ok = $false; $res = $null; $failText = ''
         try {
-            & $log 'Info' "$label - $($v.Request.Mode), read only (nothing in the tenant is changed)"
+            & $log 'Info' "$label - $(if ($v.Request.ListOnly) { 'the policy list only (no sign-ins)' } else { $v.Request.Mode }), read only (nothing in the tenant is changed)"
             $res = Invoke-EpsCaPolicyAnalyzer -ConnectionString $ConnectionString -Request $v.Request -RunId $runId -Version $version -Log $log
             $ok = $true
         } catch { $failText = "$($_.Exception.Message)"; & $log 'Error' $failText }
@@ -281,7 +295,7 @@ WHERE q.RequestId = @id AND q.Job = 'CAPolicyAnalyzer' AND q.Status = 'Dispatche
             # MAIL-RETRY (2.1.74; 2.1.75 review L2): the next cycle of this monitor - this finished run supersedes every older
             # un-mailed impact alert of the monitor (impacted or not); this run's own failed send waits for the tick
             if ($monitor) { try { $ar = Invoke-EpsCaAlertResend -ConnectionString $ConnectionString -Monitor $monitor -SkipRunId $runId -Version $version; foreach ($l in $ar.Lines) { & $log 'Info' $l } } catch { & $log 'Warning' "the alert resend failed: $($_.Exception.Message)" } }
-            if ($reqId) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [guid]$reqId; s = $(if ($ok) { 'Done' } else { 'Failed' }); t = $(if ($ok) { "$(@($res.Analyses).Count) policy(ies), $(if ($res.Partial) { 'at least ' })$($res.Impacted) impacted$(if ($res.Partial) { " - partial: $($res.PartialWhy)" })" } else { 'the analysis failed - see its log' }) } -Query 'UPDATE eps.JobRequest SET Status = @s, StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id' | Out-Null }
+            if ($reqId) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [guid]$reqId; s = $(if ($ok) { 'Done' } else { 'Failed' }); t = $(if ($ok -and $res.ListOnly) { "the policy list was read: $($res.Policies) policy(ies) stored" } elseif ($ok) { "$(@($res.Analyses).Count) policy(ies), $(if ($res.Partial) { 'at least ' })$($res.Impacted) impacted$(if ($res.Partial) { " - partial: $($res.PartialWhy)" })" } else { 'the analysis failed - see its log' }) } -Query 'UPDATE eps.JobRequest SET Status = @s, StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id' | Out-Null }
         }
         exit $(if ($ok) { 0 } else { 1 })
     }
@@ -588,6 +602,17 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
         if ($mode -notin 'Preview', 'Apply') { Say "setting $Job.Mode = '$mode' is not Preview or Apply - running Preview"; $mode = 'Preview' }
         $approved = $null; $scope = $null
         Say "scheduled run: $mode"
+    }
+    # PREVIEW-WHEN-OFF (2.1.88, review D): the tick lets a tagging Preview REQUEST run while the feature is off - so this
+    # execution checks itself: a run without a request (it lost its request, or a late start) and any Apply needs
+    # <Job>.Enabled and Platform.JobsEnabled on; otherwise nothing runs (no run row, no Graph call), and a request is Refused
+    $offWhy = Get-EpsTagRunOffRefusal -Job $Job -Mode "$mode" -HasRequest ([bool]$req) `
+        -FeatureOn ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$Job.Enabled" -Default 'false')" -eq 'true') `
+        -JobsOn ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.JobsEnabled' -Default 'true')" -eq 'true')
+    if ($offWhy) {
+        Say "skipped: $offWhy - nothing runs$(if ($req) { " (request $($req.RequestId) refused)" })"
+        if ($req) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $req.RequestId; t = $offWhy } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id" | Out-Null }
+        exit 0
     }
     $guard = @{}
     foreach ($k in (Get-EpsGuardDefaults).Keys) { $v = Get-EpsSetting -ConnectionString $ConnectionString -Name "$Job.Guard.$k" -Default $null; if ($null -ne $v) { $guard[$k] = [double]$v } }
