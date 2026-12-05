@@ -28,6 +28,10 @@ $script:EpsLicenceClaimProduct = 'entrapolicysuite'
 $script:EpsLicenceBase      = 'https://invardia.com'
 $script:EpsLicenceUpgradeUrl = 'invardia.com'
 $script:EpsLicenceCacheSeconds = 60
+# LICENCE-PRODUCT-SIGNED (framework §12.6c): $false = a licence whose SIGNED payload names no product (issued before format
+# revision 2) is still accepted - the transition. Set to $true in the release after Invardia confirms EPS's live licences
+# were re-issued with the product signed in. A payload that names ANOTHER product is refused either way.
+$script:EpsLicenceRequireSignedProduct = $false
 $script:EpsProFeatures = @('api', 'mcp', 'passkey-tracker', 'licence-optimisation', 'stale-identities', 'policy-as-code', 'msp')
 # what the License page calls them, and whether this release ships them (a licensed feature not shipped yet says so)
 $script:EpsProFeatureLabels = @{
@@ -73,21 +77,36 @@ function Resolve-EpsLicenceStatus {
            TenantIds; ValidFrom; ValidTo; GraceUntil; Limits }
       Every rule is the framework verifier's (Resolve-AitLicenseStatus); EPS adds two: a file for ANOTHER product is
       Invalid, and `limits` is read only from the verified payload bytes (a `limits` outside the payload is never read).
+      LICENCE-PRODUCT-SIGNED (framework §12.6c, 2.1.89): the product is read ONLY from the SIGNED payload, after the
+      signature check - the envelope's `product` sits outside the signed bytes and decides nothing. A payload `product` that is not
+      'EntraPolicySuite' (case-sensitive, Invardia's catalogue code) = Invalid, "this licence is for <product>"
+      (WrongProduct = $true). A payload without `product` (issued before format revision 2) is accepted during the
+      transition; -RequireProduct (default $script:EpsLicenceRequireSignedProduct, $false until Invardia confirms EPS's live
+      licences were re-issued) then makes it Invalid. Free (Community) behaviour never depends on any of this.
     #>
-    param([AllowNull()][object]$Document, [AllowNull()][string[]]$TrustedCertsB64, [AllowNull()][object]$Now)
+    param([AllowNull()][object]$Document, [AllowNull()][string[]]$TrustedCertsB64, [AllowNull()][object]$Now,
+          [bool]$RequireProduct = $script:EpsLicenceRequireSignedProduct)
     $r = [pscustomobject]@{ Status = 'Missing'; Reason = 'no licence'; Customer = ''; Sku = ''; LicenseId = ''; Features = @(); TenantIds = @()
-                            ValidFrom = $null; ValidTo = $null; GraceUntil = $null; Limits = $null }
+                            ValidFrom = $null; ValidTo = $null; GraceUntil = $null; Limits = $null; Product = ''; WrongProduct = $false }
     if ($null -eq $Document -or ($Document -is [string] -and -not "$Document".Trim())) { return $r }
     $today = if ($Now) { ([datetime]$Now).Date } else { (Get-Date).Date }
     $certs = @($TrustedCertsB64 | Where-Object { $_ }); if (-not $certs.Count) { $certs = @($script:EpsLicenceTrustedCertsB64) }
     try {
         $doc = if ($Document -is [string]) { "$Document" | ConvertFrom-Json } else { $Document }
         if (-not $doc.payloadB64 -or -not $doc.signature) { throw 'not an Invardia licence file (payloadB64 / signature missing)' }
-        if ("$($doc.product)".Trim() -and "$($doc.product)".Trim() -ine $script:EpsLicenceProduct) { $r.Status = 'Invalid'; $r.Reason = "a licence for $($doc.product), not for Entra Policy Suite"; return $r }
         $pb = [Convert]::FromBase64String("$($doc.payloadB64)"); $sb = [Convert]::FromBase64String("$($doc.signature)")
         $ok = $false; foreach ($c in $certs) { if (Test-EpsLicenceSignature -PayloadBytes $pb -SignatureBytes $sb -PublicCertB64 $c) { $ok = $true; break } }
         if (-not $ok) { $r.Status = 'Invalid'; $r.Reason = 'the signature does not verify (not issued by Invardia, or changed)'; return $r }
         $p = [System.Text.Encoding]::UTF8.GetString($pb) | ConvertFrom-Json
+        # LICENCE-PRODUCT-SIGNED: the SIGNED product, never the envelope's
+        $pp = $p.PSObject.Properties['product']
+        $prod = if ($pp -and $null -ne $pp.Value) { "$($pp.Value)".Trim() } else { '' }
+        $r.Product = $prod
+        if ($prod -and $prod -cne $script:EpsLicenceProduct) {
+            $shown = ($prod -replace '[^A-Za-z0-9 ._-]', '').Trim(); if ($shown.Length -gt 60) { $shown = $shown.Substring(0, 60) }
+            $r.Status = 'Invalid'; $r.WrongProduct = $true; $r.Reason = "this licence is for $(if ($shown) { $shown } else { 'another product' }), not for Entra Policy Suite"; return $r
+        }
+        if (-not $prod -and $RequireProduct) { $r.Status = 'Invalid'; $r.Reason = 'this licence does not name its product in the signed part (issued before the product was signed in) - ask Invardia for a re-issued licence'; return $r }
         $r.Customer = "$($p.customer)"; $r.Sku = "$($p.sku)"; $r.LicenseId = "$($p.licenseId)"
         $r.Features = @($p.features | Where-Object { $_ }); $r.TenantIds = @($p.tenantIds | Where-Object { $_ })
         if ($p.PSObject.Properties.Name -contains 'limits') { $r.Limits = ConvertTo-EpsLicenceLimits -Value $p.limits }

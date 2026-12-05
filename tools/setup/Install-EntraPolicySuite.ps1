@@ -127,6 +127,11 @@
     Community only: yes connects this install to Invardia (health reports from the support link, and "update now"); no
     keeps it anonymous (it sends nothing but the nightly question which release is approved). Without it the install asks
     once when it runs interactively; the default answer is no. A re-run keeps an earlier yes; no takes it back.
+.PARAMETER WebAppAlwaysOn
+    The web app keeps one copy running around the clock (24x7). Off by default: the web app starts on demand (it stops
+    when nobody uses it; the first page after a quiet period takes up to about a minute) - the jobs never depend on it.
+    The install writes it as the setting 'Web app runs around the clock' (Settings > General); from then on that setting
+    decides and the update job applies a change. A re-run without the switch keeps the web app's size, replicas and tags.
 .EXAMPLE
     # the install: two lines. The launcher downloads the release, checks it and runs this script with the same parameters
     # (add -WhatIf at the end of line 2 to see the plan first; nothing is created in Azure)
@@ -193,7 +198,10 @@ param(
     [switch]$ConfirmedFromInside,
     # OPT-IN-1 (owner 2026-11-11 "Ask at install (opt-in)"): Community only - "Connect this install to Invardia: health
     # reports + updates on request". yes / no answers it; empty = asked once when the install runs interactively (default no).
-    [ValidateSet('', 'yes', 'no')][string]$ConnectToInvardia = ''
+    [ValidateSet('', 'yes', 'no')][string]$ConnectToInvardia = '',
+    # WEBAPP-ONDEMAND-1 (owner 2026-11-29): the web app around the clock (24x7) instead of on demand (the default). Written as
+    # the setting Platform.WebAppAlwaysOn; from then on the setting decides and the update job applies it (never the web app)
+    [switch]$WebAppAlwaysOn
 )
 $ErrorActionPreference = 'Stop'
 $docUrl = 'https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Install-EntraPolicySuite when EPS is public there (DOC-LINKS)
@@ -214,7 +222,9 @@ $netPlan = Get-EpsNetworkPlan -P @{ PrivateNetwork = [bool]$PrivateNetwork; Vnet
 if (-not $netPlan.Ok) { Finish 2 "Refused: $($netPlan.Reason)" }
 
 # ---- sign in (a Support-app session or a test can provide the token source instead) ----
-$person = if ($global:EPS_TokenProvider -and $global:EPS_InstallPerson -and (-not "$($global:EPS_SignInTenant)" -or "$($global:EPS_SignInTenant)" -eq "$TenantId")) { $global:EPS_InstallPerson } else { Connect-EpsSignedIn -TenantId "$TenantId" }
+# INSTALL-HANDOFF check 2 (owner decision e05da3df, 2.1.89): a handed-over APP token is accepted only from the Invardia Support
+# app recorded for this environment (-SupportAppId, from the install answers) in this tenant - any other is refused, said
+$person = try { Connect-EpsSetupSignIn -TenantId "$TenantId" -SupportAppId $SupportAppId } catch { Finish 2 "$($_.Exception.Message)" }
 Write-Host "Signed in as $($person.Upn)" -ForegroundColor Cyan
 # framework §5.5 (owner 2026-11-04, OPEN-30): a new install goes in rg-eps; an install in the old default
 # rg-entrapolicysuite keeps it, so a re-run without -ResourceGroup never starts a second install next to it
@@ -250,6 +260,7 @@ if ($rgOnly) { Write-Host "Rights on resource group $ResourceGroup only: the res
 
 $names = Resolve-EpsInstallNames -TenantId "$TenantId" -SubscriptionId "$SubscriptionId" -ResourceGroup $ResourceGroup -Private:([bool]$netPlan.Private)
 if ($names.Legacy) { Write-Host "An install made before 2.0.55: it keeps its Azure resource names (suffix $($names.Suffix))." -ForegroundColor Cyan }
+elseif ("$($names.Suffix)".Length -eq 6) { Write-Host "An existing install (made before 2.1.89): it keeps its Azure resource names (token $($names.Suffix))." -ForegroundColor Cyan }
 if (-not $netPlan.Private) {
     # a private install stays private: a run without -PrivateNetwork would put a public environment next to it
     $privEnv = (Get-EpsInstallNames -TenantId "$TenantId" -SubscriptionId "$SubscriptionId" -ResourceGroup $ResourceGroup -Private -Legacy:([bool]$names.Legacy)).Environment
@@ -259,6 +270,9 @@ if (-not $netPlan.Private) {
 $ctx = @{ TenantId = "$TenantId"; SubscriptionId = "$SubscriptionId"; Location = $Location; Names = $names; Version = $version; SolutionRoot = $sol; Person = $person; Identities = @{}; ExcludeGraphRoles = @($ExcludeGraphRole); RenameJobs = [bool]$RenameJobs; Ring = $Ring; SqlLocation = $SqlLocation
     SqlAdminGroup = $(if ($SqlAdminGroupId) { @{ ObjectId = $SqlAdminGroupId.ToLowerInvariant(); Name = $(if ($SqlAdminGroupName) { $SqlAdminGroupName } else { "group $SqlAdminGroupId" }) } })
     ReplaceSqlAdminGroup = [bool]$ReplaceSqlAdminGroup
+    # WEBAPP-ONDEMAND-1: $true only when -WebAppAlwaysOn is given (a NEW web app starts with one replica + the tag, and the
+    # setting is written); $null = not said (a new app on demand; a re-run keeps what the app has)
+    WebAppAlwaysOn = $(if ($WebAppAlwaysOn) { $true } else { $null })
     # INSTALL-PRO (2.0.86): the Pro launcher (invardia.com/support/eps/, its INSTALL-CHANNEL line says 'pro') runs this
     # installer in its own process with EPS_INSTALL_CHANNEL=pro - the update job then asks Invardia for the licence. Not a
     # parameter: the two install lines stay the same for both editions; a licence is never part of them.
@@ -292,7 +306,7 @@ if (Test-Path -LiteralPath $stateFile) {
 # -Resume (as SI / PIM): only when an interrupted install of THIS version and resource group is there to continue
 if ($Resume -and -not $completed.Count) { Write-Host "Nothing to resume: no interrupted install of $version in $ResourceGroup ($stateFile). Run the same command without -Resume to install." -ForegroundColor Red; exit 2 }
 # the Invardia Support app's starting level (the database setup job writes it once, only when no level is there yet)
-if ($SupportAppId) { $ctx.SupportSeed = @{ AppId = $SupportAppId.ToLowerInvariant(); Level = $(if ($SupportAccess -eq 'read') { 'troubleshoot' } else { $SupportAccess }) } }
+if ($SupportAppId) { $ctx.SupportSeed = @{ AppId = $SupportAppId.ToLowerInvariant(); Level = $SupportAccess } }   # review G: 'read' is seeded as 'read' (read only, never admin - SUPPORT-ACCESS-1)
 
 Write-Host ''
 Write-Host "Entra Policy Suite $version -> subscription $($subInfo.displayName) ($SubscriptionId), $ResourceGroup, $Location" -ForegroundColor Cyan

@@ -274,6 +274,12 @@
       "help": "Community only: yes connects this install to Invardia (health reports from the support link + update now); no keeps it anonymous; empty = asked once when interactive (default no). A re-run keeps an earlier yes; no takes it back"
     },
     {
+      "name": "WebAppAlwaysOn",
+      "required": false,
+      "default": false,
+      "help": "the web app runs around the clock (24x7) instead of on demand (the default); written as the setting Platform.WebAppAlwaysOn, which the update job applies from then on. A re-run without it keeps the web app's size, replicas and tags"
+    },
+    {
       "name": "Location",
       "required": false,
       "default": "westeurope",

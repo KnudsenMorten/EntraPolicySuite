@@ -24,22 +24,163 @@ function Get-EpsUpdateRing {
     return 3
 }
 
-function Invoke-EpsUpdateHttp {
-    <# One request, never throws: @{ status; body; error }. 0 = not reached. The install key is never in 'error'. #>
+# ---- UPDATE-RETRY-AFTER-1 (framework, Invardia 2026-12-04, all products): invardia.com answers a call during its own deploy
+# with 503 + Retry-After: 30. Every call EPS makes to Invardia (update pull / head / signal / runs + events, the licence knock,
+# its pull and the install-key claim, the install package, the support link's records and reads) on a 503 or 429: waits the
+# Retry-After seconds (30 s when the header is missing) and asks again, 3 attempts in all, then gives this check up as
+# before. A Retry-After ABOVE 120 s ("slow down") = this check is given up at once and asked again only at the next
+# scheduled check - never sooner. A run-start wake-up check (the tick's start-of-run checks: Invoke-EpsUpdateExpediteCheck)
+# never retries - the next one comes soon. A heartbeat (one support link cycle) whose call met a 503 / 429 it gave up on
+# does not ask the next Invardia call in the same beat. Never a hang: at most 2 waits of at most 120 s per call.
+$script:EpsInvardiaRetry = @{ Attempts = 3; DefaultWaitSeconds = 30; MaxWaitSeconds = 120 }
+$script:EpsInvardiaSleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds }   # the test seam
+$script:EpsInvardiaCallMode = 'retry'   # 'retry' | 'wakeup' (Use-EpsInvardiaCallMode sets it for one block)
+$script:EpsInvardiaBeat = $null          # inside a support link cycle: @{ Met = '' } - Met set = the rest of the beat is not asked
+
+function Get-EpsRetryAfterSeconds {
+    <# PURE. A Retry-After value (delta seconds, an HTTP date = the seconds until then, a .NET RetryConditionHeaderValue, or a
+       one-item list of them) -> whole seconds (>= 0); -1 when there is NONE (the caller waits 30 s); -2 when it is there but
+       UNPARSABLE (UPDATE-RETRY-AFTER-1, review G: the caller gives this check up - never a guessed default). #>
+    param([AllowNull()]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $Value) { return -1 }
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [double]) { return $(if ($Value -ge 0) { [int][math]::Ceiling([double]$Value) } elseif ($Value -eq -1) { -1 } else { -2 }) }
+    if ($Value -is [System.Net.Http.Headers.RetryConditionHeaderValue]) {
+        if ($null -ne $Value.Delta) { return [int][math]::Max(0, [math]::Ceiling(([TimeSpan]$Value.Delta).TotalSeconds)) }
+        if ($null -ne $Value.Date) { return [int][math]::Max(0, [math]::Ceiling(($Value.Date.Value.UtcDateTime - $NowUtc.ToUniversalTime()).TotalSeconds)) }
+        return -2
+    }
+    if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) { $Value = @($Value)[0]; if ($null -eq $Value) { return -1 } }
+    $s = "$Value".Trim()
+    if (-not $s) { return -1 }
+    $n = 0
+    if ([int]::TryParse($s, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $n }
+    if ($s -match '^-\d+$') { return -1 }   # a negative number (the transport's own "none" marker as text) = none
+    # an HTTP date (RFC 7231 IMF-fixdate, e.g. 'Fri, 05 Dec 2026 10:00:00 GMT') = the seconds until then
+    $d = [datetimeoffset]::MinValue
+    if ([datetimeoffset]::TryParseExact($s, 'r', [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d) -or
+        [datetimeoffset]::TryParse($s, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { return [int][math]::Max(0, [math]::Ceiling(($d.UtcDateTime - $NowUtc.ToUniversalTime()).TotalSeconds)) }
+    -2
+}
+
+function Get-EpsResponseRetryAfter {
+    <# UPDATE-RETRY-AFTER-1 (review I): the Retry-After of an HTTP response (an HttpResponseMessage) - the PARSED header first;
+       .NET gives $null for a value it cannot parse, so then the RAW header text (TryGetValues / NonValidated) goes to
+       Get-EpsRetryAfterSeconds: an unparsable value = -2 (the check is given up), never treated as missing. -1 = none. #>
+    param([AllowNull()]$Response)
+    if ($null -eq $Response -or $null -eq $Response.Headers) { return -1 }
+    $parsed = try { $Response.Headers.RetryAfter } catch { $null }
+    if ($null -ne $parsed) { return (Get-EpsRetryAfterSeconds -Value $parsed) }
+    $raw = $null
+    try { $vals = $null; if ($Response.Headers.TryGetValues('Retry-After', [ref]$vals)) { $raw = @($vals)[0] } } catch { }
+    if ($null -eq $raw) { try { $nv = $Response.Headers.NonValidated; $hv = $null; if ($nv.TryGetValues('Retry-After', [ref]$hv)) { $raw = "$hv" } } catch { } }
+    if ($null -eq $raw) { return -1 }
+    Get-EpsRetryAfterSeconds -Value "$raw"
+}
+
+function Get-EpsInvardiaAnswerRetryAfter {
+    <# PURE. The Retry-After seconds of one answer: the updater's own 'retryAfter' (already seconds), else the header in
+       'Headers' (the support link's answers) - any case of the name. -1 = none. #>
+    param([AllowNull()]$Answer)
+    if ($null -eq $Answer) { return -1 }
+    $ra = $null
+    if ($Answer -is [System.Collections.IDictionary]) {
+        if ($Answer.Contains('retryAfter') -and $null -ne $Answer['retryAfter']) { $ra = $Answer['retryAfter'] }
+        elseif ($Answer.Contains('Headers') -and $Answer['Headers']) {
+            $h = $Answer['Headers']
+            $keys = if ($h -is [System.Collections.IDictionary]) { @($h.Keys) } else { @() }
+            foreach ($k in $keys) { if ("$k" -ieq 'Retry-After') { $ra = $h[$k]; break } }
+            if ($null -eq $ra -and $h.PSObject.Properties['RetryAfter']) { $ra = $h.RetryAfter }
+        }
+    } elseif ($Answer.PSObject.Properties['retryAfter']) { $ra = $Answer.retryAfter }
+    Get-EpsRetryAfterSeconds -Value $ra
+}
+
+function Use-EpsInvardiaCallMode {
+    <# Runs -Script with every Invardia call in it in -Mode ('wakeup' = one try, no retry) and puts the mode back after. #>
+    param([Parameter(Mandatory)][ValidateSet('retry', 'wakeup')][string]$Mode, [Parameter(Mandatory)][scriptblock]$Script)
+    $was = $script:EpsInvardiaCallMode
+    $script:EpsInvardiaCallMode = $Mode
+    try { & $Script } finally { $script:EpsInvardiaCallMode = $was }
+}
+
+function Invoke-EpsInvardiaRetry {
+    <#
+      UPDATE-RETRY-AFTER-1. Runs -Call (one request to Invardia, never throws, -> an answer with 'status' and either
+      'retryAfter' seconds or the answer's 'Headers') and applies the rule above. Returns the LAST answer; when it gave up on
+      a 503 / 429 the answer carries 'retryGaveUp' (one plain line) and 'attempts'. -Mode '' = the current call mode
+      ($script:EpsInvardiaCallMode). Never throws (a -Call that throws is the caller's own error and goes through).
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Call, [ValidateSet('', 'retry', 'wakeup')][string]$Mode = '')
+    $m = if ($Mode) { $Mode } else { "$script:EpsInvardiaCallMode" }
+    $cfg = $script:EpsInvardiaRetry
+    if ($script:EpsInvardiaBeat -and "$($script:EpsInvardiaBeat.Met)") {
+        $why = "not asked: Invardia answered $($script:EpsInvardiaBeat.Met) earlier in this heartbeat - asked again at the next one"
+        return @{ status = 503; body = $null; error = $why; Headers = @{}; retryGaveUp = $why; attempts = 0; skipped = $true }
+    }
+    $n = 0
+    while ($true) {
+        $n++
+        $r = & $Call
+        $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
+        if ($st -notin 429, 503) { return $r }
+        $ra = Get-EpsInvardiaAnswerRetryAfter $r
+        $wait = if ($ra -lt 0) { [int]$cfg.DefaultWaitSeconds } else { $ra }
+        $why = ''
+        if ($ra -eq -2) { $why = "Invardia answered $st with a Retry-After that cannot be read: this check is given up and asked again at the next scheduled check (never a guessed wait)" }
+        elseif ($m -eq 'wakeup') { $why = "Invardia answered $st - a wake-up check is not asked again (the next check comes soon)" }
+        elseif ($wait -gt [int]$cfg.MaxWaitSeconds) { $why = "Invardia answered $st and asked to wait $wait s (over $($cfg.MaxWaitSeconds) s): this check is given up and asked again at the next scheduled check" }
+        elseif ($n -ge [int]$cfg.Attempts) { $why = "Invardia answered $st $n times in a row: this check is given up and asked again at the next scheduled check" }
+        if ($why) {
+            if ($script:EpsInvardiaBeat) { $script:EpsInvardiaBeat.Met = "HTTP $st" }
+            if ($r -is [System.Collections.IDictionary]) { $r['retryGaveUp'] = $why; $r['attempts'] = $n }
+            return $r
+        }
+        & $script:EpsInvardiaSleep $wait
+    }
+}
+
+function Get-EpsInvardiaRequestBody {
+    <# PURE. MAIL-UTF8-1 (framework): a REST body EPS sends to Invardia goes as UTF-8 BYTES with charset=utf-8 - never a
+       .NET string the transport may encode another way. -Body: an object (made JSON) or a JSON text. @{ Bytes; ContentType }. #>
+    param([AllowNull()]$Body, [int]$Depth = 6)
+    $json = if ($Body -is [string]) { $Body } else { $Body | ConvertTo-Json -Depth $Depth -Compress }
+    @{ Bytes = [Text.Encoding]::UTF8.GetBytes("$json"); ContentType = 'application/json; charset=utf-8' }
+}
+
+# the test seam: { param([hashtable]$Request) } -> @{ status; body; error; retryAfter } in place of the real request
+$script:EpsUpdateHttpTransport = $null
+
+function Invoke-EpsUpdateHttpOnce {
+    <# ONE request, never throws: @{ status; body; error; retryAfter (seconds, -1 = none) }. 0 = not reached. The install key
+       is never in 'error'. The body goes as UTF-8 bytes (MAIL-UTF8-1). #>
     param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Url, $Body, [hashtable]$Headers = @{}, [int]$TimeoutSec = 30)
-    $a = @{ Method = $Method; Uri = $Url; Headers = $Headers; TimeoutSec = $TimeoutSec; UseBasicParsing = $true; ContentType = 'application/json' }
-    if ($null -ne $Body) { $a['Body'] = ($Body | ConvertTo-Json -Depth 6 -Compress) }
+    $a = @{ Method = $Method; Uri = $Url; Headers = $Headers; TimeoutSec = $TimeoutSec; UseBasicParsing = $true; ContentType = 'application/json; charset=utf-8' }
+    if ($null -ne $Body) { $rb = Get-EpsInvardiaRequestBody -Body $Body; $a['Body'] = $rb.Bytes; $a['ContentType'] = $rb.ContentType }
+    if ($script:EpsUpdateHttpTransport) { return (& $script:EpsUpdateHttpTransport $a) }
     try {
         $r = Invoke-WebRequest @a -ErrorAction Stop
         $b = $null; if ("$($r.Content)".Trim()) { try { $b = "$($r.Content)" | ConvertFrom-Json } catch { $b = $null } }
-        return @{ status = [int]$r.StatusCode; body = $b; error = '' }
+        return @{ status = [int]$r.StatusCode; body = $b; error = ''; retryAfter = -1 }
     } catch {
         $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
+        $ra = -1; try { if ($_.Exception.Response) { $ra = Get-EpsResponseRetryAfter -Response $_.Exception.Response } } catch { $ra = -1 }
         $b = $null; try { $t = "$($_.ErrorDetails.Message)".Trim(); if ($t.StartsWith('{')) { $b = $t | ConvertFrom-Json } } catch { $b = $null }
         $err = ((("$($_.Exception.Message)") -split "`n")[0])
         $k = "$($Headers['X-Invardia-Install-Key'])"; if ($k -and $err.Contains($k)) { $err = 'the request failed' }
-        return @{ status = $code; body = $b; error = $err }
+        return @{ status = $code; body = $b; error = $err; retryAfter = $ra }
     }
+}
+
+function Invoke-EpsUpdateHttp {
+    <# One call to Invardia, never throws: @{ status; body; error }. 0 = not reached. The install key is never in 'error'.
+       UPDATE-RETRY-AFTER-1: a 503 / 429 is asked again after Retry-After (Invoke-EpsInvardiaRetry); a give-up says why in
+       'error'. #>
+    param([Parameter(Mandatory)][string]$Method, [Parameter(Mandatory)][string]$Url, $Body, [hashtable]$Headers = @{}, [int]$TimeoutSec = 30)
+    # (no closure: the block runs below this function on the call stack and sees $epsOnce; a closure would not see the functions)
+    $epsOnce = @{ Method = $Method; Url = $Url; Body = $Body; Headers = $Headers; TimeoutSec = $TimeoutSec }
+    $r = Invoke-EpsInvardiaRetry -Call { Invoke-EpsUpdateHttpOnce @epsOnce }
+    if ($r -is [System.Collections.IDictionary] -and "$($r['retryGaveUp'])") { $r['error'] = (("$($r['error'])".Trim(), "$($r['retryGaveUp'])") | Where-Object { $_ }) -join ' - ' }
+    $r
 }
 
 function Get-EpsUpdateTarget {
@@ -99,7 +240,7 @@ function Get-EpsUpdateHead {
     $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
     if ($st -ne 200) {
         $err = try { "$($r.body.error)" } catch { '' }; $fields = try { @(@($r.body.fields) | ForEach-Object { "$_" }) } catch { @() }
-        return @{ Status = $st; Version = ''; Expedite = $null; Error = $err; Fields = $fields; RecordRing = $null
+        return @{ Status = $st; Version = ''; Expedite = $null; Error = $err; Fields = $fields; RecordRing = $null; RetryGaveUp = $(try { "$($r.retryGaveUp)" } catch { '' })
                   Reason = $(if ($st -eq 403 -and $r.body.ringOnRecord -ne $null) { "Invardia has this install on ring $($r.body.ringOnRecord), not ring $Ring" } else { Get-InvardiaPullReason -Status $st -Body $r.body -ErrorText "$($r.error)" }) }
     }
     $ex = $null
@@ -116,9 +257,10 @@ function Resolve-EpsUpdateRing {
       RING-AUTHORITY-1 (framework; owner 2026-11-30 "Invardia's record (Recommended)"): the ring this install updates from is
       Invardia's RECORD of the install - /head with the install key (+ the licence for Pro) and NO ring. The install's own
       ring (EPS_RING, else 3) is used ONLY when: there is no install key (an anonymous Community install: out of scope),
-      Invardia was not reached (network, timeout, 408 / 429, 5xx), it answered 409 noRingOnRecord, an older Invardia answered
-      422 { fields: ['ring'] }, or a 200 named no usable ring - then the call is made again WITH the own ring (the old
-      contract). Any other answer (401 / 403 / 404 / another 4xx) is a REFUSAL, never a reason to fall back: Refused, nothing
+      Invardia cannot be reached (no answer, a timeout, 408 or 5xx - a 429 'slow down' gives this check up instead), it answered 409 noRingOnRecord, an older Invardia answered
+      422 { fields: ['ring'] } - then the call is made again WITH the own ring (the old contract). A 200 that names no
+      usable ring (missing, not 0-3, unparsable) is MALFORMED (framework 4(c), 2026-12-04): Refused + Malformed, one call
+      only, no fallback, nothing changed this run. Any other answer (401 / 403 / 404 / another 4xx) is a REFUSAL, never a reason to fall back: Refused, nothing
       is installed this run. Never throws. @{ Ring; Source ('record' | 'own' | ''); Refused; Head; Reason } - Head = the
       answer the ring came from (the ring-less one, or the repeat with the own ring).
     #>
@@ -135,8 +277,27 @@ function Resolve-EpsUpdateRing {
         $rg = [int]$h.RecordRing
         return @{ Ring = $rg; Source = 'record'; Refused = $false; Head = $h; Reason = "ring $rg, Invardia's record of this install$(if ($rg -ne $own) { " (the install's own setting, ring $own, is not used)" })" }
     }
-    $why = if ($st -eq 200) { 'Invardia named no ring' } elseif ($st -eq 0 -or $st -in 408, 429 -or $st -ge 500) { "Invardia was not reached ($(if ($st) { "HTTP $st" } else { $h.Reason }))" }
-           elseif ($st -eq 409 -and "$($h.Error)" -eq 'noRingOnRecord') { 'Invardia has no ring on record for this install' }
+    # RING-AUTHORITY-1 4(c) (Invardia 2026-12-04, made precise): a 200 WITHOUT a usable ring (missing, not 0-3, unparsable) is
+    # a MALFORMED answer - nothing changes this run: no update, no fallback to the own ring, NO second call; said once in the
+    # run record (the caller's refusal path: nothing installed), asked again next run
+    if ($st -eq 200) {
+        return @{ Ring = $own; Source = ''; Refused = $true; Malformed = $true; Head = $h; Reason = "Invardia's ring check answered without a usable ring (a malformed answer: ring missing, not 0-3 or unreadable) - nothing is changed this run and the install's own ring is not used; asked again next run" }
+    }
+    # RING-AUTHORITY-1 4(c) (Invardia's ruling 2026-12-05, as PIM's Resolve-PimInvardiaRingAuthority): no answer / 408 / 5xx /
+    # a timeout = Invardia cannot be reached = the install's OWN ring for this run (below). A 429 is NOT unreachable - Invardia
+    # answered "slow down": UPDATE-RETRY-AFTER-1 already waited (at most 120 s, 3 attempts) - then this check is given up, never
+    # the own ring; asked again at the next scheduled check
+    if ($st -eq 429) {
+        return @{ Ring = $own; Source = ''; Refused = $true; GaveUp = $true; Head = $h; Reason = "Invardia answered the ring check with HTTP $st$(if ("$($h.Reason)") { " ($($h.Reason))" }) - this check is given up, nothing is installed and the own ring is not used; asked again at the next scheduled check" }
+    }
+    # unreachable (no answer / 408 / 5xx / timeout, also a 503 the retry layer gave up on - RetryGaveUp): the OWN ring for this
+    # run WITHOUT a second /head call (as PIM's Resolve-PimInvardiaRingAuthority: no extra call to an Invardia that is down or
+    # asked to wait); only 409 noRingOnRecord / 422 [ring] repeat the call WITH the own ring
+    if ($st -eq 0 -or $st -eq 408 -or $st -ge 500) {
+        $why = "Invardia was not reached ($(if ($st) { "HTTP $st" } else { $h.Reason }))$(if ("$($h.RetryGaveUp)") { " - $($h.RetryGaveUp)" })"
+        return @{ Ring = $own; Source = 'own'; Refused = $false; Head = $h; Reason = "ring $own, this install's own setting: $why - no further ring call in this check" }
+    }
+    $why = if ($st -eq 409 -and "$($h.Error)" -eq 'noRingOnRecord') { 'Invardia has no ring on record for this install' }
            elseif ($st -eq 422 -and @($h.Fields) -contains 'ring') { 'this Invardia asks for the ring (the older contract)' } else { '' }
     if (-not $why) {
         return @{ Ring = $own; Source = ''; Refused = $true; Head = $h; Reason = "Invardia refused the ring check (HTTP $st`: $($h.Reason)) - nothing is installed this run; the install's own ring is never used on a refusal" }
@@ -953,6 +1114,9 @@ function Invoke-EpsUpdateExpediteCheck {
           # an update run run now. The answer's Force (Get-EpsForceDecision) comes back beside the head's decision.
           [scriptblock]$AlreadyForced, [scriptblock]$UpdateRunning)
     $off = { param($why) @{ Checked = $false; Start = $false; Version = ''; Reason = "$why" } }
+    # UPDATE-RETRY-AFTER-1: these are the tick's start-of-run wake-up checks - a 503 / 429 is never asked again here (the next
+    # check comes in 15 minutes); the mode is put back when the check ends
+    $epsWasMode = $script:EpsInvardiaCallMode; $script:EpsInvardiaCallMode = 'wakeup'
     try {
         if (($NowUtc.ToUniversalTime().Minute % 15) -ge 5) { return (& $off 'not due (every 15 minutes)') }
         $raw = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsUpdateHeadSetting } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n'
@@ -1007,6 +1171,7 @@ function Invoke-EpsUpdateExpediteCheck {
         $d = Get-EpsUpdateExpediteDecision -Head $h -InstalledVersion $InstalledVersion -AlreadyStarted $done -NowUtc $NowUtc
         @{ Checked = $true; Start = [bool]$d.Start; Version = "$($d.Version)"; Reason = "$($d.Reason)"; ImageOnly = [bool]$d.ImageOnly; Force = $force }
     } catch { return (& $off "the check failed: $((("$($_.Exception.Message)") -split "`n")[0])") }
+    finally { $script:EpsInvardiaCallMode = $epsWasMode }
 }
 
 function Get-EpsUpdateRunGate {
@@ -1022,10 +1187,13 @@ function Get-EpsUpdateRunGate {
 # ---- UPD-HOLD (framework §8.18, owner 2026-11-05 "it can destroy schema"): an update never changes the database under a
 # running run. It is installed BETWEEN runs and a waiting update goes FIRST: the update run marks itself as the hold
 # (eps.Run Scope '{"updateHold":true}' on its own Running row - JSON, as the column is) -> the scheduler dispatches nothing new; the update then waits until
-# no work job runs (eps.Run AND the Container Apps executions), at most 45 minutes, else it gives up until the next night.
+# no work job runs (eps.Run AND the Container Apps executions), at most 30 minutes (STALE-RUN-1, 2.1.89; was 45), else it
+# gives up for this run, names the blocking run(s) in its record and tries again within the hour (ROLL-RETRY-1).
 # The hold ends with the run (Status leaves Running), is lifted in a finally, and expires on its own after 120 minutes (a
 # crashed update never blocks the product). Nothing is ever cancelled.
-$script:EpsUpdateHold = @{ Scope = '{"updateHold":true}'; ExpireMinutes = 120; WaitMinutes = 45; PollSeconds = 30; StuckMinutes = 120
+# STALE-RUN-1 (2.1.89): the wait is at most 30 minutes (was 45), then the give-up names the blocking run(s) in this run's
+# record (Get-EpsUpdateBlockingRuns) - the hourly retry (ROLL-RETRY-1) and, after 3 such runs, eps.job.repeat-failure follow
+$script:EpsUpdateHold = @{ Scope = '{"updateHold":true}'; ExpireMinutes = 120; WaitMinutes = 30; PollSeconds = 30; StuckMinutes = 120
     # always running or part of the update itself - never waited for: the scheduler (dispatches nothing while held), the
     # support-access job (no schema use beyond its own row), the setup job (the update's own migrate) and the update job
     # UPLINK-SLOT-1 (2.1.48): nor the Invardia support link (it reads, sends and writes only its own state)
@@ -1146,6 +1314,40 @@ function Get-EpsUpdateRunningWork {
     return @($out | Select-Object -Unique)
 }
 
+function Get-EpsUpdateBlockingRuns {
+    <# STALE-RUN-1 (2.1.89): the runs that hold the update - every eps.Run row still Running (not the tick, not an update),
+       oldest first, at most 5: RunId, Job, StartedAtUtc, ProgressAtUtc. Reads only; a failed read = none (the names stay). #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (5) RunId, Job, StartedAtUtc, ProgressAtUtc FROM eps.Run WHERE Status = N'Running' AND EndedAtUtc IS NULL AND Job NOT IN (N'Tick', N'Update') ORDER BY StartedAtUtc") } catch { @() }
+}
+
+function Format-EpsUpdateBlockingRuns {
+    <# PURE. STALE-RUN-1: the blocking runs in plain words for the update run's record - per run: the job, its run id (first 8),
+       since when and how long, its last progress (or "no progress line"); a job the wait named with no Running row = "an
+       execution without a run row". At most 400 characters; '' when there is nothing to name. #>
+    param([object[]]$Rows = @(), [string[]]$Names = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $ci = [Globalization.CultureInfo]::InvariantCulture
+    $now = [datetime]::SpecifyKind($NowUtc, 'Utc')
+    $parts = [System.Collections.Generic.List[string]]::new(); $seen = @{}
+    foreach ($r in @($Rows | Where-Object { $_ -and $_.StartedAtUtc -and $_.StartedAtUtc -isnot [DBNull] })) {
+        $st = [datetime]::SpecifyKind([datetime]$r.StartedAtUtc, 'Utc')
+        $mins = [int][math]::Max(0, [math]::Floor(($now - $st).TotalMinutes))
+        $pg = if ($r.ProgressAtUtc -and $r.ProgressAtUtc -isnot [DBNull]) { $pu = [datetime]::SpecifyKind([datetime]$r.ProgressAtUtc, 'Utc'); "last progress $([int][math]::Max(0, [math]::Floor(($now - $pu).TotalMinutes))) min ago" } else { 'no progress line' }
+        $id = "$($r.RunId)"; if ($id.Length -gt 8) { $id = $id.Substring(0, 8) }
+        $parts.Add("$($r.Job) (run $id, running since $($st.ToString("yyyy-MM-dd HH:mm'Z'", $ci)) = $mins min, $pg)")
+        $seen["$($r.Job)"] = $true
+    }
+    # a Container Apps job name (caj-eps-...) counts as its eps job (the schedule's AcaJobName) - never named twice
+    $aca = @{}; if (Get-Command Get-EpsDefaultJobSchedule -ErrorAction SilentlyContinue) { foreach ($s in @(Get-EpsDefaultJobSchedule)) { if ($s.AcaJobName) { $aca["$($s.AcaJobName)"] = "$($s.Job)" } } }
+    foreach ($n in @($Names | Where-Object { $_ })) {
+        $j = ("$n" -replace '\s*\(.*$', '').Trim(); $k = if ($aca.ContainsKey($j)) { $aca[$j] } else { $j }
+        if ($j -and -not $seen.ContainsKey($k)) { $parts.Add("$j (an execution without a run row)"); $seen[$k] = $true }
+    }
+    $txt = $parts -join ', '
+    if ($txt.Length -gt 400) { $txt = $txt.Substring(0, 397) + '...' }
+    $txt
+}
+
 function Wait-EpsUpdateQuiet {
     <#
       Waits until no work job runs: -Probe { } -> the running job names (Get-EpsUpdateRunningWork). Checks at once, then every
@@ -1225,6 +1427,20 @@ function Open-EpsUpdateRunTrack {
     @{ Ok = $true; RunId = "$($o.body.runId)"; Emit = $emit; Sent = $sentNow; Reason = 'opened' }
 }
 
+# 2.1.89 (the heartbeat hourly): an existing install's support link row still on the OLD default 'every 4h' moves to the new
+# default 'every 1h' (Get-EpsDefaultJobSchedule) - only while no person ever set that row (no eps.ConfigChange
+# JobSchedule|Uplink journal row: a schedule saved on the Jobs page is the customer's and is never changed)
+$script:EpsUplinkScheduleMoveSql = "UPDATE eps.JobSchedule SET Schedule = N'every 1h', UpdatedAtUtc = SYSUTCDATETIME() WHERE Job = N'Uplink' AND Schedule = N'every 4h' AND NOT EXISTS (SELECT 1 FROM eps.ConfigChange WHERE Entity = N'JobSchedule' AND EntityKey = N'Uplink')"
+function Sync-EpsUplinkHourly {
+    # The update job (the engine's SQL role), every run. Never throws: @{ Moved (rows); Reason }.
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        $x = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query $script:EpsUplinkScheduleMoveSql
+        $n = 0; if ("$(@($x)[0])" -match '^\d+$') { $n = [int]"$(@($x)[0])" }
+        @{ Moved = $n; Reason = $(if ($n -gt 0) { "the support link's schedule moved from every 4h to every 1h (the heartbeat is hourly since 2.1.89)" } else { '' }) }
+    } catch { @{ Moved = 0; Reason = "the support link's schedule could not be checked: $((("$($_.Exception.Message)") -split "`n")[0])" } }
+}
+
 function Invoke-EpsUpdateCheck {
     <#
       The update job's whole cycle: check, verify, "update now", the run gate - and (phase 2) the APPLY of an available
@@ -1248,6 +1464,9 @@ function Invoke-EpsUpdateCheck {
           [hashtable]$Force, [scriptblock]$ForceCancel)
     $ownRing = Get-EpsUpdateRing -Ring $Ring; $ringN = $ownRing
     & $Log 'Info' "update cycle: running $Version, own ring setting $ownRing"
+    # 2.1.89: the heartbeat hourly also on an install made before it (its untouched 'every 4h' row); said only when it moved
+    $uh = Sync-EpsUplinkHourly -ConnectionString $ConnectionString
+    if ($uh.Reason) { & $Log $(if ($uh.Moved) { 'Notice' } else { 'Info' }) "support link: $($uh.Reason)" }
     # [object], not [string]: a [string] parameter turns $null into '' and the vault was never read (found live 2026-11-04)
     if ($null -eq $InstallKey) { $k = Get-EpsUplinkKey; $InstallKey = "$($k.Key)"; if (-not $InstallKey) { & $Log 'Info' "no install key ($($k.Reason)): update now and the update run report are skipped" } }
     $updater = if ($null -ne $UpdaterClientId) { "$UpdaterClientId" } else { "$env:EPS_UPDATER_CLIENT_ID" }
@@ -1525,6 +1744,29 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
         try { $usc = Invoke-EpsUpdateJobScaleConverge -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" } finally { $global:EPS_TokenProvider = $saved8 }
         foreach ($l in $usc.Lines) { & $Log $(if ($l -like 'WARNING*') { 'Warning' } else { 'Info' }) $l }
     }
+    # 2.1.89 WEBAPP-ONDEMAND-1 + WEBAPP-ALWAYSON-APPLY-1: the customer's Platform.WebAppAlwaysOn (default false = on demand)
+    # applied to the web app on EVERY run - min replicas 1 / 0 + the tag invardia-webapp-alwayson, read back - as the
+    # updater identity (a right it holds); the setting is only READ here, never written. Never fails the cycle; a setting
+    # that cannot be read applies nothing (never a guess).
+    if ($updater -and -not $CheckOnly -and (Get-Command Invoke-EpsWebAppAlwaysOnConverge -ErrorAction SilentlyContinue)) {
+        # review H B7: a MISSING setting falls back to the web app's own tag (never to false over a recorded 24x7 choice)
+        $waoRaw = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.WebAppAlwaysOn' -Default $null)".Trim().ToLowerInvariant() } catch { $null }
+        $waoMissing = $waoRaw -eq ''
+        if ($waoMissing) { $waoRaw = 'false' }
+        if ($waoRaw -in 'true', 'false') {
+            $saved10 = $global:EPS_TokenProvider; if ($ApplyTokenProvider) { $global:EPS_TokenProvider = $ApplyTokenProvider } else { $global:EPS_TokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
+            try { $wao = Invoke-EpsWebAppAlwaysOnConverge -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -AlwaysOn ($waoRaw -eq 'true') -SettingMissing:$waoMissing } finally { $global:EPS_TokenProvider = $saved10 }
+            foreach ($l in $wao.Lines) { & $Log $(if ($l -like 'WARNING*') { 'Warning' } elseif ($wao.State -eq 'converged') { 'Notice' } else { 'Info' }) $l }
+        } else { & $Log 'Warning' "web app 24x7 / on demand: the setting Platform.WebAppAlwaysOn could not be read$(if ($waoRaw) { " ('$waoRaw')" }) - nothing applied this run" }
+    }
+    # SECURITY-BASELINE-1 (2.1.89, Invardia: "the support sweep belongs in the updater"): every run starts the support job
+    # once more - one more sweeper beside the engine's tick, the heartbeat and the web app (all through the ONE audited procedure eps.SupportJitSweep).
+    # As the updater identity (it starts jobs in its resource group already); never fails the cycle
+    if ($updater -and -not $CheckOnly -and (Get-Command Start-EpsSupportSweepJob -ErrorAction SilentlyContinue)) {
+        $saved11 = $global:EPS_TokenProvider; if ($ApplyTokenProvider) { $global:EPS_TokenProvider = $ApplyTokenProvider } else { $global:EPS_TokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
+        try { $ssw = Start-EpsSupportSweepJob -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" } finally { $global:EPS_TokenProvider = $saved11 }
+        foreach ($l in $ssw.Lines) { & $Log $(if ($l -like 'WARNING*') { 'Warning' } else { 'Info' }) $l }
+    }
     # 2.1.36 framework SECURE-WEB-1 ONE STANDARD + NO LEFTOVERS: every run READS the web app against the standard and
     # reports DIFF / LEFTOVERS (nothing changed); as the updater identity, never fails the cycle
     if ($updater -and -not $CheckOnly -and (Get-Command Invoke-EpsBuiltInAuthCheck -ErrorAction SilentlyContinue)) {
@@ -1759,7 +2001,8 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                 $wq.Interrupt = {
                     # review round 2 C L7: the signal every 4th check (2 min), the first one at once
                     $iBox.N = [int]$iBox.N + 1; if (([int]$iBox.N - 1) % 4 -ne 0) { return $false }
-                    $sg = Get-EpsUpdateSignal -InstallKey $iKey -Ring $iRing -Http $iHttp
+                    # UPDATE-RETRY-AFTER-1: a check inside the wait (every 2 min) is a wake-up check - one try, never a retry
+                    $sg = Use-EpsInvardiaCallMode -Mode wakeup -Script { Get-EpsUpdateSignal -InstallKey $iKey -Ring $iRing -Http $iHttp }
                     if (-not $sg.Force) { return $false }
                     $fin = if (Get-Command Test-EpsForceFinal -ErrorAction SilentlyContinue) { [bool](Test-EpsForceFinal -ConnectionString $iCs -Version "$($sg.Version)" -RaisedAt "$($sg.RaisedAt)").Final } else { $false }
                     $rowC = if (Get-Command Get-EpsForceState -ErrorAction SilentlyContinue) { $x = Get-EpsForceState -ConnectionString $iCs; $x.Read -and $x.Kind -eq 'claimed' -and $x.Version -eq "$($sg.Version)" -and $x.RaisedAt -eq "$($sg.RaisedAt)" } else { $false }
@@ -1877,12 +2120,25 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
     } elseif ($quiet -and -not $quiet.Go) {
         # gave up: nothing changed; said in the run, to Invardia (the update run waits) and on the heartbeat (Update.waited)
         # 2.1.25: the stale re-read is its OWN reason (it said "waited 45 min for running jobs ()" before, with no job running)
+        # STALE-RUN-1 (2.1.89, found at a customer 2026-12-04: a hung analyzer run whose execution was stopped stayed Running
+        # and held the update): the give-up NAMES the blocking run(s) - run id, since when, how long, its last progress - in
+        # this run's own record and to Invardia, never only a job name (NO-SILENT-ACTION-1)
+        $blk = if (-not $quiet.Stale) { try { Format-EpsUpdateBlockingRuns -Rows @(Get-EpsUpdateBlockingRuns -ConnectionString $ConnectionString) -Names @($quiet.Running) } catch { '' } } else { '' }
         $why = if ($quiet.Stale) { "update to $($t.Version) not installed: the release read again after the hold was not the one planned ($($quiet.StaleWhy)); tries again within the hour until it installs (ROLL-RETRY-1, at most 24 h)" }
-               else { "update to $($t.Version) waited $([int]$script:EpsUpdateHold.WaitMinutes) min for running jobs ($(@($quiet.Running) -join ', ')); tries again within the hour until it installs (ROLL-RETRY-1, at most 24 h)" }
+               else { "update to $($t.Version) waited $([int]$script:EpsUpdateHold.WaitMinutes) min for running jobs ($(@($quiet.Running) -join ', ')); $(if ($blk) { "blocked by $blk; " })tries again within the hour until it installs (ROLL-RETRY-1, at most 24 h)" }
+        if ($why.Length -gt 1000) { $why = $why.Substring(0, 997) + '...' }   # the run record's HeldReason holds 1000
         & $Log 'Warning' $why
         # (a forced run reports its own NOT-updated outcome below - never a 'waiting' update run)
         if ($forceOn) { if (-not $forceNot) { $forceNot = $why -replace '; tries again within the hour until it installs \(ROLL-RETRY-1, at most 24 h\)', '' } }
         else { $track = Send-EpsUpdateRunTrack -InstallKey $InstallKey -Ring $ringN -FromVersion $Version -ToVersion $t.Version -Http $Http -WaitReason $why }
+        # STALE-RUN-1 (2.1.89, Invardia: eps.update.blocked in its closed alert catalogue): the hold's give-up is ALSO an uplink
+        # alert, sent by this job at once (the BUILD-STOP-ALERT pattern) - measured minutesWaited, the blocking run(s) named in
+        # its action text; the uplink cycle keeps the episode. Never fails the cycle.
+        if (-not $forceOn -and -not $quiet.Stale -and (Get-Command Send-EpsUpdateBlockedAlertNow -ErrorAction SilentlyContinue)) {
+            $gaveRow = [pscustomobject]@{ Status = 'Succeeded'; HeldReason = $why; EndedAtUtc = [datetime]::UtcNow }
+            $ba = Send-EpsUpdateBlockedAlertNow -ConnectionString $ConnectionString -GaveUp $gaveRow -Version $Version -Key "$InstallKey"
+            & $Log $(if ($ba.Sent) { 'Info' } else { 'Warning' }) "alert: $($ba.Reason)"
+        }
         $g = @{ Go = $false; Running = @($quiet.Running); Reason = $why }
     } elseif ($applied) {
         $track = @{ Ok = $tr.Ok; Reason = $tr.Reason }

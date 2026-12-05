@@ -57,6 +57,12 @@
       "help": "passed to the installer: Community only - yes connects this install to Invardia (health reports + updates on request), no keeps it anonymous; empty = asked once (default no)"
     },
     {
+      "name": "WebAppAlwaysOn",
+      "required": false,
+      "default": false,
+      "help": "passed to the installer: the web app runs around the clock (24x7) instead of on demand (the default)"
+    },
+    {
       "name": "Location",
       "required": false,
       "default": "westeurope",

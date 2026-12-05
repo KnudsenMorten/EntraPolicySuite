@@ -29,6 +29,20 @@ $ctx = @{ ConnectionString = $ConnectionString; AuthConfig = $cfg; Version = $ve
 $self = Test-EpsIdentityModelSelfCheck
 if (-not $self.ok) { Write-Host "[eps web] identity-model self-check FAILED: $($self.detail) - not starting (fail closed)"; exit 3 }
 Write-Host "[eps web] identity-model self-check OK: $($self.detail)"
+# SECAUDIT-1a 4c (2.1.89, framework "the sweep"): the web app is one of the independent sweepers of the Support app's
+# just-in-time database admin - at start and then at most every 5 minutes while it serves requests (its health probes too),
+# eps.SupportJitSweep revokes an EXPIRED grant marker's role (only what the grant added) and ends the Support app's sessions.
+# EXECUTE on that one procedure is the web identity's only right here; a failure never stops the web app (it is said).
+$script:EpsWebSweepAt = [datetime]::MinValue
+$sweepJit = {
+    if (([datetime]::UtcNow - $script:EpsWebSweepAt).TotalMinutes -lt 5) { return }
+    $script:EpsWebSweepAt = [datetime]::UtcNow
+    try {
+        $sw = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ s = 'web' } -Query 'EXEC eps.SupportJitSweep @Source = @s')[0]
+        if ($sw -and ([int]"0$($sw.Found)" -or [int]"0$($sw.Failed)")) { Write-Host "[eps web] support access sweep: $([int]"0$($sw.Revoked)") expired just-in-time grant(s) closed, $([int]"0$($sw.SessionsEnded)") session(s) ended$(if ([int]"0$($sw.Failed)") { ", $([int]$sw.Failed) NOT closed: $($sw.LastError)" })" }
+    } catch { Write-Host "[eps web] support access sweep not run: $((("$($_.Exception.Message)") -split "`n")[0])" }
+}
+& $sweepJit
 
 $listener = [System.Net.HttpListener]::new()
 # 2.1.35 (owner 2026-11-14, Microsoft's built-in Container Apps sign-in): EPS_WEB_LISTEN = 'all' when the app itself is
@@ -42,6 +56,7 @@ try {
     while ($listener.IsListening) {
         $hc = $listener.GetContext()
         $rq = $hc.Request; $rs = $hc.Response
+        & $sweepJit   # at most every 5 minutes (the SECAUDIT-1a 4c sweep above)
         try {
             $headers = [System.Collections.Hashtable]::new([StringComparer]::OrdinalIgnoreCase)
             foreach ($k in $rq.Headers.AllKeys) { $headers[$k] = $rq.Headers[$k] }

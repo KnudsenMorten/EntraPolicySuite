@@ -40,7 +40,7 @@ $req = Get-EpsUpdaterPermissionRequest -GraphPermission $GraphPermission -Remove
 if (-not $req.Ok) { Write-Host $req.Reason -ForegroundColor Red; exit 2 }
 
 # a Support-app session that already provides the sign-in for THIS tenant is used; otherwise the person signs in
-if (-not ($global:EPS_TokenProvider -and $global:EPS_InstallPerson -and "$($global:EPS_SignInTenant)" -eq "$TenantId")) { [void](Connect-EpsSignedIn -TenantId "$TenantId") }
+[void](Connect-EpsSetupSignIn -TenantId "$TenantId")   # INSTALL-HANDOFF check 2 (2.1.89): a handed-over APP token only from the recorded Invardia Support app
 if (-not $ResourceGroup) { $rgPick = Resolve-EpsResourceGroup -SubscriptionId "$SubscriptionId"; if (-not $rgPick.Ok) { throw $rgPick.Reason }; $ResourceGroup = $rgPick.Name }
 $names = Resolve-EpsInstallNames -TenantId "$TenantId" -SubscriptionId "$SubscriptionId" -ResourceGroup $ResourceGroup
 $mi = Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($names.UpdaterIdentity)" -ApiVersion '2023-01-31' -AllowNotFound

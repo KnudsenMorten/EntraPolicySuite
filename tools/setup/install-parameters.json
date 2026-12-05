@@ -366,6 +366,15 @@
       "help": "Community only: Connect this install to Invardia - health reports (numbers and states only) and updates on request. yes connects it; no keeps it anonymous (it sends nothing but the nightly question which release is approved). Empty: the install asks once; the default answer is no."
     },
     {
+      "key": "webAppAlwaysOn",
+      "parameter": "-WebAppAlwaysOn",
+      "page": "advanced",
+      "type": "bool",
+      "required": false,
+      "default": false,
+      "help": "Off (default): the web app starts on demand - it stops when nobody uses it and the first page after a quiet period takes up to about a minute; the jobs never depend on it. On: the web app keeps one copy running around the clock (24x7), billed every hour. The install writes it as the setting 'Web app runs around the clock' (Settings > General); from then on the setting decides and the update job applies a change. A re-run without this switch keeps what the install has."
+    },
+    {
       "key": "resume",
       "parameter": "-Resume",
       "page": "advanced",

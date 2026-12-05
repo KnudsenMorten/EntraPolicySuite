@@ -14,39 +14,45 @@ $script:EpsAcaApi = '2024-03-01'   # pinned, as PIM: a floating api-version turn
 function Get-EpsDefaultJobSchedule {
     # DESIGN §4: today's VisualCron jobs, de-duplicated. Implemented = this release has the job's code; the tick never
     # starts a job that is not (it says so in its run record).
+    # JOB-RUN-LIMIT (framework 12.24, owner 2026-10-15: "job limit must be ... 7 days ... we can not limit cap session
+    # runtime"; large tenants run long): EVERY job's replicaTimeout is Azure's maximum, 604,800 s (7 days) - no product-
+    # chosen run-time cap (2.1.89 dropped lane A's per-job limits). A HANG is caught by the product: the watchdog's
+    # no-progress rule (60 min, EPS-Watchdog.ps1; the jobs without a run row end themselves) + STALE-RUN-1. The install
+    # writes it; every update raises an existing job to it (Get-EpsJobTimeoutPatch).
     @(
-        [pscustomobject]@{ Job = 'UserTagging';    Schedule = 'daily 01:00'; AcaJobName = 'caj-eps-usertag';   Implemented = $true }
-        [pscustomobject]@{ Job = 'DeviceTagging';  Schedule = 'daily 01:30'; AcaJobName = 'caj-eps-devicetag'; Implemented = $true }
-        [pscustomobject]@{ Job = 'IdentityReport'; Schedule = 'daily 02:00'; AcaJobName = 'caj-eps-idreport';  Implemented = $true }
+        [pscustomobject]@{ Job = 'UserTagging';    Schedule = 'daily 01:00'; AcaJobName = 'caj-eps-usertag';   Implemented = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'DeviceTagging';  Schedule = 'daily 01:30'; AcaJobName = 'caj-eps-devicetag'; Implemented = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'IdentityReport'; Schedule = 'daily 02:00'; AcaJobName = 'caj-eps-idreport';  Implemented = $true; TimeoutSeconds = 604800 }
         # the per-user sign-in methods, cached per user and re-read on change (SecurityInsight's design; owner 2026-11-09
         # "Both, as SI" / "remember to do the cachin"): 8 minutes per run at most, the next run carries on (EPS-SignInMethods)
         # FAST-START (owner 2026-11-09: "why is it not starting automatically if not running" -> "Web may send a wake-up" /
         # "just make it like fx pim does it with delta"): the web app puts a message on eps-wake right after it writes a
         # request; this job then runs ONE normal engine check (Invoke-EpsTick, the same claims and guards) - the work starts
         # within seconds instead of at the next 5-minute check. The web identity may only SEND to this one queue.
-        [pscustomobject]@{ Job = 'Wake';           Schedule = 'manual';      AcaJobName = 'caj-eps-wake';      Implemented = $true; AlwaysOn = $true; TimeoutSeconds = 900 }
-        [pscustomobject]@{ Job = 'SignInMethods';  Schedule = 'every 15m';   AcaJobName = 'caj-eps-signinmethods'; Implemented = $true; TimeoutSeconds = 1800 }
-        [pscustomobject]@{ Job = 'NamedLocations'; Schedule = 'daily 06:00'; AcaJobName = 'caj-eps-namedloc';  Implemented = $true }   # V1-PARITY P8 (2.0.82): v1's service-tag job
-        [pscustomobject]@{ Job = 'TamperMonitor';  Schedule = 'every 15m';   AcaJobName = 'caj-eps-tamper';    Implemented = $true; TimeoutSeconds = 3600 }   # UPD-STUCK-RUN: a 30-s job, never 7 days
-        [pscustomobject]@{ Job = 'PolicyDeploy';   Schedule = 'manual';      AcaJobName = 'caj-eps-policy';    Implemented = $false }
+        [pscustomobject]@{ Job = 'Wake';           Schedule = 'manual';      AcaJobName = 'caj-eps-wake';      Implemented = $true; AlwaysOn = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'SignInMethods';  Schedule = 'every 15m';   AcaJobName = 'caj-eps-signinmethods'; Implemented = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'NamedLocations'; Schedule = 'daily 06:00'; AcaJobName = 'caj-eps-namedloc';  Implemented = $true; TimeoutSeconds = 604800 }   # V1-PARITY P8 (2.0.82): v1's service-tag job
+        [pscustomobject]@{ Job = 'TamperMonitor';  Schedule = 'every 15m';   AcaJobName = 'caj-eps-tamper';    Implemented = $true; TimeoutSeconds = 604800 }   # UPD-STUCK-RUN: a 30-s job, never 7 days
+        [pscustomobject]@{ Job = 'PolicyDeploy';   Schedule = 'manual';      AcaJobName = 'caj-eps-policy';    Implemented = $false; TimeoutSeconds = 604800 }
         # the CA Policy Analyzer (DESIGN §5.7): manual - its MONITORS have their own schedules (eps.CaMonitor); Parallel =
         # several executions side by side, one per request / monitor (owner 2026-10-30), the overlap guard per monitor
-        [pscustomobject]@{ Job = 'CAPolicyAnalyzer'; Schedule = 'manual';    AcaJobName = 'caj-eps-caanalyzer'; Implemented = $true; Parallel = $true }
+        [pscustomobject]@{ Job = 'CAPolicyAnalyzer'; Schedule = 'manual';    AcaJobName = 'caj-eps-caanalyzer'; Implemented = $true; Parallel = $true; TimeoutSeconds = 604800 }
         # SEC-AUDIT-1 S1: the engine applies every configuration change (signed requests from the web app); always on
-        [pscustomobject]@{ Job = 'Config';         Schedule = 'manual';      AcaJobName = 'caj-eps-config';    Implemented = $true; AlwaysOn = $true }
-        # UPLINK-1 (owner 2026-11-01 "Yes, identified only"): the Invardia heartbeat every 4 h (framework §8.4) + run and
-        # alert records, from its OWN job and queue - not the tick, not a work job. Uplink.Enabled is ON by default but
-        # INERT without the per-install key in the install's Key Vault (the job then sends nothing and says why)
-        [pscustomobject]@{ Job = 'Uplink';         Schedule = 'every 4h';    AcaJobName = 'caj-eps-uplink';    Implemented = $true; EnabledDefault = $true }
+        [pscustomobject]@{ Job = 'Config';         Schedule = 'manual';      AcaJobName = 'caj-eps-config';    Implemented = $true; AlwaysOn = $true; TimeoutSeconds = 604800 }
+        # UPLINK-1 (owner 2026-11-01 "Yes, identified only"): the Invardia heartbeat (framework §8.4) + run and alert records,
+        # from its OWN job and queue - not the tick, not a work job. Uplink.Enabled is ON by default but INERT without the
+        # per-install key in the install's Key Vault (the job then sends nothing and says why). 2.1.89: HOURLY (was every 4 h;
+        # an existing install's untouched 'every 4h' row is moved by the update job - Sync-EpsUplinkHourly, EPS-Updater.ps1)
+        [pscustomobject]@{ Job = 'Uplink';         Schedule = 'every 1h';    AcaJobName = 'caj-eps-uplink';    Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
         # UPDATER-1 phase 1 (owner 2026-11-04 "Yes, build it now"): every night, which release is approved for this install's
         # ring - CHECK ONLY: it reports, it installs nothing (EPS-Updater.ps1)
-        [pscustomobject]@{ Job = 'Update';         Schedule = 'daily 03:00'; AcaJobName = 'caj-eps-update';    Implemented = $true; EnabledDefault = $true }
+        [pscustomobject]@{ Job = 'Update';         Schedule = 'daily 03:00'; AcaJobName = 'caj-eps-update';    Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
         # UNDO-BACKUP (owner 2026-11-05: "ok go with daily keep 30"): every CA policy, named location and authentication
         # strength, and the tagging configuration, stored once a day (the newest 30 kept); reads the tenant only
-        [pscustomobject]@{ Job = 'Backup';         Schedule = 'daily 00:30'; AcaJobName = 'caj-eps-backup';    Implemented = $true; EnabledDefault = $true }
+        [pscustomobject]@{ Job = 'Backup';         Schedule = 'daily 00:30'; AcaJobName = 'caj-eps-backup';    Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
         # CA-EDIT-PICKERS (owner 2026-11-05: "consider a discovery process monthly to get available options per field via
         # graph"): Graph v1.0's $metadata + the tenant's lists -> the Edit form's options (EPS-CaOptions.ps1); reads only
-        [pscustomobject]@{ Job = 'CaOptions';      Schedule = 'monthly 1 04:00'; AcaJobName = 'caj-eps-caoptions'; Implemented = $true; EnabledDefault = $true }
+        [pscustomobject]@{ Job = 'CaOptions';      Schedule = 'monthly 1 04:00'; AcaJobName = 'caj-eps-caoptions'; Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
     )
 }
 
@@ -121,9 +127,12 @@ function Test-EpsUplinkHeartbeatDue {
     $now = [datetime]::SpecifyKind($NowUtc, 'Utc')
     $since = ($now - $slot).TotalSeconds
     if ($since -lt ($p.Every * 60 - 30)) { return @{ Due = $false; Reason = "every $($p.Every)m from the last heartbeat sent ($($slot.ToString('yyyy-MM-dd HH:mm'))Z): $([math]::Round($since / 60)) min ago" } }
+    # 2.1.89 (hourly heartbeat): the gap is never longer than the schedule allows - 'every 1h' waits at most 50 min after the
+    # link's last start (a 60-min gap would push every hourly heartbeat to the 65th minute)
+    $gap = [math]::Min($MinGapMinutes, [math]::Max(5, $p.Every - 10))
     if ($LastStartedUtc -and $LastStartedUtc -isnot [DBNull]) {
         $ls = [datetime]::SpecifyKind([datetime]$LastStartedUtc, 'Utc')
-        if (($now - $ls).TotalMinutes -lt $MinGapMinutes) { return @{ Due = $false; Reason = "the heartbeat is due (last sent $($slot.ToString('yyyy-MM-dd HH:mm'))Z) - the link started $([math]::Round(($now - $ls).TotalMinutes)) min ago, tried again after $MinGapMinutes min" } }
+        if (($now - $ls).TotalMinutes -lt $gap) { return @{ Due = $false; Reason = "the heartbeat is due (last sent $($slot.ToString('yyyy-MM-dd HH:mm'))Z) - the link started $([math]::Round(($now - $ls).TotalMinutes)) min ago, tried again after $gap min" } }
     }
     @{ Due = $true; Reason = "every $($p.Every)m from the last heartbeat sent ($($slot.ToString('yyyy-MM-dd HH:mm'))Z)"; OccurrenceUtc = $now }
 }
@@ -321,6 +330,53 @@ function Get-EpsSecImgRefreshDecision {
     if ($at -and ($NowUtc - $at).TotalHours -gt 24) { return @{ Start = $false; Reason = "the security image read marked at $("$Mark".Trim()) is older than 24 h - the next heartbeat reads the list" } }
     if ($StartedSince -gt 0) { return @{ Start = $false; Reason = 'the support link already started after the image-only update - it reads the list' } }
     @{ Start = $true; Reason = "security image releases: read once after the image-only update ($("$Mark".Trim()))" }
+}
+
+function Test-EpsSupportLevelGivesAdmin {
+    <# PURE. THE one rule (framework SECAUDIT-1a 2b, Invardia's ruling confirmed 2026-12-04): which consent level gives the
+       Support app admin DURING an open support session - troubleshoot and setup (troubleshoot = admin during an open session,
+       like setup); read and none never. Used by the support job's plan (EPS-SupportAccess.ps1) AND the heartbeat's session
+       check (Test-EpsSupportWithinConsent, EPS-Uplink.ps1), so the two can never differ. #>
+    param([AllowEmptyString()][AllowNull()][string]$Level)
+    "$Level".Trim().ToLowerInvariant() -in 'troubleshoot', 'setup'
+}
+
+function ConvertFrom-EpsSupportJitSweepRow {
+    <# PURE. SECAUDIT-1a 4c (2.1.89): the sweep procedure's one row -> @{ Read; Found; Revoked; Failed; SessionsEnded;
+       SessionsNotEnded; UserExists; ReadOnly; InOwner; JitOpen; JitUntil (UTC or $null); ExpiredOpen; LastError; Decision }.
+       Decision ($null = nothing to say): what the sweeper did, for the tick's run record. Read = $false when the row has
+       none of the procedure's columns (an older database, a mock). #>
+    param($Row, [string]$Source = 'tick')
+    $has = { param($n) $Row -and $Row.PSObject.Properties[$n] -and $Row.$n -isnot [DBNull] -and $null -ne $Row.$n }
+    if (-not (& $has 'Found')) { return @{ Read = $false; Decision = $null } }
+    $i = { param($n) if (& $has $n) { [int]$Row.$n } else { 0 } }
+    $b = { param($n) (& $has $n) -and ([int]$Row.$n -eq 1 -or $Row.$n -eq $true) }
+    $u = if (& $has 'JitUntil') { $x = $Row.JitUntil; if ($x -is [datetime]) { [datetime]::SpecifyKind($x, 'Utc') } else { try { [datetime]::Parse("$x", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { $null } } }
+    $r = @{ Read = $true; Found = (& $i 'Found'); Revoked = (& $i 'Revoked'); Failed = (& $i 'Failed'); SessionsEnded = (& $i 'SessionsEnded'); SessionsNotEnded = (& $i 'SessionsNotEnded')
+            UserExists = (& $b 'UserExists'); ReadOnly = (& $b 'ReadOnly'); InOwner = (& $b 'InOwner'); JitOpen = (& $b 'JitOpen'); JitUntil = $u; ExpiredOpen = (& $i 'ExpiredOpen')
+            LastError = $(if (& $has 'LastError') { "$($Row.LastError)" } else { '' }); Decision = $null }
+    if ($r.Found -or $r.Failed -or $r.SessionsNotEnded) {
+        $t = "the Support app's just-in-time database admin: $($r.Revoked) expired grant(s) closed$(if ($r.SessionsEnded) { ", $($r.SessionsEnded) open session(s) ended" })"
+        if ($r.Failed) { $t += "; $($r.Failed) could NOT be closed ($($r.LastError)) - every sweeper tries again" }
+        if ($r.SessionsNotEnded) { $t += "; $($r.SessionsNotEnded) session(s) could not be ended here - the support job ends them" }
+        $r.Decision = @{ Job = 'SupportJit'; Action = $(if ($r.Failed) { 'Failed' } else { 'Revoked' }); Reason = "$t (sweeper: $Source)" }
+    }
+    $r
+}
+
+function Invoke-EpsSupportJitSweep {
+    <#
+      SECAUDIT-1a 4c (2.1.89, framework "the sweep"): one call of eps.SupportJitSweep (EXECUTE AS OWNER - the caller holds
+      EXECUTE on it, nothing else; it revokes ONLY what an expired marker says the grant added, then ends the Support app's
+      sessions). Called by the engine check (-Source tick) and the heartbeat (-Source heartbeat); the web app and the support
+      job call the same procedure themselves. NEVER throws: a call that fails returns Read = $false with the reason and no
+      decision (a database before schema v45 has no procedure yet; the support job, every 5 minutes, sweeps and reports too).
+      A revoke that fails INSIDE the procedure is a decision (Failed) - every sweeper tries it again.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [ValidateSet('tick', 'heartbeat')][string]$Source = 'tick')
+    try { $row = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ s = $Source } -Query 'EXEC eps.SupportJitSweep @Source = @s')[0] }
+    catch { return @{ Read = $false; Decision = $null; Reason = "the support access sweep could not run: $((("$($_.Exception.Message)") -split "`n")[0])" } }
+    ConvertFrom-EpsSupportJitSweepRow -Row $row -Source $Source
 }
 
 function Get-EpsSetting {
@@ -860,6 +916,10 @@ function Invoke-EpsTick {
             try { foreach ($d in @(Invoke-EpsStallWatch -ConnectionString $ConnectionString -NowUtc $NowUtc -Start $start -Blocked $blocked)) { $decisions.Add($d); if ($d.Action -eq 'Restarted') { $startedNow[$d.Job] = $true } } }
             catch { $decisions.Add(@{ Job = 'StallWatch'; Action = 'Skipped'; Reason = "the stall check failed: $($_.Exception.Message)" }) }
         }
+        # SECAUDIT-1a 4c (2.1.89): the engine check is one of the independent sweepers of the Support app's just-in-time
+        # database admin - an expired grant marker is revoked here too, never only by the support job (Invardia 2026-12-05: the SQL audit leaves nothing out, so this sweep is audited). Never fails the tick.
+        $jit = Invoke-EpsSupportJitSweep -ConnectionString $ConnectionString -Source 'tick'
+        if ($jit.Decision) { $decisions.Add($jit.Decision) }
         # WORKER-UPD-2 (2.1.1): the install's version for the hybrid worker's update = the version this tick runs on
         if (Get-Command Sync-EpsUpdateHeadVersion -ErrorAction SilentlyContinue) {
             try { $vfh = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION'; if (Test-Path -LiteralPath $vfh) { [void](Sync-EpsUpdateHeadVersion -ConnectionString $ConnectionString -Version (Get-Content -LiteralPath $vfh -Raw).Trim()) } } catch { }

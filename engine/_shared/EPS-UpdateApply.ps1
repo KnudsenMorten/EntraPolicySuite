@@ -77,8 +77,19 @@ function Save-EpsReleaseArchive {
     if ($Url -notmatch '^https://') { return @{ Ok = $false; Reason = 'the download link is not https' } }
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
     $zip = Join-Path $WorkDir 'release.zip'
-    try { if ($Fetch) { & $Fetch $Url $zip } else { Invoke-WebRequest -Uri $Url -OutFile $zip -TimeoutSec 600 -UseBasicParsing } }
-    catch { return @{ Ok = $false; Reason = "the download failed: $((("$($_.Exception.Message)") -split "`n")[0])" } }
+    # UPDATE-RETRY-AFTER-1 (2.1.89, the install-package call): a 503 / 429 is asked again after Retry-After (Invoke-EpsInvardiaRetry,
+    # EPS-Updater.ps1 - 3 attempts, 30 s without the header, over 120 s = given up at once); any other failure as before
+    $epsDl = @{ Url = $Url; Zip = $zip; Fetch = $Fetch }
+    $dlOnce = {
+        try { if ($epsDl.Fetch) { $null = & $epsDl.Fetch $epsDl.Url $epsDl.Zip } else { $null = Invoke-WebRequest -Uri $epsDl.Url -OutFile $epsDl.Zip -TimeoutSec 600 -UseBasicParsing }; @{ status = 200; error = '' } }
+        catch {
+            $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
+            $ra = -1; try { if ($_.Exception.Response -and (Get-Command Get-EpsResponseRetryAfter -ErrorAction SilentlyContinue)) { $ra = Get-EpsResponseRetryAfter -Response $_.Exception.Response } } catch { $ra = -1 }
+            @{ status = $(if ($code) { $code } else { -1 }); error = ((("$($_.Exception.Message)") -split "`n")[0]); retryAfter = $ra }
+        }
+    }
+    $dl = if (Get-Command Invoke-EpsInvardiaRetry -ErrorAction SilentlyContinue) { Invoke-EpsInvardiaRetry -Call $dlOnce } else { & $dlOnce }
+    if ([int]$dl.status -ne 200) { return @{ Ok = $false; Reason = "the download failed: $($dl.error)$(if ("$($dl.retryGaveUp)") { " - $($dl.retryGaveUp)" })" } }
     $len = (Get-Item -LiteralPath $zip).Length
     if ($Size -gt 0 -and $len -ne $Size) { Remove-Item -LiteralPath $zip -Force; return @{ Ok = $false; Reason = "the download is $len bytes, the signed release says $Size" } }
     $h = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
@@ -109,19 +120,21 @@ function Set-EpsEpsContainerImage {
 
 function Get-EpsJobTimeoutPatch {
     <#
-      PURE. UPD-STUCK-RUN (found live 2026-11-07 at internal: caj-eps-tamper still 604800 s after the update to 2.0.91 - only
-      an install run set it): the job's configuration with replicaTimeout set to the schedule's own TimeoutSeconds, or
-      $null when the job has none of its own or already has it. Without 'secrets' (an ARM read carries no values; PATCH
-      keeps what is there). Returns @{ Configuration; From; To } or $null.
+      PURE. JOB-RUN-LIMIT (framework 12.24, owner 2026-10-15: "job limit must be ... 7 days ... we can not limit cap session
+      runtime"): EVERY job of the install - the tick, the support jobs, the database setup job and every work job - is raised
+      to Azure's maximum run limit, 604,800 s (7 days), in the update's roll (2.1.89: also undoes the lower limits 2.1.88 and
+      the 2.1.89 candidate set). -Key names the job (kept for the callers). The job's configuration with replicaTimeout 604800,
+      or $null when it already has it. Without 'secrets' (an ARM read carries no values; PATCH keeps what is there).
+      Returns @{ Configuration; From; To } or $null.
     #>
     param([Parameter(Mandatory)]$Job, [Parameter(Mandatory)][string]$Key)
-    $d = @(Get-EpsDefaultJobSchedule | Where-Object { "$($_.AcaJobName)" -eq $Key -and $_.PSObject.Properties['TimeoutSeconds'] -and [int]$_.TimeoutSeconds -gt 0 })[0]
-    if (-not $d -or -not $Job.properties.configuration) { return $null }
+    $to = 604800
+    if (-not $Job.properties.configuration) { return $null }
     $from = [int]"0$($Job.properties.configuration.replicaTimeout)"
-    if ($from -eq [int]$d.TimeoutSeconds) { return $null }
+    if ($from -eq $to) { return $null }
     $c = $Job.properties.configuration | ConvertTo-Json -Depth 30 | ConvertFrom-Json -Depth 30 -AsHashtable
-    $c.Remove('secrets'); $c.replicaTimeout = [int]$d.TimeoutSeconds
-    @{ Configuration = $c; From = $from; To = [int]$d.TimeoutSeconds }
+    $c.Remove('secrets'); $c.replicaTimeout = $to
+    @{ Configuration = $c; From = $from; To = $to }
 }
 
 function Get-EpsUpdateJobScalePatch {
@@ -141,6 +154,20 @@ function Get-EpsUpdateJobScalePatch {
     $c = $c0 | ConvertTo-Json -Depth 30 | ConvertFrom-Json -Depth 30 -AsHashtable
     $c.Remove('secrets'); $c.eventTriggerConfig.scale.maxExecutions = $to
     @{ Configuration = $c; From = $from; To = $to; Text = "executions at once $from -> $to (an image-only swap never waits behind a normal update)" }
+}
+
+function Get-EpsUpdateJobSelfPatch {
+    <#
+      PURE. ACA-STUCK-RUN-1 (2.1.89): the update job's OWN configuration change in its roll - the queue scale
+      (Get-EpsUpdateJobScalePatch) AND its own time limit (Get-EpsJobTimeoutPatch by its schedule KEY -Key, caj-eps-update:
+      the resource may be named caj-eps-updater) in ONE configuration. $null when neither changes. @{ Configuration; Text }.
+    #>
+    param($Job, [string]$Key = 'caj-eps-update')
+    $sp = Get-EpsUpdateJobScalePatch -Job $Job
+    $tp = Get-EpsJobTimeoutPatch -Job $Job -Key $Key
+    if (-not $sp) { if ($tp) { $tp.Text = "replicaTimeout $($tp.From) -> $($tp.To) s" }; return $tp }
+    if ($tp) { $sp.Configuration.replicaTimeout = $tp.To; $sp.Text = "$($sp.Text); replicaTimeout $($tp.From) -> $($tp.To) s" }
+    $sp
 }
 
 function Invoke-EpsUpdateJobScaleConverge {
@@ -167,6 +194,103 @@ function Invoke-EpsUpdateJobScaleConverge {
         @{ State = 'converged'; Lines = @("update job: $($sp.Text) - put right and read back") }
     } catch {
         @{ State = 'error'; Lines = @("WARNING update job: executions at once could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again") }
+    }
+}
+
+# ---- WEBAPP-ONDEMAND-1 + WEBAPP-ALWAYSON-APPLY-1 (framework §12.4e, owner 2026-11-29 / 2026-12-04): the customer's setting
+# Platform.WebAppAlwaysOn (default false = on demand) is APPLIED by the update job - its own identity id-eps-updater
+# (Contributor on the install's resource group, a right it already holds) - to ca-eps-web: min replicas 1 (24x7) or 0 (on
+# demand) and the tag invardia-webapp-alwayson = true | false, then read back. The updater only READS the setting, never
+# writes it; the web identity holds no Azure right and never changes its own app (the web process only serves pages and
+# queues requests - see internal/webapp-ondemand-proof.md).
+$script:EpsWebAppAlwaysOnTagName = 'invardia-webapp-alwayson'
+
+function Get-EpsWebAppAlwaysOnPatch {
+    <#
+      PURE. -App: ca-eps-web as ARM read it; -AlwaysOn: the setting. $null when the app already matches (on demand: min
+      replicas 0; 24x7: at least 1 - a higher number someone set is kept) AND carries the tag with the setting's value. Else
+      @{ Template (the read template with scale.minReplicas set - $null when only the tag is off); Tags (every tag kept, the
+      one set); From; To; Text }. A template change makes one new revision; a tag-only change does not.
+    #>
+    param([Parameter(Mandatory)]$App, [Parameter(Mandatory)][bool]$AlwaysOn)
+    $tagName = $script:EpsWebAppAlwaysOnTagName
+    $sc = $App.properties.template.scale
+    $from = 0; if ($sc -and $null -ne $sc.minReplicas -and "$($sc.minReplicas)" -match '^\d{1,3}$') { $from = [int]$sc.minReplicas }
+    $minOk = if ($AlwaysOn) { $from -ge 1 } else { $from -eq 0 }
+    $want = if ($AlwaysOn) { 'true' } else { 'false' }
+    $tags = [ordered]@{}
+    $et = $App.tags
+    if ($et) { foreach ($p in @(if ($et -is [System.Collections.IDictionary]) { $et.Keys } else { $et.PSObject.Properties.Name })) { $tags["$p"] = "$(if ($et -is [System.Collections.IDictionary]) { $et[$p] } else { $et.$p })" } }
+    $tagFrom = if ($tags.Contains($tagName)) { "$($tags[$tagName])" } else { '' }
+    if ($minOk -and $tagFrom -ceq $want) { return $null }
+    $tags[$tagName] = $want
+    $to = if ($minOk) { $from } elseif ($AlwaysOn) { 1 } else { 0 }
+    $tpl = $null
+    if (-not $minOk) {
+        $tpl = $App.properties.template | ConvertTo-Json -Depth 30 | ConvertFrom-Json -Depth 30 -AsHashtable
+        if (-not $tpl.scale) { $tpl.scale = @{} }
+        $tpl.scale.minReplicas = $to
+        if ([int]"0$($tpl.scale.maxReplicas)" -lt [math]::Max(1, $to)) { $tpl.scale.maxReplicas = [math]::Max(1, $to) }
+    }
+    $mode = if ($AlwaysOn) { '24x7' } else { 'on demand' }
+    @{ Template = $tpl; Tags = $tags; From = $from; To = $to; Text = "web app $mode (Platform.WebAppAlwaysOn = $want): $(if ($minOk) { "min replicas $from as set" } else { "min replicas $from -> $to" }), tag $tagName $(if ($tagFrom) { "'$tagFrom'" } else { 'none' }) -> '$want'" }
+}
+
+function Start-EpsSupportSweepJob {
+    <#
+      SECURITY-BASELINE-1 (Invardia 2026-12-04, framework "the support sweep belongs in the updater"): the sweep of the Support
+      app's just-in-time database admin runs through ONE audited procedure (eps.SupportJitSweep) - from the engine's tick, the
+      heartbeat, the web app and the support job caj-eps-support (every 5 minutes). The update job's run STARTS that job once more (a right the updater holds on its
+      resource group - it starts jobs already), so a support job whose schedule stopped still sweeps at least on every
+      update run. An install without the support job (no SQL setup job) = nothing to start. Never throws: @{ State
+      (started | none | error); Lines }.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$JobName = 'caj-eps-support')
+    try {
+        $jp = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$JobName"
+        $job = Invoke-EpsArm -Path $jp -ApiVersion $script:EpsApi.acajob -AllowNotFound -TimeoutRetry 1
+        if (-not $job) { return @{ State = 'none'; Lines = @("support access sweep: this install has no $JobName - nothing to start") } }
+        $x = Invoke-EpsArm -Method POST -Path "$jp/start" -ApiVersion $script:EpsApi.acajob -Body @{} -WaitSeconds 60
+        @{ State = 'started'; Lines = @("support access sweep: $JobName started ($(if ($x.name) { $x.name } else { 'execution' })) - it revokes every expired just-in-time grant as the audited support identity") }
+    } catch {
+        @{ State = 'error'; Lines = @("WARNING support access sweep: $JobName not started ($((("$($_.Exception.Message)") -split "`n")[0])) - its own 5-minute schedule still sweeps") }
+    }
+}
+
+function Invoke-EpsWebAppAlwaysOnConverge {
+    <#
+      WEBAPP-ALWAYSON-APPLY-1: the update job applies -AlwaysOn (Platform.WebAppAlwaysOn as stored; the caller reads it) to
+      ca-eps-web as the updater identity (the caller's token provider): one read, one PATCH (only when it differs), one read
+      back of min replicas + the tag. Never changes the setting. Never throws: @{ State (ok | converged | error | none);
+      AlwaysOn; MinReplicas; Lines }.
+    #>
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][bool]$AlwaysOn,
+          # review H B7 (WEBAPP-ONDEMAND-1 pts 2 + 5, as ScheduleIT's Resolve-SitWebAppAlwaysOn): the setting is MISSING - the web
+          # app's own invardia-webapp-alwayson tag decides (a recorded 24x7 choice is never turned off); no tag = -AlwaysOn
+          [switch]$SettingMissing)
+    try {
+        $n = Resolve-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+        $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/containerApps/$($n.WebApp)"
+        $app = Invoke-EpsArm -Path $path -ApiVersion $script:EpsApi.aca -AllowNotFound -TimeoutRetry 1
+        if (-not $app) { return @{ State = 'none'; AlwaysOn = $AlwaysOn; MinReplicas = $null; Lines = @('web app 24x7 / on demand: this install has no web app - nothing to apply') } }
+        if ($SettingMissing) {
+            $tg = "$(if ($app.tags -is [System.Collections.IDictionary]) { $app.tags[$script:EpsWebAppAlwaysOnTagName] } elseif ($app.tags) { $app.tags.$($script:EpsWebAppAlwaysOnTagName) })".Trim().ToLowerInvariant()
+            if ($tg -in 'true', 'false') { $AlwaysOn = ($tg -eq 'true') }
+        }
+        $p = Get-EpsWebAppAlwaysOnPatch -App $app -AlwaysOn $AlwaysOn
+        $minNow = if ($null -ne $app.properties.template.scale.minReplicas) { [int]$app.properties.template.scale.minReplicas } else { 0 }
+        if (-not $p) { return @{ State = 'ok'; AlwaysOn = $AlwaysOn; MinReplicas = $minNow; Lines = @("web app: $(if ($AlwaysOn) { '24x7' } else { 'on demand' }) as the setting says (min replicas $minNow, tag set) - nothing to change") } }
+        $body = @{ tags = $p.Tags }
+        if ($p.Template) { $body.properties = @{ template = $p.Template } }
+        [void](Invoke-EpsArm -Method PATCH -Path $path -ApiVersion $script:EpsApi.aca -Body $body -TimeoutRetry 1)
+        $back = Invoke-EpsArm -Path $path -ApiVersion $script:EpsApi.aca -TimeoutRetry 1
+        $bm = if ($null -ne $back.properties.template.scale.minReplicas) { [int]$back.properties.template.scale.minReplicas } else { 0 }
+        $bt = "$(if ($back.tags -is [System.Collections.IDictionary]) { $back.tags[$script:EpsWebAppAlwaysOnTagName] } elseif ($back.tags) { $back.tags.$($script:EpsWebAppAlwaysOnTagName) })"
+        $ok = $(if ($AlwaysOn) { $bm -ge 1 } else { $bm -eq 0 }) -and $bt -ceq $(if ($AlwaysOn) { 'true' } else { 'false' })
+        if (-not $ok) { return @{ State = 'error'; AlwaysOn = $AlwaysOn; MinReplicas = $bm; Lines = @("WARNING $($p.Text) - written, but it reads back min replicas $bm, tag '$bt' - the next run tries again") } }
+        @{ State = 'converged'; AlwaysOn = $AlwaysOn; MinReplicas = $bm; Lines = @("$($p.Text) - applied and read back") }
+    } catch {
+        @{ State = 'error'; AlwaysOn = $AlwaysOn; MinReplicas = $null; Lines = @("WARNING web app 24x7 / on demand could not be applied ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again") }
     }
 }
 
@@ -539,6 +663,14 @@ function Invoke-EpsUpdateApply {
         # 2.1.75 re-review L-b: the rolling mark's time is refreshed at every step (after the database step and before every
         # PATCH), so a long migration never lets it read as a crashed run's (its bound is 120 min; the setup job's limit 30)
         $refreshMark = { if ($guardHeld) { try { & $RollGuard.SetMine $true } catch { } } }
+        # SQL-AUDIT (2.1.89, framework SECURITY-BASELINE-1): every normal update converges the SQL server's auditing - the 10 groups
+        # to the install's own workspace, the engine and the web app (their client ids read now, per install) left out - and
+        # reads it back. As the updater (Contributor on the resource group - no new right); a failure is a warning, never a stop.
+        if (-not $ImageOnly) {
+            $lawU = try { Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.OperationalInsights/workspaces/$($n.Logs)" -ApiVersion $script:EpsApi.law -AllowNotFound } catch { $null }
+            $sqlAu = Invoke-EpsSqlAuditConverge -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -ServerName $n.SqlServer -TenantId $TenantId -WorkspaceId "$($lawU.id)" -ExcludeClientIds @("$($f.Identities.EngineIdentity.ClientId)", "$($f.Identities.WebIdentity.ClientId)" | Where-Object { $_ }) -PollSeconds $PollSeconds
+            foreach ($l in $sqlAu.Lines) { & $Log $(if ($l -match 'WARNING') { 'Warning' } else { 'Info' }) $l }
+        }
         $step = 'migrate'
         if ($ImageOnly) { & $Emit 'migrate' 'ok' "image-only ($RunningVersion -> $($Target.Version), the same code): no database step" } elseif ($resume.Done) { & $Emit 'migrate' 'ok' "already applied ($($n.DbInitJob) $($resume.Execution) Succeeded on $($Target.Version))" } else {
         # framework §4.5 SQL-ADMIN-GROUP G2-G4 (the owner: "both setup and upd"): the database setup identity's membership of
@@ -592,7 +724,7 @@ function Invoke-EpsUpdateApply {
             }
             $s = Set-EpsEpsContainerImage -Template $template -Image $image
             $props = @{}; if ($s.Changed) { $props.template = $s.Template }
-            # a job's own timeout converges here too (the tamper job: 1 h, never 7 days) - in the same PATCH as its image
+            # JOB-RUN-LIMIT: a job an older release capped is raised to 7 days here too - in the same PATCH as its image
             if ($cfg) { $props.configuration = $cfg.Configuration; & $Log 'Info' "$label`: $(if ($cfg.Text) { $cfg.Text } else { "replicaTimeout $($cfg.From) -> $($cfg.To) s" })" }
             if ($props.Count -and -not $ImageOnly) { & $refreshMark }
             if ($props.Count) { [void](Invoke-EpsArm -Method PATCH -Path $path -ApiVersion $api -Body @{ properties = $props } -PollSeconds $PollSeconds -TimeoutRetry 1); $patched.Add($label) }
@@ -626,7 +758,7 @@ function Invoke-EpsUpdateApply {
                 if ($curImg -ne $image) { & $Log 'Warning' "final read-back: $($c.Label) runs $curImg, not $image - rolled again"; [void]$rolled.Remove($c.Label); & $roll $c.Path $c.Api $cur.properties.template $c.Label $null }
             }
         }
-        if (-not $left.Count) { $rollAt = "$($f.SelfName)"; & $roll "$rg/providers/Microsoft.App/jobs/$($f.SelfName)" $script:EpsApi.acajob $f.Self.properties.template $f.SelfName $(if (-not $ImageOnly) { Get-EpsUpdateJobScalePatch -Job $f.Self }) }
+        if (-not $left.Count) { $rollAt = "$($f.SelfName)"; & $roll "$rg/providers/Microsoft.App/jobs/$($f.SelfName)" $script:EpsApi.acajob $f.Self.properties.template $f.SelfName $(if (-not $ImageOnly) { Get-EpsUpdateJobSelfPatch -Job $f.Self -Key $SelfKey }) }
         $rollAt = ''
         # 2.1.75 review M1: the short swap stopped because a normal update is rolling - no fault, the caller says it
         if ($ImageOnly -and $normalRolling.Count) {

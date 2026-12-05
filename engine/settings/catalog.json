@@ -90,6 +90,18 @@
       }
     },
     {
+      "key": "Platform.WebAppAlwaysOn", "group": "Platform", "label": "Web app runs around the clock (24x7)", "type": "boolean", "default": "false", "role": "SuperAdmin",
+      "info": {
+        "what": "Whether the web app (the pages you are looking at) keeps one copy running all the time, or starts when someone opens it. The jobs (tagging, monitoring, reports, updates) never depend on it: they run on their own schedules either way.",
+        "enabled": "On (24x7): the next update check sets the web app to keep one copy running at all times, so the first page opens at once. It adds the web app's compute cost for every hour of the day.",
+        "disabled": "Off (the default, on demand): the web app stops when nobody has used it for a while and starts on the next visit. The first page after a quiet period can take up to about a minute to open; after that it is as fast as 24x7.",
+        "risk": "Cost only: 24x7 is billed around the clock, on demand only while it runs. Nothing in the directory changes and no job is affected. Reversible: switch it back and the next update check applies it.",
+        "requires": "SuperAdmin. The update job applies it (its own identity changes the web app); the web app never changes itself.",
+        "recommended": "Off (on demand), unless people use the pages all day and the first page's start time bothers them.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Platform.WebAppAlwaysOn/"
+      }
+    },
+    {
       "key": "Security.SignedRequests", "group": "Security", "label": "Signed requests", "type": "enum", "values": ["observe", "enforce"], "default": "enforce", "role": "SuperAdmin",
       "confirm": [ { "when": "value", "value": "observe", "title": "Stop refusing unsigned requests?", "body": "In observe the engine runs an Apply or a restore request even when its requester's signature does not verify, or the requester has lost the Admin role. It only writes in the run's log that enforce would have refused it." } ],
       "info": {

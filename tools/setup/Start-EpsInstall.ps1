@@ -57,6 +57,8 @@ param(
     [string]$WebAppAccess,
     [switch]$ConfirmedFromInside,
     [ValidateSet('', 'yes', 'no')][string]$ConnectToInvardia,
+    # WEBAPP-ONDEMAND-1: the web app around the clock (24x7) instead of on demand - the install writes the setting
+    [switch]$WebAppAlwaysOn,
     [ValidatePattern('^$|^2\.\d+\.\d+(\.\d{1,4})?$')][string]$Version,
     # test seams (as PIM's launcher): the release lookup, the download, the hand-over; the signed Community answer + its keys
     [scriptblock]$GetRelease, [scriptblock]$Download, [scriptblock]$RunInstaller, [scriptblock]$GetSigned, [object[]]$TrustedKeys,

@@ -447,8 +447,9 @@ function Invoke-EpsWebAppStep {
     # internal 2026-11-14) - an EXISTING app gets the setting first, then the sign-in config (while its old front still
     # runs), then the new shape; a NEW app is made first (with the setting), then its sign-in config
     $authBody = New-EpsWebAuthConfigBody -TenantId $Ctx.TenantId -ClientId $Ctx.Web.ClientId -StorageAccount $n.Storage -WebIdentityId $Ctx.Identities.WebIdentity.Id
-    $body = New-EpsBuiltInWebAppBody -Ctx $Ctx -Image "$($n.Registry).azurecr.io/$($n.Image):$($Ctx.Version)" -ClientId $Ctx.Web.ClientId
     $had = Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { 10 })
+    # WEBAPP-ALWAYSON-APPLY-1 (2.1.89): a re-run keeps the running app's tags, replicas and size (-Existing)
+    $body = New-EpsBuiltInWebAppBody -Ctx $Ctx -Image "$($n.Registry).azurecr.io/$($n.Image):$($Ctx.Version)" -ClientId $Ctx.Web.ClientId -Existing $had
     if ($had) {
         [void](Set-EpsWebFicSetting -AppPath $appPath -WebClientId "$($Ctx.Identities.WebIdentity.ClientId)")
         [void](Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { 10 }))
@@ -503,15 +504,21 @@ function New-EpsBuiltInWebAppBody {
       secret-like value is the web identity's CLIENT id (not a credential), under the name the platform's federated
       credential path reads. Probes on /healthz hit the replica directly (not through the ingress, so not the sign-in).
     #>
-    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$ClientId)
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$ClientId,
+          # WEBAPP-ALWAYSON-APPLY-1 (2.1.89): the RUNNING app as ARM read it ($null = a new app). A re-run of the install (and the
+          # updater's sign-in switch) keeps what the app has: its tags (the updater's invardia-webapp-alwayson among them), its
+          # replicas (min / max - the updater applies Platform.WebAppAlwaysOn there) and the eps container's size (a size
+          # raised for it stays). Only a NEW app takes the defaults: on demand (min 0), or 24x7 (min 1) with -WebAppAlwaysOn.
+          $Existing)
     $n = $Ctx.Names; $w = $Ctx.Identities.WebIdentity
     $fqdn = "$($n.SqlServer).database.windows.net"
+    $kept = Get-EpsWebAppKept -Existing $Existing -AlwaysOn $Ctx.WebAppAlwaysOn
     $envId = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($n.Environment)"
     $port = $script:EpsWeb.AppPort
     $probe = { param($t) [ordered]@{ type = $t; httpGet = [ordered]@{ path = '/healthz'; port = $port; scheme = 'HTTP' }; initialDelaySeconds = 3; periodSeconds = 10; failureThreshold = 3; timeoutSeconds = 3 } }
     $e = { param([hashtable]$h) @($h.Keys | Sort-Object | ForEach-Object { [ordered]@{ name = $_; value = "$($h[$_])" } }) }
     [ordered]@{
-        location = $Ctx.Location; tags = @{ product = 'EntraPolicySuite'; role = 'web' }
+        location = $Ctx.Location; tags = $kept.Tags
         identity = @{ type = 'UserAssigned'; userAssignedIdentities = @{ $w.Id = @{} } }
         properties = [ordered]@{ environmentId = $envId; workloadProfileName = 'Consumption'
             configuration = [ordered]@{ activeRevisionsMode = 'Single'
@@ -520,14 +527,86 @@ function New-EpsBuiltInWebAppBody {
                 secrets = @(@{ name = $script:EpsWeb.FicSecretName; value = "$($w.ClientId)" }) }
             template = [ordered]@{
                 containers = @(
-                    [ordered]@{ name = 'eps'; image = $Image; resources = @{ cpu = 0.5; memory = '1Gi' }; probes = @((& $probe 'Liveness'), (& $probe 'Readiness'))
+                    [ordered]@{ name = 'eps'; image = $Image; resources = $kept.Resources; probes = @((& $probe 'Liveness'), (& $probe 'Readiness'))
                         env = & $e @{ EPS_JOB = 'Web'; EPS_SQL_CONNECTION = "Server=tcp:$fqdn,1433;Database=$($n.Database);Encrypt=True;TrustServerCertificate=False;Connection Timeout=30"
                             EPS_TENANT_ID = $Ctx.TenantId; EPS_STORAGE_ACCOUNT = $n.Storage; EPS_WEB_CLIENT_ID = $ClientId; EPS_WEB_PORT = $port; EPS_WEB_LISTEN = 'all'; EPS_ManagedIdentityClientId = $w.ClientId } }
                 )
-                scale = @{ minReplicas = 0; maxReplicas = 1 }
+                scale = $kept.Scale
             }
         }
     }
+}
+
+$script:EpsWebAppAlwaysOnTag = 'invardia-webapp-alwayson'   # WEBAPP-ONDEMAND-1: the tag every product writes on its web app (true | false)
+
+function Get-EpsWebAppKept {
+    <#
+      PURE. WEBAPP-ALWAYSON-APPLY-1 (2.1.89): what the web app body carries for tags, scale and the eps container's size.
+      -Existing = the running app as ARM read it: its tags are kept (product / role set again), its scale (min / max
+      replicas; a minReplicas the platform leaves out = 0) and the eps container's cpu / memory - an install re-run never
+      overwrites a size, a replica count or a tag the updater (or support) set. No -Existing = a NEW app: 0.5 vCPU / 1 GiB,
+      max 1 replica, min 0 (on demand) or 1 with -AlwaysOn $true, and the tag invardia-webapp-alwayson = false | true.
+      -> @{ Tags; Scale; Resources }
+    #>
+    param($Existing, $AlwaysOn)
+    $tags = [ordered]@{}
+    $et = if ($Existing) { $Existing.tags } else { $null }
+    if ($et) { foreach ($p in @(if ($et -is [System.Collections.IDictionary]) { $et.Keys } else { $et.PSObject.Properties.Name })) { $tags["$p"] = "$(if ($et -is [System.Collections.IDictionary]) { $et[$p] } else { $et.$p })" } }
+    $tags['product'] = 'EntraPolicySuite'; $tags['role'] = 'web'
+    if (-not $Existing) {
+        $on = ($AlwaysOn -is [bool]) -and $AlwaysOn
+        $tags[$script:EpsWebAppAlwaysOnTag] = $(if ($on) { 'true' } else { 'false' })
+        return @{ Tags = $tags; Scale = [ordered]@{ minReplicas = $(if ($on) { 1 } else { 0 }); maxReplicas = 1 }; Resources = [ordered]@{ cpu = 0.5; memory = '1Gi' } }
+    }
+    $sc = $Existing.properties.template.scale
+    $min = 0; $max = 1
+    if ($sc) {
+        if ($null -ne $sc.minReplicas -and "$($sc.minReplicas)" -match '^\d{1,2}$') { $min = [int]$sc.minReplicas }
+        if ($null -ne $sc.maxReplicas -and "$($sc.maxReplicas)" -match '^\d{1,3}$' -and [int]$sc.maxReplicas -ge 1) { $max = [int]$sc.maxReplicas }
+    }
+    $scale = [ordered]@{ minReplicas = $min; maxReplicas = [math]::Max($max, $min) }
+    if ($sc -and $sc.rules) { $scale.rules = $sc.rules }
+    $eps = @($Existing.properties.template.containers | Where-Object { "$($_.name)" -eq 'eps' })[0]
+    @{ Tags = $tags; Scale = $scale; Resources = (Merge-EpsKeptResources -Default ([ordered]@{ cpu = 0.5; memory = '1Gi' }) -Existing $(if ($eps) { $eps.resources })) }
+}
+
+function ConvertTo-EpsGiB {
+    # PURE. A Container Apps memory size ('1Gi', '0.5Gi', '512Mi') -> GiB as a number; $null when it cannot be read
+    param($Memory)
+    if ("$Memory" -match '^\s*(\d+(?:\.\d+)?)\s*(Gi|Mi)\s*$') { $v = [double]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture); return $(if ($Matches[2] -eq 'Mi') { $v / 1024 } else { $v }) }
+    $null
+}
+
+function Merge-EpsKeptResources {
+    <# PURE. WEBAPP-ALWAYSON-APPLY-1 / SIZING-1 (2.1.89): an install re-run never LOWERS a size - per value the larger of the
+       release's default and what the running app / job has (a size raised by the updater or by support stays; a release
+       that raises its default still raises it). -> @{ cpu; memory } #>
+    param([Parameter(Mandatory)]$Default, $Existing)
+    $out = [ordered]@{ cpu = $Default.cpu; memory = $Default.memory }
+    if (-not $Existing) { return $out }
+    $c = 0.0
+    if ([double]::TryParse("$($Existing.cpu)", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$c) -and $c -gt [double]$Default.cpu) { $out.cpu = $c }
+    $em = ConvertTo-EpsGiB $Existing.memory; $dm = ConvertTo-EpsGiB $Default.memory
+    if ($null -ne $em -and $null -ne $dm -and $em -gt $dm) { $out.memory = "$($Existing.memory)".Trim() }
+    $out
+}
+
+function Merge-EpsKeptJobBody {
+    <# PURE. WEBAPP-ALWAYSON-APPLY-1 (2.1.89): an install re-run's job body keeps what the running job has - its tags (the
+       release's product / job set again) and, per container, the larger size (Merge-EpsKeptResources). -Existing = the job
+       as ARM read it ($null = a new job: the body as made). Returns the body. #>
+    param([Parameter(Mandatory)]$Body, $Existing)
+    if (-not $Existing) { return $Body }
+    $tags = [ordered]@{}
+    $et = $Existing.tags
+    if ($et) { foreach ($p in @(if ($et -is [System.Collections.IDictionary]) { $et.Keys } else { $et.PSObject.Properties.Name })) { $tags["$p"] = "$(if ($et -is [System.Collections.IDictionary]) { $et[$p] } else { $et.$p })" } }
+    foreach ($k in @($Body.tags.Keys)) { $tags["$k"] = "$($Body.tags[$k])" }
+    $Body.tags = $tags
+    foreach ($c in @($Body.properties.template.containers)) {
+        $ec = @($Existing.properties.template.containers | Where-Object { "$($_.name)" -eq "$($c.name)" })[0]
+        if ($ec -and $c.resources) { $c.resources = Merge-EpsKeptResources -Default $c.resources -Existing $ec.resources }
+    }
+    $Body
 }
 
 function New-EpsWebAuthConfigBody {
@@ -765,7 +844,7 @@ function Invoke-EpsBuiltInAuthConverge {
         $app = Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $PollSeconds
         [void](Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path "$appPath/authConfigs/current" -ApiVersion $script:EpsWeb.AuthApi -Body (New-EpsWebAuthConfigBody -TenantId $TenantId -ClientId "$($reg.appId)" -StorageAccount $n.Storage -WebIdentityId "$($wi.id)") })
         $app = Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $PollSeconds
-        $put = Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path $appPath -ApiVersion $script:EpsApi.aca -Body (New-EpsBuiltInWebAppBody -Ctx $ctx -Image $img -ClientId "$($reg.appId)") }
+        $put = Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path $appPath -ApiVersion $script:EpsApi.aca -Body (New-EpsBuiltInWebAppBody -Ctx $ctx -Image $img -ClientId "$($reg.appId)" -Existing $app) }
         for ($i = 0; "$($put.properties.provisioningState)" -in 'InProgress', 'Updating', '' -and $i -lt 40; $i++) { Start-Sleep -Seconds $PollSeconds; $put = Invoke-EpsArm -Path $appPath -ApiVersion $script:EpsApi.aca }
         $back = Get-EpsWebSigninMode -App $put -AuthConfig (Invoke-EpsArm -Path "$appPath/authConfigs/current" -ApiVersion $script:EpsWeb.AuthApi -AllowNotFound)
         if ($back -ne 'builtin' -or "$($put.properties.provisioningState)" -ne 'Succeeded') { return @{ State = 'error'; Lines = @("WARNING sign-in: the switch to Microsoft's built-in sign-in reads back '$back' (provisioning $($put.properties.provisioningState)) - the next update run tries again") } }

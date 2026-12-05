@@ -46,7 +46,8 @@ function New-EpsMailBody {
           [Parameter(Mandatory)][hashtable]$Footer, [string]$ButtonText, [string]$ButtonPage, [string]$WebUrl = $env:EPS_WEB_URL,
           [string]$SummaryHtml)
     $sb = [Text.StringBuilder]::new()
-    [void]$sb.Append("<html><body style=""font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1b1b1b"">")
+    # MAIL-UTF8-1 (2.1.89): the HTML declares UTF-8 (the body goes as UTF-8 bytes with charset=utf-8, EPS-Graph)
+    [void]$sb.Append("<html><head><meta http-equiv=""Content-Type"" content=""text/html; charset=utf-8""><meta charset=""utf-8""></head><body style=""font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1b1b1b"">")
     # BRAND-2.1 + BRAND-3 (owner via Invardia 2026-11-08): the brand-ink header with the Invardia Entra Policy Suite logo
     # (reversed, served by invardia.com/brand) and the 1 px brand-blue line under it. Mail clients block images by default,
     # so the product name is the image's alt text, in brand-wordmark - a blocked image still reads "Entra Policy Suite".

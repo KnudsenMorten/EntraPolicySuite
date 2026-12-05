@@ -681,7 +681,7 @@ function New-EpsHubPrepareScript {
 function Arm([string]$Method, [string]$Path, [string]$Api, $Body) {
     $h = @{ Authorization = "Bearer $(Get-EpsInteractiveToken -Resource 'https://management.azure.com' -TenantId $TenantId)" }
     $a = @{ Method = $Method; Uri = "https://management.azure.com$($Path)?api-version=$Api"; Headers = $h; SkipHttpErrorCheck = $true; StatusCodeVariable = 'sc' }
-    if ($null -ne $Body) { $a.Body = ($Body | ConvertTo-Json -Depth 20); $a.ContentType = 'application/json' }
+    if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 20)); $a.ContentType = 'application/json; charset=utf-8' }   # MAIL-UTF8-1: UTF-8 bytes, charset=utf-8
     $r = Invoke-RestMethod @a
     if ($sc -eq 404 -and $Method -eq 'GET') { return $null }
     if ($sc -ge 400) { throw "$Method $Path -> $sc $($r | ConvertTo-Json -Depth 5 -Compress)" }
@@ -868,7 +868,7 @@ function New-EpsInsideCheckJobBody {
     [ordered]@{ location = $Ctx.Location; tags = @{ product = 'EntraPolicySuite'; job = 'InsideCheck' }
         identity = @{ type = 'UserAssigned'; userAssignedIdentities = @{ $mi.Id = @{} } }
         properties = [ordered]@{ environmentId = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($n.Environment)"; workloadProfileName = 'Consumption'
-            configuration = [ordered]@{ triggerType = 'Manual'; replicaTimeout = 600; replicaRetryLimit = 0; manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
+            configuration = [ordered]@{ triggerType = 'Manual'; replicaTimeout = 604800; replicaRetryLimit = 0; manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
                 registries = @(@{ server = "$($n.Registry).azurecr.io"; identity = $mi.Id }) }
             template = @{ containers = @(@{ name = 'insidecheck'; image = "$($n.Registry).azurecr.io/$($n.Image):$($Ctx.Version)"; resources = @{ cpu = 0.25; memory = '0.5Gi' }
                 command = @('pwsh'); args = @('-NoProfile', '-NonInteractive', '-EncodedCommand', $enc)

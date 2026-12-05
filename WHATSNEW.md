@@ -1,5 +1,23 @@
 # What's new in Entra Policy Suite
 
+## 2.1.89 · 2026-12-05 · Feature update
+
+Tighter support access, safer updates, database auditing and a signed licence check.
+
+### New features
+
+- **Web app on demand or 24x7** - The web app runs on demand by default. A new setting keeps it running around the clock.
+- **Database auditing** - Database auditing is on and goes to the installation's own Log Analytics workspace, so every change shows who made it.
+- **Hourly status report** - The status report to Invardia is sent every hour.
+
+### Fixes
+
+- **Support access only while open** - Invardia support gets database admin rights only during an open support session. When it ends, only what it added is removed and its connections are ended.
+- **Only your support application** - The installer and setup scripts accept an application sign-in only from your own Invardia support application.
+- **Signed licence product** - The licence check reads the product name only from the signed part of the licence.
+- **Updates when Invardia is busy** - Updates wait and ask again when Invardia is busy. A blocked update names the run that blocks it and raises an alert.
+- **Smaller fixes** - A run that stopped making progress is stopped and closed, every job keeps its full time limit, and new installations get longer unique Azure names.
+
 ## 2.1.88 · 2026-12-04 · Feature update
 
 Buttons now say what happens, the Tag types page is clearer, and a v1 import keeps the tags v1 set.

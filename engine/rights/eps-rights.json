@@ -491,6 +491,14 @@
               "Microsoft.KeyVault/vaults/read - read the vault's settings",
               "Microsoft.KeyVault/vaults/write - put the vault's network setting back (the vault shape check)",
               "Microsoft.Sql/servers/read - the database server for the database setup job",
+              "Microsoft.Sql/servers/extendedAuditingSettings/read - read the SQL server's audit (SECURITY-BASELINE-1)",
+              "Microsoft.Sql/servers/extendedAuditingSettings/write - set the SQL server's audit (on, to Log Analytics, the 10 groups, no filter)",
+              "Microsoft.Sql/servers/auditingSettings/read - read the server's classic audit (a customer's own storage audit is kept, nothing written)",
+              "Microsoft.Sql/servers/databases/read - the master database the audit's diagnostic setting is on",
+              "Microsoft.Insights/diagnosticSettings/read - read the master database's diagnostic settings (a customer's own target = nothing written)",
+              "Microsoft.Insights/diagnosticSettings/write - EPS's own setting eps-sql-audit to the install's log-eps workspace",
+              "Microsoft.OperationalInsights/workspaces/read - the install's log-eps workspace (the audit's destination)",
+              "Microsoft.OperationalInsights/workspaces/tables/read - read the audit table's retention (2.1.89 reads only - raising it is an owner decision)",
               "Microsoft.Authorization/roleAssignments/read - read the web identity's rights (the built-in sign-in check; never writes one)"
             ],
             "notNeeded": "Everything else Contributor allows on the group: creating or deleting resources of any other type (databases, storage accounts, networks, identities, the environment, the registry itself), reading any data or secret value, and Key Vault data. Contributor allows no role assignment write, and the updater needs none."

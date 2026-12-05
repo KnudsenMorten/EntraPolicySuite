@@ -257,11 +257,69 @@ function Get-EpsInstallId {
 }
 
 function Get-EpsInstallToken {
-    # PURE. The name token of globally unique names (framework §5.5, PIM's Get-PimInstallToken): 6 hex characters of the
-    # SHA-256 of the install id.
-    param([Parameter(Mandatory)][string]$InstallId)
+    # PURE. The name token of globally unique names (framework §5.5, PIM's Get-PimInstallToken): hex characters of the
+    # SHA-256 of the install id. GLOBAL-NAME-TOKEN-1 (framework §12.11d, owner 2026-12-04; EPS 2.1.89): 12 hex (48 bits)
+    # for every NEW install; an install made with 6 hex (2.0.55 - 2.1.88) keeps its 6 (-Length 6, found by
+    # Resolve-EpsInstallNames). The 6-hex token is the first 6 characters of the 12-hex one (the same hash).
+    param([Parameter(Mandatory)][string]$InstallId, [ValidateSet(6, 12)][int]$Length = 12)
     $h = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$InstallId".Trim().ToLowerInvariant()))
-    -join ($h[0..2] | ForEach-Object { $_.ToString('x2') })
+    -join ($h[0..($Length / 2 - 1)] | ForEach-Object { $_.ToString('x2') })
+}
+
+# GLOBAL-NAME-TOKEN-1: the globally unique names a token is read from, in the order the install creates them (the registry
+# is the first one, step 'registry'); a half-done install has at least one of them when it made any
+$script:EpsTokenedResources = @(
+    @{ Type = 'Microsoft.ContainerRegistry/registries'; Api = '2023-07-01'; Name = { param($t) "acreps$t" } }
+    @{ Type = 'Microsoft.Sql/servers'; Api = '2021-11-01'; Name = { param($t) "sql-eps-$t" } }
+    @{ Type = 'Microsoft.Storage/storageAccounts'; Api = '2023-05-01'; Name = { param($t) "steps$t" } }
+    @{ Type = 'Microsoft.KeyVault/vaults'; Api = '2023-07-01'; Name = { param($t) "kv-eps-$t" } })
+$script:EpsResolvedTokens = @{}   # per process: a token FOUND in a resource group is not read again (a miss is)
+
+function Find-EpsInstallToken {
+    <#
+      GLOBAL-NAME-TOKEN-1 (framework §12.11d point 2): the token an EXISTING or half-done install already uses in its
+      resource group - its 6-hex token (made 2.0.55 - 2.1.88) wins when any of its globally unique resources is there
+      (registry, SQL server, storage, Key Vault), else the 12-hex one when any of those is there; nothing there = '' (a new
+      install: 12 hex). Reads only (GETs, 404 = not there). -> @{ Token; Length; Found (the resource that decided, '' = none) }
+    #>
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
+    $iid = Get-EpsInstallId -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+    $key = "$iid".ToLowerInvariant()
+    if ($script:EpsResolvedTokens.ContainsKey($key)) { return $script:EpsResolvedTokens[$key] }
+    foreach ($len in 6, 12) {
+        $t = Get-EpsInstallToken -InstallId $iid -Length $len
+        foreach ($r in $script:EpsTokenedResources) {
+            $nm = & $r.Name $t
+            if (Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/$($r.Type)/$nm" -ApiVersion $r.Api -AllowNotFound) {
+                $hit = @{ Token = $t; Length = $len; Found = $nm }
+                $script:EpsResolvedTokens[$key] = $hit
+                return $hit
+            }
+        }
+    }
+    @{ Token = ''; Length = 12; Found = '' }
+}
+
+function Get-EpsNameTakenAdvice {
+    <#
+      PURE. GLOBAL-NAME-TOKEN-1 point 3: a create of a globally unique name that Azure refused because the name is TAKEN
+      (another company has it) or HELD (Azure keeps a just-deleted or just-failed name for a while) - said in plain words
+      with the way out, never a raw 409. -Kind: registry | sql | storage | keyvault; -Name; -Text: Azure's error text.
+      $null = not a taken / held name (the caller shows Azure's error as before).
+    #>
+    param([Parameter(Mandatory)][ValidateSet('registry', 'sql', 'storage', 'keyvault')][string]$Kind, [Parameter(Mandatory)][string]$Name, [AllowEmptyString()][string]$Text = '')
+    $t = "$Text"
+    $taken = $t -match '(?i)AlreadyExists|already exists|already in use|NameNotAvailable|name is (already )?(taken|not available)|ServerNameAlreadyExists|StorageAccountAlreadyTaken|AlreadyInUse|VaultAlreadyExists|RegistryNameNotAvailable'
+    $held = $t -match '(?i)InvalidResourceLocation|soft[- ]?deleted|in a deleted state|ConflictingServerOperation|recently deleted|being deleted|is not available.*deleted|ServerNameInUse'
+    if (-not $taken -and -not $held) { return $null }
+    $what = switch ($Kind) { 'registry' { 'container registry' } 'sql' { 'Azure SQL server' } 'storage' { 'storage account' } 'keyvault' { 'Key Vault' } }
+    $way = switch ($Kind) {
+        'keyvault' { "If it is this install's own deleted vault, recover it (Azure portal > Key Vaults > Manage deleted vaults) or wait until its purge date, then run the install again. If another organisation owns the name, install into another resource group (-ResourceGroup) - the names of a new resource group carry another token." }
+        'sql' { "If this install created it a moment ago in another region (a failed or moved create), Azure holds the name for a while: run the install again later with the SAME -SqlLocation as the first try, or wait until Azure frees the name. If another organisation owns the name, install into another resource group (-ResourceGroup) - its names carry another token." }
+        default { "If this install deleted it a moment ago, Azure may hold the name for a while: run the install again later. If another organisation owns the name, install into another resource group (-ResourceGroup) - the names of a new resource group carry another token." }
+    }
+    if ($held) { return "The $what name '$Name' is held by Azure (it was deleted or its create failed a moment ago, possibly in another region) - Azure frees it after a while. $way" }
+    "The $what name '$Name' is already taken in Azure (these names are unique across ALL of Azure, not only your subscription). $way"
 }
 
 function Get-EpsLegacySuffix {
@@ -271,11 +329,22 @@ function Get-EpsLegacySuffix {
     -join ($h[0..3] | ForEach-Object { $_.ToString('x2') })
 }
 
+function Get-EpsInstallSettingSeed {
+    # PURE. WEBAPP-ONDEMAND-1 (2.1.89): the settings the install writes from its own parameters - only what the person SAID
+    # (-WebAppAlwaysOn = Platform.WebAppAlwaysOn 'true'); nothing said = nothing written (the stored setting is kept)
+    param([Parameter(Mandatory)]$Ctx)
+    $s = @{}
+    if ($Ctx.WebAppAlwaysOn -is [bool]) { $s['Platform.WebAppAlwaysOn'] = $(if ($Ctx.WebAppAlwaysOn) { 'true' } else { 'false' }) }
+    $s
+}
+
 function Resolve-EpsInstallNames {
     <#
       The names of THIS install, read from Azure: an install made before 2.0.55 (its registry acreps<8 hex> is in the
       resource group) keeps every name it has (Azure cannot rename; owner 2026-11-04 "it is too late now for existing
-      instal"); anything else gets the framework §5.5 names. Reads only.
+      instal"); anything else gets the framework §5.5 names - GLOBAL-NAME-TOKEN-1 (2.1.89): with the token its globally
+      unique resources already carry (6 hex for an install made 2.0.55 - 2.1.88, a half-done one too), else 12 hex for a
+      new install (Find-EpsInstallToken). Reads only.
     #>
     param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [switch]$Private)
     $old = "acreps$(Get-EpsLegacySuffix -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup)"
@@ -288,7 +357,8 @@ function Resolve-EpsInstallNames {
         $oldTick = Invoke-EpsArm -Path "$jp/caj-eps-tick" -ApiVersion '2025-01-01' -AllowNotFound
         $std = [bool](Invoke-EpsArm -Path "$jp/caj-eps-engine" -ApiVersion '2025-01-01' -AllowNotFound) -and (-not $oldTick -or "$($oldTick.properties.configuration.triggerType)" -eq 'Manual')
     }
-    Get-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Private:$Private -Legacy:$legacy -StandardJobs:$std
+    $tok = if ($legacy) { '' } else { "$((Find-EpsInstallToken -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup).Token)" }
+    Get-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Private:$Private -Legacy:$legacy -StandardJobs:$std -Token $tok
 }
 
 function Resolve-EpsResourceGroup {
@@ -307,19 +377,30 @@ function Resolve-EpsResourceGroup {
 
 function Get-EpsInstallNames {
     # One place for every name (framework §5.5, owner 2026-11-04 "love the pim method", OPEN-30): <type>-eps[-<purpose>];
-    # globally unique names (registry, SQL server, storage, Key Vault) add the install's token - 6 hex characters of the
-    # SHA-256 of the install id (Get-EpsInstallToken) - stable across re-runs and resumes. -Legacy: an install made before
-    # 2.0.55 keeps its 8-hex suffix of subscription + resource group (Resolve-EpsInstallNames decides from Azure).
+    # globally unique names (registry, SQL server, storage, Key Vault) add the install's token - 12 hex characters of the
+    # SHA-256 of the install id for a NEW install (GLOBAL-NAME-TOKEN-1, 2.1.89; Get-EpsInstallToken) - stable across re-runs
+    # and resumes. -Token: the token the install already uses (Find-EpsInstallToken: 6 hex for an install made 2.0.55 -
+    # 2.1.88; only a token of the install id itself is taken). -Legacy: an install made before 2.0.55 keeps its 8-hex suffix
+    # of subscription + resource group (Resolve-EpsInstallNames decides from Azure). Every name stays in Azure's limits:
+    # acreps+12 = 18 (5-50), sql-eps-+12 = 20 (1-63), steps+12 = 17 (3-24), kv-eps-+12 = 19 (3-24).
     # -Private (NET-1): the environment inside the network is cae-eps-vnet - a Container Apps environment cannot move
     # into a network, so a public install converted to private gets a NEW one (the public cae-eps is removed after the
     # inside check), and a new private install uses the same name, so both read the same afterwards.
     param([string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [switch]$Private, [switch]$Legacy,
           # NAMING-PROGRAMME-1: an older install whose two jobs were moved to the standard names keeps its other names (-Legacy)
-          [switch]$StandardJobs)
+          [switch]$StandardJobs,
+          # GLOBAL-NAME-TOKEN-1: the token in use (6 or 12 hex of THIS install id); '' = a new install's 12 hex
+          [AllowEmptyString()][string]$Token = '')
     if ($Legacy) { $s = Get-EpsLegacySuffix -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup; $iid = '' }
     else {
         if (-not "$TenantId".Trim()) { throw 'Get-EpsInstallNames: -TenantId is needed for the names of a new install (or -Legacy for one made before 2.0.55)' }
         $iid = Get-EpsInstallId -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup; $s = Get-EpsInstallToken -InstallId $iid
+        # only a token of THIS install id is ever taken (6 = its first 6 hex) - anything else is refused, never a foreign name
+        $tk = "$Token".Trim().ToLowerInvariant()
+        if ($tk) {
+            if ($tk -cnotmatch '^([0-9a-f]{6}|[0-9a-f]{12})$' -or -not $s.StartsWith($tk)) { throw "Get-EpsInstallNames: the token '$Token' is not this install's (6 or 12 hex of its install id)" }
+            $s = $tk
+        }
     }
     [ordered]@{
         ResourceGroup = $ResourceGroup; Suffix = $s; InstallId = $iid; Legacy = [bool]$Legacy
@@ -526,6 +607,7 @@ function Get-EpsImagePruneSwitch {
     if ($sw -and "$($sw.value)" -and "$($sw.value)".Length -le 100) { "$($sw.value)" } else { $null }
 }
 $script:EpsUpdateJobMaxExecutions = 2   # 2.1.74 SEC-PATCH-PIPELINE-1: the update job's executions at once (a normal + an image-only)
+$script:EpsJobDefaultTimeoutSeconds = 604800   # JOB-RUN-LIMIT (framework 12.24, owner 2026-10-15): every job 7 days - no product run-time cap
 function Get-EpsJobBodies {
     # The Container Apps Jobs (DESIGN §2, §4): the tick on a 5-minute schedule, one MANUAL job per implemented work job
     # (the tick starts it). No secret anywhere: each job signs in to SQL, Graph and Exchange with its managed identity.
@@ -606,12 +688,14 @@ function Get-EpsJobBodies {
                             @{ name = 'EPS_ManagedIdentityClientId'; value = $Ctx.Identities[$identity].ClientId }) + $extra }) } } }
         }
     }
-    # the tick is short; a work job may run up to the 7-day limit (framework JOB-RUN-LIMIT) and holds 200,000 users
-    # in memory (2.2 GB measured 2026-10-30), so it gets 4 GiB
-    # SUP-02 (2.0.101): the support read job - from its own queue (the Support app may only send there), 10 minutes at most
-    @(& $mk $n.SupportReadJob 'SupportRead' 'SupportReadIdentity' 'Event' 600 '0.25' '0.5Gi' $false 'caj-eps-supportread') +
-    @(& $mk $n.TickJob 'Tick' 'TickIdentity' 'Schedule' 1800 '0.25' '0.5Gi') +
-    @(foreach ($d in Get-EpsDefaultJobSchedule | Where-Object Implemented) { & $mk (Get-EpsAcaJobResourceName -Names $n -Key $d.AcaJobName) $d.Job 'EngineIdentity' 'Event' $(if ($d.PSObject.Properties['TimeoutSeconds'] -and [int]$d.TimeoutSeconds -gt 0) { [int]$d.TimeoutSeconds } else { 604800 }) '2.0' '4Gi' ([bool]$d.Parallel) $d.AcaJobName })
+    # the tick is short; a work job holds 200,000 users in memory (2.2 GB measured 2026-10-30), so it gets 4 GiB
+    # JOB-RUN-LIMIT (framework 12.24, owner 2026-10-15): EVERY job - the tick, the support read job and every work job -
+    # gets Azure's maximum run limit, 7 days (Get-EpsDefaultJobSchedule TimeoutSeconds / EpsJobDefaultTimeoutSeconds); a hang
+    # is stopped by the watchdog's no-progress rule (EPS-Watchdog.ps1), never by a product run-time cap
+    # SUP-02 (2.0.101): the support read job - from its own queue (the Support app may only send there)
+    @(& $mk $n.SupportReadJob 'SupportRead' 'SupportReadIdentity' 'Event' $script:EpsJobDefaultTimeoutSeconds '0.25' '0.5Gi' $false 'caj-eps-supportread') +
+    @(& $mk $n.TickJob 'Tick' 'TickIdentity' 'Schedule' $script:EpsJobDefaultTimeoutSeconds '0.25' '0.5Gi') +
+    @(foreach ($d in Get-EpsDefaultJobSchedule | Where-Object Implemented) { & $mk (Get-EpsAcaJobResourceName -Names $n -Key $d.AcaJobName) $d.Job 'EngineIdentity' 'Event' $(if ($d.PSObject.Properties['TimeoutSeconds'] -and [int]$d.TimeoutSeconds -gt 0) { [int]$d.TimeoutSeconds } else { $script:EpsJobDefaultTimeoutSeconds }) '2.0' '4Gi' ([bool]$d.Parallel) $d.AcaJobName })
 }
 
 function Add-EpsRoleAssignment {
@@ -785,6 +869,21 @@ function Test-EpsInstallStep {
 }
 
 function Invoke-EpsInstallStep {
+    # The step's change (Invoke-EpsInstallStepCore). GLOBAL-NAME-TOKEN-1 point 3 (2.1.89): a step that creates a globally
+    # unique name (registry, SQL server, storage, Key Vault) and is refused because the name is taken or held says so in
+    # plain words with the way out (Get-EpsNameTakenAdvice) - never only Azure's raw 409; Azure's own text follows.
+    param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)]$Ctx)
+    try { Invoke-EpsInstallStepCore -Id $Id -Ctx $Ctx }
+    catch {
+        $kind = switch ($Id) { 'registry' { 'registry' } 'sql' { 'sql' } 'queues' { 'storage' } 'keyvault' { 'keyvault' } default { '' } }
+        $nm = switch ($kind) { 'registry' { $Ctx.Names.Registry } 'sql' { $Ctx.Names.SqlServer } 'storage' { $Ctx.Names.Storage } 'keyvault' { $Ctx.Names.KeyVault } default { '' } }
+        $adv = if ($kind -and $nm) { Get-EpsNameTakenAdvice -Kind $kind -Name "$nm" -Text "$($_.Exception.Message)" }
+        if ($adv) { throw "$adv (Azure: $((("$($_.Exception.Message)") -split "`n")[0]))" }
+        throw
+    }
+}
+
+function Invoke-EpsInstallStepCore {
     # The step's change. Idempotent: ARM PUT, read-before-add grants, IF NOT EXISTS SQL.
     param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)]$Ctx)
     $n = $Ctx.Names; $sub = "/subscriptions/$($Ctx.SubscriptionId)"; $rg = "$sub/resourceGroups/$($n.ResourceGroup)"
@@ -917,6 +1016,12 @@ function Invoke-EpsInstallStep {
             $Ctx.NewDatabase = -not $oldDb   # a new database has every feature off (the exchange step needs no SQL read then)
             $size = Get-EpsSqlTargetSize -Current $oldDb
             [void](Invoke-EpsArm -Method PUT -Path $dbPath -ApiVersion $script:EpsApi.sql -Body @{ location = $(if ($oldDb) { $oldDb.location } else { $sqlLoc }); tags = $tags; sku = $size.Sku; properties = @{ maxSizeBytes = $size.MaxSizeBytes } })
+            # SQL-AUDIT (2.1.89, framework SECURITY-BASELINE-1): the server's auditing to the install's own workspace, the 10 groups,
+            # a FULL audit - nothing left out, no predicate (Invoke-EpsSqlAuditConverge, read back). It never stops the install: said.
+            try { & $loadMi } catch { }
+            $lawA = try { Invoke-EpsArm -Path "$rg/providers/Microsoft.OperationalInsights/workspaces/$($n.Logs)" -ApiVersion $script:EpsApi.law -AllowNotFound } catch { $null }
+            $au = Invoke-EpsSqlAuditConverge -SubscriptionId $Ctx.SubscriptionId -ResourceGroup $n.ResourceGroup -ServerName $n.SqlServer -TenantId $Ctx.TenantId -WorkspaceId "$($lawA.id)" -ExcludeClientIds @("$($Ctx.Identities.EngineIdentity.ClientId)", "$($Ctx.Identities.WebIdentity.ClientId)" | Where-Object { $_ }) -PollSeconds ($Ctx.PollSeconds ?? 10)
+            return @{ Note = ($au.Lines -join '; ') }
         }
         'sqladmins' {
             & $loadMi
@@ -938,8 +1043,13 @@ function Invoke-EpsInstallStep {
             & $loadMi
             $mode = if ($Ctx.DbJob) { $Ctx.DbJob } else { Initialize-EpsSqlAdminGroup -Ctx $Ctx -NoCreate }
             $sa = if ("$($Ctx.Person.PrincipalType)" -in '', 'User' -and $Ctx.Person.ObjectId) { @{ Upn = $Ctx.Person.Upn; ObjectId = $Ctx.Person.ObjectId } }
+            # WEBAPP-ONDEMAND-1 (2.1.89): -WebAppAlwaysOn becomes the setting (the update job applies it from then on); without
+            # the switch nothing is written - the setting keeps what it has (default false = on demand)
+            $wset = Get-EpsInstallSettingSeed -Ctx $Ctx
             if ($mode.Use) {
-                $j = Invoke-EpsDbInitJob -Ctx $Ctx -SuperAdmin $sa -SupportSeed $Ctx.SupportSeed -DropSignin   # 2.1.40: the install makes the web app with Microsoft's built-in sign-in - no front
+                $dbArgs = @{ Ctx = $Ctx; SuperAdmin = $sa; SupportSeed = $Ctx.SupportSeed; DropSignin = $true }
+                if ($wset.Count) { $dbArgs.Settings = $wset; $dbArgs.By = "$(if ($Ctx.Person.Upn) { $Ctx.Person.Upn } else { 'the install' })" }
+                $j = Invoke-EpsDbInitJob @dbArgs   # 2.1.40: the install makes the web app with Microsoft's built-in sign-in - no front
                 # OPEN-01: the support-access job (every 5 min, as the same identity) - only where the setup job can run
                 $sj = Get-EpsSupportJobBody -Ctx $Ctx -Image "$($n.Registry).azurecr.io/$($n.Image):$($Ctx.Version)"
                 [void](Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.App/jobs/$($sj.Name)" -ApiVersion $script:EpsApi.acajob -Body $sj.Body)
@@ -951,6 +1061,7 @@ function Invoke-EpsInstallStep {
             Invoke-EpsSetupSql -Ctx $Ctx -Script ((@(Get-EpsGrantScript -GrantList $gl) + @(foreach ($p in Get-EpsDbInitPrincipals -Ctx $Ctx -GrantList $gl) { Get-EpsSqlUserScript -Name $p.name -ClientId $p.clientId -Role $p.role })) -join "`n")
             $sqlText = Get-EpsSigninDropSql -WebUser $n.WebIdentity   # 2.1.40: no sign-in front - its old schema goes
             if ($sa) { $sqlText += "`n" + (Get-EpsFirstSuperAdminSql -Upn $sa.Upn -ObjectId $sa.ObjectId) }
+            if ($wset.Count) { $sqlText += "`n" + (Get-EpsDbInitSettingsSql -Settings $wset -By "$(if ($Ctx.Person.Upn) { $Ctx.Person.Upn } else { 'the install' })") }
             Invoke-EpsSetupSql -Ctx $Ctx -Script $sqlText
             return @{ Note = "as you, the server's admin - $($mode.Why)" }
         }
@@ -1051,7 +1162,9 @@ function Invoke-EpsInstallStep {
                 # public -> private: a job cannot move to another environment - one in the old environment is deleted and
                 # re-created in the new one (same name, identity, queue and database; a queued message waits for it)
                 if ($priv) { Remove-EpsAppInOtherEnvironment -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -EnvironmentId $j.Body.properties.environmentId }
-                [void](Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -ApiVersion $script:EpsApi.acajob -Body $j.Body)
+                # 2.1.89 (WEBAPP-ALWAYSON-APPLY-1): a re-run keeps the running job's tags and never lowers its size
+                $curJob = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
+                [void](Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -ApiVersion $script:EpsApi.acajob -Body (Merge-EpsKeptJobBody -Body $j.Body -Existing $curJob))
             }
             # UPDATER-1 phase 2: the updater identity (only on the update job) may roll this install - Contributor on ITS
             # resource group, nothing wider; read back

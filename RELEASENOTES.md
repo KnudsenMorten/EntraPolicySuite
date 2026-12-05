@@ -2,6 +2,15 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.89 - Tighter support access, safer updates and a signed licence check
+- Security: Invardia support gets database admin rights only while a support session is open (also for troubleshooting), and when the session ends only what it added is removed and its open connections are ended. Expired access is removed every few minutes and on every update.
+- Security: the installer and the setup scripts accept an application sign-in only from your own Invardia support application.
+- Security: database auditing is switched on and sent to the installation's own Log Analytics workspace, so every change can be traced to who made it.
+- Security: the licence check reads the product name only from the signed part of the licence.
+- Fix: updates wait and ask again when Invardia is busy, and a blocked update now says which run blocks it and raises an alert instead of waiting for ever.
+- Fix: a run that stopped making progress is closed and stopped. Every job keeps its full time limit, so long runs in large tenants are never cut off.
+- New: the web app runs on demand by default; a new setting keeps it running around the clock. The status report to Invardia is sent every hour.
+- New: new installations get longer unique names for Azure resources, and a name that is already taken is explained in plain words.
 ## 2.1.88 - Buttons say what happens, tag types are clearer, and a v1 import keeps v1's tags
 - Fix: Save on a job schedule now saves the new schedule. Before, after a dialog was closed with Esc, the next OK could also send the earlier action instead.
 - Fix: after you start a run or save a change, the page follows it and shows when it is done, refused or failed, with the reason. A button for a feature that is switched off now says so when you click it, with a link to the setting.

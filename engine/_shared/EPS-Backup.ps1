@@ -710,6 +710,8 @@ function Get-EpsTagObjectValue {
     if ([string]::IsNullOrEmpty("$v")) { $null } else { "$v" }
 }
 
+$script:EpsUndoProgressBatch = 50   # review Q SF2: an undo writes a progress line at least every 50 changes
+
 function Invoke-EpsTagRunUndo {
     <#
       "Undo this run" (DESIGN §5 "undo this run puts every user's old tag back"): a NEW run (Mode Undo, UndoOfRunId) that
@@ -757,7 +759,7 @@ function Invoke-EpsTagRunUndo {
     $newRun = [guid]::NewGuid(); $job = $run.Job
     Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $newRun; j = $job; a = $(if ($Approve) { $Actor } else { $null }); u = $RunId; s = (@{ undoOf = "$RunId"; by = $Actor; reason = $Reason } | ConvertTo-Json -Compress) } `
         -Query "INSERT INTO eps.Run (RunId, Job, Mode, Scope, ApprovedBy, UndoOfRunId) VALUES (@id, @j, 'Undo', @s, @a, @u)" | Out-Null
-    $seq = 0; $log = { param($l, $m) $script:__useq++; Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $newRun; s = $script:__useq; l = $l; m = $m } -Query 'INSERT INTO eps.RunLog (RunId, Seq, Level, Message) VALUES (@r, @s, @l, @m)' | Out-Null }
+    $seq = 0; $log = { param($l, $m) $script:__useq++; Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $newRun; s = $script:__useq; l = $l; m = $m } -Query 'INSERT INTO eps.RunLog (RunId, Seq, Level, Message) VALUES (@r, @s, @l, @m); UPDATE eps.Run SET Progress = @s, ProgressAtUtc = SYSUTCDATETIME() WHERE RunId = @r AND Status = ''Running'';' | Out-Null }   # scoped read F S4: every line of the undo is its progress (the tick closes an undo whose execution is gone)
     $script:__useq = 0
     & $log 'Info' "undo of run $RunId ($job) by $Actor$(if ($Reason) { ": $Reason" }) - $($changes.Count) tag(s) to put back, $($skips.Count) left as they are"
     foreach ($s in $skips | Select-Object -First 200) { & $log 'Info' "  skipped: $s" }
@@ -775,10 +777,18 @@ function Invoke-EpsTagRunUndo {
         [void](Write-EpsTagChanges -ConnectionString $ConnectionString -RunId $newRun -Changes @($changes))   # Skipped rows: no Planned row for a change that will not happen
     } elseif ($changes.Count) {
         $ctx = @{}
-        if ($ot -eq 'User' -and $TenantId -and @($changes | Where-Object { $_.Directory -ne 'AD' }).Count) { try { $ctx.Mailboxes = Get-EpsExchangeRecipients -TenantId $TenantId } catch { & $log 'Warning' "Exchange recipients not read ($($_.Exception.Message)) - a mail-enabled user Graph refuses fails" } }
+        # review Q SF2: every step of a long undo moves its progress (each line is progress) - the tick never sees a healthy undo quiet
+        if ($ot -eq 'User' -and $TenantId -and @($changes | Where-Object { $_.Directory -ne 'AD' }).Count) { & $log 'Info' 'reading the Exchange recipients (a mail-enabled user Graph refuses is written in Exchange)'; try { $ctx.Mailboxes = Get-EpsExchangeRecipients -TenantId $TenantId; & $log 'Info' "Exchange recipients read ($(@($ctx.Mailboxes).Count))" } catch { & $log 'Warning' "Exchange recipients not read ($($_.Exception.Message)) - a mail-enabled user Graph refuses fails" } }
         [void](Write-EpsTagChanges -ConnectionString $ConnectionString -RunId $newRun -Changes @($changes))   # Planned, BEFORE the tenant is changed
-        $res = Invoke-EpsApplyChanges -ObjectType $ot -Changes @($changes) -Context $ctx -TenantId $TenantId
-        $applied = $res.Applied; $failed = $res.Failed; $queued = $res.Queued
+        # review Q SF2: written in batches of $script:EpsUndoProgressBatch, a progress line after each (the same writes, the same
+        # per-change outcome - Invoke-EpsApplyChanges marks each change it is given)
+        $applied = 0; $failed = 0; $queued = 0; $all = @($changes)
+        for ($bi = 0; $bi -lt $all.Count; $bi += $script:EpsUndoProgressBatch) {
+            $part = @($all[$bi..([Math]::Min($all.Count, $bi + $script:EpsUndoProgressBatch) - 1)])
+            $res = Invoke-EpsApplyChanges -ObjectType $ot -Changes $part -Context $ctx -TenantId $TenantId
+            $applied += [int]$res.Applied; $failed += [int]$res.Failed; $queued += [int]$res.Queued
+            & $log 'Info' "  $([Math]::Min($all.Count, $bi + $script:EpsUndoProgressBatch)) of $($all.Count) change(s) written"
+        }
         if ($failed) { $status = 'PartlyFailed'; & $log 'Warning' "$failed change(s) failed - see the run's changes" }
     }
     # the outcome of each change onto its Planned row (written before the tenant was changed) - before the work packages read Queued

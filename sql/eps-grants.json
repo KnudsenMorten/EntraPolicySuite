@@ -32,6 +32,7 @@
         "CaTemplateTaken": ["SELECT", "INSERT", "UPDATE"],
         "CaStageMove": ["SELECT", "INSERT"],
         "RefreshChangedStats": ["EXECUTE"],
+        "SupportJitSweep": ["EXECUTE"],
         "CaVersionPair": ["SELECT", "INSERT", "UPDATE"],
         "OnboardingCheck": ["SELECT", "INSERT", "DELETE"],
         "ServiceTagLocation": ["SELECT", "INSERT"],
@@ -98,7 +99,8 @@
         "JobSchedule": ["SELECT", "INSERT", "UPDATE"],
         "License": ["SELECT(Id, LicenceText)"],
         "Run": ["SELECT", "INSERT", "UPDATE"],
-        "Setting": ["SELECT"]
+        "Setting": ["SELECT"],
+        "SupportJitSweep": ["EXECUTE"]
       }
     },
     "eps_web": {
@@ -154,6 +156,7 @@
         "ServiceTagLocation": ["SELECT"],
         "Setting": ["SELECT"],
         "SupportEvent": ["SELECT"],
+        "SupportJitSweep": ["EXECUTE"],
         "TagChange": ["SELECT"],
         "TagRuleHit": ["SELECT"],
         "TagType": ["SELECT"],

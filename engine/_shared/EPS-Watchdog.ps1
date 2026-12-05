@@ -18,6 +18,9 @@ $script:EpsStallMinMinutes = 30         # the twice-its-usual rule never stops a
 $script:EpsStallSlowQuietMinutes = 15   # ... nor one whose progress moved in the last 15 min (slow, not stalled)
 $script:EpsStallRestartAfterMinutes = 2 # the marked execution ends within a minute (its watchdog reads the mark)
 $script:EpsStallNeverStop = @('Update') # an update is never stopped half-way: reported only
+$script:EpsLocalNeverStop = @('DbInit', 'Config')
+$script:EpsLocalHangHours = 6   # review Q SF3 (JOB-RUN-LIMIT: a hang is detected and stopped): DbInit / Config are REPORTED after 60 min quiet and STOPPED only after 6 h with no progress at all (every SQL statement has a 120-600 s timeout - 6 h without one finishing is a hang)
+$script:EpsNoRunRowWatchdogJobs = @('TamperRestore', 'Config', 'DbInit', 'SupportAccess', 'SupportRead', 'Wake', 'MailProbe') # review J S2: their runs carry no progress row - never closed by the tick's stall rule # review I (7): a migration / an undo is never killed mid-way by the local no-progress rule: reported only
 
 if (-not ('EpsRunWatchdog' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -61,6 +64,45 @@ public static class EpsRunWatchdog {
     }
     public static void Stop() { _stop = true; }
 
+    // JOB-RUN-LIMIT (framework 12.24, owner 2026-10-15: every job 7 days, no run-time cap) + STALE-RUN-1 (2.1.89): a job WITHOUT
+    // a running run row (the engine check, the wake check, the database setup, the support access / support read jobs, the
+    // configuration job, the mail probe) has nothing the engine can mark stalled - its watchdog judges NO PROGRESS itself: no
+    // SQL statement or Graph page for -quietMinutes = the execution ends (exit 3), said in its log. Never a time cap: a job
+    // that keeps making progress runs as long as it needs (up to the platform's 7 days).
+    static bool _local;
+    static int _quietMinutes;
+    static long _lastSeen = -1;
+    static DateTime _movedUtc;
+    public static void StartLocal(string job, int quietMinutes, int intervalSeconds) { StartLocal(job, quietMinutes, intervalSeconds, true); }
+    // review I (7) + Q SF3: -mayStop false = REPORTED after quietMinutes, ended only after hangMinutes with no progress at all (a hang) - (the database setup and the configuration job: a long migration statement or a
+    // long undo is never killed mid-way - the quiet stretch is said in the log, once)
+    static bool _reported;
+    static int _hangMinutes;   // review Q SF3: report-only jobs end after this many minutes with no progress at all (0 = never)
+    public static void StartLocal(string job, int quietMinutes, int intervalSeconds, bool mayStop) { StartLocal(job, quietMinutes, intervalSeconds, mayStop, 0); }
+    public static void StartLocal(string job, int quietMinutes, int intervalSeconds, bool mayStop, int hangMinutes) {
+        if (_thread != null) return;
+        _job = job; _local = true; _mayStop = mayStop; _quietMinutes = Math.Max(5, quietMinutes); _movedUtc = DateTime.UtcNow; _hangMinutes = Math.Max(0, hangMinutes);
+        _interval = Math.Max(5, intervalSeconds);
+        _thread = new Thread(Loop);
+        _thread.IsBackground = true;
+        _thread.Name = "eps-watchdog";
+        _thread.Start();
+    }
+    public static bool QuietTooLong(long progress, DateTime nowUtc) {
+        if (progress != _lastSeen) { _lastSeen = progress; _movedUtc = nowUtc; _reported = false; return false; }
+        double quietFor = (nowUtc - _movedUtc).TotalMinutes;
+        bool quiet = _local && _quietMinutes > 0 && quietFor >= _quietMinutes;
+        if (quiet && !_mayStop && !_reported) { _reported = true; Say("NO progress for " + _quietMinutes + " min (progress " + progress + ") - reported only: this " + _job + " execution is stopped only after " + _hangMinutes + " min with no progress at all"); }
+        return MustEnd(_local, _mayStop, _quietMinutes, _hangMinutes, quietFor);
+    }
+    // PURE (review Q SF3): the local rule - a stoppable job ends after quietMinutes without progress; a report-only job (DbInit,
+    // Config) is reported then, and ends only after hangMinutes with no progress at all (0 = never)
+    public static bool MustEnd(bool local, bool mayStop, int quietMinutes, int hangMinutes, double quietFor) {
+        bool quiet = local && quietMinutes > 0 && quietFor >= quietMinutes;
+        if (quiet && !mayStop) return hangMinutes > 0 && quietFor >= hangMinutes;
+        return quiet && mayStop;
+    }
+
     static string Token() {
         if (_token != null && DateTime.UtcNow < _tokenExp) return _token;
         string ep = Environment.GetEnvironmentVariable("IDENTITY_ENDPOINT"), hdr = Environment.GetEnvironmentVariable("IDENTITY_HEADER");
@@ -100,8 +142,14 @@ public static class EpsRunWatchdog {
         while (!_stop) {
             for (int i = 0; i < _interval * 10 && !_stop; i++) Thread.Sleep(100);
             if (_stop) break;
-            LastError = ""; try { LastResult = Once(); } catch (Exception e) { LastError = e.Message; }   // (review D: a run-log error Once() noted is kept)
+            LastError = "";
+            if (_local) LastResult = "progress " + Progress;
+            else { try { LastResult = Once(); } catch (Exception e) { LastError = e.Message; } }   // (review D: a run-log error Once() noted is kept)
             long p = Progress;
+            if (QuietTooLong(p, DateTime.UtcNow)) {
+                Say("NO progress for " + (int)(DateTime.UtcNow - _movedUtc).TotalMinutes + " min (progress " + p + ") - this " + _job + " execution is hung and ends now (STALE-RUN-1; the job's next start runs again)");
+                Environment.Exit(3);
+            }
             if (LastError != "") Say("the run row could not be updated: " + LastError + " (progress " + p + ")");
             else Say(LastResult + (p == _printed ? " - NO progress since the last look (" + _interval + " s): the job waits on one step" : ""));
             _printed = p;
@@ -169,6 +217,18 @@ function Start-EpsRunWatchdog {
     } catch { "watchdog not started: $($_.Exception.Message)" }
 }
 
+function Start-EpsLocalWatchdog {
+    # JOB-RUN-LIMIT + STALE-RUN-1 (2.1.89): the watchdog of a job WITHOUT a running run row - no SQL of its own; it counts the
+    # job's SQL statements and Graph pages and ENDS the execution after -QuietMinutes without any (a hang; never a time cap).
+    # Never throws.
+    param([Parameter(Mandatory)][string]$Job, [int]$QuietMinutes = $script:EpsStallQuietMinutes, [int]$IntervalSeconds = 60, [switch]$ReportOnly)
+    try {
+        [EpsRunWatchdog]::StartLocal($Job, $QuietMinutes, $IntervalSeconds, (-not $ReportOnly), $(if ($ReportOnly) { 60 * $script:EpsLocalHangHours } else { 0 }))
+        $script:EpsWatchOn = $true
+        "watchdog on (no progress for $QuietMinutes min = $(if ($ReportOnly) { "reported; stopped only after $($script:EpsLocalHangHours) h with no progress at all (a hang)" } else { 'this execution ends' }))"
+    } catch { "watchdog not started: $($_.Exception.Message)" }
+}
+
 function Set-EpsWatchRun {
     # a job that runs side by side with itself (the CA Policy Analyzer) names its own run row
     param([Parameter(Mandatory)][guid]$RunId)
@@ -178,8 +238,9 @@ function Set-EpsWatchRun {
 function Get-EpsStallVerdict {
     <# PURE. One running run -> @{ Stalled; Reason; AgeMin; UsualMin; Ratio; QuietMin }.
        -Durations: the job's last finished runs' lengths in minutes (the usual = their median, at least 1 min; fewer than 3 =
-       no usual, only the progress rule). -ProgressAtUtc: $null = no watchdog (an older image) - only the length rule. #>
-    param([Parameter(Mandatory)][datetime]$StartedUtc, $ProgressAtUtc, [double[]]$Durations = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+       no usual, only the progress rule). -ProgressAtUtc: $null = no progress row ever written - STALE-RUN-1 (2.1.89): past
+       the stall limit (60 min) such a run is stalled too; -NoProgressGrace keeps the old "length rule only" reading. #>
+    param([Parameter(Mandatory)][datetime]$StartedUtc, $ProgressAtUtc, [double[]]$Durations = @(), [datetime]$NowUtc = [datetime]::UtcNow, [switch]$NoProgressGrace)
     $now = [datetime]::SpecifyKind($NowUtc, 'Utc')
     $age = [Math]::Round(($now - [datetime]::SpecifyKind($StartedUtc, 'Utc')).TotalMinutes, 1)
     $quiet = if ($ProgressAtUtc -and $ProgressAtUtc -isnot [DBNull]) { [Math]::Round(($now - [datetime]::SpecifyKind([datetime]$ProgressAtUtc, 'Utc')).TotalMinutes, 1) } else { $null }
@@ -189,6 +250,12 @@ function Get-EpsStallVerdict {
     $v = @{ Stalled = $false; Reason = ''; AgeMin = $age; UsualMin = $usual; Ratio = $ratio; QuietMin = $quiet }
     if ($null -ne $quiet -and $quiet -ge $script:EpsStallQuietMinutes) {
         $v.Stalled = $true; $v.Reason = "no progress for $([int]$quiet) min (running $([int]$age) min)"; return $v
+    }
+    # STALE-RUN-1 (2.1.89, found 2026-12-04: a hung analyzer run whose execution was stopped stayed Running for ever - it never
+    # wrote a progress row, so neither rule above ever judged it): every work job's watchdog writes its first progress within
+    # its first look (60 s), so a run with NO progress row past the stall limit is not running any more - closed like a stall
+    if (-not $NoProgressGrace -and $null -eq $quiet -and $age -ge $script:EpsStallQuietMinutes) {
+        $v.Stalled = $true; $v.Reason = "no progress written at all in $([int]$age) min (its execution is gone or never reported) - closed"; return $v
     }
     if ($usual -and $age -gt 2 * $usual -and $age -ge $script:EpsStallMinMinutes -and ($null -eq $quiet -or $quiet -ge $script:EpsStallSlowQuietMinutes)) {
         $v.Stalled = $true
@@ -214,7 +281,24 @@ function Invoke-EpsStallWatch {
     param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow, [Parameter(Mandatory)][scriptblock]$Start, [Parameter(Mandatory)][scriptblock]$Blocked)
     $out = [System.Collections.Generic.List[object]]::new()
     $never = "'" + ($script:EpsStallNeverStop -join "','") + "'"
-    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT RunId, Job, StartedAtUtc, ProgressAtUtc FROM eps.Run WHERE Status = 'Running' AND Job <> 'Tick' AND Job NOT IN ($never)")) {
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT RunId, Job, Mode, StartedAtUtc, ProgressAtUtc FROM eps.Run WHERE Status = 'Running' AND Job <> 'Tick' AND Job NOT IN ($never)")) {
+        # review J S2 (§8.18): a run of a job WITHOUT a run-row watchdog (an undo and a tamper restore run in the configuration job;
+        # the jobs with only the local no-progress watchdog) writes no progress row - it is never judged stalled here (its own
+        # local watchdog decides), so a long undo is never closed nor its original job started again beside it
+        # scoped read F S4 (hard bounds): an undo writes its progress with every line - an undo QUIET for the stall limit has lost
+        # its execution: closed Failed (never "stalled (stopping)": its original job is NOT started again), so it never holds
+        # that job's overlap guard for 7 days
+        if ("$($r.Mode)" -eq 'Undo') {
+            $since = if ($r.ProgressAtUtc -and $r.ProgressAtUtc -isnot [DBNull]) { [datetime]$r.ProgressAtUtc } else { [datetime]$r.StartedAtUtc }
+            $qm = [int]([datetime]::SpecifyKind($NowUtc, 'Utc') - [datetime]::SpecifyKind($since, 'Utc')).TotalMinutes
+            if ($qm -ge $script:EpsStallQuietMinutes) {
+                $n = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $r.RunId; h = "the undo's execution ended without finishing (no progress for $qm min) - nothing more is put back; look at its log, then undo again if needed"; t = $NowUtc } `
+                    -Query "UPDATE eps.Run SET Status = 'Failed', EndedAtUtc = @t, HeldReason = @h WHERE RunId = @r AND Status = 'Running' AND Mode = 'Undo'"
+                if ($n -eq 1) { $out.Add(@{ Job = [string]$r.Job; Action = 'UndoClosed'; Reason = "an undo of $($r.Job) quiet for $qm min - its execution ended without finishing; closed (its job is not started again)" }) }
+            }
+            continue
+        }
+        if ("$($r.Job)" -in $script:EpsNoRunRowWatchdogJobs) { continue }
         $v = Get-EpsStallVerdict -StartedUtc $r.StartedAtUtc -ProgressAtUtc $r.ProgressAtUtc -Durations (Get-EpsJobDurations -ConnectionString $ConnectionString -Job $r.Job) -NowUtc $NowUtc
         if (-not $v.Stalled) { continue }
         $n = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $r.RunId; h = "stalled (stopping): $($v.Reason)"; t = $NowUtc } `

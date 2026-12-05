@@ -28,6 +28,9 @@ function Get-EpsHttpRequestBody {
        non-ASCII text that is not sent as UTF-8 - HTTP 400 RequestBodyRead "missing parameters: Message"; a mail naming a
        user with æ / ø / å is exactly that). A caller's own content type (the storage queue's XML, a form post) is kept. #>
     param($Body, [string]$CallerContentType = '')
+    # MAIL-UTF8-1 (2.1.89): a caller's own JSON content type (the support link's records to Invardia) goes the same way -
+    # UTF-8 bytes, charset=utf-8 - never a .NET string the transport encodes as it likes
+    if ($CallerContentType -match '^(?i)\s*application/json\s*(;|$)' -and $Body -is [string]) { return @{ Body = [Text.Encoding]::UTF8.GetBytes($Body); ContentType = 'application/json; charset=utf-8' } }
     if ($CallerContentType) { return @{ Body = $Body; ContentType = $CallerContentType } }
     if ($Body -is [string]) { return @{ Body = [Text.Encoding]::UTF8.GetBytes($Body); ContentType = 'application/json; charset=utf-8' } }
     @{ Body = $Body; ContentType = 'application/json; charset=utf-8' }

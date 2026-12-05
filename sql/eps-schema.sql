@@ -1489,3 +1489,127 @@ END
 GO
 IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 44)
 INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (44, '2.1.82');
+GO
+-- v45 (2.1.89, framework SECAUDIT-1a 4c / SUPPORT-SQL-JIT-1): the GRANT MARKER - one row per role the support job ADDED to
+-- the Support app's database user, written in the SAME transaction as the role add: the role, when it was added, when it
+-- ends (the session's end, at most 8 h after the add), whether the role was already held before (PreExisting - such a role
+-- is never removed), the grant id. Close / expiry removes ONLY roles whose marker says the grant added them, then the
+-- Support app's open sessions are ended. The marker stays after the revoke (RevokedUtc / RevokedBy / Attempts / LastError)
+-- as the history. No product role has any grant on the table: only the support job (the database owner) and the sweep
+-- procedure below (EXECUTE AS OWNER) touch it.
+IF OBJECT_ID('eps.SupportJitMarker') IS NULL
+CREATE TABLE eps.SupportJitMarker (
+    MarkerId     INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_SupportJitMarker PRIMARY KEY,
+    GrantId      UNIQUEIDENTIFIER NOT NULL,
+    UserSid      VARBINARY(85)    NOT NULL,
+    RoleName     NVARCHAR(128)    NOT NULL,
+    AddedUtc     DATETIME2(0)     NOT NULL,
+    ExpiresUtc   DATETIME2(0)     NOT NULL,
+    PreExisting  BIT              NOT NULL,
+    Reason       NVARCHAR(120)    NULL,
+    Ticket       NVARCHAR(40)     NULL,
+    OpenedBy     NVARCHAR(120)    NULL,
+    RevokedUtc   DATETIME2(0)     NULL,
+    RevokedBy    NVARCHAR(20)     NULL,
+    Attempts     INT              NOT NULL CONSTRAINT DF_SupportJitMarker_Attempts DEFAULT (0),
+    LastError    NVARCHAR(400)    NULL
+);
+-- one OPEN marker per user + role
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_SupportJitMarker_Open' AND object_id = OBJECT_ID('eps.SupportJitMarker'))
+CREATE UNIQUE INDEX UX_SupportJitMarker_Open ON eps.SupportJitMarker (UserSid, RoleName) WHERE RevokedUtc IS NULL;
+GO
+-- THE SWEEP (framework SECAUDIT-1a 4c "every marker past its expiry is revoked by ANY of several independent sweepers"): the
+-- support job (caj-eps-support, every 5 minutes - every update run starts it once more), the engine check (the tick), the
+-- heartbeat and the web app call this ONE procedure (@Source names which). EXECUTE AS OWNER keeps the CALLER's principal in
+-- the SQL audit, and in 2.1.89 the audit leaves nothing out (Invardia 2026-12-05) - every sweep is audited. The callers hold
+-- EXECUTE on it and nothing else - it takes NO principal parameter, only revokes, and only what an EXPIRED marker says the
+-- grant added (never a pre-existing role, never the read user, never another user), then ends the Support app's open
+-- sessions. A revoke that fails stays open, counted and retried by every sweeper. Returns ONE row: what it did and the state
+-- after it (the heartbeat's SupportSqlAccess).
+CREATE OR ALTER PROCEDURE eps.SupportJitSweep @Source NVARCHAR(20) = NULL
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @src NVARCHAR(20) = CASE WHEN @Source IN (N'tick', N'web', N'heartbeat', N'support-job') THEN @Source ELSE N'unknown' END;
+    DECLARE @now DATETIME2(0) = SYSUTCDATETIME(), @id INT, @sid VARBINARY(85), @role NVARCHAR(128), @pre BIT, @user SYSNAME,
+            @s NVARCHAR(400), @err NVARCHAR(400), @found INT = 0, @revoked INT = 0, @failed INT = 0, @spid INT,
+            @ended INT = 0, @notEnded INT = 0, @lastErr NVARCHAR(400) = NULL, @still BIT, @removed BIT;
+    DECLARE @sids TABLE (UserSid VARBINARY(85) PRIMARY KEY);
+    DECLARE m CURSOR LOCAL FAST_FORWARD FOR
+        SELECT MarkerId, UserSid, RoleName, PreExisting FROM eps.SupportJitMarker WHERE RevokedUtc IS NULL AND ExpiresUtc <= @now;
+    OPEN m; FETCH NEXT FROM m INTO @id, @sid, @role, @pre;
+    WHILE @@FETCH_STATUS = 0
+    BEGIN
+        SET @found = @found + 1; SET @err = NULL;
+        SET @user = (SELECT name FROM sys.database_principals WHERE sid = @sid);
+        BEGIN TRY
+            SET @removed = 0;
+            BEGIN TRANSACTION;
+            -- review I (6): the marker is READ AGAIN under a lock inside this transaction - a renewal or a close by another
+            -- sweeper / the support job that came in between wins (it is no longer expired or no longer open: nothing done)
+            -- scoped read F S2: ONE lock order with the grant - the marker is locked through the filtered index
+            -- UX_SupportJitMarker_Open first (as the grant does), never the clustered row first (that order deadlocked: 1205)
+            SET @still = CASE WHEN EXISTS (SELECT 1 FROM eps.SupportJitMarker WITH (UPDLOCK, HOLDLOCK, INDEX(UX_SupportJitMarker_Open)) WHERE UserSid = @sid AND RoleName = @role AND RevokedUtc IS NULL AND MarkerId = @id AND ExpiresUtc <= @now) THEN 1 ELSE 0 END;
+            IF @still = 1
+            BEGIN
+                -- ONLY a role the grant ADDED (not pre-existing), only the role the marker names, only db_owner
+                IF @pre = 0 AND @user IS NOT NULL AND @role = N'db_owner' AND IS_ROLEMEMBER(@role, @user) = 1
+                BEGIN SET @s = N'ALTER ROLE ' + QUOTENAME(@role) + N' DROP MEMBER ' + QUOTENAME(@user) + N';'; EXEC sys.sp_executesql @s; SET @removed = 1; END
+                UPDATE eps.SupportJitMarker SET RevokedUtc = @now, RevokedBy = @src, Attempts = Attempts + 1, LastError = NULL WHERE MarkerId = @id;
+            END
+            COMMIT TRANSACTION;
+            IF @still = 1 SET @revoked = @revoked + 1; ELSE SET @found = @found - 1;
+            -- review J N2: the sessions end only for a user whose role THIS sweep actually removed
+            IF @removed = 1 AND NOT EXISTS (SELECT 1 FROM @sids WHERE UserSid = @sid) INSERT INTO @sids (UserSid) VALUES (@sid);
+        END TRY
+        BEGIN CATCH
+            IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;
+            SET @err = LEFT(ERROR_MESSAGE(), 400); SET @failed = @failed + 1; SET @lastErr = @err;
+            UPDATE eps.SupportJitMarker SET Attempts = Attempts + 1, LastError = @err WHERE MarkerId = @id;
+        END CATCH
+        FETCH NEXT FROM m INTO @id, @sid, @role, @pre;
+    END
+    CLOSE m; DEALLOCATE m;
+    -- THEN the Support app's open sessions in this database end: a session opened before the end never keeps the right. A
+    -- session that could not be ended is counted (the support job, as the database owner, ends it on its next run)
+    -- (review J N2: the whole session cursor inside TRY - a failed read of the sessions is said, never an error of the sweep)
+    BEGIN TRY
+        DECLARE k CURSOR LOCAL FAST_FORWARD FOR
+            SELECT es.session_id FROM sys.dm_exec_sessions es
+            WHERE es.session_id <> @@SPID AND es.is_user_process = 1
+              AND EXISTS (SELECT 1 FROM @sids x WHERE x.UserSid = es.original_security_id OR x.UserSid = es.security_id);
+        OPEN k; FETCH NEXT FROM k INTO @spid;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            BEGIN TRY SET @s = N'KILL ' + CAST(@spid AS NVARCHAR(10)) + N';'; EXEC (@s); SET @ended = @ended + 1; END TRY
+            BEGIN CATCH SET @notEnded = @notEnded + 1; SET @lastErr = LEFT(ERROR_MESSAGE(), 400); END CATCH
+            FETCH NEXT FROM k INTO @spid;
+        END
+        CLOSE k; DEALLOCATE k;
+    END TRY
+    BEGIN CATCH
+        -- scoped read F N2: a failed session read / kill loop leaves sessions NOT ended - counted, so the support job ends them
+        SET @lastErr = LEFT(ERROR_MESSAGE(), 400); SET @notEnded = @notEnded + 1;
+        IF CURSOR_STATUS('local', 'k') >= -1 BEGIN BEGIN TRY CLOSE k; END TRY BEGIN CATCH END CATCH; DEALLOCATE k; END
+    END CATCH
+    DECLARE @su SYSNAME = (SELECT name FROM sys.database_principals WHERE name = N'invardia-support');
+    SELECT @found AS Found, @revoked AS Revoked, @failed AS Failed, @ended AS SessionsEnded, @notEnded AS SessionsNotEnded,
+           CAST(CASE WHEN @su IS NULL THEN 0 ELSE 1 END AS BIT) AS UserExists,
+           CAST(CASE WHEN @su IS NOT NULL AND IS_ROLEMEMBER(N'eps_support_read', @su) = 1 THEN 1 ELSE 0 END AS BIT) AS ReadOnly,
+           CAST(CASE WHEN @su IS NOT NULL AND IS_ROLEMEMBER(N'db_owner', @su) = 1 THEN 1 ELSE 0 END AS BIT) AS InOwner,
+           CAST(CASE WHEN EXISTS (SELECT 1 FROM eps.SupportJitMarker WHERE RevokedUtc IS NULL AND PreExisting = 0 AND ExpiresUtc > @now) THEN 1 ELSE 0 END AS BIT) AS JitOpen,
+           (SELECT MAX(ExpiresUtc) FROM eps.SupportJitMarker WHERE RevokedUtc IS NULL AND PreExisting = 0 AND ExpiresUtc > @now) AS JitUntil,
+           (SELECT COUNT(*) FROM eps.SupportJitMarker WHERE RevokedUtc IS NULL AND ExpiresUtc <= @now) AS ExpiredOpen,
+           @lastErr AS LastError;
+END
+GO
+-- review I (4, SUPPORT-ACCESS-1 point 3): the heartbeat's SupportSessions - the marker keeps the session's level and when it was
+-- closed BEFORE its end (a close by the support job; NULL = still open or ended by itself)
+IF COL_LENGTH('eps.SupportJitMarker', 'SessionLevel') IS NULL
+ALTER TABLE eps.SupportJitMarker ADD SessionLevel NVARCHAR(20) NULL;
+IF COL_LENGTH('eps.SupportJitMarker', 'ClosedUtc') IS NULL
+ALTER TABLE eps.SupportJitMarker ADD ClosedUtc DATETIME2(0) NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 45)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (45, '2.1.89');

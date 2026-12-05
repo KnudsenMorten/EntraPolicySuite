@@ -32,11 +32,11 @@ $upn = $UserPrincipalName.Trim().ToLowerInvariant()
 if ($upn -notmatch '^[^@\s''"]+@[^@\s''"]+\.[^@\s''"]+$') { throw "'$UserPrincipalName' is not a user principal name" }
 if ($Reason.Trim().Length -lt 3) { throw 'give a reason (it goes into the audit trail)' }
 # a second run in the same window never takes the earlier run's sign-in (its tokens are gone, or another tenant): sign in
-# again - unless a Support-app session provided the sign-in (EPS_InstallPerson) for THIS tenant (SI finding 2026-11-03)
-if (-not ($global:EPS_TokenProvider -and $global:EPS_InstallPerson -and "$($global:EPS_SignInTenant)" -eq "$TenantId")) { [void](Connect-EpsSignedIn -TenantId "$TenantId") }
+# again - unless a handed-over sign-in passes the ONE check (Connect-EpsSetupSignIn) for THIS tenant (SI finding 2026-11-03)
+$signedIn = Connect-EpsSetupSignIn -TenantId "$TenantId"   # INSTALL-HANDOFF check 2 (2.1.89): a handed-over APP token only from the recorded Invardia Support app
 # SETUP-APPONLY-1 (2026-12-03):a Support-app session signs in as an APPLICATION - Graph /me answers 400 for an
-# app-only token, so the actor is the session's own EPS_InstallPerson (the same one the install records), never /me
-$me = if ($global:EPS_TokenProvider -and $global:EPS_InstallPerson -and "$($global:EPS_SignInTenant)" -eq "$TenantId" -and "$($global:EPS_InstallPerson.PrincipalType)" -eq 'Application') { "$($global:EPS_InstallPerson.Upn)" }
+# app-only token, so the actor is the sign-in the ONE check verified (the recorded Support app's name), never /me
+$me = if ("$($signedIn.PrincipalType)" -eq 'Application') { "$($signedIn.Upn)" }
       else { (Invoke-EpsGraph -Path 'v1.0/me?$select=userPrincipalName').userPrincipalName }
 $user = @(Invoke-EpsGraph -Path "v1.0/users?`$filter=userPrincipalName eq '$($upn.Replace("'", "''"))'&`$select=id,userPrincipalName,accountEnabled" -All)[0]
 if (-not $user) { throw "no user $upn in this tenant" }

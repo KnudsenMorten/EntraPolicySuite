@@ -86,6 +86,144 @@ function Save-EpsToken($aud, $tenant, $token, $expires) {
     $token
 }
 
+$script:EpsGuidRx = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+
+function Test-EpsHandoffToken {
+    <#
+      PURE. INSTALL-HANDOFF (framework §8.13) checks 1 + 2 on a handed-over token's OWN claims (no signature check: our own
+      process boundary - the resource checks the signature on every call):
+        1. tid = the install's tenant;
+        2. a signed-in USER token (idtyp not 'app', scp present, oid a GUID) - OR (owner decision e05da3df, 2026-12-04:
+           "Allow: accept an app token only from the Invardia Support app (exact app id)") an APPLICATION token whose appid /
+           azp is EXACTLY -SupportAppId, the Invardia Support app's id recorded for this environment. Every other app token is
+           refused, with a plain reason.
+        3. (review H S9) the token expires more than 5 minutes from now (its JWT exp; no exp = refused).
+      -> @{ Ok; Kind ('user' | 'app' | ''); AppId; ObjectId; TenantMismatch; Reason }. Never throws; no token content in the reason.
+    #>
+    param([AllowEmptyString()][string]$Token, [Parameter(Mandatory)][string]$TenantId, [AllowEmptyString()][string]$SupportAppId, [datetime]$NowUtc = [datetime]::UtcNow)
+    $no = { param($why, [switch]$Tenant) @{ Ok = $false; Kind = ''; AppId = ''; TenantMismatch = [bool]$Tenant; Reason = $why } }
+    $c = $null
+    if ("$Token" -match '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.') { $c = try { ConvertFrom-EpsJwt "$Token" } catch { $null } }
+    if (-not $c) { return (& $no 'the handed-over token cannot be read') }
+    if ("$($c.tid)".ToLowerInvariant() -ne "$TenantId".ToLowerInvariant()) { return (& $no "the handed-over token is for tenant $($c.tid), not the install's tenant $TenantId" -Tenant) }
+    # check 3: more than 5 minutes left
+    $exp = $null; if ("$($c.exp)" -match '^\d{9,11}$') { $exp = [DateTimeOffset]::FromUnixTimeSeconds([int64]"$($c.exp)").UtcDateTime }
+    if (-not $exp) { return (& $no 'the handed-over token names no expiry') }
+    if ($exp -le $NowUtc.ToUniversalTime().AddMinutes(5)) { return (& $no "the handed-over token expires at $($exp.ToString('u')) - less than 5 minutes from now") }
+    $isApp = "$($c.idtyp)" -eq 'app' -or -not "$($c.scp)"
+    if (-not $isApp) {
+        if ("$($c.oid)" -notmatch $script:EpsGuidRx) { return (& $no 'the handed-over user token carries no object id (oid)') }
+        return @{ Ok = $true; Kind = 'user'; AppId = ''; ObjectId = "$($c.oid)".ToLowerInvariant(); TenantMismatch = $false; Reason = 'a signed-in person' }
+    }
+    $aid = "$(if ("$($c.appid)") { $c.appid } else { $c.azp })".Trim().ToLowerInvariant()
+    $sup = "$SupportAppId".Trim().ToLowerInvariant()
+    if ($sup -notmatch $script:EpsGuidRx) { return (& $no "an application token (app $aid) - only the Invardia Support app's own token is accepted, and no Support app id is recorded for this environment") }
+    if ($aid -ne $sup) { return (& $no "an application token of app $aid - only the Invardia Support app recorded for this environment ($sup) is accepted") }
+    @{ Ok = $true; Kind = 'app'; AppId = $aid; ObjectId = "$($c.oid)".ToLowerInvariant(); TenantMismatch = $false; Reason = "the Invardia Support app ($aid)" }
+}
+
+$script:EpsHandoffAudiences = @('https://management.azure.com', 'https://graph.microsoft.com', 'https://database.windows.net')
+
+function Resolve-EpsHandoff {
+    <#
+      INSTALL-HANDOFF check 2 (2.1.89): may the sign-in a caller handed over ($global:EPS_TokenProvider, with
+      $global:EPS_InstallPerson naming who it is) be used for -TenantId? The recorded Support app id: -SupportAppId (the
+      installer's own parameter, from the install answers), else the app id of the Invardia Support session in this window
+      ($global:InvardiaSupportState.AppId - only when that session is for -TenantId; one for another tenant is refused),
+      else $global:EPS_SupportAppId (last fallback). The ARM token the provider gives is checked (Test-EpsHandoffToken). A provider that hands
+      out no readable token (an Invardia Support session whose every call goes through its audited wrapper,
+      $global:EPS_HttpOverride) is accepted only for the declared Support app itself: EPS_InstallPerson an Application whose
+      app id (Sid) is the recorded Support app id, in this tenant. -> @{ Use; Person; Kind; TenantMismatch; Reason }.
+      No handoff at all = Use $false with no reason (the caller signs in as usual).
+    #>
+    param([Parameter(Mandatory)][string]$TenantId, [string]$SupportAppId = '')
+    if (-not $global:EPS_TokenProvider) { return @{ Use = $false; Reason = '' } }
+    $p = $global:EPS_InstallPerson
+    if ("$($global:EPS_SignInTenant)" -and "$($global:EPS_SignInTenant)" -ne "$TenantId") { return @{ Use = $false; TenantMismatch = $true; Reason = "the handed-over sign-in is for tenant $($global:EPS_SignInTenant), not $TenantId" } }
+    # the Invardia Support session in this window (Connect-InvardiaSupport.ps1: $global:InvardiaSupportState, the PIM
+    # Install-PimManager pattern) knows its own app id - read from the session itself, and ONLY when the session is for THIS
+    # tenant; a session for another tenant refuses the handoff as a whole. Order: -SupportAppId (explicit) > the session's
+    # app id > $global:EPS_SupportAppId (last fallback). An explicit id that differs from the session's app is refused.
+    # A signed-in PERSON's own token is the person's (check 2 unchanged for people): the session plays no part in it.
+    $tok = try { "$(& $global:EPS_TokenProvider 'https://management.azure.com')" } catch { '' }
+    $c0 = if ($tok -match '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.') { try { ConvertFrom-EpsJwt $tok } catch { $null } }
+    $personTok = [bool]($c0 -and "$($c0.idtyp)" -ne 'app' -and "$($c0.scp)")
+    $isa = $global:InvardiaSupportState
+    $sessApp = ''
+    if (-not $personTok -and $isa -is [hashtable] -and "$($isa.TenantId)".Trim()) {
+        if ("$($isa.TenantId)".Trim().ToLowerInvariant() -ne "$TenantId".Trim().ToLowerInvariant()) { return @{ Use = $false; TenantMismatch = $true; Reason = "the Invardia Support session in this window is for tenant $("$($isa.TenantId)".Trim()), not $TenantId" } }
+        if ("$($isa.AppId)".Trim() -match $script:EpsGuidRx) { $sessApp = "$($isa.AppId)".Trim().ToLowerInvariant() }
+    }
+    if ("$SupportAppId".Trim() -and $sessApp -and "$SupportAppId".Trim().ToLowerInvariant() -ne $sessApp) { return @{ Use = $false; Reason = "this window is the Invardia Support session of app $sessApp, but the Support app recorded for this environment is $("$SupportAppId".Trim().ToLowerInvariant())" } }
+    $sup = if ("$SupportAppId".Trim()) { "$SupportAppId".Trim() } elseif ($sessApp) { $sessApp } else { "$($global:EPS_SupportAppId)".Trim() }
+    if ($tok -match '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.') {
+        $v = Test-EpsHandoffToken -Token $tok -TenantId $TenantId -SupportAppId $sup
+        if (-not $v.Ok) { return @{ Use = $false; TenantMismatch = $v.TenantMismatch; Reason = "$($v.Reason) (audience management.azure.com)" } }
+        # review H S9: EVERY audience the setup uses (Graph, SQL too) is checked on its own claims - the same tenant (else the
+        # whole handoff is refused), the same kind and the same principal as ARM's, more than 5 minutes left; an audience the
+        # provider does not hand over (no readable token) is signed in for when it is first needed
+        foreach ($aud in @($script:EpsHandoffAudiences | Select-Object -Skip 1)) {
+            $ta = try { "$(& $global:EPS_TokenProvider $aud)" } catch { '' }
+            if ($ta -notmatch '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.') { continue }
+            $va = Test-EpsHandoffToken -Token $ta -TenantId $TenantId -SupportAppId $sup
+            if (-not $va.Ok) { return @{ Use = $false; TenantMismatch = $va.TenantMismatch; Reason = "$($va.Reason) (audience $(([uri]$aud).Host))" } }
+            if ($va.Kind -ne $v.Kind -or "$($va.AppId)" -ne "$($v.AppId)" -or ($v.ObjectId -and $va.ObjectId -and $va.ObjectId -ne $v.ObjectId)) { return @{ Use = $false; Reason = "the handed-over tokens are not of one principal (audience $(([uri]$aud).Host) differs from management.azure.com)" } }
+        }
+        # review H S9: the recorded actor (EPS_InstallPerson) must BE the token's principal - a person's oid, the app's appid
+        if ($p) {
+            if ($v.Kind -eq 'user' -and "$($p.ObjectId)" -match $script:EpsGuidRx -and "$($p.ObjectId)".ToLowerInvariant() -ne $v.ObjectId) { return @{ Use = $false; Reason = "the recorded actor ($($p.ObjectId)) is not the signed-in person of the handed-over token ($($v.ObjectId))" } }
+            if ($v.Kind -eq 'app' -and "$($p.Sid)" -and "$($p.Sid)".ToLowerInvariant() -ne $v.AppId) { return @{ Use = $false; Reason = "the recorded actor (app $("$($p.Sid)".ToLowerInvariant())) is not the application of the handed-over token (app $($v.AppId))" } }
+            if ($v.Kind -eq 'user' -and "$($p.PrincipalType)" -eq 'Application') { return @{ Use = $false; Reason = 'the recorded actor is an application, but the handed-over token is a person''s' } }
+        }
+        # review J S7: the recorded actor only when it names its principal (a GUID object id / app id, checked above) - else the
+        # audited actor is the token's OWN principal, never an unchecked name
+        # scoped read E NIT 3: per kind - a person's token: the recorded ObjectId IS the token's oid; an app token: the recorded Sid IS the token's appid
+        $pOk = $p -and $(if ($v.Kind -eq 'app') { "$($p.Sid)" -match $script:EpsGuidRx -and "$($p.Sid)".ToLowerInvariant() -eq "$($v.AppId)".ToLowerInvariant() } else { "$($p.ObjectId)" -match $script:EpsGuidRx -and "$($p.ObjectId)".ToLowerInvariant() -eq "$($v.ObjectId)".ToLowerInvariant() })
+        $who = if ($pOk) { $p } elseif ($v.Kind -eq 'app') { $c = ConvertFrom-EpsJwt $tok; [pscustomobject]@{ TenantId = "$($c.tid)"; ObjectId = "$($c.oid)"; Sid = $v.AppId; Upn = "Invardia Support app ($($v.AppId))"; PrincipalType = 'Application' } }
+               else { $c = ConvertFrom-EpsJwt $tok; [pscustomobject]@{ TenantId = "$($c.tid)"; ObjectId = "$($c.oid)"; Upn = $(if ($c.upn) { "$($c.upn)" } elseif ($c.preferred_username) { "$($c.preferred_username)" } else { "$($c.unique_name)" }) } }
+        return @{ Use = $true; Person = $who; Kind = $v.Kind; Reason = "handed-over sign-in accepted: $($v.Reason)" }
+    }
+    # no readable token: only the Invardia Support session's audited wrapper, only as the recorded Support app, only this tenant
+    if (-not $p -or -not $global:EPS_HttpOverride) { return @{ Use = $false; Reason = 'the handed-over token cannot be read' } }
+    if ("$($p.PrincipalType)" -ne 'Application') { return @{ Use = $false; Reason = 'a handed-over sign-in of a person must give a readable token' } }
+    if ("$($p.TenantId)" -and "$($p.TenantId)".ToLowerInvariant() -ne "$TenantId".ToLowerInvariant()) { return @{ Use = $false; TenantMismatch = $true; Reason = "the handed-over sign-in is for tenant $($p.TenantId), not $TenantId" } }
+    $aid = "$($p.Sid)".Trim().ToLowerInvariant()
+    if ($sup -notmatch $script:EpsGuidRx) { return @{ Use = $false; Reason = "an application sign-in (app $aid) - only the Invardia Support app is accepted, and no Support app id is recorded for this environment" } }
+    if ($aid -ne $sup.ToLowerInvariant()) { return @{ Use = $false; Reason = "an application sign-in of app $aid - only the Invardia Support app recorded for this environment ($($sup.ToLowerInvariant())) is accepted" } }
+    @{ Use = $true; Person = $p; Kind = 'app'; Reason = "handed-over sign-in accepted: the Invardia Support app ($aid)" }
+}
+
+function Connect-EpsSetupSignIn {
+    <#
+      The ONE sign-in line of the installer and every setup script (INSTALL-HANDOFF check 2, owner decision e05da3df): a
+      handed-over sign-in that passes Resolve-EpsHandoff is used; one for ANOTHER tenant stops the script (throws - nothing
+      from it is used); any other refused one is said in plain words and the person signs in in the browser instead
+      (framework §8.13 "falls back to the product's own browser sign-in"). Returns who is signed in.
+    #>
+    param([Parameter(Mandatory)][string]$TenantId, [string]$SupportAppId = '')
+    $h = Resolve-EpsHandoff -TenantId $TenantId -SupportAppId $SupportAppId
+    if ($h.Use) { return $h.Person }
+    if ($h.TenantMismatch) { throw "Refused: $($h.Reason) - nothing from that sign-in is used" }
+    if ($h.Reason) {
+        # gate 9: a run nobody can answer (no console, a job, CI, -NonInteractive) never waits on a browser sign-in - it STOPS
+        # with the reason (a hang with no output is worse than a plain refusal)
+        if (Test-EpsNonInteractive) { throw "Refused: the handed-over sign-in is refused ($($h.Reason)) and this run cannot open a browser sign-in (not interactive) - nothing was changed" }
+        Write-Host "The handed-over sign-in is refused: $($h.Reason). Sign in in the browser instead." -ForegroundColor Yellow
+        $global:EPS_TokenProvider = $null; $global:EPS_InstallPerson = $null
+    }
+    elseif (Test-EpsNonInteractive) { throw 'Refused: this run cannot open a browser sign-in (not interactive) and no sign-in was handed over - run it in a PowerShell window, or through an Invardia Support session' }
+    Connect-EpsSignedIn -TenantId $TenantId
+}
+
+function Test-EpsNonInteractive {
+    <# Can nobody answer a browser sign-in here? Exactly PIM's rule (review J S6, PIM-ArmSetup.ps1): no user session
+       ([Environment]::UserInteractive false) or its input redirected (a job, a runner). The test seam: $script:EpsNonInteractiveOverride. #>
+    if ($null -ne $script:EpsNonInteractiveOverride) { return [bool]$script:EpsNonInteractiveOverride }
+    if (-not [Environment]::UserInteractive) { return $true }
+    try { if ([Console]::IsInputRedirected) { return $true } } catch { }
+    $false
+}
+
 function Connect-EpsSignedIn {
     # Makes the signed-in person the token source for every EPS library in this process, and returns who it is.
     param([Parameter(Mandatory)][string]$TenantId)

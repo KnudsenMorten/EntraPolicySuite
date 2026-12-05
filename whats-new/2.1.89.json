@@ -1,0 +1,42 @@
+{
+  "version": "2.1.89",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "Tighter support access, safer updates, database auditing and a signed licence check.",
+  "new": [
+    {
+      "title": "Web app on demand or 24x7",
+      "text": "The web app runs on demand by default. A new setting keeps it running around the clock."
+    },
+    {
+      "title": "Database auditing",
+      "text": "Database auditing is on and goes to the installation's own Log Analytics workspace, so every change shows who made it."
+    },
+    {
+      "title": "Hourly status report",
+      "text": "The status report to Invardia is sent every hour."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Support access only while open",
+      "text": "Invardia support gets database admin rights only during an open support session. When it ends, only what it added is removed and its connections are ended."
+    },
+    {
+      "title": "Only your support application",
+      "text": "The installer and setup scripts accept an application sign-in only from your own Invardia support application."
+    },
+    {
+      "title": "Signed licence product",
+      "text": "The licence check reads the product name only from the signed part of the licence."
+    },
+    {
+      "title": "Updates when Invardia is busy",
+      "text": "Updates wait and ask again when Invardia is busy. A blocked update names the run that blocks it and raises an alert."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "A run that stopped making progress is stopped and closed, every job keeps its full time limit, and new installations get longer unique Azure names."
+    }
+  ]
+}

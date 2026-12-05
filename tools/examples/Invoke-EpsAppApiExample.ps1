@@ -60,7 +60,7 @@ $x = Invoke-RestMethod -Uri "$base/api/app/settings/export" -Headers $hdr
 Write-Host "$(@($x.settings).Count) settings; $(@($x.settings | Where-Object personOnly).Count) of them person-only (read only for an application)."
 $x.settings | Select-Object key, value, tier | Format-Table -AutoSize | Out-String -Width 160 | Write-Host
 if ($Preview) {
-    $r = Invoke-RestMethod -Method POST -Uri "$base/api/app/settings/import?preview=1" -Headers $hdr -ContentType 'application/json' -Body (@{ settings = $Preview; reason = 'checked by the example' } | ConvertTo-Json -Depth 5)
+    $r = Invoke-RestMethod -Method POST -Uri "$base/api/app/settings/import?preview=1" -Headers $hdr -ContentType 'application/json; charset=utf-8' -Body ([Text.Encoding]::UTF8.GetBytes((@{ settings = $Preview; reason = 'checked by the example' } | ConvertTo-Json -Depth 5)))
     Write-Host $r.text -ForegroundColor Yellow
     $r.items | Select-Object key, before, after, do, why | Format-Table -AutoSize | Out-String -Width 160 | Write-Host
 }

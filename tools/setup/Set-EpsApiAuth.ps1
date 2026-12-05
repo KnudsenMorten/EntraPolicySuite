@@ -42,7 +42,7 @@ if ($script:EpsAppApiOpen -ne $true) { Write-Host 'The API for applications is c
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false
 $say = { param($status, $text, $color = 'Gray') Write-Host ("  {0,-18} {1}" -f $status, $text) -ForegroundColor $color }
 
-if (-not ($global:EPS_TokenProvider -and $global:EPS_InstallPerson -and "$($global:EPS_SignInTenant)" -eq "$TenantId")) { [void](Connect-EpsSignedIn -TenantId "$TenantId") }
+[void](Connect-EpsSetupSignIn -TenantId "$TenantId")   # INSTALL-HANDOFF check 2 (2.1.89): a handed-over APP token only from the recorded Invardia Support app
 if (-not $ResourceGroup) { $rgPick = Resolve-EpsResourceGroup -SubscriptionId "$SubscriptionId"; if (-not $rgPick.Ok) { throw $rgPick.Reason }; $ResourceGroup = $rgPick.Name }
 $names = Resolve-EpsInstallNames -TenantId "$TenantId" -SubscriptionId "$SubscriptionId" -ResourceGroup $ResourceGroup
 
