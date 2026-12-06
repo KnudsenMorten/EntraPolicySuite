@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Sets up Entra Policy Suite's mail (framework MAIL-1, ONE-SENDER-1): the ONE sender mailbox the engine sends its alerts
@@ -24,6 +25,12 @@
     ./Initialize-EpsMailSender.ps1 -TenantId <tenant> -SubscriptionId <sub> -Sender eps-alerts@contoso.com -Recipients soc@contoso.com -SmtpRelay smtp.contoso.com -SmtpPort 587
 .LINK
     https://invardia.com/docs/eps/scripts/Initialize-EpsMailSender
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: Exchange Administrator (and Global Administrator for the Graph grant check) (the tenant).
+      - Rights of the person running it: Contributor (or any role that may start a Container Apps job) (the install's resource group).
+      - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com, outlook.office365.com, <server>.database.windows.net.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -42,7 +49,7 @@ param(
     [string]$SmtpUser = '', [string]$SmtpCredentialSecret = ''
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Initialize-EpsMailSender when EPS is public there (DOC-LINKS)
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Initialize-EpsMailSender'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Exchange', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-MailSender') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false

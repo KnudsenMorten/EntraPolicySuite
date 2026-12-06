@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Gives Entra Policy Suite's engine the least Exchange right it needs: write the tag attributes (CustomAttribute1-15)
@@ -19,6 +20,12 @@
     ./Initialize-EpsExchangeTagRole.ps1 -TenantId <tenant> -SubscriptionId <sub> -RemoveRecipientAdministrator
 .LINK
     https://invardia.com/docs/eps/scripts/Initialize-EpsExchangeTagRole
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: Exchange Administrator (the tenant).
+      - Rights of the person running it: Privileged Role Administrator (step 2 only) (the tenant).
+      - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com, outlook.office365.com.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -28,7 +35,7 @@ param(
     [switch]$RemoveRecipientAdministrator
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme'
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Initialize-EpsExchangeTagRole'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Exchange', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-ExchangeTagRole') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false

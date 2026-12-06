@@ -602,11 +602,36 @@ function Merge-EpsKeptJobBody {
     if ($et) { foreach ($p in @(if ($et -is [System.Collections.IDictionary]) { $et.Keys } else { $et.PSObject.Properties.Name })) { $tags["$p"] = "$(if ($et -is [System.Collections.IDictionary]) { $et[$p] } else { $et.$p })" } }
     foreach ($k in @($Body.tags.Keys)) { $tags["$k"] = "$($Body.tags[$k])" }
     $Body.tags = $tags
+    # SIZING-1 b / CONVERGE-DEFAULTS (2.1.92): a job with a VALID invardia-sizing-override keeps its size exactly - also below
+    # the release default (a malformed value is ignored: the job follows the default, raise-only)
+    $pin = Get-EpsSizingOverride -Value "$($tags[$script:EpsSizingOverrideTag])"
     foreach ($c in @($Body.properties.template.containers)) {
         $ec = @($Existing.properties.template.containers | Where-Object { "$($_.name)" -eq "$($c.name)" })[0]
-        if ($ec -and $c.resources) { $c.resources = Merge-EpsKeptResources -Default $c.resources -Existing $ec.resources }
+        if ($ec -and $c.resources) {
+            if ($pin.Valid -and $ec.resources -and "$($ec.resources.cpu)" -and "$($ec.resources.memory)") { $c.resources = [ordered]@{ cpu = $ec.resources.cpu; memory = "$($ec.resources.memory)" } }
+            else { $c.resources = Merge-EpsKeptResources -Default $c.resources -Existing $ec.resources }
+        }
     }
     $Body
+}
+
+# SIZING-1 method a (framework, owner 2026-11-29): the product-neutral pin tags
+$script:EpsSizingOverrideTag = 'invardia-sizing-override'
+$script:EpsSqlTierPinTag = 'invardia-sql-tier-pin'
+
+function Get-EpsSizingOverride {
+    <# PURE. SIZING-1 method a: an invardia-sizing-override value 'Cpu:<vCPU>+Memory:<GiB>Gi' (CPU 0.25-4 in 0.25 steps,
+       memory 0.5-8 GiB in 0.5 steps). -> @{ Set (a value is there); Valid; Cpu; Memory ('<n>Gi') }. Malformed = Valid
+       $false (reported by the caller and ignored - never half-applied). #>
+    param([AllowEmptyString()][AllowNull()][string]$Value)
+    $v = "$Value".Trim()
+    if (-not $v) { return @{ Set = $false; Valid = $false; Cpu = $null; Memory = $null } }
+    $bad = @{ Set = $true; Valid = $false; Cpu = $null; Memory = $null }
+    if ($v -notmatch '^Cpu:(?<c>\d+(\.\d+)?)\+Memory:(?<m>\d+(\.\d+)?)Gi$') { return $bad }
+    $ci = [Globalization.CultureInfo]::InvariantCulture
+    $c = [double]::Parse($Matches.c, $ci); $m = [double]::Parse($Matches.m, $ci)
+    if ($c -lt 0.25 -or $c -gt 4 -or ($c * 4) -ne [math]::Floor($c * 4) -or $m -lt 0.5 -or $m -gt 8 -or ($m * 2) -ne [math]::Floor($m * 2)) { return $bad }
+    @{ Set = $true; Valid = $true; Cpu = $c; Memory = "$($m.ToString($ci))Gi" }
 }
 
 function New-EpsWebAuthConfigBody {

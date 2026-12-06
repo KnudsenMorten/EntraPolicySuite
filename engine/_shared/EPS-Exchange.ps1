@@ -31,6 +31,10 @@ function Invoke-EpsExchangeCommand {
             break
         }
         if ($r.Status -ge 400) {
+            # 2.1.90 (a customer install, 2026-12-05): an error body can come back as BYTES - the run log then showed "123 34 101 ..."
+            # instead of Exchange's message; decode it first
+            if ($r.Body -is [byte[]]) { $r.Body = [System.Text.Encoding]::UTF8.GetString($r.Body) }
+            elseif ($r.Body -is [object[]] -and @($r.Body).Count -and @($r.Body | Where-Object { -not (($_ -is [byte]) -or ($_ -is [int] -and $_ -ge 0 -and $_ -le 255)) }).Count -eq 0) { $r.Body = [System.Text.Encoding]::UTF8.GetString([byte[]]@($r.Body)) }
             $msg = try { $e = $r.Body | ConvertFrom-Json; if ($e.error.details) { ($e.error.details | ForEach-Object { $_.message }) -join '; ' } else { $e.error.message } } catch { $r.Body }
             throw "Exchange $Cmdlet -> $($r.Status): $msg"
         }
@@ -39,7 +43,10 @@ function Invoke-EpsExchangeCommand {
         foreach ($v in @($obj.value)) { if ($null -ne $v) { $items.Add($v) } }
         $uri = $obj.'@odata.nextLink'
         if ($uri -and ([uri]$uri).Host -ne $exHost) { throw "Exchange returned a next page on another host ($(([uri]$uri).Host)) - refused" }   # SEC-AUDIT-1 S10
-        if ($uri -and $sel -and $uri -notmatch '[?&]\$select=') { $uri += $(if ($uri -match '\?') { '&' } else { '?' }) + $sel }
+        # SUP-2026-00920 / 00924 (fix request 38519ff3): Exchange can hand back the nextLink with $select URL-encoded
+        # ('%24select='); matching only the plain form added a SECOND $select and Exchange answered 400 "Query option
+        # '$select' was specified more than once" - the identity report failed. Either spelling counts as already there.
+        if ($uri -and $sel -and $uri -notmatch '(?i)[?&](\$|%24)select=') { $uri += $(if ($uri -match '\?') { '&' } else { '?' }) + $sel }
     }
     # the items, one by one (", $items" made "-All | Where-Object" see ONE object: the list; "@(...)[0]" the whole list)
     $items.ToArray()

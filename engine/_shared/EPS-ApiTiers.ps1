@@ -37,6 +37,7 @@ $script:EpsApiPersonOnly = [ordered]@{
     'setting:Uplink.Enabled'              = 'the vendor connection (Invardia connect)'
     'setting:Uplink.Alerts.Enabled'       = 'the vendor connection (Invardia connect): alerts to support'
     'setting:Update.Enabled'              = 'the vendor connection: switching updates off stops security fixes'
+    'setting:GetStarted.WebAppCaConfirmed' = 'a person''s confirmation that Conditional Access protects the sign-in to this app (2.1.89, WIZARD-1)'
     'setting:Log.KeepDays'                = 'an audit / retention setting that can shrink the trail'
     'setting:Log.Level.UserTagging'       = 'a log setting that can shrink the trail'
     'setting:Log.Level.DeviceTagging'     = 'a log setting that can shrink the trail'
@@ -56,6 +57,7 @@ $script:EpsApiPersonOnly = [ordered]@{
     'action:queue.commit'                 = 'approving: the checker is always a person'
     'action:queue.discard-all'            = 'approving: dropping everyone''s proposals is a person''s call'
     'action:tamper.event.accept.request'  = 'approving a change made outside EPS (the checker is a person)'
+    'action:run.ack'                      = 'marking a failed run as seen takes it out of the red count (2.1.90): a person''s call'
     'action:view.save'                    = 'a person''s own saved view'
     'action:view.delete'                  = 'a person''s own saved view'
 }
@@ -71,7 +73,7 @@ $script:EpsApiActionTier = @{
     'rule.batch.check' = 'read'; 'rule.import.plan' = 'read'; 'v1import.plan' = 'read'; 'ca.policy.edit.check' = 'read'
     'ca.policy.remove.check' = 'read'; 'ca.policy.restore.check' = 'read'; 'ca.object.restore.check' = 'read'
     'config.import.check' = 'read'; 'ca.directory.search' = 'read'; 'onboarding.check' = 'read'; 'ca.group.check' = 'read'
-    'ca.group.validate' = 'read'
+    'ca.group.validate' = 'read'; 'directory.lookup' = 'read'
     # TIER 2 - grants: tagging config drives groups and Conditional Access, CA itself, groups, identities, access to EPS
     'rule.create' = 'grant'; 'rule.update' = 'grant'; 'rule.delete' = 'grant'; 'rule.move' = 'grant'; 'rule.batch' = 'grant'
     'tagtype.change' = 'grant'; 'tagtype.delete' = 'grant'; 'tagvalue.change' = 'grant'; 'tagvalue.remove' = 'grant'

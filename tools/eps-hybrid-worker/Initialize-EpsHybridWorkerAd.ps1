@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Delegates the Entra Policy Suite hybrid worker in Active Directory: the right to write EXACTLY the tag attributes
@@ -26,6 +27,11 @@
     Also protected admins: the same right on AdminSDHolder - a Tier 0 decision.
 .LINK
     https://invardia.com/docs/eps/scripts/Initialize-EpsHybridWorkerAd
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows Server, PowerShell 7 in Program Files); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: a domain admin (the domain root (and AdminSDHolder with -IncludeProtectedAccounts)).
+      - Hosts it calls: the domain controllers (LDAP).
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -45,7 +51,7 @@ param(
     [switch]$Remove
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Initialize-EpsHybridWorkerAd when EPS is public there (DOC-LINKS)
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Initialize-EpsHybridWorkerAd'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-AdDelegation.ps1')
 $write = $Apply -and -not $WhatIfPreference
 $WhatIfPreference = $false

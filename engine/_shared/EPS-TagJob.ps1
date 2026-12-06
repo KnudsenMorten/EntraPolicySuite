@@ -13,8 +13,8 @@ function Get-EpsTagRunOffRefusal {
     # Returns the reason it does not run, or $null.
     param([Parameter(Mandatory)][string]$Job, [string]$Mode, [bool]$HasRequest, [bool]$FeatureOn, [bool]$JobsOn = $true)
     if ($HasRequest -and "$Mode" -ceq 'Preview') { return $null }
-    if (-not $JobsOn) { return 'all jobs are switched off (Platform.JobsEnabled)' }
-    if (-not $FeatureOn) { return "the feature is switched off ($Job.Enabled)" }
+    if (-not $JobsOn) { return (Get-EpsSwitchedOffText -Key 'Platform.JobsEnabled') }   # 2.1.90 UX-C: plain words, no setting key
+    if (-not $FeatureOn) { return (Get-EpsSwitchedOffText -Key "$Job.Enabled") }
     $null
 }
 

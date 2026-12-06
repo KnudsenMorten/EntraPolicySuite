@@ -1,0 +1,236 @@
+# EntraPolicySuite -- the people store, ENGINE side (framework PEOPLE-SEARCH-1 §12.4d), and the daily "Get Started not
+# completed" mail (WIZARD-1). Loaded by the engine only - the web app never loads this file (it makes no Graph call).
+#
+#   * Update-EpsDirectoryStore - the SCOPED collect, once a day on the engine check's existing schedule: only the principals
+#     EPS's own rows name (alert and report recipients, the exclude lists, the access list, the break-glass accounts, the
+#     tamper allow list and the API applications, the groups the rule conditions name) plus the tenant's verified domains.
+#     Never a whole-directory crawl.
+#   * Invoke-EpsDirectoryLookups - the TARGETED lookups the web app queued (eps.DirectoryLookup: kind + key, validated
+#     again here); the Graph path is built HERE (Get-EpsDirectoryGraphPath), never taken from the request.
+#   * the rights: only what the engine holds always (engine/rights/eps-rights.json): User.Read.All, Device.Read.All,
+#     Group.ReadWrite.All (read), Application.Read.All, Organization.Read.All - no new right.
+#   * Send-EpsGetStartedReminder - once a day while a required Get Started step is open, to the alert recipients, through
+#     the one mail path (Send-EpsMail); audited (mail.getstarted); stops by itself when every required step is done.
+# Dot-source EPS-SqlStore, EPS-Graph, EPS-Scheduler, EPS-Audit, EPS-Mail, EPS-Onboarding and EPS-Wizard first.
+
+Set-StrictMode -Off
+$script:EpsDirectoryCollectMax = 150   # keys per collect (each one small Graph read)
+$script:EpsDirectoryLookupBatch = 10   # lookups answered per engine check
+
+function Get-EpsDirectoryGraphPath {
+    <#
+      PURE. A validated key (Test-EpsDirectoryKey) -> the ONE Graph v1.0 read that answers it, built here from fixed text;
+      the key is the only value in it (single quotes doubled, then URL-escaped). $null for a key that is not valid.
+    #>
+    param([Parameter(Mandatory)]$Key, [int]$Top = 25)
+    if (-not $Key -or -not $Key.Ok) { return $null }
+    $e = [uri]::EscapeDataString(("$($Key.Key)").Replace("'", "''"))
+    $sel = @{ user = 'id,displayName,userPrincipalName,mail'; group = 'id,displayName,mail'; device = 'id,deviceId,displayName,operatingSystem'; application = 'id,appId,displayName' }[$Key.Kind]
+    switch ("$($Key.Kind)|$($Key.KeyType)") {
+        'user|id'          { return "v1.0/users/$e`?`$select=$sel" }
+        'user|upn'         { return "v1.0/users?`$filter=userPrincipalName eq '$e' or mail eq '$e'&`$select=$sel&`$top=$Top" }
+        'user|prefix'      { return "v1.0/users?`$filter=startswith(displayName,'$e') or startswith(userPrincipalName,'$e') or startswith(mail,'$e')&`$select=$sel&`$top=$Top" }
+        'group|id'         { return "v1.0/groups/$e`?`$select=$sel" }
+        'group|upn'        { return "v1.0/groups?`$filter=mail eq '$e'&`$select=$sel&`$top=$Top" }
+        'group|prefix'     { return "v1.0/groups?`$filter=startswith(displayName,'$e') or startswith(mail,'$e')&`$select=$sel&`$top=$Top" }
+        'device|id'        { return "v1.0/devices?`$filter=deviceId eq '$e'&`$select=$sel&`$top=$Top" }
+        'device|prefix'    { return "v1.0/devices?`$filter=startswith(displayName,'$e')&`$select=$sel&`$top=$Top" }
+        'application|id'   { return "v1.0/servicePrincipals?`$filter=appId eq '$e'&`$select=$sel&`$top=$Top" }
+        'application|prefix' { return "v1.0/servicePrincipals?`$filter=startswith(displayName,'$e')&`$select=$sel&`$top=$Top" }
+        'domain|prefix'    { return 'v1.0/organization?$select=verifiedDomains' }
+    }
+    $null
+}
+
+function ConvertTo-EpsDirectoryRows {
+    # PURE. Graph's answer for one kind -> store rows @{ k; i; n; p; m; d } (a domain answer: the organization's verified
+    # domains, those matching -Filter when given)
+    param([Parameter(Mandatory)][string]$Kind, $Answer, [string]$Filter)
+    $items = if ($null -eq $Answer) { @() }
+             elseif (($Answer -is [System.Collections.IDictionary] -and $Answer.Contains('value')) -or ($Answer -isnot [System.Collections.IDictionary] -and $Answer.PSObject.Properties.Name -contains 'value')) { @($Answer.value) }
+             else { @($Answer) }
+    $s = { param($v) if ($null -eq $v) { $null } else { "$v" } }
+    @(foreach ($x in $items) {
+        if ($null -eq $x) { continue }
+        switch ($Kind) {
+            'user'        { if ($x.id) { @{ k = 'user'; i = "$($x.id)"; n = (& $s $x.displayName); p = (& $s $x.userPrincipalName); m = (& $s $x.mail); d = $null } } }
+            'group'       { if ($x.id) { @{ k = 'group'; i = "$($x.id)"; n = (& $s $x.displayName); p = $null; m = (& $s $x.mail); d = $null } } }
+            'device'      { if ($x.id) { @{ k = 'device'; i = "$($x.id)"; n = (& $s $x.displayName); p = (& $s $x.deviceId); m = $null; d = (& $s $x.operatingSystem) } } }
+            'application' { if ($x.id) { @{ k = 'application'; i = "$($x.id)"; n = (& $s $x.displayName); p = (& $s $x.appId); m = $null; d = $null } } }
+            'domain' {
+                foreach ($d in @($x.verifiedDomains)) {
+                    $nm = "$($d.name)".Trim().TrimEnd('.').ToLowerInvariant(); if (-not $nm) { continue }
+                    if ($Filter -and $nm.IndexOf($Filter.ToLowerInvariant()) -lt 0) { continue }
+                    @{ k = 'domain'; i = $nm; n = $nm; p = $nm; m = $null; d = $(if ($d.isDefault) { 'default' } elseif ($d.isInitial) { 'initial' } else { $null }) }
+                }
+            }
+        }
+    })
+}
+
+function Save-EpsDirectoryObjects {
+    # the engine: upsert the rows (a collected entry stays 'collect'); returns how many
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Rows = @(), [ValidateSet('collect', 'lookup')][string]$Source = 'lookup')
+    $r = @($Rows | Where-Object { $_ -and $_.k -and $_.i })
+    if (-not $r.Count) { return 0 }
+    $j = ConvertTo-Json -InputObject @($r) -Compress -Depth 4
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = $j; src = $Source } -Query @'
+MERGE eps.DirectoryObject AS t
+USING (SELECT k, i, LEFT(n, 400) AS n, LEFT(p, 320) AS p, LEFT(m, 320) AS m, LEFT(d, 400) AS d FROM OPENJSON(@j) WITH (k NVARCHAR(20) '$.k', i NVARCHAR(100) '$.i', n NVARCHAR(MAX) '$.n', p NVARCHAR(MAX) '$.p', m NVARCHAR(MAX) '$.m', d NVARCHAR(MAX) '$.d')) AS x
+ON t.Kind = x.k AND t.ObjectId = x.i
+WHEN MATCHED THEN UPDATE SET DisplayName = x.n, Principal = x.p, Mail = x.m, Detail = x.d, Source = CASE WHEN @src = 'collect' THEN 'collect' ELSE t.Source END, SeenAtUtc = SYSUTCDATETIME()
+WHEN NOT MATCHED THEN INSERT (Kind, ObjectId, DisplayName, Principal, Mail, Detail, Source) VALUES (x.k, x.i, x.n, x.p, x.m, x.d, @src);
+'@)
+    $r.Count
+}
+
+function Read-EpsDirectoryKey {
+    # the engine: ONE key read from Graph -> store rows. Throws Graph's message on an error (the caller records it).
+    # -All (the collect's domain read): every verified domain; a typed domain lookup keeps those that contain the text
+    param([Parameter(Mandatory)]$Key, [switch]$All)
+    $path = Get-EpsDirectoryGraphPath -Key $Key
+    if (-not $path) { throw "not a key the engine reads: $($Key.Error)" }
+    $ans = Invoke-EpsGraph -Path $path
+    @(ConvertTo-EpsDirectoryRows -Kind $Key.Kind -Answer $ans -Filter $(if ($Key.Kind -eq 'domain' -and -not $All) { $Key.Key }))
+}
+
+function Invoke-EpsDirectoryLookups {
+    <#
+      The engine (every engine check and wake-up): answers the oldest pending lookups (at most 10), each key validated
+      AGAIN here; a key that does not pass is Failed with the reason, never read. Never throws. @{ Done; Failed; Lines }
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $out = @{ Done = 0; Failed = 0; Lines = [System.Collections.Generic.List[string]]::new() }
+    try {
+        $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ n = $script:EpsDirectoryLookupBatch } -Query "SELECT TOP (@n) LookupId, Kind, KeyType, KeyText FROM eps.DirectoryLookup WHERE Status = 'Pending' ORDER BY LookupId")
+    } catch { $out.Lines.Add("people store: the lookups could not be read ($($_.Exception.Message))"); return $out }
+    foreach ($q in $rows) {
+        $st = 'Done'; $found = 0; $err = $null
+        $key = Test-EpsDirectoryKey -Kind "$($q.Kind)" -Text "$($q.KeyText)"
+        if (-not $key.Ok -or $key.KeyType -ne "$($q.KeyType)") { $st = 'Failed'; $err = "refused: $(if ($key.Error) { $key.Error } else { 'the key type does not match the key' })" }
+        else {
+            try { $found = Save-EpsDirectoryObjects -ConnectionString $ConnectionString -Rows (Read-EpsDirectoryKey -Key $key) -Source 'lookup' }
+            catch { $st = 'Failed'; $err = "$($_.Exception.Message)"; if ($err.Length -gt 380) { $err = $err.Substring(0, 377) + '...' } }
+        }
+        try {
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [long]$q.LookupId; s = $st; f = $found; e = $(if ($err) { $err } else { [DBNull]::Value }) } -Query 'UPDATE eps.DirectoryLookup SET Status = @s, AnsweredAtUtc = SYSUTCDATETIME(), Found = @f, Error = @e WHERE LookupId = @id')
+        } catch { $out.Lines.Add("people store: lookup $($q.LookupId) could not be marked ($($_.Exception.Message))") }
+        if ($st -eq 'Done') { $out.Done++ } else { $out.Failed++ }
+        $out.Lines.Add("people store: lookup $($q.LookupId) ($($q.Kind) $($q.KeyType)) - $st$(if ($st -eq 'Done') { ", $found found" } else { ": $err" })")
+    }
+    $out
+}
+
+function Get-EpsDirectoryCollectKeys {
+    <#
+      PURE. What EPS's own rows name -> the keys of the scoped collect (Test-EpsDirectoryKey shapes, at most -Max):
+      mail addresses of the alert / report recipients (a user or a group with that mail), user principal names in the
+      exclude lists, the access list, the break-glass list and the allow list, application ids of the allow list and the
+      API applications, device names of the device exclude list, group names of the rule conditions, and the domains.
+      A wildcard pattern is never collected.
+    #>
+    param([hashtable]$Settings = @{}, [string[]]$Principals = @(), [string[]]$GroupNames = @(), [int]$Max = $script:EpsDirectoryCollectMax)
+    $list = { param($k) @(ConvertFrom-EpsWizardList -Value "$($Settings[$k])") }
+    $keys = [System.Collections.Generic.List[object]]::new(); $seen = @{}
+    $add = { param($kind, $text) if ($keys.Count -ge $Max) { return }; $t = "$text".Trim(); if (-not $t -or $t -match '[*?]') { return }
+        $k = Test-EpsDirectoryKey -Kind $kind -Text $t; if (-not $k.Ok) { return }
+        $id = "$($k.Kind)|$($k.KeyType)|$($k.Key)"; if ($seen.ContainsKey($id)) { return }; $seen[$id] = 1; $keys.Add($k) }
+    & $add 'domain' 'all domains'   # the verified domains (one read of the organization, every domain kept)
+    foreach ($a in @(& $list 'Mail.Recipients') + @(& $list 'IdentityReport.MailRecipients')) { & $add 'user' $a; & $add 'group' $a }
+    foreach ($a in @(& $list 'UserTagging.ExcludeObjects') + @(& $list 'IdentityReport.ExcludeObjects') + @($Principals)) { if ("$a" -match '@') { & $add 'user' $a } }
+    foreach ($a in @(& $list 'TamperMonitor.AllowList')) { if ("$a" -match '@') { & $add 'user' $a } else { & $add 'application' $a } }
+    foreach ($a in @(& $list 'Security.ApiApps')) { & $add 'application' ("$a" -split ':', 2)[0] }
+    foreach ($a in @(& $list 'DeviceTagging.ExcludeObjects')) { if ("$a" -notmatch '@') { & $add 'device' $a } }
+    foreach ($g in @($GroupNames)) { & $add 'group' $g }
+    @($keys)
+}
+
+function Update-EpsDirectoryStore {
+    <#
+      The engine: the scoped collect, at most once a day (eps.UplinkState 'directory.collect' = when it last ran); old
+      entries pruned (a collected one not seen for 7 days, a looked-up one after 30 days, lookups after 7 days). Never
+      throws. @{ Ran; Keys; Saved; Failed; Lines }
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Force)
+    $out = @{ Ran = $false; Keys = 0; Saved = 0; Failed = 0; Lines = [System.Collections.Generic.List[string]]::new() }
+    try {
+        $last = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = 'directory.collect'"
+        $lastAt = [datetime]::MinValue; if ($last -and $last -isnot [DBNull]) { [void][datetime]::TryParse("$last", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$lastAt) }
+        if (-not $Force -and ($NowUtc - $lastAt).TotalHours -lt 20) { return $out }
+        $set = @{}; foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Name, Value FROM eps.Setting')) { $set["$($r.Name)"] = $(if ($r.Value -is [DBNull]) { '' } else { "$($r.Value)" }) }
+        $pr = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Principal FROM eps.WebAccess UNION SELECT UserPrincipalName FROM eps.BreakGlassAccount WHERE Directory = 'Entra'" | ForEach-Object { "$($_.Principal)" })
+        $gn = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT DISTINCT TOP (200) x.Target FROM (SELECT Target FROM eps.UserTagRuleCondition WHERE ConditionType LIKE 'MemberOfGroup%' UNION ALL SELECT Target FROM eps.DeviceTagRuleCondition WHERE ConditionType LIKE 'MemberOfGroup%') AS x WHERE x.Target IS NOT NULL" | ForEach-Object { "$($_.Target)" })
+        $keys = @(Get-EpsDirectoryCollectKeys -Settings $set -Principals $pr -GroupNames $gn)
+        $out.Ran = $true; $out.Keys = $keys.Count
+        foreach ($k in $keys) {
+            try { $out.Saved += Save-EpsDirectoryObjects -ConnectionString $ConnectionString -Rows (Read-EpsDirectoryKey -Key $k -All:($k.Kind -eq 'domain')) -Source 'collect' }
+            catch { $out.Failed++; if ($out.Failed -le 3) { $out.Lines.Add("people store: $($k.Kind) '$($k.Key)' could not be read: $((("$($_.Exception.Message)") -split "`n")[0])") } }
+        }
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query @"
+DELETE FROM eps.DirectoryObject WHERE (Source = 'collect' AND SeenAtUtc < DATEADD(DAY, -7, SYSUTCDATETIME())) OR (Source = 'lookup' AND SeenAtUtc < DATEADD(DAY, -30, SYSUTCDATETIME()));
+DELETE FROM eps.DirectoryLookup WHERE RequestedAtUtc < DATEADD(DAY, -7, SYSUTCDATETIME());
+"@)
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ') } -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'directory.collect' AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'directory.collect', @v);")
+        $out.Lines.Insert(0, "people store: collected $($out.Saved) entr$(if ($out.Saved -eq 1) { 'y' } else { 'ies' }) for $($keys.Count) name(s) EPS's own settings and lists use$(if ($out.Failed) { "; $($out.Failed) could not be read" })")
+    } catch { $out.Lines.Add("people store: the collect stopped: $($_.Exception.Message)") }
+    $out
+}
+
+function Get-EpsGetStartedInstallMark {
+    <#
+      The engine: did this install exist BEFORE the release that brought the 17-step Get Started? Decided ONCE, at the
+      engine's first look (Test-EpsInstallExistedBefore over the oldest run), and kept in eps.UplinkState
+      'getstarted.install' ({ existedBefore; atUtc }) - later runs never change it. @{ ExistedBefore; AtUtc; New }
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow)
+    $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = 'getstarted.install'"
+    # AtUtc as read (ConvertFrom-Json makes the ISO text a [datetime]) - never re-formatted to text in this culture
+    if ($v -and $v -isnot [DBNull]) { try { $m = "$v" | ConvertFrom-Json; return @{ ExistedBefore = [bool]$m.existedBefore; AtUtc = $m.atUtc; New = $false } } catch { } }
+    $oldest = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT MIN(StartedAtUtc) FROM eps.Run'
+    $ex = Test-EpsInstallExistedBefore -OldestRunUtc $oldest -NowUtc $NowUtc
+    $val = [ordered]@{ existedBefore = [bool]$ex; atUtc = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ') } | ConvertTo-Json -Compress
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $val } -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'getstarted.install' AS Name) AS s ON t.Name = s.Name WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'getstarted.install', @v);")
+    @{ ExistedBefore = [bool]$ex; AtUtc = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ'); New = $true }
+}
+
+function Send-EpsGetStartedReminder {
+    <#
+      WIZARD-1 (owner via Invardia 2026-12-04): once a day while a required Get Started step is open, ONE mail to the alert
+      recipients (Mail.Recipients) naming the open steps, with a button to Get Started; nothing once every required step is
+      done. Through Send-EpsMail (its outcome recorded for the heartbeat) and audited as mail.getstarted (sent or failed).
+      When it is due: Get-EpsGetStartedReminderPlan. Never throws. @{ Sent; Lines }
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $out = @{ Sent = $false; Lines = [System.Collections.Generic.List[string]]::new() }
+    try {
+        $state = Get-EpsWizardState -ConnectionString $ConnectionString
+        # the HOLD (Invardia 2026-12-04): on an install that existed before the release that introduced a step, that step
+        # neither makes the mail due nor appears in it until 14 days after the release reached the install (the Overview bar
+        # and the badge count it from the first day)
+        $inst = Get-EpsGetStartedInstallMark -ConnectionString $ConnectionString -NowUtc $NowUtc
+        if ($inst.New) { $out.Lines.Add("Get Started reminder: this install $(if ($inst.ExistedBefore) { "existed before this release - the steps new in it join the mail after $($script:EpsGetStartedMailHoldDays) days" } else { 'is new - every required step counts for the mail' })") }
+        $open = @(Get-EpsGetStartedMailSteps -Steps @($state.steps) -ExistedBefore $inst.ExistedBefore -MarkedAtUtc $inst.AtUtc -NowUtc $NowUtc)
+        $mark = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = 'getstarted.reminder'"
+        $m = $null; if ($mark -and $mark -isnot [DBNull]) { try { $m = "$mark" | ConvertFrom-Json } catch { $m = $null } }
+        $tz = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.TimeZone' -Default 'UTC')"
+        $local = try { [TimeZoneInfo]::ConvertTimeFromUtc([datetime]::SpecifyKind($NowUtc, 'Utc'), [TimeZoneInfo]::FindSystemTimeZoneById($tz)) } catch { $NowUtc }
+        $plan = Get-EpsGetStartedReminderPlan -RequiredOpen $open.Count -LastSentUtc $(if ($m -and $m.sentUtc) { [datetime]$m.sentUtc }) -LastTriedUtc $(if ($m -and $m.triedUtc) { [datetime]$m.triedUtc }) -NowUtc $NowUtc -LocalHour $local.Hour
+        if (-not $plan.Send) { return $out }
+        $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
+        if ($cfg.Mode -eq 'none' -or -not @($cfg.Recipients).Count) { $out.Lines.Add("Get Started reminder: $($open.Count) required step(s) open - not mailed (alert mail is not set up; that is one of the open steps)"); return $out }
+        if (-not $Version) { $Version = try { ([IO.File]::ReadAllText((Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION'))).Trim() } catch { '' } }
+        $rows = @($open | ForEach-Object { [pscustomobject]@{ Step = "$($_.n). $($_.title)"; 'What is open' = "$($_.why)" } })
+        $html = New-EpsMailBody -Summary "Get Started is not completed in Entra Policy Suite: $($open.Count) required step$(if ($open.Count -ne 1) { 's are' } else { ' is' }) still open. Until they are done, parts of Entra Policy Suite cannot do their work for you." `
+            -Rows $rows -Columns 'Step', 'What is open' -WhatToDo 'Open Get Started and finish the open steps. This mail comes once a day while a required step is open and stops by itself when they are all done.' `
+            -ButtonText 'Open Get Started' -ButtonPage 'start' -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
+        $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What "Get Started not completed: $($open.Count) required step$(if ($open.Count -ne 1) { 's' }) open") -Html $html
+        $now = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $val = [ordered]@{ sentUtc = $(if ($r.Sent) { $now } elseif ($m) { $m.sentUtc }); triedUtc = $now } | ConvertTo-Json -Compress
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $val } -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'getstarted.reminder' AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'getstarted.reminder', @v);")
+        [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'mail.getstarted' -Actor 'engine' -ActorSource 'job' -Target 'Mail|Get Started not completed' `
+            -Outcome $(if ($r.Sent) { 'ok' } else { 'error' }) -OutcomeText "$($r.Reason)" -After @{ open = $open.Count; steps = @($open | ForEach-Object { $_.key }); held = @(@($state.openRequired | ForEach-Object { $_.key }) | Where-Object { $_ -notin @($open | ForEach-Object { $_.key }) }); existedBefore = [bool]$inst.ExistedBefore; recipients = @($cfg.Recipients).Count })
+        $out.Sent = [bool]$r.Sent
+        $out.Lines.Add("Get Started reminder: $($open.Count) required step(s) open - $(if ($r.Sent) { 'mailed' } else { "NOT mailed ($($r.Reason))" })")
+    } catch { $out.Lines.Add("Get Started reminder: $($_.Exception.Message)") }
+    $out
+}

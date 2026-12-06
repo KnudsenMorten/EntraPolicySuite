@@ -9,6 +9,44 @@
 
 Set-StrictMode -Off
 
+# ---- 2.1.90 UX-C (owner 2026-12-05 "messages is not customer fiendly"): a switched-off feature in plain words ----------------
+# Every refusal "X is off" names the feature and where to switch it on - never the setting key (UserTagging.Enabled). The
+# names come from the shipped settings catalog (engine/settings/catalog.json, read once; without it the key's own words).
+# Here because every context (the tick, the jobs, the web app, the tests) loads this file. The web app's featureLinkOf
+# turns "switch it on in Settings > <Group>" into a link to that group.
+$script:EpsOffNames = $null
+function Get-EpsSwitchedOffText {
+    param([Parameter(Mandatory)][string]$Key)
+    if (-not $script:EpsOffNames) {
+        $m = @{ Settings = @{}; Groups = @{} }
+        try {
+            $c = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'settings\catalog.json') -Raw -ErrorAction Stop | ConvertFrom-Json
+            foreach ($g in @($c.groups)) { $m.Groups["$($g.id)"] = "$($g.label)" }
+            foreach ($s in @($c.settings)) { $m.Settings["$($s.key)"] = @{ Label = "$($s.label)"; Group = "$($s.group)" } }
+        } catch { }   # the key's own words below
+        $script:EpsOffNames = $m
+    }
+    $n = $script:EpsOffNames
+    $words = { param($k) $w = (($k -replace '\.Enabled$', '').Split('.')[0]) -creplace '([a-z])([A-Z])', '$1 $2'; $w.Substring(0, 1) + $w.Substring(1).ToLowerInvariant() }
+    if ($Key -eq 'Platform.JobsEnabled') { return "all jobs are switched off - switch them on in Settings > $(if ($n.Groups['Platform']) { $n.Groups['Platform'] } else { 'General' })" }
+    $first = $Key.Split('.')[0]
+    $e = $n.Settings[$Key]
+    $grp = if ($e -and $n.Groups[$e.Group]) { $n.Groups[$e.Group] } elseif ($n.Groups[$first]) { $n.Groups[$first] } else { & $words $Key }
+    # <Feature>.Enabled: the feature's name is its settings group (User tagging, Backups); another switch: its own label
+    $name = if ($Key -ceq "$first.Enabled" -and $n.Groups[$first]) { $n.Groups[$first] } elseif ($e) { $e.Label } else { & $words $Key }
+    $plural = $name -match '[^s]s$'
+    "$name $(if ($plural) { 'are' } else { 'is' }) switched off - switch $(if ($plural) { 'them' } else { 'it' }) on in Settings > $grp"
+}
+# a job's name as people read it - the same words as the web app's JOB_NAMES (app.js)
+function Get-EpsJobDisplayName {
+    param([Parameter(Mandatory)][string]$Job)
+    $names = @{ UserTagging = 'User tagging'; DeviceTagging = 'Device tagging'; IdentityReport = 'Identity report'; NamedLocations = 'Named locations (Azure service tags)'
+        TamperMonitor = 'Tamper monitor'; PolicyDeploy = 'Policy deploy'; CAPolicyAnalyzer = 'CA Policy Analyzer'; Config = 'Configuration changes'; Uplink = 'Invardia support link'
+        Update = 'Update check'; Backup = 'Backup'; CaOptions = 'Conditional Access options from Graph'; SignInMethods = 'Sign-in methods' }
+    if ($names.ContainsKey($Job)) { return $names[$Job] }
+    $Job -creplace '([a-z])([A-Z])', '$1 $2'
+}
+
 # ---- deterministic-failure gap (4) (Invardia 2026-11-08: "next release, not later") ---------------------------------------
 # A job whose previous runs did not complete N times in a row runs with SMALLER batches and pages: halved per failed run, at
 # most 8 times smaller, never below a floor - a size that times out or is throttled is not retried unchanged for ever. The job

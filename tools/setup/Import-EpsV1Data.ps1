@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Shows what a v1 Entra Policy Suite install's rules and settings become in Entra Policy Suite 2.1. Writes nothing.
@@ -36,6 +37,11 @@
     Shows the plan and the files to upload on Overview > Import v1.
 .LINK
     https://invardia.com/docs/eps/scripts/Import-EpsV1Data
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: read access to the v1 folder (the v1 DATA folder).
+      - Hosts it calls: none (it reads local files only).
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -49,7 +55,7 @@ param(
     [switch]$Quiet
 )
 $ErrorActionPreference = 'Stop'
-$docUrl = 'https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Import-EpsV1Data when EPS is public there (DOC-LINKS)
+$docUrl = 'https://invardia.com/docs/eps/scripts/Import-EpsV1Data'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 if (-not $Quiet) { Write-Host "Documentation: $docUrl" }
 
 $engine = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared'

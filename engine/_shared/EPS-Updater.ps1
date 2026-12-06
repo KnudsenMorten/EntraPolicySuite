@@ -183,6 +183,23 @@ function Invoke-EpsUpdateHttp {
     $r
 }
 
+function Test-EpsUpdateMajorJump {
+    <#
+      PURE. Framework PUB-8 ("update clients refuse a major jump"; PIM's Test-PimUpdateMajorJump): may this install move
+      from -RunningVersion to -Target? @{ ok; reason }. Refused: a target whose MAJOR is higher than the running one.
+      Allowed: any move inside one major, a lower major (the ring decides 'ahead'), an unknown running version (nothing to
+      compare), and -AllowMajor (EPS_UPDATE_ALLOW_MAJOR=1 on the update job: the owner's planned major, for one run).
+    #>
+    param([AllowEmptyString()][string]$RunningVersion = '', [AllowEmptyString()][string]$Target = '', [switch]$AllowMajor)
+    if ("$RunningVersion".Trim() -notmatch '^(\d+)\.') { return @{ ok = $true; reason = 'the running version is not known - nothing to compare' } }
+    $rm = [int]$Matches[1]
+    if ("$Target".Trim() -notmatch '^(\d+)\.') { return @{ ok = $false; reason = "the target version '$Target' is not a release version" } }
+    $tm = [int]$Matches[1]
+    if ($tm -le $rm) { return @{ ok = $true; reason = '' } }
+    if ($AllowMajor) { return @{ ok = $true; reason = "$RunningVersion -> ${Target}: a major jump, allowed by EPS_UPDATE_ALLOW_MAJOR=1" } }
+    @{ ok = $false; reason = "HELD - $RunningVersion -> $Target is a new major version: it is never installed by the automatic update (PUB-8: only the owner plans a major). Nothing moved." }
+}
+
 function Get-EpsUpdateTarget {
     <#
       The check (no install key needed: the Community channel is anonymous). GET <base>/api/updates/entrapolicysuite/
@@ -209,6 +226,9 @@ function Get-EpsUpdateTarget {
     if (-not $v.ok) { $res.State = 'refused'; $res.Reason = $v.reason; return $res }
     $res.Version = "$($v.version)"; $res.Sequence = [int]$v.sequence; $res.Reason = $v.reason; $res.Size = [int64]$v.size; $res.Sha256 = "$($v.sha256)"; $res.DownloadUrl = "$($v.downloadUrl)"
     if ($v.hold) { $res.State = 'held'; return $res }
+    # PUB-8 (2.1.92): a major jump is held, never installed by the automatic update
+    $mj = Test-EpsUpdateMajorJump -RunningVersion $RunningVersion -Target "$($v.version)" -AllowMajor:("$env:EPS_UPDATE_ALLOW_MAJOR".Trim() -eq '1')
+    if (-not $mj.ok) { $res.State = 'held'; $res.Reason = $mj.reason; return $res }
     $cmp = Compare-InvardiaReleaseVersion $v.version $RunningVersion
     if ($cmp -gt 0) { $res.State = 'available'; $res.Reason = "$($v.reason) - newer than $RunningVersion" }
     elseif ($cmp -lt 0) { $res.State = 'ahead'; $res.Reason = "$($v.reason) - this install runs $RunningVersion, newer than ring $Ring approves: nothing to fetch" }
@@ -257,7 +277,7 @@ function Resolve-EpsUpdateRing {
       RING-AUTHORITY-1 (framework; owner 2026-11-30 "Invardia's record (Recommended)"): the ring this install updates from is
       Invardia's RECORD of the install - /head with the install key (+ the licence for Pro) and NO ring. The install's own
       ring (EPS_RING, else 3) is used ONLY when: there is no install key (an anonymous Community install: out of scope),
-      Invardia cannot be reached (no answer, a timeout, 408 or 5xx - a 429 'slow down' gives this check up instead), it answered 409 noRingOnRecord, an older Invardia answered
+      Invardia cannot be reached (no answer, a timeout, 408 or a 5xx other than 503 - a 429 / 503 'slow down / busy' gives this check up instead, state 'waiting'), it answered 409 noRingOnRecord, an older Invardia answered
       422 { fields: ['ring'] } - then the call is made again WITH the own ring (the old contract). A 200 that names no
       usable ring (missing, not 0-3, unparsable) is MALFORMED (framework 4(c), 2026-12-04): Refused + Malformed, one call
       only, no fallback, nothing changed this run. Any other answer (401 / 403 / 404 / another 4xx) is a REFUSAL, never a reason to fall back: Refused, nothing
@@ -286,11 +306,12 @@ function Resolve-EpsUpdateRing {
     # RING-AUTHORITY-1 4(c) (Invardia's ruling 2026-12-05, as PIM's Resolve-PimInvardiaRingAuthority): no answer / 408 / 5xx /
     # a timeout = Invardia cannot be reached = the install's OWN ring for this run (below). A 429 is NOT unreachable - Invardia
     # answered "slow down": UPDATE-RETRY-AFTER-1 already waited (at most 120 s, 3 attempts) - then this check is given up, never
-    # the own ring; asked again at the next scheduled check
-    if ($st -eq 429) {
+    # the own ring; asked again at the next scheduled check. 2.1.92 (framework RING-AUTHORITY-1 4(c), Invardia 2026-12-05, as PIM
+    # and SI 3.1.83): a 503 is "busy" the same way - once the retry layer has given up, the check ENDS (no own ring, no pull)
+    if ($st -eq 429 -or $st -eq 503) {
         return @{ Ring = $own; Source = ''; Refused = $true; GaveUp = $true; Head = $h; Reason = "Invardia answered the ring check with HTTP $st$(if ("$($h.Reason)") { " ($($h.Reason))" }) - this check is given up, nothing is installed and the own ring is not used; asked again at the next scheduled check" }
     }
-    # unreachable (no answer / 408 / 5xx / timeout, also a 503 the retry layer gave up on - RetryGaveUp): the OWN ring for this
+    # unreachable (no answer / 408 / a 5xx other than 503 / timeout): the OWN ring for this
     # run WITHOUT a second /head call (as PIM's Resolve-PimInvardiaRingAuthority: no extra call to an Invardia that is down or
     # asked to wait); only 409 noRingOnRecord / 422 [ring] repeat the call WITH the own ring
     if ($st -eq 0 -or $st -eq 408 -or $st -ge 500) {
@@ -303,6 +324,14 @@ function Resolve-EpsUpdateRing {
         return @{ Ring = $own; Source = ''; Refused = $true; Head = $h; Reason = "Invardia refused the ring check (HTTP $st`: $($h.Reason)) - nothing is installed this run; the install's own ring is never used on a refusal" }
     }
     $h2 = Get-EpsUpdateHead @ha
+    # 2.1.90 (Invardia cross-product read 2026-12-05, as PIM :446): the REPEAT call's answer is classified too - 2xx = the
+    # own ring; no answer / 408 / 5xx = the own ring (unreachable); 429 = given up; anything else (401 / 403 / 404, a second
+    # 409, a 422) = a REFUSAL - nothing is installed, the own ring is never pulled with
+    $st2 = [int]$h2.Status
+    if ($st2 -eq 429 -or $st2 -eq 503) { return @{ Ring = $own; Source = ''; Refused = $true; GaveUp = $true; Head = $h2; Reason = "Invardia answered the repeated ring check with HTTP $st2 - this check is given up, nothing is installed; asked again at the next scheduled check" } }
+    if (-not (($st2 -ge 200 -and $st2 -lt 300) -or $st2 -eq 0 -or $st2 -eq 408 -or $st2 -ge 500)) {
+        return @{ Ring = $own; Source = ''; Refused = $true; Head = $h2; Reason = "Invardia refused the repeated ring check (HTTP $st2`: $($h2.Reason)) after '$why' - nothing is installed this run; the install's own ring is never used on a refusal" }
+    }
     @{ Ring = $own; Source = 'own'; Refused = $false; Head = $h2; Reason = "ring $own, this install's own setting: $why" }
 }
 
@@ -849,6 +878,80 @@ function Save-EpsRunningImagesState {
     } catch { & $Log 'Warning' "running images: not stored: $($_.Exception.Message)" }
 }
 
+function Get-EpsEnrollmentSecretRemoval {
+    <#
+      PURE. UPLINK-ENROL (2.1.92): the update job as ARM read it -> the PATCH body that removes the enrollment job secret
+      (configuration.secrets without it) and every env entry that references it (template), or $null when the job holds
+      neither. -OtherSecrets: the values of the job's OTHER secrets (an ARM read carries no values - a PATCH of the list must
+      send them; listSecrets). -> @{ Body; Removed (names) } | $null.
+    #>
+    param([Parameter(Mandatory)]$Job, [string]$SecretName = 'eps-enrollment-key', [object[]]$OtherSecrets = @())
+    $c = $Job.properties.configuration | ConvertTo-Json -Depth 30 | ConvertFrom-Json -Depth 30 -AsHashtable
+    $t = $Job.properties.template | ConvertTo-Json -Depth 30 | ConvertFrom-Json -Depth 30 -AsHashtable
+    if (-not $c -or -not $t) { return $null }
+    $names = @(@($c.secrets) | Where-Object { $_ } | ForEach-Object { "$($_.name)" })
+    $refs = 0
+    foreach ($ct in @($t.containers)) { $refs += @(@($ct.env) | Where-Object { $_ -and "$($_.secretRef)" -eq $SecretName }).Count }
+    if ($names -notcontains $SecretName -and -not $refs) { return $null }
+    foreach ($ct in @($t.containers)) { if ($ct.env) { $ct.env = @(@($ct.env) | Where-Object { $_ -and "$($_.secretRef)" -ne $SecretName }) } }
+    $keep = @($names | Where-Object { $_ -ne $SecretName })
+    $c.secrets = @(foreach ($k in $keep) { $v = @($OtherSecrets | Where-Object { "$($_.name)" -eq $k })[0]; if ($v) { [ordered]@{ name = $k; value = "$($v.value)" } } })
+    if (@($c.secrets).Count -ne $keep.Count) { return $null }   # another secret's value is not known: never PATCH it away
+    @{ Body = @{ properties = @{ configuration = $c; template = $t } }; Removed = @($SecretName) }
+}
+
+function Invoke-EpsEnrollmentFromJobSecret {
+    <#
+      UPLINK-ENROL (framework §8.6; Invardia's ruling 2026-12-05 "the UPDATER claims"): the update job's run with an enrollment
+      key (EPS_ENROLLMENT_KEY from the job SECRET the install put there): claim (Invoke-EpsEnrollmentClaim), the new install
+      key written to the install's Key Vault (-WriteSecret 'uplink-key') before anything uses it, then - in finally, also
+      after a failed claim - the job secret removed (-Remove, default Remove-EpsEnrollmentJobSecret as -TokenProvider) and the
+      key dropped from this process. No key = nothing ($null Key). A check-only run, or one without the updater identity,
+      leaves the secret for a run that can write. Never throws; never logs a key. @{ Ran; Action; Key }.
+    #>
+    param([scriptblock]$Http, [scriptblock]$WriteSecret, [scriptblock]$TokenProvider, [switch]$CheckOnly, [scriptblock]$Log = { param($l, $m) },
+          [string]$EnrollmentKey = $env:EPS_ENROLLMENT_KEY, [string]$TenantId = $env:EPS_TENANT_ID, [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [scriptblock]$Remove)
+    if (-not "$EnrollmentKey".Trim()) { return @{ Ran = $false; Action = 'none'; Key = '' } }
+    if ($CheckOnly -or -not $TokenProvider) { & $Log 'Warning' 'enrollment: this run cannot write the install''s Key Vault (check only, or no updater identity) - the enrollment key waits for the next update run'; return @{ Ran = $false; Action = 'none'; Key = '' } }
+    if (-not $Remove) { $Remove = { $s0 = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $TokenProvider; try { Remove-EpsEnrollmentJobSecret } finally { $global:EPS_TokenProvider = $s0 } }.GetNewClosure() }
+    $res = @{ Ran = $true; Action = 'retry'; Key = '' }
+    try {
+        $cl = Invoke-EpsEnrollmentClaim -Http $Http -EnrollmentKey "$EnrollmentKey" -TenantId $TenantId -SubscriptionId $SubscriptionId -SetKey { param($k) & $WriteSecret 'uplink-key' $k }
+        $res.Action = "$($cl.action)"; $res.Key = "$($cl.key)"
+        & $Log $(if ($cl.action -eq 'claimed') { 'Info' } else { 'Warning' }) "enrollment: $($cl.action) - $($cl.message)"
+    } catch { & $Log 'Warning' "enrollment: the claim failed ($((("$($_.Exception.Message)") -split "`n")[0] -replace [regex]::Escape("$EnrollmentKey"), 'ek-***'))" }
+    finally {
+        $rr = try { & $Remove } catch { @{ Ok = $false; Reason = 'the enrollment secret could not be removed - the next run tries again' } }
+        & $Log $(if ($rr.Ok) { 'Info' } else { 'Warning' }) "enrollment: $($rr.Reason)"
+        $env:EPS_ENROLLMENT_KEY = $null
+    }
+    $res
+}
+
+function ConvertTo-EpsImagePruneFact {
+    <# PURE. TELEMETRY-SAME-1 (2.1.92): an image clean-up's result (Invoke-EpsImagePruneAfterUpdate: Ok, Off, Deleted, Table) ->
+       the stored record the heartbeat sends as Update.imagePrune { done; deleted; atUtc; version; repos[] }. The switch off
+       (nothing tried) or no result = $null (nothing stored - the last real clean-up stays the one reported). #>
+    param($Prune, [string]$Version, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Prune -or $Prune.Off) { return $null }
+    $repos = @(foreach ($r in @($Prune.Table)) { if ($r -and "$($r.repo)") { [ordered]@{ repo = "$($r.repo)"; before = [int]$r.before; kept = [int]$r.kept; children = [int]$r.children; deleted = [int]$r.deleted; left = [int]$r.left; failed = [int]$r.failed } } })
+    [ordered]@{ done = [bool]$Prune.Ok; deleted = [int]$Prune.Deleted; atUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); version = "$Version"; repos = @($repos | Select-Object -First 20) }
+}
+
+function Save-EpsImagePruneState {
+    <# TELEMETRY-SAME-1 (2.1.92): the last clean-up -> eps.UplinkState 'update.imagePrune' (the heartbeat's Update.imagePrune).
+       Never throws; nothing to store = nothing written. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, $Prune, [string]$Version, [scriptblock]$Log = { param($l, $m) })
+    $f = ConvertTo-EpsImagePruneFact -Prune $Prune -Version $Version
+    if (-not $f) { return }
+    try {
+        $js = ConvertTo-Json -InputObject $f -Depth 4 -Compress
+        # eps.UplinkState.Value holds 4000 characters: drop repos from the end until it fits - never a cut-off JSON
+        while ($js.Length -gt 4000 -and @($f.repos).Count) { $f.repos = @(@($f.repos) | Select-Object -First (@($f.repos).Count - 1)); $js = ConvertTo-Json -InputObject $f -Depth 4 -Compress }
+        Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $js } -Query "MERGE eps.UplinkState AS d USING (SELECT N'update.imagePrune' AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'update.imagePrune', @v);" | Out-Null
+    } catch { & $Log 'Warning' "image clean-up: its totals were not stored for the heartbeat: $($_.Exception.Message)" }
+}
+
 function Complete-EpsSwapRevisions {
     <#
       SEC-PATCH-PIPELINE-1 point 6 (owner: "will an attacker see the new or old image if they try to attack?"): the LAST step
@@ -963,7 +1066,7 @@ function Invoke-EpsImageOnlyUpdate {
     $rr = Resolve-EpsUpdateRing -InstallKey "$InstallKey" -OwnRing "$ringN" -Http $Http -LicenceText $(if ($isPro) { "$($lic.Text)" } else { '' })
     $ringN = [int]$rr.Ring
     & $Log $(if ($rr.Refused) { 'Warning' } else { 'Info' }) "update ring: $($rr.Reason)"
-    if ($rr.Refused) { return (& $out 'refused' '' "image-only: nothing swapped - $($rr.Reason)" $null $null) }
+    if ($rr.Refused) { return (& $out $(if ($rr.GaveUp) { 'waiting' } else { 'refused' }) '' "image-only: nothing swapped - $($rr.Reason)" $null $null) }
     $t = $null
     if ("$($lic.Edition)" -and "$($lic.Edition)" -ne 'community' -and (Get-Command Get-EpsProUpdateTarget -ErrorAction SilentlyContinue)) {
         $licHttp = if ($Http) { $Http } else { { param($m, $u, $b, $hd) Invoke-EpsUpdateHttp -Method $m -Url $u -Body $b -Headers $hd } }
@@ -1480,6 +1583,10 @@ function Invoke-EpsUpdateCheck {
         $licHttp = if ($Http) { $Http } else { { param($m, $u, $b, $hd) Invoke-EpsUpdateHttp -Method $m -Url $u -Body $b -Headers $hd } }
         $write = if ($CheckOnly -or -not $ApplyTokenProvider) { { param($n, $v) @{ Ok = $false; Reason = 'this run has no updater identity (id-eps-updater) to write the Key Vault' } } }
                  else { { param($n, $v) $s0 = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $ApplyTokenProvider; try { Set-EpsInstallSecret -Name $n -Value $v } finally { $global:EPS_TokenProvider = $s0 } } }
+        # UPLINK-ENROL (2.1.92): an enrollment key the install handed this job as a job secret is claimed FIRST - the new
+        # install key stored before anything uses it - and the job secret is removed (also when the claim failed)
+        $en = Invoke-EpsEnrollmentFromJobSecret -Http $licHttp -WriteSecret $write -TokenProvider $ApplyTokenProvider -CheckOnly:$CheckOnly -Log $Log
+        if ($en.Key) { $InstallKey = "$($en.Key)" }
         $lc = Invoke-EpsLicenceCycle -ConnectionString $ConnectionString -Version $Version -Http $licHttp -InstallKey "$InstallKey" -WriteSecret $write -Log $Log
         if ($lc.InstallKey) { $InstallKey = "$($lc.InstallKey)" }
         $proLicence = "$($lc.LicenceText)"; $proEdition = "$($lc.Edition)"
@@ -1489,7 +1596,8 @@ function Invoke-EpsUpdateCheck {
     $rr = Resolve-EpsUpdateRing -InstallKey "$InstallKey" -OwnRing "$ownRing" -Http $Http -LicenceText $proLicence
     $h = $rr.Head; $ringN = [int]$rr.Ring; $ringSource = "$($rr.Source)"
     & $Log $(if ($rr.Refused) { 'Warning' } else { 'Info' }) "update ring: $($rr.Reason)"
-    if ($rr.Refused) { $t = @{ State = 'refused'; Version = ''; Sequence = 0; Reason = "$($rr.Reason)"; Size = 0; Sha256 = '' } }
+    # a check given up on 429 / 503 reports 'waiting' (RING-AUTHORITY-1 4(c), 2.1.92), any other refusal 'refused'
+    if ($rr.Refused) { $t = @{ State = $(if ($rr.GaveUp) { 'waiting' } else { 'refused' }); Version = ''; Sequence = 0; Reason = "$($rr.Reason)"; Size = 0; Sha256 = '' } }
     else {
         $t = Get-EpsUpdateTarget -RunningVersion $Version -Ring $ringN -Http $Http -TrustedKeys $TrustedKeys
         & $Log $(if ($t.State -in 'refused', 'unreachable') { 'Warning' } else { 'Info' }) "release for ring $ringN`: $($t.State) - $($t.Reason)"
@@ -1759,7 +1867,13 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
             foreach ($l in $wao.Lines) { & $Log $(if ($l -like 'WARNING*') { 'Warning' } elseif ($wao.State -eq 'converged') { 'Notice' } else { 'Info' }) $l }
         } else { & $Log 'Warning' "web app 24x7 / on demand: the setting Platform.WebAppAlwaysOn could not be read$(if ($waoRaw) { " ('$waoRaw')" }) - nothing applied this run" }
     }
-    # SECURITY-BASELINE-1 (2.1.89, Invardia: "the support sweep belongs in the updater"): every run starts the support job
+    # ACA-STUCK-RUN-1 (2.1.90, as PIM): every updater run stops a run the platform never started (and a database setup left
+    # not-ended past its hang bound, so the busy check never blocks the updates) - said in the run log, never silently
+    if ($updater -and -not $CheckOnly -and (Get-Command Invoke-EpsUpdaterNeverStartedScan -ErrorAction SilentlyContinue)) {
+        $saved12 = $global:EPS_TokenProvider; if ($ApplyTokenProvider) { $global:EPS_TokenProvider = $ApplyTokenProvider } else { $global:EPS_TokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
+        try { $nsr = Invoke-EpsUpdaterNeverStartedScan -ConnectionString $ConnectionString -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" } finally { $global:EPS_TokenProvider = $saved12 }
+        foreach ($l in @($nsr.Lines)) { & $Log $(if ($l -match 'stopped|could NOT|not run') { 'Warning' } else { 'Info' }) $l }
+    }    # SECURITY-BASELINE-1 (2.1.89, Invardia: "the support sweep belongs in the updater"): every run starts the support job
     # once more - one more sweeper beside the engine's tick, the heartbeat and the web app (all through the ONE audited procedure eps.SupportJitSweep).
     # As the updater identity (it starts jobs in its resource group already); never fails the cycle
     if ($updater -and -not $CheckOnly -and (Get-Command Start-EpsSupportSweepJob -ErrorAction SilentlyContinue)) {
@@ -1805,6 +1919,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                             -RanBefore @(if ($now0.Ok) { $now0.Images }) -RanBeforeReason "$($now0.Reason)" -Switch "$([Environment]::GetEnvironmentVariable('EPS_Updater_ImagePrune'))" `
                             -SaveRecord { param($record) Save-EpsReleaseRecord -ConnectionString $pcs -Record $record } -ReadRecord { $null } -Log $Log -OnlyCurrent
                         & $Log $(if ($pp.Ok) { 'Notice' } else { 'Warning' }) "image clean-up after the proven swap: $($pp.Summary)"
+                        Save-EpsImagePruneState -ConnectionString $ConnectionString -Prune $pp -Version "$($pj.version)" -Log $Log   # TELEMETRY-SAME-1
                         if ($pp.Ok) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsPrunePendingName } -Query "UPDATE eps.Setting SET Value = N'', UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHERE Name = @n" | Out-Null }
                     } finally { $global:EPS_TokenProvider = $saved5 }
                 }
@@ -2179,6 +2294,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                 -Before @{ version = $Version } -After @{ version = $t.Version; ring = $ringN; rolled = @($applied.Rolled); step = "$($applied.Step)"; mixed = [bool]$applied.Mixed })
         } catch { & $Log 'Warning' "audit: update.apply could not be written: $($_.Exception.Message)" }
         if ($applied.Prune) {
+            Save-EpsImagePruneState -ConnectionString $ConnectionString -Prune $applied.Prune -Version "$($t.Version)" -Log $Log   # TELEMETRY-SAME-1
             try {
                 [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'update.image-prune' -Actor 'caj-eps-updater (IMAGE-PRUNE)' -ActorSource 'job' `
                     -Target "Registry|$($t.Version)" -Reason 'keep what the install runs and ran before the update' -Outcome $(if ($applied.Prune.Ok) { 'ok' } else { 'error' }) `
@@ -2219,6 +2335,13 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
             }
         } catch { & $Log 'Warning' "urgent update: the outcome of an order this run fulfilled could not be recorded: $((("$($_.Exception.Message)") -split "`n")[0])" }
     }
+    # 2.1.91 SQL-AUDIT-EVERY-RUN (framework SECURITY-BASELINE-1): a run that installed nothing still converges the SQL audit
+    # (the apply converges it itself) - so a fixed converge is live from the first run on the new version, not the next release
+    if ($updater -and -not $CheckOnly -and -not $applied -and "$env:EPS_SUBSCRIPTION_ID" -and "$env:EPS_RESOURCE_GROUP" -and "$env:EPS_TENANT_ID" -and (Get-Command Sync-EpsSqlAuditOnCheck -ErrorAction SilentlyContinue)) {
+        # (review Z2: AS THE UPDATER identity - the engine identity holds no Azure right; the same swap as every other per-run step)
+        $saved13 = $global:EPS_TokenProvider; if ($ApplyTokenProvider) { $global:EPS_TokenProvider = $ApplyTokenProvider } else { $global:EPS_TokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
+        try { [void](Sync-EpsSqlAuditOnCheck -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Log $Log -PollSeconds $PollSeconds) } finally { $global:EPS_TokenProvider = $saved13 }
+    }
     # SEC-LANE-1 point 9 (owner 2026-11-14: "patched" = what RUNS): every run with the updater identity reads the image digest
     # (and .NET) each job and the web app run NOW, AFTER any apply -> eps.UplinkState 'update.runningImages'; the uplink sends
     # it as heartbeat Update.runningImages. A failed read leaves the last stored value; never fails the cycle.
@@ -2235,6 +2358,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
         'held'      { "$($t.Version) on ring $ringN is held: $($t.Reason)" }
         'current'   { "up to date on ring $ringN ($Version)" }
         'ahead'     { "running $Version, newer than ring $ringN approves ($($t.Version))" }
+        'waiting'   { "the check did not complete and waits for the next scheduled check: $($t.Reason)" }
         default     { "the check did not complete: $($t.Reason)" }
     }
     # TEL-03: the heartbeat's setup step 'updater' reads this from the run's summary

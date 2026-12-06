@@ -121,12 +121,20 @@
       "help": "On an install made before 2.0.55: move the scheduler job and the update job to the standard job names. Each new job is made from the old one's own settings, proven with one run, and the old one is deleted; the identities, rights and web address do not change. Never done without this switch. Plan it first with -WhatIf."
     },
     {
-      "key": "ring",
-      "parameter": "-Ring",
+      "key": "enrollmentKey",
+      "parameter": "-EnrollmentKey",
       "page": "advanced",
       "type": "string",
       "default": "",
-      "help": "The update ring to use only when Invardia cannot be reached (0-3). Normally an install with an install key takes its updates on the ring Invardia has on record for it. Empty: a re-run keeps the install's ring."
+      "help": "An enrollment key from Invardia (ek-...). The install hands it to its own update job as a protected job secret; the first update run claims the install key with it, stores the key in the install's Key Vault and removes the job secret. Never shown or logged."
+    },
+    {
+      "key": "updateRing",
+      "parameter": "-UpdateRing",
+      "page": "advanced",
+      "type": "string",
+      "default": "",
+      "help": "The update ring to use only when Invardia cannot be reached (0-3; -Ring is the older name and still works). A new install without it takes ring 3. Normally an install with an install key takes its updates on the ring Invardia has on record for it. Empty: a re-run keeps the install's ring."
     },
     {
       "key": "excludeGraphRole",

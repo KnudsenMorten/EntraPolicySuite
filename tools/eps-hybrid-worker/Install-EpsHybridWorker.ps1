@@ -1,5 +1,6 @@
 #Requires -Version 7.2
 #Requires -RunAsAdministrator
+
 <#
 .SYNOPSIS
     Installs the Entra Policy Suite hybrid worker on a domain-joined Windows server (an Azure VM or an Azure Arc-enabled
@@ -32,6 +33,12 @@
     .\Install-EpsHybridWorker.ps1 -GmsaName 'CORP\gmsa-eps$' -SqlServer example.database.windows.net -WhatIf
 .LINK
     https://invardia.com/docs/eps/scripts/Install-EpsHybridWorker
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows Server, PowerShell 7 in Program Files); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Run elevated (as Administrator).
+      - Rights of the person running it: local Administrator on the worker (the worker machine).
+      - Hosts it calls: <server>.database.windows.net (the worker, every cycle), the domain controllers (LDAP, the worker), https://invardia.com and the release download it names (the update check every hour, HTTPS outbound).
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -56,7 +63,7 @@ param(
     [switch]$Guests
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Install-EpsHybridWorker when EPS is public there (DOC-LINKS)
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Install-EpsHybridWorker'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $task = 'EntraPolicySuite Hybrid Worker'; $taskPath = '\EPS\'   # its own task folder (§12.26: never the host's names)
 $guestFile = 'C:\ProgramData\HybridWorkerHost\guests\eps.json'
 # HYBRID-WORKER-1 G5: the shared host registry (the same path and format as PIM's and the shared host scripts)

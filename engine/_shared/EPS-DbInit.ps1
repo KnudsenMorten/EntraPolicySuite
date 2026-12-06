@@ -858,6 +858,8 @@ function Wait-EpsAcaJobExecution {
     @{ Status = 'TimedOut'; Seconds = [int]$sw.Elapsed.TotalSeconds }
 }
 
+$script:EpsDbInitStaleRunHours = 24   # review U: PIM's Get-PimSchemaQuiesceStaleRunHours - an unfinished setup older than this is presumed hung
+
 function Invoke-EpsDbInitJob {
     <#
       The job made (PUT - the same body every run), started ONCE with this run's inputs (the first SuperAdmin, users to
@@ -866,7 +868,9 @@ function Invoke-EpsDbInitJob {
     #>
     param([Parameter(Mandatory)]$Ctx, $SuperAdmin, [string[]]$Drop = @(), [switch]$DropSignin, [switch]$UseExisting, [System.Collections.IDictionary]$Settings, [string]$By, [string]$Worker, $SupportSeed,
           # DBINIT-GRANTS-ONLY (framework §8.18): 'grants' = only roles, grants and users - may run beside a pipeline run
-          [ValidateSet('', 'all', 'grants')][string]$Steps = '')
+          [ValidateSet('', 'all', 'grants')][string]$Steps = '',
+          # review U: where the busy check says a presumed-hung database setup out loud (NO-SILENT-ACTION-1); none = the console
+          [scriptblock]$Log)
     $n = $Ctx.Names; $rg = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)"
     # scoped read F S4 / review Q: NEVER a second database setup beside one that has not finished - any execution not in an
     # ended state (Running, Processing / starting, Unknown, no status) is busy, and an executions read that FAILED is busy too
@@ -874,7 +878,23 @@ function Invoke-EpsDbInitJob {
     $exP = "$rg/providers/Microsoft.App/jobs/$($n.DbInitJob)/executions"
     $exR = try { @{ Ok = $true; Value = @(@((Invoke-EpsArm -Path $exP -ApiVersion $script:EpsApi.acajob -AllowNotFound).value) | Where-Object { $_ }) } } catch { @{ Ok = $false; Why = ((("$($_.Exception.Message)") -split "`n")[0]) } }
     if (-not $exR.Ok) { throw "the database setup job's executions could not be read ($($exR.Why)) - no database setup is started on that doubt; the next run tries again" }
-    $busy = @($exR.Value | Where-Object { "$($_.properties.status)" -notin 'Succeeded', 'Failed', 'Stopped', 'Degraded' })
+    # review U (as PIM's schema quiesce, Get-PimSchemaQuiesceStaleRunHours): an unfinished execution that started more than
+    # $script:EpsDbInitStaleRunHours h ago is PRESUMED HUNG - it no longer blocks (said plainly in the run log) and is never
+    # stopped for it; an Unknown one with no start time does not block either (as PIM). Every other unfinished one is busy.
+    $now = [datetime]::UtcNow
+    $open = @($exR.Value | Where-Object { "$($_.properties.status)" -notin 'Succeeded', 'Failed', 'Stopped', 'Degraded' })
+    $busy = [System.Collections.Generic.List[object]]::new()
+    foreach ($x in $open) {
+        $sd = [datetime]::MinValue
+        $hasSt = [datetime]::TryParse("$($x.properties.startTime)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$sd)
+        if ($hasSt -and ($now - $sd).TotalHours -ge $script:EpsDbInitStaleRunHours) {
+            $msg = "the database setup execution $($x.name) ($("$($x.properties.status)")) started $($sd.ToString('u')) - more than $($script:EpsDbInitStaleRunHours) h ago: presumed hung, it no longer blocks the database setup (it is not stopped)"
+            if ($Log) { & $Log 'Warning' $msg } else { Write-Host "  WARNING: $msg" -ForegroundColor Yellow }
+            continue
+        }
+        if ("$($x.properties.status)" -eq 'Unknown' -and -not $hasSt) { continue }
+        $busy.Add($x)
+    }
     if ($busy.Count) { throw "the database setup job $($n.DbInitJob) has not finished ($($busy[0].name): $(if ("$($busy[0].properties.status)") { "$($busy[0].properties.status)" } else { 'no status' })) - a second one is never started beside it; the next run tries again" }
     # -UseExisting: start the job the install made, as it is (a setup script: the person may start it, nothing else)
     if ($UseExisting) { $j = @{ Name = $n.DbInitJob } } else {
@@ -904,9 +924,13 @@ function Invoke-EpsDbInitJob {
 # troubleshoot in full and can show who made wht change") -------------------------------------------------------------------
 # The install AND the updater set the SQL server's auditing to the install's OWN Log Analytics workspace (log-eps; no second
 # target): the ONE form - PUT extendedAuditingSettings/default (the only place the filter exists) with the framework's 10 groups
-# and NO predicateExpression (Invardia 2026-12-05 for 2.1.89: a FULL audit, nothing left out - the engine and the web app are
-# audited too, so their owner-signed support sweep is audited; an action-based filter comes in a later release once SI proves
-# it). A predicate an earlier candidate set is REMOVED. Read back after every change. No new right: the install's person is
+# and THE ONE FILTER (2.1.90, framework SECURITY-BASELINE-1, proven live by SI 2026-12-05):
+#   (server_principal_name <> '<engine clientId>@<tenant>' AND server_principal_name <> '<web clientId>@<tenant>')
+#     OR (action_id <> 541934402 AND action_id <> 541934418)
+# - only the engine's and the web app's BATCH / RPC COMPLETED events are left out; their sign-ins, rights and schema changes (the
+# support sweep's DROP MEMBER) and everything every other identity and person does stay audited. action_id is an INTEGER (the
+# code's bytes: BCM 541934402, RCM 541934418). Any other filter (2.1.89's none, an older principal-only one) is REPLACED. Read
+# back after every change. No new right: the install's person is
 # Owner, the updater holds Contributor on the resource group (the server, its master database's diagnostic setting and the
 # workspace are all in it); an allowed updater convergence under framework §12.23 P8.
 $script:EpsSqlAuditGroups = @('SUCCESSFUL_DATABASE_AUTHENTICATION_GROUP', 'FAILED_DATABASE_AUTHENTICATION_GROUP', 'BATCH_COMPLETED_GROUP',
@@ -916,47 +940,73 @@ $script:EpsSqlAuditGroups = @('SUCCESSFUL_DATABASE_AUTHENTICATION_GROUP', 'FAILE
     'AUDIT_CHANGE_GROUP')
 $script:EpsSqlAuditDiagName = 'eps-sql-audit'
 $script:EpsSqlAuditDiagApi = '2021-05-01-preview'
-$script:EpsSqlAuditTableApi = '2022-10-01'   # review J S5: Log Analytics tables (the audit table's retention - read only in 2.1.89)
+$script:EpsSqlAuditTableApi = '2022-10-01'   # Log Analytics workspaces / tables (the audit table's retention)
+$script:EpsSqlAuditRetentionDays = 90   # owner 2026-12-05: "90 days for every product" (raised, never lowered)
+
+function Get-EpsSqlAuditRetentionDays {
+    <# PURE. A Log Analytics table's (or workspace's) retentionInDays read safely: a whole number >= 0, else -1 (missing, -1 =
+       the default, text). #>
+    param($Table)
+    $v = if ($Table -and $Table.properties) { $Table.properties.retentionInDays } else { $null }
+    $d = -1
+    if ($null -eq $v -or -not [int]::TryParse("$v", [ref]$d) -or $d -lt 0) { return -1 }
+    $d
+}
+
+function Get-EpsSqlAuditActionId {
+    <# PURE (as SI's Get-SISqlAuditActionId). A server-audit action code ('BCM ', 'RCM ': 4 characters, space padded) as the
+       INTEGER a predicate's action_id compares with: the code's ASCII bytes read little-endian ('BCM ' = 541934402). #>
+    param([Parameter(Mandatory)][ValidatePattern('^[A-Z ]{1,4}$')][string]$Code)
+    [int64][BitConverter]::ToUInt32([Text.Encoding]::ASCII.GetBytes($Code.PadRight(4)), 0)
+}
 
 function Get-EpsSqlAuditPredicate {
-    <# PURE. server_principal_name <> '<clientId>@<tenantId>' AND ... - one term per excluded identity (there is no IN). Only
-       GUIDs go in (nothing else can reach the filter); none = $null. #>
-    param([string[]]$ClientIds = @(), [Parameter(Mandatory)][string]$TenantId)
+    <# PURE. THE ONE FILTER (framework SECURITY-BASELINE-1; SI's Get-SISqlAuditPredicate): PRINCIPAL **AND** ACTION, never the
+       principal alone - (server_principal_name <> '<a>' AND ...) OR (action_id <> 541934402 AND action_id <> 541934418). One term
+       per excluded identity ('<clientId>@<tenantId>', lower case); only GUIDs go in; -KeepClientIds (the updater, the database
+       setup, any identity that must stay audited) are never left out, even when an excluded id is the same. None = $null (a full
+       audit). #>
+    param([string[]]$ClientIds = @(), [Parameter(Mandatory)][string]$TenantId, [string[]]$KeepClientIds = @())
     $rx = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
     if ("$TenantId" -notmatch $rx) { throw "SQL audit: '$TenantId' is not a tenant id" }
-    $ids = @($ClientIds | Where-Object { "$_" -match $rx } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
     if (@($ClientIds | Where-Object { "$_" -and "$_" -notmatch $rx }).Count) { throw 'SQL audit: an excluded identity is not a client id' }
+    $keep = @($KeepClientIds | Where-Object { "$_" -match $rx } | ForEach-Object { "$_".ToLowerInvariant() })
+    $ids = @($ClientIds | Where-Object { "$_" -match $rx } | ForEach-Object { "$_".ToLowerInvariant() } | Where-Object { $keep -notcontains $_ } | Select-Object -Unique)
     if (-not $ids.Count) { return $null }
-    (@($ids | ForEach-Object { "server_principal_name <> '$_@$("$TenantId".ToLowerInvariant())'" }) -join ' AND ')
+    '({0}) OR (action_id <> {1} AND action_id <> {2})' -f (@($ids | ForEach-Object { "server_principal_name <> '$_@$("$TenantId".ToLowerInvariant())'" }) -join ' AND '), (Get-EpsSqlAuditActionId 'BCM '), (Get-EpsSqlAuditActionId 'RCM ')
 }
 
 function Get-EpsSqlAuditPredicateShape {
     <#
-      PURE (as PIM's Get-PimSqlAuditPredicateShape / SI's): a predicate as Azure returns it -> @{ principals (sorted, lower
-      case); other ($true when it holds anything but "server_principal_name <> '<x>'" terms joined with AND); empty }. Azure
-      may add brackets, parentheses or N'..' - the SET of principals is compared, never the exact string.
+      PURE (as SI's Get-SISqlAuditPredicateShape): a predicate as Azure returns it -> @{ form ('none' | 'eps' = THE ONE FILTER:
+      the principals OR the batch / RPC completed actions | 'other' = anything else, a principal-only filter included);
+      principals (sorted, lower case; the 'eps' form only); empty }. Spaces, brackets and N'..' as Azure may write them.
     #>
     param([AllowNull()][string]$Predicate)
-    $p = "$Predicate".Trim()
+    $p = [regex]::Replace("$Predicate", '\s+', ' ').Trim()
+    if (-not $p) { return @{ form = 'none'; principals = @(); empty = $true } }
+    $p = $p.Replace('[', '').Replace(']', '')
+    $m = [regex]::Match($p, "(?i)^\((?<p>[^()]*)\) OR \(action_id ?<> ?(?<a>\d+) AND action_id ?<> ?(?<b>\d+)\)$")
+    if (-not $m.Success) { return @{ form = 'other'; principals = @(); empty = $false } }
+    $acts = (@([int64]$m.Groups['a'].Value, [int64]$m.Groups['b'].Value) | Sort-Object) -join ','
+    if ($acts -ne ((@((Get-EpsSqlAuditActionId 'BCM '), (Get-EpsSqlAuditActionId 'RCM ')) | Sort-Object) -join ',')) { return @{ form = 'other'; principals = @(); empty = $false } }
     $names = [System.Collections.Generic.List[string]]::new()
-    if (-not $p) { return @{ principals = @(); other = $false; empty = $true } }
-    $rx = [regex]"(?i)^\s*\(?\s*\[?server_principal_name\]?\s*(<>|!=)\s*N?'([^']*)'\s*\)?\s*$"
-    $other = $false
-    foreach ($term in ([regex]::Split($p, '(?i)\s+AND\s+'))) {
-        $m = $rx.Match($term)
-        if ($m.Success) { $n = $m.Groups[2].Value.Trim().ToLowerInvariant(); if (-not $names.Contains($n)) { $names.Add($n) } } else { $other = $true }
+    foreach ($term in ([regex]::Split($m.Groups['p'].Value, '(?i) AND '))) {
+        $tm = [regex]::Match($term, "(?i)^ ?server_principal_name ?(<>|!=) ?N?'([^']+)' ?$")
+        if (-not $tm.Success) { return @{ form = 'other'; principals = @(); empty = $false } }
+        $n = $tm.Groups[2].Value.Trim().ToLowerInvariant(); if (-not $names.Contains($n)) { $names.Add($n) }
     }
-    @{ principals = @($names | Sort-Object); other = $other; empty = $false }
+    @{ form = 'eps'; principals = @($names | Sort-Object); empty = $false }
 }
 
 function Test-EpsSqlAuditPredicateSame {
-    <# PURE. Do two predicates leave out the SAME set of principals (and nothing else)? Both empty = the same (a full audit). #>
+    <# PURE. Do two predicates say the same: both empty (a full audit), or both THE ONE FILTER leaving out the same principals.
+       A filter in any other form (a principal-only one, a customer's) is never the same - it is replaced. #>
     param([AllowNull()][string]$Have, [AllowNull()][string]$Want)
     $h = Get-EpsSqlAuditPredicateShape -Predicate $Have; $w = Get-EpsSqlAuditPredicateShape -Predicate $Want
     if ($h.empty -or $w.empty) { return [bool]($h.empty -and $w.empty) }
-    [bool]((-not $h.other) -and (-not $w.other) -and ((@($h.principals) -join ',') -eq (@($w.principals) -join ',')))
+    [bool]($h.form -eq 'eps' -and $w.form -eq 'eps' -and ((@($h.principals) -join ',') -eq (@($w.principals) -join ',')))
 }
-
 function Get-EpsSqlAuditPlan {
     <# PURE. -Current: the server's extendedAuditingSettings/default (properties; $null = never set). -> @{ Keep; Reason;
        Changed; Body }. Keep = a storage target the customer set is there: it is KEPT, nothing is written (a PUT without its
@@ -974,7 +1024,7 @@ function Get-EpsSqlAuditPlan {
     $miss = @($script:EpsSqlAuditGroups | Where-Object { $have -notcontains $_ })
     if ($miss.Count) { $ch.Add("the 10 groups (missing $($miss -join ', '))") }
     $groups = @(@($script:EpsSqlAuditGroups) + @($have | Where-Object { $_ -and $script:EpsSqlAuditGroups -notcontains $_ }) | Select-Object -Unique)
-    if (-not (Test-EpsSqlAuditPredicateSame -Have "$(if ($p) { $p.predicateExpression })" -Want "$Predicate")) { $ch.Add($(if ("$Predicate".Trim()) { 'the filter' } else { 'the filter removed (a full audit, nothing left out)' })) }
+    if (-not (Test-EpsSqlAuditPredicateSame -Have "$(if ($p) { $p.predicateExpression })" -Want "$Predicate")) { $ch.Add($(if ("$Predicate".Trim()) { 'the filter (only the engine''s and the web app''s batch / RPC completed events left out)' } else { 'the filter removed (a full audit, nothing left out)' })) }
     # SECURITY-BASELINE-1 (PIM's reviewers): a PUT resets every property it omits - so the body STARTS from every property just
     # read (isDevopsAuditEnabled, queueDelayMs, retentionDays, ...) and changes only state, isAzureMonitorTargetEnabled,
     # auditActionsAndGroups and predicateExpression. Never a storage key (GET never returns one; none is invented). A storage
@@ -1034,21 +1084,22 @@ function Get-EpsSqlAuditDiagTargetName {
 }
 function Invoke-EpsSqlAuditConverge {
     <#
-      The install's and the updater's step: the SQL server's auditing as the ONE form, read back. 2.1.89 (Invardia 2026-12-05): a
-      FULL audit - no predicate; -ExcludeClientIds is no longer used for a filter (kept for the callers) and a predicate an
-      earlier candidate set is removed. NEVER throws: @{ Ok; State (set | unchanged | kept | failed);
+      The install's and the updater's step: the SQL server's auditing as the ONE form, read back. 2.1.90 (framework
+      SECURITY-BASELINE-1): THE ONE FILTER leaving out only -ExcludeClientIds' (the engine, the web app) batch / RPC completed
+      events; -KeepClientIds (the updater, the database setup) are never left out; no client id = a full audit. Any other filter
+      is replaced. NEVER throws: @{ Ok; State (set | unchanged | kept | failed);
       Lines }. Review J S3-S5: the install's log-eps workspace must be known (else nothing is written); a live classic storage audit
       or ANY diagnostic setting of the customer's that sends the audit elsewhere = the customer's audit: nothing written; EPS's own
-      setting (eps-sql-audit) is made or moved to log-eps; the audit table's retention is read only (raising it is an owner decision).
+      setting (eps-sql-audit) is made or moved to log-eps; the audit table keeps at least 90 days (raised, never lowered, read back).
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$ServerName,
-          [Parameter(Mandatory)][string]$TenantId, [string]$WorkspaceId = '', [string[]]$ExcludeClientIds = @(), [int]$PollSeconds = 10)
+          [Parameter(Mandatory)][string]$TenantId, [string]$WorkspaceId = '', [string[]]$ExcludeClientIds = @(), [string[]]$KeepClientIds = @(), [int]$PollSeconds = 10)
     $lines = [System.Collections.Generic.List[string]]::new()
     $srv = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Sql/servers/$ServerName"
     $aPath = "$srv/extendedAuditingSettings/default"; $dPath = "$srv/databases/master/providers/Microsoft.Insights/diagnosticSettings"
     try {
         if ("$TenantId" -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { throw "SQL audit: '$TenantId' is not a tenant id" }
-        $pred = $null   # Invardia 2026-12-05: nothing left out (a full audit) for 2.1.89
+        $pred = Get-EpsSqlAuditPredicate -ClientIds $ExcludeClientIds -TenantId $TenantId -KeepClientIds $KeepClientIds   # 2.1.90: THE ONE FILTER
         # review J S4 (as PIM): the install's own log-eps workspace FIRST - not known / not readable = NOTHING is written (no audit is
         # switched on without its destination)
         if (-not "$WorkspaceId".Trim()) { $lines.Add('SQL audit: WARNING - the install''s Log Analytics workspace (log-eps) could not be read - nothing is changed this run; the next run tries again'); return @{ Ok = $false; State = 'failed'; Lines = @($lines) } }
@@ -1077,20 +1128,33 @@ function Invoke-EpsSqlAuditConverge {
             [void](Invoke-EpsArm -Method PUT -Path "$dPath/$($script:EpsSqlAuditDiagName)" -ApiVersion $script:EpsSqlAuditDiagApi -Body @{ properties = @{ workspaceId = $WorkspaceId; logAnalyticsDestinationType = 'Dedicated'; logs = @(@{ category = 'SQLSecurityAuditEvents'; enabled = $true }) } })
             $did = $true; $lines.Add("SQL audit: the audit goes to the install's own workspace ($(($WorkspaceId -split '/')[-1]))$(if ($wasElsewhere) { ' - EPS''s own setting pointed elsewhere and is corrected' })")
         }
-        # review J S5: the audit table's retention in log-eps is READ and said - NOTHING is written in 2.1.89 (raising it is Azure
-        # cost = an owner decision; scoped read F). -1 / missing = the workspace's default; a failed read is a line, never a throw
+        # 2.1.90 RETENTION (owner 2026-12-05 "90 days for every product", framework SECURITY-BASELINE-1; as PIM / SI): the audit
+        # table in log-eps keeps at least 90 days - RAISED, never lowered, read back. A table on the workspace's default (-1 /
+        # missing) counts with the workspace's own retention (a workspace already keeping 90+ days is not touched). The table
+        # appears with the first events: not there yet = said, set by the next run. Never throws.
         try {
-            $tb = Invoke-EpsArm -Path "$WorkspaceId/tables/SQLSecurityAuditEvents" -ApiVersion $script:EpsSqlAuditTableApi -AllowNotFound
-            $rd = -1
-            if ($tb -and $tb.properties) { $rv = $tb.properties.retentionInDays; if ($null -eq $rv -or -not [int]::TryParse("$rv", [ref]$rd)) { $rd = -1 } }
-            $lines.Add($(if (-not $tb) { 'SQL audit: the audit table is not in the workspace yet (it appears with the first event)' } elseif ($rd -lt 0) { 'SQL audit: the audit table keeps the workspace''s default retention' } else { "SQL audit: the audit table keeps $rd days (read only - not changed)" }))
-        } catch { $lines.Add("SQL audit: the audit table's retention could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - nothing changed") }
+            $tPath = "$WorkspaceId/tables/SQLSecurityAuditEvents"
+            $tb = Invoke-EpsArm -Path $tPath -ApiVersion $script:EpsSqlAuditTableApi -AllowNotFound
+            if (-not $tb) { $lines.Add("SQL audit: the audit table is not in the workspace yet (it appears with the first events) - the next update sets $($script:EpsSqlAuditRetentionDays) days") }
+            else {
+                $rd = Get-EpsSqlAuditRetentionDays -Table $tb
+                $src = 'the table'
+                if ($rd -lt 0) { $wsR = Invoke-EpsArm -Path $WorkspaceId -ApiVersion $script:EpsSqlAuditTableApi -AllowNotFound; $rd = Get-EpsSqlAuditRetentionDays -Table $wsR; $src = 'the workspace''s default' }
+                if ($rd -ge $script:EpsSqlAuditRetentionDays) { $lines.Add("SQL audit: audit events kept $rd days ($src) - not changed (never lowered)") }
+                else {
+                    [void](Invoke-EpsArm -Method PATCH -Path $tPath -ApiVersion $script:EpsSqlAuditTableApi -Body @{ properties = @{ retentionInDays = $script:EpsSqlAuditRetentionDays } })
+                    $did = $true
+                    $rb2 = Get-EpsSqlAuditRetentionDays -Table (Invoke-EpsArm -Path $tPath -ApiVersion $script:EpsSqlAuditTableApi -AllowNotFound)
+                    $lines.Add($(if ($rb2 -ge $script:EpsSqlAuditRetentionDays) { "SQL audit: audit events kept $($script:EpsSqlAuditRetentionDays) days (was $(if ($rd -ge 0) { $rd } else { 'unknown' }); read back)" } else { "SQL audit: WARNING - the $($script:EpsSqlAuditRetentionDays)-day retention was sent but reads back $(if ($rb2 -ge 0) { $rb2 } else { 'nothing' }) - the next run tries again" }))
+                }
+            }
+        } catch { $lines.Add("SQL audit: WARNING - the audit table's retention could not be set ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again") }
         # read back after the change (and every run: drift is said)
         $back = Invoke-EpsArm -Path $aPath -ApiVersion $script:EpsApi.sql -AllowNotFound
         $diag2 = @(@((Invoke-EpsArm -Path $dPath -ApiVersion $script:EpsSqlAuditDiagApi -AllowNotFound).value) | Where-Object { $_ })
         $rb = Test-EpsSqlAuditReadBack -Current $back -Predicate $pred -Diag $diag2 -WorkspaceId $WorkspaceId
         if (-not $rb.Ok) { $lines.Add("SQL audit: WARNING - read back NOT as wanted: $($rb.Missing -join '; ')"); return @{ Ok = $false; State = 'failed'; Lines = @($lines) } }
-        $lines.Add('SQL audit: read back - on, to Log Analytics, the 10 groups, nothing left out (every person and every identity audited)')
+        $lines.Add($(if ($pred) { 'SQL audit: read back - on, to Log Analytics, the 10 groups, the ONE filter (only the engine''s and the web app''s batch / RPC completed events left out; every sign-in, rights and schema change and every person audited)' } else { 'SQL audit: read back - on, to Log Analytics, the 10 groups, nothing left out (every person and every identity audited)' }))
         @{ Ok = $true; State = $(if ($did) { 'set' } else { 'unchanged' }); Lines = @($lines) }
     } catch { $lines.Add("SQL audit: WARNING - $((("$($_.Exception.Message)") -split "`n")[0]) - the next run tries again"); @{ Ok = $false; State = 'failed'; Lines = @($lines) } }
 }

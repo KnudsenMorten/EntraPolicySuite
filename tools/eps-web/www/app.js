@@ -7,8 +7,10 @@
 (function () {
   var LOADED_VERSION = document.documentElement.getAttribute('data-version');
   // DOC-LINKS: the setting help links point at invardia.com/docs/eps, which is published only when the owner makes
-  // Entra Policy Suite public there - until then the "Read more" link is not shown (a customer would get a 404)
-  var DOCS_LIVE = false;
+  // Entra Policy Suite public there - until then the "Read more" link is not shown (a customer would get a 404).
+  // 2.1.92 (SETTING-INFO-1 / SCRIPT-DOC-1, Invardia's audit): Invardia's site renders EPS's settings catalog (one page per
+  // setting, docs/eps/settings/<key>/) and the scripts' .doc.json (docs/eps/scripts/<Script>), so the links are on
+  var DOCS_LIVE = true;
   var me = null;
   var store = {
     get: function (k, d) { try { var v = localStorage.getItem(k); return v === null ? d : v; } catch (e) { return d; } },
@@ -43,6 +45,14 @@
     // a page's long explanation opens on a click (GUI-WALK 2026-11-09; the CSS .guide.clamp, the click handler below)
     if (e.className === 'guide' && (e.textContent || '').length > 200) e.className = 'guide clamp';
     return e;
+  }
+  // 2.1.90 UX-C (owner 2026-12-05 "messages is not customer fiendly"): a page explanation is at most two sentences on what
+  // the page is for and what to do first; the rest is behind "Read more" (never clamped mid-sentence)
+  function guideMore(short, rest) {
+    var more = el('span', { class: 'guide-more', hidden: true, text: ' ' + rest });
+    var tg = el('button', { type: 'button', class: 'link guide-toggle', 'aria-expanded': 'false', text: 'Read more', onclick: function () {
+      var open = more.hidden; more.hidden = !open; tg.textContent = open ? 'Show less' : 'Read more'; tg.setAttribute('aria-expanded', open ? 'true' : 'false'); } });
+    return el('div', { class: 'guide guide-split' }, short, rest ? more : null, rest ? tg : null);
   }
   function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); return n; }
   function timeEl(iso) { return el('time', { datetime: iso || '', title: iso ? 'UTC ' + iso : null, text: fmtTime(iso) }); }
@@ -83,7 +93,8 @@
   // again"): while a change waits for the engine the bar shows ONE plain line (QUIET_SENT), never an API method or path;
   // once closed it stays closed until the next change; the result is shown only in the status line at the bottom
   var noticeClosed = false;
-  var QUIET_SENT = 'Sent - the engine applies it within 5 minutes';
+  // 2.1.90 UX-C (owner 2026-12-05 "messages is not customer fiendly"): the result, and when - never "the engine" as the subject
+  var QUIET_SENT = 'Saved. It takes effect within 5 minutes.';
   // NO-SILENT-ACTION-1 (framework, 2.1.88): a notice may carry ONE link - where to change what stopped it ([href, text])
   function notice(t, kind, link) {
     var b = document.getElementById('noticeBar'); if (!b) { status(t); return; }
@@ -133,12 +144,58 @@
   // "UserTagging is switched off (Settings)" from the web app): the link to it
   // the WHOLE key is read (CA.Monitoring.Enabled, Uplink.Alerts.Enabled - review A: not the middle word); without the
   // setting's own group the link goes to its FIRST segment's group
+  // 2.1.90 UX-C (owner 2026-12-05 "messages is not customer fiendly"): the server now says "<Label> is switched off -
+  // switch it on in Settings > <Group>" (Get-EpsSwitchedOffText) - the group's NAME gives the link; the older texts with
+  // the setting key (a request refused before 2.1.90) still give it too
+  var SETTINGS_GROUP_FALLBACK = { General: 'Platform', 'Alert mail': 'Mail', Updates: 'Update', Backups: 'Backup', 'Invardia support link': 'Uplink' };
   function featureLinkOf(t) {
+    var g0 = /[Ss]witch (?:it|them) on in Settings > ([A-Za-z][^.;)\n]*?)(?=[.;)\n]|$)/.exec(t || '');
+    if (g0) {
+      var lbl = g0[1].trim(), gid = null;
+      if (featCache) Object.keys(featCache.groups).forEach(function (k) { if (!gid && featCache.groups[k] === lbl) gid = k; });
+      gid = gid || SETTINGS_GROUP_FALLBACK[lbl] || lbl.replace(/(^|\s)([a-z])/g, function (x, s, c) { return c.toUpperCase(); }).replace(/\s+/g, '');
+      return ['#settings/' + gid, 'Switch it on in Settings > ' + lbl];
+    }
     var m = /\b([A-Z][A-Za-z]*(?:\.[A-Za-z]+)*)\.Enabled\b/.exec(t || '') || /^([A-Z][A-Za-z]+) is switched off \(Settings\)/.exec(t || '');
     if (!m) return null;
     var first = m[1].split('.')[0];
     var r = featCache && featCache.rows[m[1] + '.Enabled'], g = r ? r.group : first;
     return ['#settings/' + g, 'Switch it on in Settings > ' + ((featCache && featCache.groups[g]) || jobName(first))];
+  }
+  // 2.1.90 UX-C: a setting key is never shown - settingLabel('<Job>.Enabled') = "User tagging is switched off.
+  // Switch it on in Settings > User tagging." (the label and group from the settings catalog, featCache; without it the
+  // key's words)
+  function keyWords(k) { var w = String(k || '').replace(/\.Enabled$/, '').split('.')[0].replace(/([a-z])([A-Z])/g, '$1 $2'); return w.charAt(0) + w.substring(1).toLowerCase(); }
+  function settingLabel(key) {
+    var r = featCache && featCache.rows[key];
+    if (/^Platform\.JobsEnabled$/.test(key)) return 'All jobs are switched off. Switch them on in Settings > ' + ((featCache && featCache.groups.Platform) || 'General') + '.';
+    var first = String(key).split('.')[0], gl = featCache && featCache.groups[first];
+    var group = r ? (featCache.groups[r.group] || r.group) : gl || keyWords(key);
+    // <Feature>.Enabled: the feature's name is its settings group (as the server's Get-EpsSwitchedOffText says it)
+    var label = key === first + '.Enabled' && gl ? gl : r ? r.label : keyWords(key), many = /[^s]s$/.test(label);
+    return label + (many ? ' are' : ' is') + ' switched off. Switch ' + (many ? 'them' : 'it') + ' on in Settings > ' + group + '.';
+  }
+  // a refusal text from before 2.1.90 (or the web app's) in plain words: the setting key becomes settingLabel()
+  function plainRefusal(t) {
+    return String(t === null || t === undefined ? '' : t)
+      .replace(/all jobs are switched off \((Platform\.JobsEnabled)\)/g, function (m0, k) { return settingLabel(k).replace(/\.$/, ''); })
+      .replace(/the feature is switched off \(([A-Z][A-Za-z]*(?:\.[A-Za-z]+)*\.Enabled)\)/g, function (x, k) { return settingLabel(k).replace(/\.$/, ''); })
+      .replace(/\b([A-Z][A-Za-z]+) is switched off \(Settings\)/g, function (x, j) { return settingLabel(j + '.Enabled').replace(/\.$/, ''); });
+  }
+  // 2.1.90 UX-C (owner 2026-12-05 "messages is not customer fiendly"): an error as a person reads it - no HTTP code
+  var ROLE_WHO = { Reader: 'A Reader', Admin: 'An Admin or a SuperAdmin', SuperAdmin: 'A SuperAdmin' };
+  function friendlyError(e) {
+    var s = e && e.status, m = plainRefusal(e && e.message).trim();
+    var sentence = function (x) { x = String(x || '').trim(); if (!x) return ''; x = x.charAt(0).toUpperCase() + x.substring(1); return /[.!?]$/.test(x) ? x : x + '.'; };
+    if (s === 401 || /^not signed in$/i.test(m)) return 'Your sign-in has expired - sign in again.';
+    if (s === 403) {
+      var need = /needs (?:the |a )?(Reader|Admin|SuperAdmin)\b/.exec(m);
+      if (need) return 'You can\'t do this: your role is ' + ((me && me.role) || 'not known') + '. ' + ROLE_WHO[need[1]] + ' can.';
+      return 'You can\'t do this: ' + sentence(m || 'your role does not allow it');
+    }
+    if (s === 409) return sentence(m || 'Someone changed this meanwhile') + ' Reload and try again.';
+    if (s >= 500 || /^HTTP 5\d\d$/.test(m)) return 'Something went wrong on the server - try again; if it keeps failing, contact support.';
+    return 'Not done: ' + sentence(/^HTTP \d+$/.test(m) ? 'the request was refused' : m);
   }
   // BULK-1 (owner 2026-11-02: "wording is wrong 'the engine applies them...'"): the engine takes changes at its next
   // check (every 5 minutes) - say so, show how many are applied, and follow them all with ONE call per round
@@ -148,7 +205,7 @@
   function pendingText() {
     var left = Object.keys(pendingReqs).length; if (!left) return '';
     // NO-SILENT-ACTION-1 point 2: "accepted" is shown too - the engine took it up and works on it
-    if (Object.keys(pendingReqs).every(function (k) { return pend.started[k]; })) return 'Taken up by the engine - working on it';
+    if (Object.keys(pendingReqs).every(function (k) { return pend.started[k]; })) return 'Working on it...';
     return QUIET_SENT;
   }
   // -Resumed: a change taken up again after a reload - followed in the status line, the bar stays as it is
@@ -160,12 +217,14 @@
     var key = String(id).toLowerCase();
     pendingReqs[key] = label || 'your change'; pend.total++;
     if (typeof onResult === 'function') pendingCbs[key] = onResult;
+    loadFeatures().catch(function () { /* 2.1.90 UX-C: the setting names for a refusal's words - a help, not a must */ });
     if (resumed) status(pendingText()); else { noticeClosed = false; notice(pendingText()); }
     if (!pend.timer) pend.timer = setTimeout(pollRequests, 4000);
   }
   function requestResult(id, q) {
     var cb = pendingCbs[id]; delete pendingCbs[id];
     if (cb) { try { cb(q); } catch (e) { /* a follow-up never breaks the others */ } }
+    loadAttention();   // 2.1.90 UX-A: an action's result can clear (or add) a red count - read them again at once
   }
   function pollRequests() {
     pend.timer = null;
@@ -174,7 +233,7 @@
         var id = String(q.RequestId).toLowerCase(); if (!pendingReqs[id]) return;
         if (q.Status === 'Done') { pend.done++; pend.last = q.StatusText || ''; delete pendingReqs[id]; requestResult(id, q); }
         else if (q.Status === 'Refused' || q.Status === 'Failed') {
-          pend.failed.push(pendingReqs[id] + ' - ' + q.Status.toLowerCase() + (q.StatusText ? ': ' + q.StatusText : ''));
+          pend.failed.push(pendingReqs[id] + ' - ' + (q.Status === 'Refused' ? 'refused' : 'failed') + (q.StatusText ? ': ' + plainRefusal(q.StatusText) : ''));
           pend.link = pend.link || featureLinkOf(q.StatusText);
           delete pendingReqs[id]; requestResult(id, q);
         }
@@ -188,18 +247,18 @@
     if (!left) {
       // SILENT-REFUSAL-1: a refusal is shown in the bar (even after it was closed), with the server's reason and where to change it
       if (pend.failed.length) { noticeClosed = false; notice((pend.total === 1 ? 'Not done: ' + pend.failed[0] : fmtNum(pend.total - pend.failed.length) + ' of ' + fmtNum(pend.total) + ' applied; ' + fmtNum(pend.failed.length) + ' not: ' + pend.failed.slice(0, 3).join('; ') + (pend.failed.length > 3 ? ' ...' : '')), 'warn', pend.link); }
-      else resultNotice(pend.total === 1 ? 'Done - the engine applied it' + (pend.last ? ': ' + pend.last : '.') : 'Done - the engine applied all ' + fmtNum(pend.total) + ' changes.');
+      else resultNotice(pend.total === 1 ? 'Done.' + (pend.last ? ' ' + pend.last : '') : 'Done: all ' + fmtNum(pend.total) + ' changes are in effect.');
       render(); return;
     }
     followNotice(pendingText());
     if (++pend.rounds < 120) pend.timer = setTimeout(pollRequests, pend.rounds < 36 ? 5000 : 10000);   // every 5 s for 3 minutes, then every 10 s; followed for about 20 minutes
-    else { noticeClosed = false; notice(fmtNum(left) + ' change(s) still waiting for the engine - Jobs > Requests shows them.', 'warn', ['#jobs', 'Open Jobs']); pendingReqs = {}; pendingCbs = {}; }
+    else { noticeClosed = false; notice(fmtNum(left) + ' change(s) are not done yet after 20 minutes - Jobs > Requests shows where they are.', 'warn', ['#jobs', 'Open Jobs']); pendingReqs = {}; pendingCbs = {}; }
   }
   // SILENT-REFUSAL-1: EVERY answer with a request id is followed (a job run's 202 carries no "queued" - it was never followed,
   // so a run the engine refused said nothing); a staged change (pendingId) is not a request
   function afterAction(r, label, onResult) {
     if (r && r.requestIds) {
-      if (r.errors && r.errors.length) notice(r.errors.length + ' of ' + r.count + ' refused: ' + r.errors.slice(0, 3).join('; '), 'warn', featureLinkOf(r.errors[0]));
+      if (r.errors && r.errors.length) notice(r.errors.length + ' of ' + r.count + ' not done: ' + r.errors.slice(0, 3).map(plainRefusal).join('; '), 'warn', featureLinkOf(r.errors[0]));
       r.requestIds.forEach(function (id) { watchRequest(id, label, null, false, onResult); });
       if (!r.requestIds.length && !(r.errors && r.errors.length)) { notice('Done.'); render(); }
       return;
@@ -230,7 +289,7 @@
     opts = opts || {};
     if (opts.feature) {
       featureOff(opts.feature).then(function (off) {
-        if (off) { noticeClosed = false; notice(title + ': not sent - ' + off.label + ' is switched off (' + off.key + '), so the engine would refuse it.', 'warn', featureLink(off)); return; }
+        if (off) { noticeClosed = false; notice(title + ': not sent - ' + off.label + ' is switched off.', 'warn', featureLink(off)); return; }
         askReason(title, text, fn, opts);
       });
       return;
@@ -247,7 +306,8 @@
     var send = function (reason) {
       notice('Sending: ' + title + ' ...');
       // NO-SILENT-ACTION-1 point 3: a refusal shows the server's words AND its code, and the link to a switched-off setting
-      fn(reason).then(function (r) { afterAction(r, title, opts.onResult); }).catch(function (e) { noticeClosed = false; notice('Refused: ' + e.message + (e.status ? ' (HTTP ' + e.status + ')' : ''), 'warn', featureLinkOf(e.message)); });
+      // 2.1.90 UX-C (owner 2026-12-05 "messages is not customer fiendly"): the reason in plain words, no status code
+      fn(reason).then(function (r) { afterAction(r, title, opts.onResult); }).catch(function (e) { noticeClosed = false; notice(friendlyError(e), 'warn', featureLinkOf(e.message)); });
     };
     if (!ask && opts && opts.readOnly === true) { send(''); return; }
     if (reasonDetach) reasonDetach();
@@ -505,9 +565,16 @@
     });
     dl.appendChild(el('dt', { text: 'Default' })); dl.appendChild(el('dd', { text: showValue(r, r.default) + (r.role === 'SuperAdmin' ? '. Changed by a SuperAdmin.' : '') }));
     var box = el('div', { class: 'infobox' }, dl);
-    // DOC-LINKS: shown once Entra Policy Suite is public on invardia.com (set DOCS_LIVE = true with that release)
+    // DOC-LINKS: shown while Entra Policy Suite is public on invardia.com (DOCS_LIVE, on from 2.1.92)
     if (DOCS_LIVE && i.docUrl && i.docUrl.indexOf('https://invardia.com/') === 0) box.appendChild(el('a', { href: i.docUrl, target: '_blank', rel: 'noopener noreferrer', text: 'Read more on invardia.com' }));
     return box;
+  }
+  // SCRIPT-DOC-1 point 1 (framework §12.7): every place that shows a script command has "What does this script do?" beside
+  // its Copy - the script's page on invardia.com (the docUrl of its .doc.json and its help's .LINK); off with DOCS_LIVE
+  function scriptDocLink(script) {
+    var n = String(script || '').replace(/^.*[\\\/]/, '').replace(/\.ps1$/i, '');
+    if (!DOCS_LIVE || !/^[A-Za-z][A-Za-z0-9-]{2,80}$/.test(n)) return null;
+    return el('span', { class: 'script-doc' }, ' ', el('a', { href: 'https://invardia.com/docs/eps/scripts/' + n, target: '_blank', rel: 'noopener noreferrer', text: 'What does this script do?' }));
   }
   function historyPanel(r) {
     var box = el('div', { class: 'infobox' }, el('span', { class: 'count', text: 'Loading the history ...' }));
@@ -525,25 +592,35 @@
     }).catch(function (e) { clear(box).appendChild(el('span', { text: 'Could not load: ' + e.message })); });
     return box;
   }
-  function saveSetting(r, next) {
+  // card (optional, the Settings page's card - SETTINGS-PAGE-1, 2.1.92): { sent(), failed(text), stored(row, value, ok) } -
+  // the card itself says "Saving ...", then the value as the store holds it (as PIM's "Saved ✓ (read back from the store)")
+  function saveSetting(r, next, card) {
     var now = r.isSet ? r.value : r.default;
     var c = confirmFor(r, now, next);
     var title = c ? c.title : 'Change ' + r.label;
     var text = (c ? c.body + ' ' + (r.info && r.info.risk ? r.info.risk + ' ' : '') : '') + 'Now: ' + showValue(r, now) + '. New: ' + showValue(r, next) + '.';
-    withReason(title, text, function (reason) { return api('PUT', '/api/settings/' + encodeURIComponent(r.key), { value: next, expected: r.isSet ? r.value : null, reason: reason }); },
-      { onResult: function (q) { featCache = null; if (q.Status === 'Done') settingReadBack(r, next); } });
+    withReason(title, text, function (reason) {
+      return api('PUT', '/api/settings/' + encodeURIComponent(r.key), { value: next, expected: r.isSet ? r.value : null, reason: reason })
+        .then(function (x) { if (card) card.sent(); return x; }, function (e) { if (card) card.failed('not saved - ' + friendlyError(e)); throw e; });
+    }, { onResult: function (q) {
+      featCache = null;
+      if (q.Status === 'Done') settingReadBack(r, next, card);
+      else if (card) card.failed('not saved - ' + String(q.Status).toLowerCase() + (q.StatusText ? ': ' + q.StatusText : ''));
+    } });
   }
   // NO-SILENT-ACTION-1 point 3: a setting save is read back from the store - the value the store holds now, or why not
-  function settingReadBack(r, next) {
+  function settingReadBack(r, next, card) {
     api('GET', '/api/settings').then(function (j) {
       var row = (j.rows || []).filter(function (x) { return x.key === r.key; })[0];
       var got = row ? (row.isSet ? row.value : row.default) : null;
       // review A: compared as the Save button compares them (a list as its parsed items, else the text)
       var norm = function (v) { return r.type === 'list' ? JSON.stringify(parseList(v)) : String(v === null || v === undefined ? '' : v); };
-      if (!row || norm(got) !== norm(next)) { noticeClosed = false; notice(r.label + ': the engine reported it applied, but the store reads ' + (row ? showValue(row, got) : 'no such setting') + ' - not the new value.', 'warn', ['#settings/' + r.group, 'Open the setting']); return; }
+      var ok = !!row && norm(got) === norm(next);
+      if (card) card.stored(row, got, ok);
+      if (!ok) { noticeClosed = false; notice(r.label + ': saved, but the setting now reads ' + (row ? showValue(row, got) : 'nothing') + ' - not the new value. Open it and check.', 'warn', ['#settings/' + r.key, 'Open the setting']); return; }
       resultNotice(r.label + ' saved: ' + showValue(row, got) + ' (read back from the store).');
       if (r.type === 'boolean' && String(next) === 'true') featureRightsCheck(r);
-    }).catch(function (e) { noticeClosed = false; notice(r.label + ': applied, but it could not be read back: ' + e.message + (e.status ? ' (HTTP ' + e.status + ')' : ''), 'warn'); });
+    }).catch(function (e) { if (card) card.failed('saved, but it could not be read back - ' + friendlyError(e)); noticeClosed = false; notice(r.label + ': saved, but it could not be read back - ' + friendlyError(e), 'warn'); });
   }
   // FEATURE-RIGHTS-ON-1 (owner 2026-12-04): a feature switched on whose rights the engine does not hold says so at once,
   // with the rights and the script that adds them (GET /api/optional-components - read only, no new right)
@@ -554,7 +631,7 @@
       var c = hit[0], miss = [];
       hit.forEach(function (x) { (x.missing || []).forEach(function (m) { if (miss.indexOf(m) < 0) miss.push(m); }); });
       noticeClosed = false;
-      notice(r.label + ' is on, but the engine is missing: ' + miss.join(', ') + '. ' + (c.script ? 'Run ' + c.script + ' to add exactly those rights.' : 'Add them before it runs.'), 'warn', ['#optional', 'Open Optional components']);
+      notice(r.label + ' is on, but Entra Policy Suite is missing the rights: ' + miss.join(', ') + '. ' + (c.script ? 'Run ' + c.script + ' to add exactly those rights.' : 'Add them before it runs.'), 'warn', ['#optional', 'Open Optional components']);
     }).catch(function () { /* the Optional components page still shows it */ });
   }
   // ADMIN-WALK (owner: "too shaky for a text field"): a text setting whose values are KNOWN is picked from a list - the
@@ -562,7 +639,8 @@
   var AZURE_REGIONS = ['westeurope', 'northeurope', 'swedencentral', 'norwayeast', 'denmarkeast', 'germanywestcentral', 'francecentral', 'uksouth', 'ukwest', 'switzerlandnorth', 'polandcentral', 'italynorth', 'spaincentral', 'eastus', 'eastus2', 'centralus', 'westus2', 'westus3', 'canadacentral', 'brazilsouth', 'australiaeast', 'japaneast', 'southeastasia', 'centralindia', 'southafricanorth', 'uaenorth'];
   // which list a setting is picked from is the catalog's "pick" (never a setting key written here): a kind of the tenant's
   // names, or a fixed list
-  var SETTING_PICK = { authStrength: { kind: 'authStrength' }, location: { kind: 'location' }, azureRegion: { list: AZURE_REGIONS } };
+  // WIZARD-1 PICK (2.1.89): reportColumn = the identity report's tag columns (GET /api/pick, SQL / code only)
+  var SETTING_PICK = { authStrength: { kind: 'authStrength' }, location: { kind: 'location' }, azureRegion: { list: AZURE_REGIONS }, reportColumn: { pickList: 'reportColumn' } };
   function settingPickSelect(r, now) {
     var src = SETTING_PICK[r.pick];
     var s = el('select', { 'aria-label': r.label });
@@ -573,7 +651,10 @@
       s.value = now === null || now === undefined ? '' : String(now);
     };
     if (src.list) fill(src.list);
-    else {
+    else if (src.pickList) {
+      fill([]);
+      api('GET', '/api/pick?' + qs({ list: src.pickList })).then(function (d) { fill((d.rows || []).map(function (x) { return x.value; })); }).catch(function () { fill([]); });
+    } else {
       fill([]); s.appendChild(el('option', { value: '', disabled: true, text: 'loading the tenant\'s names ...' }));
       api('GET', '/api/capolicies/pick?' + qs({ kind: src.kind, q: '' })).then(function (d) { fill((d.rows || []).map(function (x) { return x.name; }).filter(function (x) { return x; })); })
         .catch(function () { fill([]); });
@@ -597,65 +678,30 @@
     inp.setAttribute('title', fmtNum(Object.keys(seen).length) + ' time zones - type part of a city or region');
     return { input: inp, list: list };
   }
-  function settingRow(r) {
+  // ONE control per setting (WIZARD-1 "one store", 2.1.89): the Settings page AND Get Started build a setting's field here
+  // and save it through the same PUT /api/settings/{key} - never a second copy. { node, ctl, read(), now, changed() }
+  function settingNorm(r, v) { return r.type === 'list' ? JSON.stringify(parseList(v)) : String(v === null || v === undefined ? '' : v); }
+  function settingControl(r) {
     var now = r.isSet ? r.value : r.default;
-    var canEdit = r.editable && isRole(r.role);
-    var head = el('div', { class: 'srow' });
-    // GUI-WALK (owner 2026-11-09): the internal key is a tooltip on the label, not a subtitle that pushes the help out
-    var name = el('div', { class: 'sname' }, el('div', { class: 'slabel', text: r.label, title: r.key }));
-    if (!r.active) name.appendChild(el('span', { class: 'badge', text: 'not used in this release' }));
-    head.appendChild(name);
-    var ctl = null, read = null, tzList = null;
-    if (canEdit) {
-      // TIMEZONE-PICK-1 (owner 2026-12-04): a time zone is picked from the browser's IANA list (type to search)
-      if (r.type === 'timezone') { var tz = tzPicker(r, now); ctl = tz.input; tzList = tz.list; }
-      else if (r.type === 'boolean') ctl = el('select', { 'aria-label': r.label }, el('option', { value: 'true', text: 'On' }), el('option', { value: 'false', text: 'Off' }));
-      // a stored value outside the list (e.g. v1's raw 'Dynamic' from an import) stays visible as its own option
-      else if (r.type === 'enum') ctl = el('select', { 'aria-label': r.label }, (r.values || []).concat((now !== null && now !== undefined && (r.values || []).indexOf(String(now)) < 0) ? [String(now)] : []).map(function (v) { return el('option', { value: v, text: v === '' ? '(not set)' : ((r.values || []).indexOf(v) < 0 ? v + ' (as imported)' : ((r.valueLabels && r.valueLabels[v]) || v)) }); }));   // GUI-WALK round 2: a value's label (Mail.Mode), the stored value unchanged
-      else if (r.type === 'text' && SETTING_PICK[r.pick]) ctl = settingPickSelect(r, now);
-      else if (r.type === 'list') ctl = el('textarea', { rows: 3, 'aria-label': r.label, placeholder: 'one per line' + (r.itemHint ? ': ' + r.itemHint : '') });
-      else ctl = el('input', { type: 'text', 'aria-label': r.label, inputmode: (r.type === 'int' || r.type === 'number') ? 'decimal' : null, maxlength: r.maxLength || null });
-      if (!(r.type === 'text' && SETTING_PICK[r.pick])) ctl.value = r.type === 'list' ? parseList(now).join('\n') : (now === null || now === undefined ? '' : String(now));
-      read = function () { return r.type === 'list' ? JSON.stringify(ctl.value.split('\n').map(function (x) { return x.trim(); }).filter(function (x) { return x; })) : ctl.value.trim(); };
-      // ADMIN-WALK-2: a list of people (the catalog's "pick": "user", e.g. "Never tag these users") gets a picker that adds
-      // a person's UPN to the list; the list itself stays for a wildcard pattern (Sync_*@contoso.com)
-      var extra = null;
-      if (r.type === 'list' && r.pick === 'user') {
-        var lh = el('div', { class: 'cap-pick', hidden: true });
-        var lb = el('button', { type: 'button', class: 'secondary', text: 'Pick people' });
-        var lines0 = function () { return ctl.value.split('\n').map(function (x) { return x.trim(); }).filter(function (x) { return x; }); };
-        lb.addEventListener('click', function () {
-          lh.hidden = !lh.hidden;
-          if (!lh.hidden && !lh.firstChild) capPicker(lh, 'user', [], { known: {} }, function (v, nm, detail) {
-            var u = String([detail, nm, v].filter(function (x) { return x && String(x).indexOf('@') > 0; })[0] || nm || v).toLowerCase();
-            if (lines0().map(function (x) { return x.toLowerCase(); }).indexOf(u) < 0) ctl.value = lines0().concat([u]).join('\n');
-          }, lines0);
-        });
-        extra = el('div', null, el('div', { class: 'toolbar' }, lb, el('span', { class: 'smeta', text: 'or type a pattern on its own line' })), lh);
-      }
-      head.appendChild(el('div', { class: 'sctl' }, ctl, tzList, extra));
-    } else {
-      head.appendChild(el('div', { class: 'sctl sval', text: showValue(r, now) }));
-    }
-    var panel = el('div', { class: 'spanel', hidden: true });
-    var toggle = function (make) { return function () { var open = !panel.hidden && panel.getAttribute('data-kind') === make.name; clear(panel); panel.hidden = open; if (!open) { panel.setAttribute('data-kind', make.name); panel.appendChild(make(r)); } }; };
-    var acts = el('div', { class: 'sacts' }, el('button', { type: 'button', class: 'link', text: 'More info', onclick: toggle(infoPanel) }), ' ',
-      el('button', { type: 'button', class: 'link', text: 'History', onclick: toggle(historyPanel) }));
-    if (canEdit) {
-      acts.appendChild(document.createTextNode(' '));
-      // GUI-WALK: Save is quiet until the field is changed, then it is the one filled button on the row
-      var saveBtn = el('button', { type: 'button', class: 'secondary', text: 'Save', onclick: function () {
-        var next = read();
-        var norm = function (v) { return r.type === 'list' ? JSON.stringify(parseList(v)) : String(v === null || v === undefined ? '' : v); };
-        if (norm(next) === norm(now)) { status('No change to save for ' + r.label + '.'); return; }
-        saveSetting(r, next);
-      } });
-      acts.appendChild(saveBtn);
-      var dirty = function () { var n0 = function (v) { return r.type === 'list' ? JSON.stringify(parseList(v)) : String(v === null || v === undefined ? '' : v); }; saveBtn.className = n0(read()) === n0(now) ? 'secondary' : ''; };
-      if (ctl) { ctl.addEventListener('input', dirty); ctl.addEventListener('change', dirty); }
-      if (r.isSet && r.value !== r.default) { acts.appendChild(document.createTextNode(' ')); acts.appendChild(el('button', { type: 'button', class: 'secondary', text: 'Use default', onclick: function () { saveSetting(r, r.default); } })); }
-    }
-    head.appendChild(acts);
+    var ctl = null, tzList = null, extra = null;
+    // TIMEZONE-PICK-1 (owner 2026-12-04): a time zone is picked from the browser's IANA list (type to search)
+    if (r.type === 'timezone') { var tz = tzPicker(r, now); ctl = tz.input; tzList = tz.list; }
+    else if (r.type === 'boolean') ctl = el('select', { 'aria-label': r.label }, el('option', { value: 'true', text: 'On' }), el('option', { value: 'false', text: 'Off' }));
+    // a stored value outside the list (e.g. v1's raw 'Dynamic' from an import) stays visible as its own option
+    else if (r.type === 'enum') ctl = el('select', { 'aria-label': r.label }, (r.values || []).concat((now !== null && now !== undefined && (r.values || []).indexOf(String(now)) < 0) ? [String(now)] : []).map(function (v) { return el('option', { value: v, text: v === '' ? '(not set)' : ((r.values || []).indexOf(v) < 0 ? v + ' (as imported)' : ((r.valueLabels && r.valueLabels[v]) || v)) }); }));   // GUI-WALK round 2: a value's label (Mail.Mode), the stored value unchanged
+    else if (r.type === 'text' && SETTING_PICK[r.pick]) ctl = settingPickSelect(r, now);
+    else if (r.type === 'list') ctl = el('textarea', { rows: 3, 'aria-label': r.label, placeholder: 'one per line' + (r.itemHint ? ': ' + r.itemHint : '') });
+    else ctl = el('input', { type: 'text', 'aria-label': r.label, inputmode: (r.type === 'int' || r.type === 'number') ? 'decimal' : null, maxlength: r.maxLength || null });
+    if (!(r.type === 'text' && SETTING_PICK[r.pick])) ctl.value = r.type === 'list' ? parseList(now).join('\n') : (now === null || now === undefined ? '' : String(now));
+    var read = function () { return r.type === 'list' ? JSON.stringify(ctl.value.split('\n').map(function (x) { return x.trim(); }).filter(function (x) { return x; })) : ctl.value.trim(); };
+    // ADMIN-WALK-2 + WIZARD-1 PICK (2.1.89): a list whose values are KNOWN (the catalog's "pick": people, mail addresses,
+    // devices, applications, tag values, verified domains) gets a searchable picker that adds a line; the list itself stays
+    // for a wildcard pattern (Sync_*@contoso.com)
+    if (r.type === 'list' && LIST_PICK[r.pick]) extra = listPicker(r, ctl);
+    return { node: el('div', { class: 'sctl' }, ctl, tzList, extra), ctl: ctl, read: read, now: now, changed: function () { return settingNorm(r, read()) !== settingNorm(r, now); } };
+  }
+  // what a setting row says under the field: set by a script (the runnable command, with Copy), who may change it, when it changed
+  function settingMeta(r, canEdit) {
     var meta = el('div', { class: 'smeta' });
     if (!r.editable) {
       // ADMIN-WALK: a setting a script sets shows the command, with Copy (as the Hybrid worker page)
@@ -667,13 +713,176 @@
         meta.appendChild(document.createTextNode('Set by the script ' + scr[1] + '.ps1, not here: '));
         meta.appendChild(el('code', { text: cmd })); meta.appendChild(document.createTextNode(' '));
         meta.appendChild(el('button', { type: 'button', class: 'link', text: 'Copy', onclick: function () { if (navigator.clipboard) navigator.clipboard.writeText(cmd).then(function () { notice('Copied: ' + scr[1] + '.ps1 - fill in the <values>.'); }); } }));
+        var sd = scriptDocLink(scr[1]); if (sd) meta.appendChild(sd);
         meta.appendChild(document.createTextNode(' '));
       } else meta.appendChild(document.createTextNode('Set by ' + r.setBy + ', not here. '));
     }
     else if (!canEdit) meta.appendChild(document.createTextNode('Changed by a' + (r.role === 'Admin' ? 'n Admin' : ' SuperAdmin') + '. '));
     if (r.isSet && r.updatedAtUtc) { meta.appendChild(document.createTextNode('Changed ')); meta.appendChild(timeEl(r.updatedAtUtc)); if (r.updatedBy) meta.appendChild(document.createTextNode(' by ' + r.updatedBy)); meta.appendChild(document.createTextNode('.')); }
     else meta.appendChild(document.createTextNode('Default: ' + showValue(r, r.default).replace(/^\((.*)\)$/, '$1') + '.'));
-    return el('div', { class: 'setting' }, head, meta, panel);
+    return meta;
+  }
+  function settingRow(r) {
+    var now = r.isSet ? r.value : r.default;
+    var canEdit = r.editable && isRole(r.role);
+    var head = el('div', { class: 'srow' });
+    // GUI-WALK (owner 2026-11-09): the internal key is a tooltip on the label, not a subtitle that pushes the help out
+    var name = el('div', { class: 'sname' }, el('div', { class: 'slabel', text: r.label, title: r.key }));
+    if (!r.active) name.appendChild(el('span', { class: 'badge', text: 'not used in this release' }));
+    head.appendChild(name);
+    var c = null;
+    if (canEdit) { c = settingControl(r); head.appendChild(c.node); }
+    else head.appendChild(el('div', { class: 'sctl sval', text: showValue(r, now) }));
+    var panel = el('div', { class: 'spanel', hidden: true });
+    // SETTINGS-PAGE-1 + NO-SILENT-ACTION-1 (2.1.92): the card says what happened to its save - "Saving ...", then the value
+    // as the store holds it (the card is drawn again from the store's row), or why it was not saved
+    var msg = el('div', { class: 'smeta set-saved', role: 'status', hidden: true });
+    var node = null;
+    var card = {
+      sent: function () { msg.hidden = false; msg.className = 'smeta set-saved'; msg.textContent = 'Saving - it takes effect within 5 minutes; the value is then read back from the store.'; },
+      failed: function (t) { msg.hidden = false; msg.className = 'errors set-saved'; msg.textContent = r.label + ': ' + t; },
+      stored: function (row, got, ok) {
+        var at = node;
+        if (row && node && node.parentNode) { var fresh = settingRow(row); fresh.setAttribute('data-find', node.getAttribute('data-find') || ''); fresh.hidden = node.hidden; node.parentNode.replaceChild(fresh, node); at = fresh; }
+        var m = at && at.querySelector('.set-saved');
+        if (m) { m.hidden = false; m.className = (ok ? 'c-good' : 'errors') + ' set-saved'; m.textContent = ok ? 'Saved ✓ ' + showValue(row, got) + ' (read back from the store).' : 'Not saved as sent: the store holds ' + (row ? showValue(row, got) : 'nothing') + '.'; }
+      }
+    };
+    var toggle = function (make) { return function () { var open = !panel.hidden && panel.getAttribute('data-kind') === make.name; clear(panel); panel.hidden = open; if (!open) { panel.setAttribute('data-kind', make.name); panel.appendChild(make(r)); } }; };
+    var acts = el('div', { class: 'sacts' }, el('button', { type: 'button', class: 'link', text: 'More info', onclick: toggle(infoPanel) }), ' ',
+      el('button', { type: 'button', class: 'link', text: 'History', onclick: toggle(historyPanel) }));
+    if (canEdit) {
+      acts.appendChild(document.createTextNode(' '));
+      // GUI-WALK: Save is quiet until the field is changed, then it is the one filled button on the row
+      var saveBtn = el('button', { type: 'button', class: 'secondary', text: 'Save', onclick: function () {
+        if (!c.changed()) { status('No change to save for ' + r.label + '.'); return; }
+        saveSetting(r, c.read(), card);
+      } });
+      acts.appendChild(saveBtn);
+      var dirty = function () { saveBtn.className = c.changed() ? '' : 'secondary'; };
+      c.ctl.addEventListener('input', dirty); c.ctl.addEventListener('change', dirty);
+      if (r.isSet && r.value !== r.default) { acts.appendChild(document.createTextNode(' ')); acts.appendChild(el('button', { type: 'button', class: 'secondary', text: 'Use default', onclick: function () { saveSetting(r, r.default, card); } })); }
+    }
+    head.appendChild(acts);
+    node = el('div', { class: 'setting', id: 's-' + String(r.key).replace(/[^A-Za-z0-9]/g, '-') }, head, settingMeta(r, canEdit), msg, panel);
+    return node;
+  }
+
+  // ---- WIZARD-1 PICK + PEOPLE-SEARCH-1 (framework §12.4 / §12.4d, 2.1.89): known values are PICKED, never typed --------
+  // The page makes no Graph call: people, groups, devices, applications and verified domains come from Entra Policy
+  // Suite's OWN directory list (GET /api/directory/find, SQL only), which the engine fills - a scoped daily collect, and a
+  // lookup of a typed name an Admin asks for (POST /api/directory/lookup: one validated request; the engine answers it in
+  // about a minute). No list yet = 503 directory-unavailable, said in words - never "nobody found". The catalog's "pick"
+  // names the list; nothing per setting is written here.
+  var LIST_PICK = {
+    user: { kinds: ['user'], label: 'Pick people', what: 'a person' },
+    mail: { kinds: ['user', 'group'], mail: true, label: 'Pick addresses', what: 'a mailbox or a mail-enabled group' },
+    device: { kinds: ['device'], label: 'Pick devices', what: 'a device' },
+    writer: { kinds: ['application', 'user'], label: 'Pick an application or a person', what: 'an application or a person' },
+    apiApp: { kinds: ['application'], label: 'Pick an application', what: 'an application', role: true },
+    tagValue: { pickList: 'tagValue', label: 'Pick tag values', what: 'a tag value' },
+    upnSuffix: { kinds: ['domain'], label: 'Pick a domain', what: 'a verified domain', env: true }
+  };
+  function listLines(ctl) { return ctl.value.split('\n').map(function (x) { return x.trim(); }).filter(function (x) { return x; }); }
+  function listPicker(r, ctl) {
+    var src = LIST_PICK[r.pick];
+    var box = el('div', { class: 'cap-pick', hidden: true });
+    var role = src.role ? el('select', { 'aria-label': 'Role of the application' }, el('option', { value: 'Reader', text: 'Reader' }), el('option', { value: 'Admin', text: 'Admin' })) : null;
+    var env = src.env ? el('input', { type: 'text', 'aria-label': 'AD environment name', placeholder: 'AD environment, e.g. DMZ_Prod', maxlength: 50 }) : null;
+    var addLine = function (v) {
+      if (!v) return;
+      var lines = listLines(ctl), have = lines.map(function (x) { return x.toLowerCase(); });
+      if (have.indexOf(String(v).toLowerCase()) >= 0) { status(v + ' is in the list already.'); return; }
+      ctl.value = lines.concat([v]).join('\n');
+      ctl.dispatchEvent(new Event('input'));
+      status('Added ' + v + ' - save to keep it.');
+    };
+    var onPick = function (row) {
+      if (src.role) { addLine(row.value + ':' + role.value); return; }
+      if (src.env) {
+        var e = env.value.trim();
+        if (!/^[A-Za-z0-9_-]{1,50}$/.test(e)) { status('Type the AD environment name first (letters, digits, _ and -).'); env.focus(); return; }
+        addLine(row.value + '=' + e); return;
+      }
+      addLine(row.value);
+    };
+    var btn = el('button', { type: 'button', class: 'secondary', text: src.label, onclick: function () {
+      box.hidden = !box.hidden;
+      if (!box.hidden && !box.firstChild) {
+        if (role) box.appendChild(el('label', { class: 'smeta' }, 'Role ', role));
+        if (env) box.appendChild(el('label', { class: 'smeta' }, 'AD environment ', env));
+        if (src.pickList) staticPicker(box, src.pickList, onPick); else dirPicker(box, src.kinds, { mail: !!src.mail, onPick: onPick });
+      }
+      if (!box.hidden) { var i = box.querySelector('input[type=search]'); if (i) i.focus(); }
+    } });
+    return el('div', null, el('div', { class: 'toolbar' }, btn, el('span', { class: 'smeta', text: 'or type ' + (src.pickList ? 'a value or a pattern' : 'a value') + ' on its own line' })), box);
+  }
+  // a search over a known list (GET /api/pick): the tag values, the identity report's columns
+  function staticPicker(box, list, onPick) {
+    var inp = el('input', { type: 'search', placeholder: 'Type to search', 'aria-label': 'Search the list' });
+    var out = el('div', { class: 'cap-pick-list' }), msg = el('div', { class: 'smeta', text: 'Loading ...' });
+    var all = [];
+    var draw = function () {
+      var q = inp.value.trim().toLowerCase(); clear(out);
+      var hit = all.filter(function (x) { return !q || String(x.value).toLowerCase().indexOf(q) >= 0; }).slice(0, 50);
+      hit.forEach(function (x) { out.appendChild(el('div', { class: 'cap-pick-row' }, el('button', { type: 'button', class: 'link', text: x.value, onclick: function () { onPick(x); } }), x.detail ? el('span', { class: 'smeta', text: x.detail }) : null)); });
+      msg.textContent = all.length ? (hit.length ? fmtNum(hit.length) + ' shown of ' + fmtNum(all.length) : 'Nothing on the list matches - type the value itself.') : 'The list is empty - type the value itself.';
+    };
+    inp.addEventListener('input', draw);
+    box.appendChild(inp); box.appendChild(msg); box.appendChild(out);
+    api('GET', '/api/pick?' + qs({ list: list })).then(function (d) { all = d.rows || []; draw(); }).catch(function (e) { msg.textContent = 'Could not load the list: ' + friendlyError(e); });
+  }
+  // the people store's picker: search as you type; "Look it up in the tenant" (Admin) when the list holds too little, its
+  // answer followed until it is in (or failed) - NO-SILENT-ACTION-1
+  function dirPicker(box, kinds, opts) {
+    opts = opts || {};
+    var inp = el('input', { type: 'search', placeholder: 'Type part of a name' + (kinds.indexOf('user') >= 0 ? ' or a user principal name' : ''), 'aria-label': 'Search the directory list', autocomplete: 'off' });
+    var out = el('div', { class: 'cap-pick-list' }), msg = el('div', { class: 'smeta' });
+    var look = el('button', { type: 'button', class: 'secondary', text: 'Look it up in the tenant', hidden: true });
+    var timer = null, poll = null, polls = 0, q = '';
+    var alive = function () { return document.body.contains(box); };
+    var draw = function (rows) {
+      clear(out);
+      (rows || []).forEach(function (x) {
+        out.appendChild(el('div', { class: 'cap-pick-row' }, el('button', { type: 'button', class: 'link', text: x.name || x.value, onclick: function () { if (opts.onPick) opts.onPick(x); } }),
+          el('span', { class: 'chip-kind', text: x.kind }), el('span', { class: 'smeta', text: x.value !== x.name ? x.value + (x.detail ? ' · ' + x.detail : '') : (x.detail || '') })));
+      });
+    };
+    var lookKind = function () { return kinds.length > 1 && /@/.test(q) && kinds.indexOf('user') >= 0 ? 'user' : kinds[0]; };
+    var search = function () {
+      if (poll) { clearTimeout(poll); poll = null; }
+      api('GET', '/api/directory/find?' + qs({ kind: kinds.join(','), q: q, mail: opts.mail ? '1' : '' })).then(function (j) {
+        if (!alive()) return;
+        var rows = j.rows || [], lk = j.lookup;
+        draw(rows);
+        var t = rows.length ? fmtNum(rows.length) + ' found in the directory list.' : (q ? 'Nothing in the directory list matches.' : 'Type part of a name.');
+        if (lk && lk.status === 'Pending') {
+          t = 'Looking "' + q + '" up in the tenant - about a minute.';
+          if (polls++ < 18) poll = setTimeout(function () { if (alive()) search(); }, 10000);
+          else t = 'No answer yet - the engine answers at its next check (within 5 minutes). Search again later.';
+        } else if (lk && lk.status === 'Failed') t += ' The lookup in the tenant failed: ' + lk.error;
+        else if (lk && lk.status === 'Done' && !rows.length) t = 'Looked up in the tenant: nothing matches "' + q + '".';
+        msg.textContent = t;
+        look.hidden = !(isRole('Admin') && q.length >= 2 && rows.length < 5 && !(lk && lk.status === 'Pending'));
+      }).catch(function (e) {
+        if (!alive()) return;
+        draw([]);
+        if (e.status === 503) msg.textContent = 'The directory list is not filled yet (directory-unavailable): the engine fills it at its next daily collect. ' + (isRole('Admin') ? 'Look the name up in the tenant now, or type the value.' : 'Type the value.');
+        else msg.textContent = 'Could not search: ' + friendlyError(e);
+        look.hidden = !(isRole('Admin') && q.length >= 2);
+      });
+    };
+    inp.addEventListener('input', function () { q = inp.value.trim(); polls = 0; if (timer) clearTimeout(timer); timer = setTimeout(search, 250); });
+    look.addEventListener('click', function () {
+      look.disabled = true; msg.textContent = 'Asking the engine to look "' + q + '" up ...';
+      api('POST', '/api/directory/lookup', { kind: lookKind(), q: q }).then(function (x) {
+        look.disabled = false; polls = 0;
+        msg.textContent = (x && x.text) || 'Looking this up - about a minute.';
+        poll = setTimeout(function () { if (alive()) search(); }, x && x.result === 'answered' ? 0 : 8000);
+      }).catch(function (e) { look.disabled = false; msg.textContent = 'Not looked up: ' + friendlyError(e); });
+    });
+    box.appendChild(el('div', { class: 'toolbar' }, inp, look)); box.appendChild(msg); box.appendChild(out);
+    search();
   }
 
   // ---- rules (DESIGN §5.9): one card per rule, no group number; a save that would break a reference is refused ------
@@ -683,8 +892,21 @@
 // ADMIN-WALK (2026-11-05): every job by a name people understand, not its internal one
 var JOB_NAMES = { Tick: 'Engine', UserTagging: 'User tagging', DeviceTagging: 'Device tagging', IdentityReport: 'Identity report', NamedLocations: 'Named locations (Azure service tags)',
   TamperMonitor: 'Tamper monitor', PolicyDeploy: 'Policy deploy', CAPolicyAnalyzer: 'CA Policy Analyzer', Config: 'Configuration changes', Uplink: 'Invardia support link',
-  Update: 'Update check', Backup: 'Backup', CaOptions: 'Conditional Access options from Graph' };
+  Update: 'Update check', Backup: 'Backup', CaOptions: 'Conditional Access options from Graph', SignInMethods: 'Sign-in methods',
+  SupportAccess: 'Invardia support access', Wake: 'Quick start of waiting work', TamperRestore: 'Tamper restore' };   // 2.1.90 UX-A: no internal name on the Runs page
 function jobName(j) { return JOB_NAMES[j] || textOf(j); }
+// 2.1.90 UX-C (owner 2026-12-05 "messages is not customer fiendly"): ONE map of the run / request / change states as people
+// read them - every 'cat' column, filter and text that shows a state uses it (the stored value stays the filter's key)
+var STATE_NAMES = { PartlyFailed: 'Partly done', Held: 'Stopped by the safety limit', Dispatched: 'Starting', Pending: 'Waiting', Queued: 'Queued',
+  Cancelled: 'Cancelled', Planned: 'Would change', Running: 'Running', Succeeded: 'Succeeded', Failed: 'Failed', Done: 'Done', Refused: 'Refused',
+  Applied: 'Written', Skipped: 'Skipped', Discarded: 'Discarded' };
+function stateName(s) { return STATE_NAMES[s] || textOf(s); }
+var MODE_NAMES = { Apply: 'Writes tags', Preview: 'Preview only' };
+function modeName(m) { return MODE_NAMES[m] || textOf(m); }
+// a table column's render for a state / mode field; a pagedTable filter's optionText from the same maps
+function stateCol(key) { return function (r) { return stateName(r[key]); }; }
+function modeCol(key) { return function (r) { return modeName(r[key]); }; }
+function stateOptionText(list) { var o = {}; list.forEach(function (s) { if (s) o[s] = stateName(s); }); return o; }
 // TICK-LOG-1: the engine check's decisions (eps.Run.SummaryJson of a Tick run) as rows; what it did in words
 var TICK_ACTIONS = { NotDue: 'Not due', Started: 'Started', Skipped: 'Skipped', Refused: 'Refused', StartFailed: 'Could not start' };
 function tickDecisions(json) {
@@ -718,6 +940,147 @@ function lastStartText(s) {
   if ((m = /^start failed: (.*)$/i.exec(t))) return 'Did not start: ' + m[1];
   if (/^started /i.test(t)) return el('span', { title: t, text: 'Started' });
   return t;
+}
+
+// ---- 2.1.90 UX-A: a problem shown the same way on every page ------------------------------------------------------
+// (owner 2026-12-05: "here it is red, but what is the problem", "where is the run now button", "i as admin need ... a
+// button to create or info about what is missing or cmdlets on how to fix"). failLine(what, why, actions): what failed,
+// why (the first error line, kept as the engine wrote it - an admin needs the real text - with a plain hint in front),
+// and the ways out. An action is { text, href } (a link) or { text, run, cls, title } (a button) or { note } (plain text).
+function failLine(what, why, actions) {
+  var acts = (actions || []).filter(function (a) { return a; });
+  var w = plainWhy(why);
+  return el('div', { class: 'failline' },
+    el('span', { class: 'failline-what', text: what }),
+    w.text ? el('span', { class: 'failline-why' }, ' - ', w.hint ? el('strong', { text: w.hint + ' ' }) : null, w.text) : null,
+    acts.length || w.link ? el('span', { class: 'failline-acts' }, acts.map(function (a) {
+      if (a.note) return el('span', { class: 'smeta', text: a.note });
+      if (a.href) return el('a', { href: a.href, title: a.title || null, text: a.text });
+      return el('button', { type: 'button', class: a.cls || 'secondary', title: a.title || null, text: a.text, onclick: a.run });
+    }), w.link ? el('a', { href: w.link[0], text: w.link[1] }) : null) : null);
+}
+// the error text as the engine wrote it (first line, without PowerShell's "Exception calling ..." wrapper), and - for the
+// errors an admin meets most - a plain hint and where to fix it
+var PLAIN_WHY = [
+  [/\b403\b|Forbidden|Authorization_RequestDenied|Insufficient privileges|AccessDenied/i, 'A permission is missing:', ['#optional', 'See which rights are missing (Optional components)']],
+  [/\b401\b|Unauthorized|AADSTS\d+/i, 'The engine could not sign in:', null],
+  [/\b429\b|throttl|TooManyRequests/i, 'Microsoft asked it to slow down (throttled) - the next run tries again:', null],
+  [/timed? ?out|timeout/i, 'It took too long (timeout):', null],
+  [/could not be read|not read\b/i, 'A source could not be read:', null],
+  [/mass-change guard/i, 'Held by the mass-change guard (more changes than the limits allow):', null]];
+function plainWhy(t) {
+  var s = textOf(t).split('\n')[0].replace(/^Exception calling "[^"]*" with "\d+" argument\(s\): /, '').replace(/^"|"$/g, '').trim();
+  if (!s) return { text: '', hint: '', link: null };
+  var hit = PLAIN_WHY.filter(function (p) { return p[0].test(s); })[0];
+  return { text: s, hint: hit ? hit[1] : '', link: (hit && hit[2]) || featureLinkOf(s) };
+}
+// the jobs that run by themselves in the background (the engine check, configuration changes, support access, sign-in
+// methods, the tamper monitor): the Runs list hides them unless "Show background checks" is ticked
+var BACKGROUND_JOBS = ['Tick', 'Config', 'SupportAccess', 'SignInMethods', 'TamperMonitor', 'Wake'];
+// Run now per kind of job (ADMIN-WALK: scope + Preview / Apply only where they mean something - tagging). SHARED (2.1.90
+// UX-A): the Jobs page, the attention list and a run's "What went wrong" start a job the same way. 'text' is what the
+// job does when it runs now (the confirm title and the tooltip); every button reads "Run now".
+var RUN_ONLY = { Backup: { text: 'Back up now', what: 'Stores every Conditional Access policy, named location and authentication strength, and the tagging configuration, now. It only reads the tenant.', ro: true },
+  CaOptions: { text: 'Read the options now', what: 'Reads which values Graph offers per Conditional Access setting, and the tenant\'s strengths, locations and roles. It only reads.', ro: true },
+  IdentityReport: { text: 'Run the report now', what: 'Builds a new identity report snapshot. It only reads the tenant and AD.', ro: true },
+  NamedLocations: { text: 'Run now', what: 'Reads the Azure service tags and updates the Azure.Network.ServiceTag.* named locations whose ranges changed (as on its schedule).', ro: false },
+  Uplink: { text: 'Send now', what: 'Sends Entra Policy Suite\'s health and run results to Invardia support now.', ro: false },
+  Update: { text: 'Check for an update now', what: 'Checks which release is approved for this install\'s ring, and installs it if it is newer (between runs, as on its schedule).', ro: false } };
+// SILENT-REFUSAL-1: a job whose feature is off says so at the click (feature: r.Job), and its outcome is followed
+function runOnlyNow(r) {
+  var ro = RUN_ONLY[r.Job];
+  withReason(ro.text + ': ' + jobName(r.Job), ro.what, function (reason) { return api('POST', '/api/jobs/' + r.Job + '/run', { mode: 'Apply', reason: reason }); }, { readOnly: ro.ro, feature: r.Job === 'Backup' ? null : r.Job });
+}
+// a tagging job on EVERYONE (the Jobs page has the scope picker): Preview writes nothing, Apply writes tags
+function tagRunAgain(job, mode) {
+  withReason((mode === 'Apply' ? 'Apply' : 'Preview') + ': ' + jobName(job), mode === 'Apply' ? 'The job CHANGES the directory for EVERYONE (the mass-change guard still applies).' : 'The job computes every change for EVERYONE and writes none.',
+    function (reason) { return api('POST', '/api/jobs/' + job + '/run', { mode: mode, reason: reason }); }, { readOnly: mode !== 'Apply', feature: mode === 'Apply' ? job : null });
+}
+// "Runs every 15 minutes by itself" - for a job nobody starts by hand
+function selfRunText(schedule) {
+  var t = schedText(schedule);
+  if (!t || textOf(schedule).trim().toLowerCase() === 'manual') return '';
+  return 'Runs ' + t.charAt(0).toLowerCase() + t.substring(1) + ' by itself';
+}
+// the way to start a job again: Run again (Admin), Analyze again for the analyzer, or - a job that runs by itself - when
+function runAgainAction(job, mode, schedule) {
+  if (job === 'CAPolicyAnalyzer') return { text: 'Analyze again', href: '#ca', title: 'The CA Policy Analyzer runs from its own page (Analyse now / a monitor)' };
+  if (isRole('Admin') && RUN_ONLY[job]) return { text: 'Run again', title: RUN_ONLY[job].text + ': ' + RUN_ONLY[job].what, run: function () { runOnlyNow({ Job: job }); } };
+  if (isRole('Admin') && (job === 'UserTagging' || job === 'DeviceTagging') && mode !== 'Undo') { var m = mode === 'Apply' ? 'Apply' : 'Preview'; return { text: 'Run again', title: m === 'Apply' ? 'Apply on everyone again (writes tags)' : 'Preview on everyone again (writes nothing)', run: function () { tagRunAgain(job, m); } }; }
+  var s = selfRunText(schedule);
+  return s ? { note: s } : null;
+}
+// "Mark as seen...": the run no longer counts as needing attention (the next run that fails counts again)
+function ackAction(runId, job) {
+  if (!isRole('Admin')) return null;
+  return { text: 'Mark as seen...', title: 'It no longer counts as needing attention; the next run that fails counts again', run: function () {
+    withReason('Mark as seen: ' + jobName(job), 'This run no longer counts as needing attention (the red number). The next run of the job that fails counts again. The mark is in the audit trail.',
+      function (reason) { return api('POST', '/api/runs/' + runId + '/ack', { reason: reason }); }, { onResult: function () { loadAttention(); } }); } };
+}
+// a tag run's sources it could not read, from its SummaryJson (the server's ConvertTo-EpsSourceGap): { UnknownTags, Sources }
+function sourceGapOf(json) {
+  var j = null; try { j = typeof json === 'string' ? JSON.parse(json) : json; } catch (e) { j = null; }
+  if (!j || Array.isArray(j) || !(Number(j.UnknownTags) > 0) || (j.Codes || []).indexOf('eps-src-0101') < 0) return null;
+  var names = Object.keys(j.Unavailable || {}).filter(function (k) { return !/^the condition .* failed$/.test(k) && !/^unknown condition type /.test(k); })
+    .map(function (k) { return k.replace(/\s+(were|was)\s+not\s+read.*$/, '').replace(/\s+not\s+read.*$/, '').trim(); });
+  if (!names.length) names = (j.Sources || []).map(String);
+  return { UnknownTags: Number(j.UnknownTags), Sources: names.filter(function (n, i) { return n && names.indexOf(n) === i; }) };
+}
+function sourceGapWords(g) { return g && g.Sources && g.Sources.length ? g.Sources.join(', ') : 'a source'; }
+var STATUS_WORDS = { Failed: 'failed', PartlyFailed: 'partly failed', Held: 'was held', Running: 'is still running', Cancelled: 'was cancelled' };
+// one line per run that needs attention (GET /api/runs/attention), with its ways out
+function attentionLine(it) {
+  var name = jobName(it.Job), what, why = it.FirstError || it.HeldReason || '';
+  if (it.Kind === 'unread') what = name + ' could not read ' + sourceGapWords(it.Unread) + ' - ' + fmtNum((it.Unread && it.Unread.UnknownTags) || 0) + ' tag(s) were left as they are this run, so the Matched counts are too low (' + fmtTime(it.StartedAtUtc) + ')';
+  else if (it.Kind === 'stuck') { what = name + ' has been running since ' + fmtTime(it.StartedAtUtc) + ' (over 3 hours)'; why = why || 'no end recorded - the engine closes a run that stopped making progress'; }
+  else what = name + ' ' + (STATUS_WORDS[it.Status] || textOf(it.Status).toLowerCase()) + ' ' + fmtTime(it.StartedAtUtc);
+  var acts = [{ text: 'Open the run', href: '#run/' + it.RunId }];
+  if (it.Kind !== 'unread') acts.push(runAgainAction(it.Job, it.Mode, it.Schedule));
+  if (it.Status === 'Held' && /^(User|Device)Tagging$/.test(it.Job)) acts.push(isRole('Admin') ? { text: 'Preview first', title: 'See every change the run would make, writing nothing', run: function () { tagRunAgain(it.Job, 'Preview'); } } : null, { text: 'The guard limits', href: '#settings/' + it.Job });
+  if (it.Status === 'PartlyFailed') acts.push({ text: 'Show the failed tag writes', href: '#changes/' + it.RunId + '/Failed' });
+  if (it.Kind === 'unread') acts.push({ text: 'Tagging Rules', href: '#rules/' + (it.Job === 'DeviceTagging' ? 'Device' : 'User') });
+  acts.push(ackAction(it.RunId, it.Job));
+  return failLine(what, why, acts);
+}
+// the box at the top of the Runs page (#runs/attention, and #runs when there is something): "Needs your attention (n)"
+function drawAttentionBox(host, always) {
+  return api('GET', '/api/runs/attention').then(function (a) {
+    var rows = a.rows || [];
+    if (!rows.length) { if (always) host.appendChild(el('div', { class: 'bar bar-info att-box' }, el('strong', { text: 'Nothing needs attention' }), ' - the last run of every job completed.')); return; }
+    host.appendChild(el('div', { class: 'bar bar-block att-box' }, el('h3', { text: 'Needs your attention (' + fmtNum(rows.length) + ')' }), rows.map(attentionLine)));
+  }).catch(function (e) { if (always) host.appendChild(el('div', { class: 'bar bar-warn', text: 'Could not read what needs attention: ' + e.message })); });
+}
+// a run's "What went wrong" box (the run page), before its raw log; null = nothing went wrong
+function whatWentWrong(r, log, changes) {
+  var gap = r.Status === 'Succeeded' ? sourceGapOf(r.SummaryJson) : null;
+  var stuck = r.Status === 'Running' && (Date.now() - new Date(r.StartedAtUtc).getTime()) > 3 * 3600 * 1000;
+  if (['Failed', 'PartlyFailed', 'Held'].indexOf(r.Status) < 0 && !gap && !stuck) return null;
+  var firstErr = (log || []).filter(function (l) { return l.Level === 'Error'; })[0], firstWarn = (log || []).filter(function (l) { return l.Level === 'Warning' && / not read/.test(textOf(l.Message)); })[0];
+  var acts = [], what, why;
+  if (gap) {
+    what = jobName(r.Job) + ' could not read ' + sourceGapWords(gap) + ' in this run, so the rules that need it decided nobody - ' + fmtNum(gap.UnknownTags) + ' tag(s) were left as they are and the Matched counts are too low';
+    why = firstWarn ? firstWarn.Message : '';
+    acts.push({ text: 'Tagging Rules', href: '#rules/' + (r.Job === 'DeviceTagging' ? 'Device' : 'User') });
+  } else if (stuck) {
+    what = 'This run has been running for over 3 hours'; why = 'no end recorded - the engine closes a run that stopped making progress';
+  } else {
+    what = 'This run ' + (STATUS_WORDS[r.Status] || r.Status);
+    why = firstErr ? firstErr.Message : r.HeldReason;
+    acts.push(runAgainAction(r.Job, r.Mode, null));
+    if (r.Status === 'Held' && /^(User|Device)Tagging$/.test(r.Job)) {
+      // a held run is released by changing its rules or the guard limits - no route lets a run past the guard (a request
+      // cannot carry an approval: EPS full review 2026-11-26), so the page offers none
+      if (isRole('Admin')) acts.push({ text: 'Preview first', title: 'See every change the run would make, writing nothing', run: function () { tagRunAgain(r.Job, 'Preview'); } });
+      acts.push({ text: 'Change the guard limits', href: '#settings/' + r.Job }, { note: 'A held run is released by changing the rules or the guard limits, then running again.' });
+    }
+    if (r.Status === 'PartlyFailed') {
+      var nf = ((changes || []).filter(function (c) { return c.Status === 'Failed'; })[0] || {}).Count || r.Failed || 0;
+      acts.push({ text: 'Show the ' + fmtNum(nf) + ' failed tag write' + (nf === 1 ? '' : 's'), href: '#changes/' + r.RunId + '/Failed' });
+    }
+  }
+  if (r.AckedAtUtc) acts.push({ note: 'Marked as seen by ' + textOf(r.AckedBy) + ' ' + fmtTime(r.AckedAtUtc) + '.' });
+  else acts.push(ackAction(r.RunId, r.Job));
+  return el('div', { class: 'bar ' + (gap ? 'bar-warn' : 'bar-block') + ' att-box' }, el('h3', { text: 'What went wrong' }), failLine(what, why, acts));
 }
 function schedPicker(current, job) {
   var t = textOf(current).trim().toLowerCase(), m;
@@ -762,6 +1125,13 @@ function schedPicker(current, job) {
   function valueModeText(m) {
     return m === 'Last' ? 'the last matching rule wins' : m === 'Multiple' ? 'all matching values, comma-separated' : 'the first matching rule wins';
   }
+  // 2.1.90 UX-C (owner 2026-12-05 "where ae the menu item to manage the tag values"): next to every value picker, the way
+  // to the place where values are added; a rule editor dialog it sits in closes on the click (its unsaved edits stay
+  // nowhere - the person chose to leave)
+  function addValueLink() {
+    return el('a', { href: '#tagtypes', class: 'add-value-link', text: 'Missing a value? Add it under Tag types', onclick: function (ev) {
+      var d = ev.currentTarget.closest ? ev.currentTarget.closest('dialog') : null; if (d) { try { d.close(); } catch (e) { /* already closed */ } } } });
+  }
   function valueInput(tt, cur, label) {
     // owner 2026-11-09 ("then it should be a drop down here ... and not a text field"): a tag type WITH a value list is
     // picked from that list - nothing to type, so nothing the server refuses. A pattern entry (e.g. v1's Exchange_*)
@@ -790,10 +1160,27 @@ function schedPicker(current, job) {
       sel.value = curText ? fixed.filter(function (v) { return String(v.value).toLowerCase() === curText.toLowerCase(); })[0].value : '';
     }
     sel.addEventListener('change', function () { other.hidden = sel.value !== OTHER; if (!other.hidden) other.focus(); });
-    var hint = el('div', { class: 'smeta', text: 'The values of this tag type - add one on the Tag types page.' });
+    var hint = el('div', { class: 'smeta' }, addValueLink());
     // the caller reads .input.value: the picked value, or the typed one for "Other value matching ..."
     var proxy = {}; Object.defineProperty(proxy, 'value', { get: function () { return sel.value === OTHER ? other.value : sel.value; } });
     return { node: el('span', null, sel, other, hint), input: proxy };
+  }
+  // WIZARD-1 PICK (2.1.89): the known targets of a condition - TRUE / FALSE, the user types, the mailbox types, and for a
+  // UPN / mail pattern *@<verified domain> from the people store (GET /api/directory/find: SQL only)
+  var COND_TARGETS = { bool: ['TRUE', 'FALSE'], userType: ['Member', 'Guest'], recipient: ['UserMailbox', 'SharedMailbox', 'RoomMailbox', 'EquipmentMailbox', 'SchedulingMailbox', 'LinkedMailbox', 'MailUser', 'MailContact'] };
+  var condDomains = null;
+  function condTargetSuggest(d, tl) {
+    clear(tl);
+    if (!d) return;
+    var put = function (vals) { clear(tl); vals.forEach(function (v) { tl.appendChild(el('option', { value: v })); }); };
+    if (d.operator === 'boolMatch' || d.operator === 'boolEquals') { put(COND_TARGETS.bool); return; }
+    if (/UserType/i.test(d.id)) { put(COND_TARGETS.userType); return; }
+    if (/RecipientTypeDetails/i.test(d.id)) { put(COND_TARGETS.recipient); return; }
+    if (/UPN|Mail/i.test(d.id) && !/Mailbox/i.test(d.id)) {
+      var fill = function () { put(condDomains.map(function (x) { return '*@' + x; })); };
+      if (condDomains) { fill(); return; }
+      api('GET', '/api/directory/find?' + qs({ kind: 'domain', q: '' })).then(function (r) { condDomains = (r.rows || []).map(function (x) { return x.value; }); fill(); }).catch(function () { condDomains = []; });
+    }
   }
   function ruleEditor(ot, j, card, opts) {
     // card = an existing card (edit), a copy (duplicate) or {} (new); opts = { insertAfter, title, onDone }
@@ -844,10 +1231,19 @@ function schedPicker(current, job) {
         valHost.appendChild(el('div', { class: 'toolbar rf-val-tools' },
           el('button', { type: 'button', class: 'secondary', text: 'Same as AD-synced', title: 'Cloud users get the same value as AD-synced users', onclick: function () { setVal(cloudSel, vAD.input.value); cloudByHand = true; } }),
           el('button', { type: 'button', class: 'secondary', text: 'Use the cloud peer', title: 'Cloud users get the cloud counterpart of the AD-synced value (AD_Synced -> Cloud), when the tag type has it', onclick: function () { setVal(cloudSel, peerOf(vAD.input.value, true)); cloudByHand = true; } }),
-          el('span', { class: 'smeta', text: hasList ? 'Picking the AD-synced value proposes the cloud value (its peer, else the same). The values come from the tag type - add one on the Tag types page.' : 'Free text: picking the AD-synced value proposes the cloud value.' })));
+          el('span', { class: 'smeta' }, hasList ? 'Picking the AD-synced value proposes the cloud value (its peer, else the same). ' : 'Free text: picking the AD-synced value proposes the cloud value.', hasList ? addValueLink() : null)));
       } else { vDev = valueInput(tt, vDev ? vDev.input.value : card.TagValue, 'value (empty = clear the attribute)'); valHost.appendChild(vDev.node); }
     }
     tsel.addEventListener('change', drawValues); drawValues();
+    // 2.1.90 UX-C (owner 2026-12-05 "when can i see from the dropdown the new tagvalue i added. i have committed"): when
+    // the tag types are read again (a commit, the tab shown again) an open editor redraws its pickers - the picked values
+    // are kept, the new ones are offered
+    box._refreshTagTypes = function () {
+      var keep = tsel.value, have = {};
+      Array.prototype.forEach.call(tsel.options, function (o) { have[o.value] = 1; });
+      j.tagTypes.filter(function (t) { return (t.enabled || t.name === card.TagType) && !have[t.name]; }).forEach(function (t) { tsel.appendChild(el('option', { value: t.name, text: t.name + ' (' + t.attribute + ') - ' + valueModeText(t.valueMode) + (t.enabled ? '' : ' - switched off') })); });
+      tsel.value = keep; drawValues();
+    };
     var condHost = el('div', { class: 'conds' });
     var ctypes = j.conditionTypes;
     function condRow(c) {
@@ -859,9 +1255,11 @@ function schedPicker(current, job) {
       // tenant"), not typed; the group's display name goes in (v1's MemberOfGroup names the group)
       var gPick = el('div', { class: 'cap-pick', hidden: true }), gBtn = el('button', { type: 'button', class: 'secondary', text: 'Pick a group', hidden: true });
       gBtn.addEventListener('click', function () { gPick.hidden = !gPick.hidden; if (!gPick.hidden && !gPick.firstChild) capPicker(gPick, 'group', [], { known: {} }, function (v, name) { t.value = name || v; gPick.hidden = true; }, function () { return []; }); });
-      var showHelp = function () { var d = ctypes.filter(function (x) { return x.id === s.value; })[0]; help.textContent = d ? d.description + (d.modifiesValue ? ' (it also sets the value)' : '') : ''; gBtn.hidden = !/MemberOfGroup/i.test(s.value); if (gBtn.hidden) gPick.hidden = true; };
+      // WIZARD-1 PICK (2.1.89): a target with a known set of values offers them as a searchable list (a pattern can still be typed)
+      var tl = el('datalist', { id: 'ct-' + Math.random().toString(36).substring(2) }); t.setAttribute('list', tl.id);
+      var showHelp = function () { var d = ctypes.filter(function (x) { return x.id === s.value; })[0]; help.textContent = d ? d.description + (d.modifiesValue ? ' (it also sets the value)' : '') : ''; gBtn.hidden = !/MemberOfGroup/i.test(s.value); if (gBtn.hidden) gPick.hidden = true; condTargetSuggest(d, tl); };
       s.addEventListener('change', showHelp); showHelp();
-      var row = el('div', { class: 'cond' }, s, el('span', { class: 'cond-target' }, t, gBtn), el('button', { type: 'button', class: 'link', text: 'Remove', onclick: function () { condHost.removeChild(row); } }), help, gPick);
+      var row = el('div', { class: 'cond' }, s, el('span', { class: 'cond-target' }, t, tl, gBtn), el('button', { type: 'button', class: 'link', text: 'Remove', onclick: function () { condHost.removeChild(row); } }), help, gPick);
       row._read = function () { return { conditionType: s.value, target: t.value }; };
       condHost.appendChild(row);
     }
@@ -887,7 +1285,7 @@ function schedPicker(current, job) {
       var call = card.RuleId && !opts.insertAfter && !opts.restore ? function (reason) { b.reason = reason; b.expected = card.UpdatedAtUtc; return api('PUT', '/api/rules/' + ot + '/' + card.RuleId, b); }
         : function (reason) { b.reason = reason; if (opts.insertAfter) b.insertAfter = opts.insertAfter; return api('POST', '/api/rules/' + ot, b); };
       withReason(opts.title, j.queueOn ? 'The change waits in the commit queue until an admin commits it; nothing is written to the directory by saving.' : 'A preview on everyone is queued after the save (when the feature is on); nothing is written to the directory by saving.', function (reason) {
-        return call(reason).then(function (r) { if (opts.onSaved) opts.onSaved(); return r; }).catch(function (e) { errs.hidden = false; errs.textContent = 'Not saved: ' + e.message; throw e; });
+        return call(reason).then(function (r) { if (opts.onSaved) opts.onSaved(); return r; }).catch(function (e) { errs.hidden = false; errs.textContent = 'Not saved: ' + plainRefusal(e.message); throw e; });
       });
     };
     box.appendChild(el('div', { class: 'dlg-buttons' }, el('button', { type: 'button', class: 'secondary', text: 'Cancel', onclick: opts.onDone }), el('button', { type: 'button', text: 'Save', onclick: save })));
@@ -897,9 +1295,11 @@ function schedPicker(current, job) {
     // RULE-EDITOR: the editor opens as a WIDE dialog, not inside the narrow side panel; it closes on Cancel, Esc or a
     // save (the notice bar then follows the change)
     var d = el('dialog', { class: 'dlg-wide', 'aria-label': opts.title });
-    var closed = false;
-    var close = function () { if (closed) return; closed = true; try { d.close(); } catch (e) { /* already closed */ } if (d.parentNode) d.parentNode.removeChild(d); };
-    d.appendChild(ruleEditor(ot, j, card, Object.assign({}, opts, { onDone: function () { close(); if (opts.onDone) opts.onDone(); }, onSaved: close })));
+    var closed = false, ed = null;
+    var close = function () { if (closed) return; closed = true; RULES_LIVE.editors = RULES_LIVE.editors.filter(function (x) { return x.f !== (ed && ed._refreshTagTypes); }); try { d.close(); } catch (e) { /* already closed */ } if (d.parentNode) d.parentNode.removeChild(d); };
+    ed = ruleEditor(ot, j, card, Object.assign({}, opts, { onDone: function () { close(); if (opts.onDone) opts.onDone(); }, onSaved: close }));
+    d.appendChild(ed);
+    if (ed._refreshTagTypes) RULES_LIVE.editors.push({ ot: ot, j: j, f: ed._refreshTagTypes });   // 2.1.90 UX-C: redrawn when the tag types are read again
     d.addEventListener('close', close);
     document.body.appendChild(d);
     d.showModal();
@@ -949,7 +1349,9 @@ function schedPicker(current, job) {
     return out;
   }
   function drawQueue(p) {
-    p.appendChild(el('div', { class: 'guide', text: 'Changes to rules, tag types, tag values and condition types wait here until an admin commits them. A commit writes the chosen changes (each is checked again; one that someone changed meanwhile fails and says so) and then starts ONE tagging run on everyone, in the job\'s own mode - the mass-change guard still holds an unusually large run. Nothing is committed automatically. Discard keeps the change in the list as discarded.' }));
+    // 2.1.90 UX-C: two sentences first, the rest behind "Read more"
+    p.appendChild(guideMore('Changes to rules, tag types, tag values and condition types wait here until an admin commits them. Test them first, then Commit - new tag values are offered in the rule editors right after.',
+      'A commit writes the chosen changes (each is checked again; one that someone changed meanwhile fails and says so) and then starts ONE tagging run on everyone, in the job\'s own mode - the mass-change guard still holds an unusually large run. Nothing is committed automatically. Discard keeps the change in the list as discarded.'));
     return api('GET', '/api/queue').then(function (j) {
       if (!j.enabled) p.appendChild(el('div', { class: 'guide' }, 'The commit queue is switched off (', el('a', { href: '#settings/CommitQueue', text: 'Settings > Commit queue' }), '): saves are written at once.'));
       var pending = j.rows.filter(function (r) { return r.Status === 'Pending'; });
@@ -982,7 +1384,17 @@ function schedPicker(current, job) {
           if (own.length) notice(fmtNum(own.length) + ' of the chosen change(s) are yours - left for another admin (second approver).', 'warn');
         }
         var x = rows.map(function (r) { return r.Id; });
-        withReason('Commit ' + x.length + ' change(s)', 'The changes are written now, then the tagging run starts within 5 minutes: ' + effect(rows) + ' Test them first with Tagging > Test runs > "Test these staged changes".' + (j.secondApprover === 'all' ? ' A second approver is required: you cannot commit a change you staged.' : ''), function (reason) { return api('POST', '/api/queue/commit', { ids: x, reason: reason }); });
+        // 2.1.90 UX-C (owner 2026-12-05 "when can i see from the dropdown the new tagvalue i added. i have committed"):
+        // once a commit with tag types / values is done the rule editors are given them at once, and the result says so
+        var vals = queueTouchesValues(rows);
+        withReason('Commit ' + x.length + ' change(s)', 'The changes are written now, then the tagging run starts within 5 minutes: ' + effect(rows) + ' Test them first with Tagging > Test runs > "Test these staged changes".' + (j.secondApprover === 'all' ? ' A second approver is required: you cannot commit a change you staged.' : ''), function (reason) { return api('POST', '/api/queue/commit', { ids: x, reason: reason }); }, {
+          onResult: function (q) {
+            if (q.Status !== 'Done' || !vals) return;
+            var t = 'New values are in the rule editors now.';
+            if (q.Direct) resultNotice((q.StatusText ? String(q.StatusText).replace(/\.?\s*$/, '. ') : '') + t);
+            else pend.last = (pend.last ? String(pend.last).replace(/\.?\s*$/, '. ') : '') + t;
+            refreshRuleTagTypes();
+          } });
       };
       var bulk = isRole('Admin') ? [{ label: 'Commit selected', run: commit },
         { label: 'Discard selected', run: function (rows) { var x = rows.map(function (r) { return r.Id; });
@@ -1002,7 +1414,7 @@ function schedPicker(current, job) {
       p.appendChild(el('h3', { text: 'Waiting' }));
       p.appendChild(table(pending, cols, { sort: 'Id', dir: 1, bulk: bulk, empty: 'Nothing waiting.' }));
       p.appendChild(el('h3', { text: 'Committed and discarded' }));
-      p.appendChild(table(done, [{ key: 'Id', label: '#', type: 'num' }, { key: 'Status', label: 'State', type: 'cat', cls: stCell('Status') }].concat(cols.slice(1)).concat([
+      p.appendChild(table(done, [{ key: 'Id', label: '#', type: 'num' }, { key: 'Status', label: 'State', type: 'cat', cls: stCell('Status'), render: stateCol('Status') }].concat(cols.slice(1)).concat([
         { key: 'CommittedBy', label: 'Committed / discarded by', render: function (r) { return textOf(r.CommittedBy || r.DiscardedBy); } },
         { key: 'Error', label: 'Result', wrap: true, render: function (r) { return textOf(r.Error || r.DiscardReason || (r.Status === 'Applied' ? 'written' : '')); } }]), { sort: 'Id', dir: -1, empty: 'Nothing committed yet.' }));
     });
@@ -1111,7 +1523,7 @@ function schedPicker(current, job) {
     if (!chk.ok && bad.length && bad.length < ops.length) btns.appendChild(el('button', { type: 'button', class: 'secondary', text: 'Leave out the ' + fmtNum(bad.length) + ' refused change(s) and check again', onclick: function () { close(); reviewBatch(ot, j, ops.filter(function (o, i) { return bad.indexOf(i) < 0; }), title, done); } }));
     if (chk.ok) btns.appendChild(el('button', { type: 'button', text: j.queueOn ? 'Stage in the commit queue' : 'Apply', onclick: function () {
       close();
-      withReason(title, j.queueOn ? 'The changes wait in the commit queue as ONE entry until an admin commits it (checked again then); nothing is written by staging.' : 'The engine writes them within 5 minutes (checked again then); a preview on everyone follows when the feature is on.', function (reason) {
+      withReason(title, j.queueOn ? 'The changes wait in the commit queue as ONE entry until an admin commits it (checked again then); nothing is written by staging.' : 'They are written within 5 minutes (checked again then); a preview on everyone follows when the feature is on.', function (reason) {
         return api('POST', '/api/rules/' + ot + '/batch', { ops: ops, reason: reason }).then(function (r) { if (done) done(); return r; });
       });
     } }));
@@ -1156,7 +1568,7 @@ function schedPicker(current, job) {
     var errs = el('div', { class: 'errors', hidden: true });
     var fail = function (t) { errs.hidden = false; errs.textContent = t; };
     d.appendChild(el('h3', { text: 'Import ' + ot.toLowerCase() + ' rules from CSV' }));
-    d.appendChild(el('div', { class: 'smeta', text: 'Reading the file writes nothing: you see every change first, then stage it in the commit queue. v2 = this app\'s export (a row with a RuleId changes that rule, a row without one is a new rule placed after the row above it). v1 = the old tagging files, read as the setup import reads them (v1\'s grouping and hints). A demo file is never read.' }));
+    d.appendChild(el('div', { class: 'smeta', text: 'Reading the file writes nothing: you see every change first, then stage it in the commit queue. v2 = this app\'s export (a row with a RuleId changes that rule, a row without one is a new rule placed after the row above it). v1 = the old tagging files, read as the setup import reads them (v1\'s grouping and hints).' }));
     d.appendChild(el('div', { class: 'form' }, el('label', null, 'Format ', fmt), el('label', { class: 'wide' }, 'File ', file), opt2, opt1, opt3));
     d.appendChild(errs);
     d.appendChild(el('div', { class: 'dlg-buttons' }, el('button', { type: 'button', class: 'secondary', text: 'Cancel', onclick: close }), el('button', { type: 'button', text: 'Read the file', onclick: function () {
@@ -1501,7 +1913,7 @@ function schedPicker(current, job) {
         var sv = el('input', { type: 'text', 'aria-label': 'Value to set', placeholder: 'value', maxlength: '1024' }); sv.value = G.setVal;
         sv.addEventListener('input', function () { G.setVal = sv.value; });
         // ADMIN-WALK-2: the bulk set says what it does ("In the selected rules, set the column ... to ...")
-        var g2 = el('span', { class: 'rg-grp', title: 'Writes one value into this column of every selected rule (on this page; staged with Review and stage)' }, 'In the selected rules, set ', sc, ' to ', sv, el('button', { type: 'button', class: 'secondary', text: 'Set in the selection', onclick: setValueSel }));
+        var g2 = el('span', { class: 'rg-grp', title: 'Writes one value into this column of every selected rule (on this page; staged with Review and stage)' }, 'In the selected rules, set ', sc, ' to ', sv, el('button', { type: 'button', class: 'secondary', text: 'Set in the selection', onclick: setValueSel }), ' ', addValueLink());   // 2.1.90 UX-C: the way to a missing value
         var mt = el('select', { 'aria-label': 'Move to' }, [['top', 'to the top'], ['bottom', 'to the bottom'], ['before', 'before #'], ['after', 'after #']].map(function (o) { return el('option', { value: o[0], text: o[1] }); })); mt.value = G.moveTo;
         var mr = el('input', { type: 'text', 'aria-label': 'Rule number', placeholder: '#', size: '4', maxlength: '6' }); mr.value = G.moveRef;
         mt.addEventListener('change', function () { G.moveTo = mt.value; }); mr.addEventListener('input', function () { G.moveRef = mr.value; });
@@ -1612,10 +2024,42 @@ function schedPicker(current, job) {
   // grids. filter options" - the mock-up approved: "love it"). A grid grouped by persona (each rule = one condition
   // group, its conditions ANDed, the alternatives for a tag type ORed in run order), filters with counts, a side panel
   // for the selected rule, and the Test run button (TAG-TEST). Staged changes from the commit queue show in place.
-  var RULES = { view: store.get('eps.rules.view', 'cards'), groupBy: store.get('eps.rules.groupBy', 'persona'), q: '',tags: {}, states: {}, conds: {}, open: {}, sel: null, tryReq: null, tryOut: null };
+  // TAGTYPES-PAGE-1 (2.1.89): the v1 layout (one row per rule) is the default view
+  var RULES = { view: store.get('eps.rules.view', 'table'), groupBy: store.get('eps.rules.groupBy', 'persona'), q: '',tags: {}, states: {}, conds: {}, open: {}, sel: null, tryReq: null, tryOut: null };
   var RULE_STATE_TEXT = { off: 'Off', staged: 'Staged - not applied', hint: 'Hint', on: 'On' };
+  // 2.1.90 UX-C (owner 2026-12-05 "when can i see from the dropdown the new tagvalue i added. i have committed"): the
+  // rules page's tag types (j.tagTypes, what the rule editor and the grid pick from) are read again after a commit and
+  // whenever the tab is shown again - updated IN PLACE, so the grid's next edit and every open rule editor offer the new
+  // values at once, without a reload and without losing the grid's unsaved edits
+  // editors: the open rule editors { j: the answer they were drawn from, f: redraw their pickers }
+  var RULES_LIVE = { ot: null, j: null, editors: [] };
+  function syncRuleTagTypes(tagTypes) {
+    var same = function (a) { return a === tagTypes; };
+    [RULES_LIVE.j].concat(RULES_LIVE.editors.map(function (x) { return x.j; })).forEach(function (oj) {
+      if (oj && oj.tagTypes && !same(oj.tagTypes)) { oj.tagTypes.length = 0; Array.prototype.push.apply(oj.tagTypes, tagTypes); }
+    });
+    RULES_LIVE.editors.forEach(function (x) { try { x.f(); } catch (e) { /* one editor never stops the others */ } });
+  }
+  function refreshRuleTagTypes() {
+    if (!RULES_LIVE.j || current().id !== 'rules') return Promise.resolve(false);
+    var lj = RULES_LIVE.j;
+    return api('GET', '/api/rules?objectType=' + RULES_LIVE.ot).then(function (n) {
+      if (RULES_LIVE.j !== lj || !n || !n.tagTypes) return false;
+      syncRuleTagTypes(n.tagTypes.slice());
+      return true;
+    }).catch(function () { return false; });
+  }
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible') refreshRuleTagTypes(); });
+  // a queue row that adds, changes or removes tag types or values (also a grid batch that adds values, the v1 import)
+  function queueTouchesValues(rows) {
+    return rows.some(function (r) { return r.Entity === 'TagType' || r.Entity === 'TagValue' || (r.Op === 'Batch' && /"op"\s*:\s*"addvalue"/.test(textOf(r.BodyJson))); });
+  }
   function drawRules(p, ot, j) {
     var admin = isRole('Admin'), S = RULES;
+    // a redraw (after any change) brings fresh tag types: an editor still open from the last draw gets them too
+    RULES_LIVE.editors = RULES_LIVE.editors.filter(function (x) { return x.ot === ot; });
+    RULES_LIVE.ot = ot; RULES_LIVE.j = j;
+    if (RULES_LIVE.editors.length) syncRuleTagTypes(j.tagTypes.slice());
     var attr = {}; j.tagTypes.forEach(function (t) { attr[t.name] = t.attribute; });
     var ttNames = j.tagTypes.filter(function (t) { return t.enabled; }).map(function (t) { return t.name; });   // the test run's tag types
     var valueOf = function (r) { return ot === 'User' ? (textOf(r.TagValueAD) === textOf(r.TagValueCloud) ? (textOf(r.TagValueAD) || '-') : 'AD ' + (textOf(r.TagValueAD) || '-') + ' / cloud ' + (textOf(r.TagValueCloud) || '-')) : (textOf(r.TagValue) || '(clear)'); };
@@ -1659,9 +2103,9 @@ function schedPicker(current, job) {
       group.value = S.groupBy;
       var bar = el('div', { class: 'toolbar rx-bar' },
         el('span', { class: 'rx-seg' }, el('a', { href: '#rules/User', class: ot === 'User' ? 'on' : null, text: 'User tagging rules' }), el('a', { href: '#rules/Device', class: ot === 'Device' ? 'on' : null, text: 'Device tagging rules' })),
-        el('span', { class: 'rx-seg', role: 'group', 'aria-label': 'View' }, [['cards', 'Groups'], ['grid', 'Grid (Excel-like)']].map(function (v) {
+        el('span', { class: 'rx-seg', role: 'group', 'aria-label': 'View' }, [['table', 'One row per rule (v1)'], ['cards', 'Groups'], ['grid', 'Grid (Excel-like)']].map(function (v) {
           return el('button', { type: 'button', class: S.view === v[0] ? 'on' : null, 'aria-pressed': S.view === v[0] ? 'true' : 'false', text: v[1], onclick: function () { S.view = v[0]; store.set('eps.rules.view', v[0]); build(queue); } }); })),
-        el('label', { class: 'rx-search' }, 'Search ', search), S.view === 'grid' ? null : el('label', null, 'Group by ', group),
+        el('label', { class: 'rx-search' }, 'Search ', search), S.view === 'grid' || S.view === 'table' ? null : el('label', null, 'Group by ', group),
         admin ? el('button', { type: 'button', text: 'New rule', onclick: function () { side(null, 'new'); } }) : null,
         // TAG-TEST (owner 2026-11-05): test the rules on the people you pick, see per person why, then go live
         admin ? el('button', { type: 'button', class: 'secondary', text: 'Test run', onclick: function () { openTestRun(ot, j.tagTypes.filter(function (t) { return t.enabled; }).map(function (t) { return t.name; })); } }) : null,
@@ -1711,12 +2155,62 @@ function schedPicker(current, job) {
       filt.appendChild(el('button', { type: 'button', class: 'link', text: 'Clear filters', onclick: function () { S.q = ''; S.tags = {}; S.states = {}; S.conds = {}; build(queue); } }));
 
       var stCls = { off: 'rx-st rx-off', staged: 'rx-st rx-staged', hint: 'rx-st rx-hint', on: 'rx-st rx-on' };
+      var moveRule = function (r, d) { withReason('Move rule ' + r.id + ' ' + d, 'For a First tag type a rule higher up wins over the ones below it.', function (reason) { return api('POST', '/api/rules/' + ot + '/' + r.id + '/move', { direction: d, reason: reason }); }); };
+      // TAGTYPES-PAGE-1 (owner 2026-12-04 on v1's Identity_Tagging.csv, "yes fix that"): v1's structure - users and devices
+      // apart, ONE ROW PER RULE (= one v1 ConditionGroup, its conditions AND-ed), in run order: Persona -> the tag type with its
+      // extension attribute as a clear label -> the value for AD-synced / cloud users -> the conditions; the actions are real
+      // buttons; a long condition list and the hints fold under "More info"
+      var drawRuleTable = function (list) {
+        if (!list.length) { main.appendChild(el('div', { class: 'empty', text: rows.length ? 'No rule matches the filters.' : 'No rules yet. Import them (Grid > Import CSV: this app\'s export or the v1 files), or make a new rule.' })); return; }
+        var heads = ['#'].concat(ot === 'User' ? ['Persona'] : []).concat(['Tag type (attribute)', ot === 'User' ? 'Value AD-synced' : 'Value']).concat(ot === 'User' ? ['Value cloud'] : []).concat(['Conditions (all must match)', 'Matched', 'State']).concat(admin ? ['Actions'] : []);
+        var tb = el('tbody');
+        list.forEach(function (r) {
+          var c = r.card, st = stateOf(r), conds = r.conds || [];
+          var chips = el('div', { class: 'rx-chips' });
+          conds.slice(0, 3).forEach(function (x, ci) { if (ci) chips.appendChild(el('span', { class: 'rx-and', text: 'AND' })); chips.appendChild(el('span', { class: 'rx-chip' }, el('code', { text: x.ConditionType }), ' ', textOf(x.Target))); });
+          if (!conds.length) chips.appendChild(el('span', { class: 'smeta', text: '(no condition: matches every ' + (ot === 'User' ? 'user' : 'device') + ')' }));
+          if (conds.length > 3) {
+            var more = el('details', { class: 'rx-more' }, el('summary', { text: 'More info (' + fmtNum(conds.length - 3) + ' more condition' + (conds.length - 3 === 1 ? '' : 's') + ')' }));
+            conds.slice(3).forEach(function (x) { more.appendChild(el('div', { class: 'rx-chip rx-chip-l' }, el('span', { class: 'rx-and', text: 'AND' }), ' ', el('code', { text: x.ConditionType }), ' ', textOf(x.Target))); });
+            more.addEventListener('click', function (ev) { ev.stopPropagation(); });
+            chips.appendChild(more);
+          }
+          var stop = function (fn) { return function (ev) { ev.stopPropagation(); fn(); }; };
+          var tds = [el('td', { class: 'num', text: r.pos ? '#' + r.pos : 'new' })];
+          if (ot === 'User') tds.push(el('td', null, el('strong', { text: textOf(c.Persona) || '-' })));
+          tds.push(el('td', null, el('span', { text: textOf(r.tagType) }), ' ', el('span', { class: 'tt-attr', title: 'The extension attribute this tag is written to', text: attr[r.tagType] || 'no attribute' })));
+          if (ot === 'User') { tds.push(el('td', null, el('code', { text: textOf(c.TagValueAD) || '-' }))); tds.push(el('td', null, el('code', { text: textOf(c.TagValueCloud) || '-' }))); }
+          else tds.push(el('td', null, el('code', { text: textOf(c.TagValue) || '(clear)' })));
+          tds.push(el('td', null, chips));
+          tds.push(el('td', { class: 'num', text: r.matched === null || r.matched === undefined ? '-' : fmtNum(r.matched) }));
+          var hints = r.hints.length ? el('details', { class: 'rx-more' }, el('summary', { text: 'More info (' + fmtNum(r.hints.length) + ' hint' + (r.hints.length === 1 ? '' : 's') + ')' }), r.hints.map(function (h) { return el('div', { class: 'smeta', text: h.text }); })) : null;
+          if (hints) hints.addEventListener('click', function (ev) { ev.stopPropagation(); });
+          tds.push(el('td', null, el('span', { class: stCls[st], text: r.staged ? 'Staged: ' + r.staged : RULE_STATE_TEXT[st] }), hints));
+          if (admin) tds.push(el('td', { class: 'rx-v1-acts' }, r.id ? [
+            el('button', { type: 'button', class: 'secondary', text: 'Edit', onclick: stop(function () { openRuleEditor(ot, j, c, { title: 'Edit rule ' + r.id }); }) }),
+            el('button', { type: 'button', class: 'secondary', text: 'Duplicate', onclick: stop(function () { openRuleEditor(ot, j, Object.assign({}, c, { RuleId: null }), { insertAfter: r.id, title: 'New rule after rule ' + r.id + ' (a copy - change what differs)' }); }) }),
+            el('button', { type: 'button', class: 'secondary', text: 'Up', title: 'Move rule ' + r.id + ' up', 'aria-label': 'Move rule ' + r.id + ' up', onclick: stop(function () { moveRule(r, 'up'); }) }),
+            el('button', { type: 'button', class: 'secondary', text: 'Down', title: 'Move rule ' + r.id + ' down', 'aria-label': 'Move rule ' + r.id + ' down', onclick: stop(function () { moveRule(r, 'down'); }) }),
+            el('button', { type: 'button', class: 'danger', text: 'Delete', onclick: stop(function () { withReason('Delete rule ' + r.id, 'Objects it tagged keep their tag until another rule or the fallback changes it. Deleted rules can put it back.', function (reason) { return api('DELETE', '/api/rules/' + ot + '/' + r.id, { expected: c.UpdatedAtUtc, reason: reason }); }); }) })] : el('span', { class: 'smeta', text: 'staged' })));
+          var tr = el('tr', { class: 'rx-row' + (S.sel === r ? ' sel' : ''), tabindex: '0' }, tds);
+          var pick = function () { S.sel = r; drawMain(); side(r); };
+          tr.addEventListener('click', pick); tr.addEventListener('keydown', function (e) { if (e.key === 'Enter' && e.target === tr) pick(); });
+          tb.appendChild(tr);
+        });
+        main.appendChild(el('div', { class: 'rx-scroll' }, el('table', { class: 'rx-table rx-v1' }, el('thead', null, el('tr', null, heads.map(function (h) { return el('th', { scope: 'col', class: h === '#' || h === 'Matched' ? 'num' : null, text: h }); }))), tb)));
+      };
       var drawMain = function () {
         clear(main);
         var list = visible();
         main.appendChild(el('div', { class: 'rx-head' }, el('h2', { text: (ot === 'User' ? 'User' : 'Device') + ' tagging rules' }), el('span', { class: 'count', text: fmtNum(list.length) + ' of ' + fmtNum(rows.length) + ' rules' }),
           el('span', { class: 'smeta', text: 'Per tag type the FIRST matching rule wins, top down.' + (j.matchedRun ? ' Matched = objects the rule decided in the last run (' + j.matchedRun.mode + ', ' + fmtTime(j.matchedRun.startedAtUtc) + ').' : ' Matched shows after the next run on everyone.') })));
+        // 2.1.90 UX-A (owner 2026-12-05 "the 0 matched seems wrong"): the run behind the Matched counts could not read a
+        // source (Exchange, the licence list, group members) - the rules that need it decided nobody: say so above the counts
+        var mu = j.matchedRun && j.matchedRun.unread;
+        if (mu && mu.UnknownTags > 0) main.appendChild(el('div', { class: 'bar bar-warn', role: 'status' }, el('strong', { text: sourceGapWords(mu) + ' could not be read in that run' }),
+          ', so the rules that need it decided nobody - the Matched counts are too low (' + fmtNum(mu.UnknownTags) + ' tag(s) were left as they are). ', el('a', { href: '#run/' + j.matchedRun.runId, text: 'Open the run' })));
         if (S.view === 'grid') { drawRuleGrid(main, { ot: ot, j: j, admin: admin, list: list, all: rows, filtered: list.length !== rows.length, stateOf: stateOf, side: function (r) { S.sel = r; side(r); } }); return; }
+        if (S.view === 'table') { drawRuleTable(list); return; }
         var keys = {
           persona: [function (r) { return [r.persona]; }, function (r) { return r.tagType; }],
           tagtype: [function (r) { return [ot === 'User' ? r.tagType : r.tagType + ' = ' + r.value]; }, function (r) { return r.persona; }],
@@ -1844,7 +2338,8 @@ function schedPicker(current, job) {
     d.addEventListener('close', close);
     var noun = ot === 'User' ? 'users' : 'devices';
     d.appendChild(el('h3', { text: 'Test run - ' + noun }));
-    d.appendChild(el('div', { class: 'guide', text: 'Run the ' + ot.toLowerCase() + ' tagging rules on the ' + noun + ' you pick. Test writes nothing: you see per ' + (ot === 'User' ? 'person' : 'device') + ' every tag as it is now and as the rules would set it, and why. Apply to this scope writes the tags of exactly these ' + noun + '. From a good test you can go live: one run on everyone with the same rules. The scheduled runs go on as they are.' }));
+    d.appendChild(guideMore('Run the ' + ot.toLowerCase() + ' tagging rules on the ' + noun + ' you pick. Start with Test: it writes nothing and shows per ' + (ot === 'User' ? 'person' : 'device') + ' every tag as it is now and as the rules would set it, and why.',
+      'Apply to this scope writes the tags of exactly these ' + noun + '. From a good test you can go live: one run on everyone with the same rules. The scheduled runs go on as they are.'));
     var form = el('div', { class: 'rf-grid' });
     var row = function (label, node) { form.appendChild(el('div', { class: 'rf-l', text: label })); form.appendChild(el('div', { class: 'rf-c' }, node)); return node; };
     var kind = el('select', { 'aria-label': 'Who' }, TT_KINDS.filter(function (k) { return ot === 'User' || k[0] !== 'OU'; }).map(function (k) { return el('option', { value: k[0], text: k[1] }); }));
@@ -1862,7 +2357,7 @@ function schedPicker(current, job) {
       if (k === 'Objects' || k === 'Group' || k === 'OU') {
         list.placeholder = k === 'Group' ? 'the group\'s display name - one per line, at most 5 (its direct members)' : k === 'OU' ? 'OU=Pilot,OU=Users,DC=contoso,DC=com - one per line, at most 5' : (ot === 'User' ? 'anna@contoso.com - one per line (UPN, object id or display name)' : 'PC-0042 - one per line (name or object id)');
         whoBox.appendChild(list); whoBox.appendChild(count);
-        count.textContent = k === 'Objects' ? fmtNum(lines().length) + ' named' : 'the engine finds them and counts them in the result';
+        count.textContent = k === 'Objects' ? fmtNum(lines().length) + ' named' : 'found and counted when the test runs';
         // ADMIN-WALK-2: pick people / groups from the directory instead of typing them (the list stays for a paste)
         var pk = k === 'Group' ? 'group' : (k === 'Objects' && ot === 'User' ? 'user' : null);
         if (pk) {
@@ -1877,7 +2372,7 @@ function schedPicker(current, job) {
           });
           whoBox.appendChild(el('div', { class: 'toolbar' }, pickBtn)); whoBox.appendChild(pickHost);
         }
-      } else if (k === 'Filter') { whoBox.appendChild(el('span', null, prop, ' like ', pat)); whoBox.appendChild(el('span', { class: 'smeta', text: 'the engine counts who matches in the result' })); }
+      } else if (k === 'Filter') { whoBox.appendChild(el('span', null, prop, ' like ', pat)); whoBox.appendChild(el('span', { class: 'smeta', text: 'who matches is counted when the test runs' })); }
       else { whoBox.appendChild(saved); }
     };
     list.addEventListener('input', function () { if (kind.value === 'Objects') count.textContent = fmtNum(lines().length) + ' named'; });
@@ -1916,12 +2411,12 @@ function schedPicker(current, job) {
       go.disabled = true; close();
       api('POST', '/api/tagging/' + ot + '/testrun', { who: who, tagTypes: boxes.filter(function (b) { return b.checked; }).map(function (b) { return b.value; }), how: how, staged: rsS.checked, reason: reason.value.trim() })
         .then(function (r) { location.hash = '#tagtest/' + ot; afterAction(r, (how === 'Test' ? 'Test run on ' : 'Apply to ') + r.who); })
-        .catch(function (e) { notice('Refused: ' + e.message, 'warn'); });
+        .catch(function (e) { notice(friendlyError(e), 'warn'); });
     });
     d.appendChild(el('div', { class: 'toolbar' }, go, el('button', { type: 'button', class: 'secondary', text: 'Cancel', onclick: close })));
     document.body.appendChild(d); d.showModal();
   }
-  var TT_STATUS = { Planned: 'would change', Applied: 'written', Failed: 'failed', Queued: 'queued for the hybrid worker', Skipped: 'skipped', 'Already so': 'already so' };
+  var TT_STATUS = { Planned: 'would change', Applied: 'written', Failed: 'failed', Queued: 'queued for the hybrid worker', Skipped: 'skipped', 'Already so': '✔ correct in Entra' };
   function ttPerson(runId, p) {
     // one person: the whole decision - every rule top down, each condition's real value against its target
     var d = el('dialog', { class: 'dlg-wide', 'aria-label': p.name });
@@ -1936,7 +2431,7 @@ function schedPicker(current, job) {
       if (x.note) body.appendChild(el('div', { class: 'guide', text: x.note }));
       if (x.decisions && x.decisions.length) {
         body.appendChild(el('h4', { text: 'The tag per tag type' }));
-        body.appendChild(table(x.decisions.map(function (dd) { return { TagType: dd.TagType, Now: textOf(dd.Current), Wanted: textOf(dd.Wanted), Action: dd.Action === 'Change' ? 'would change' : dd.Action === 'Skipped' ? 'skipped: ' + textOf(dd.Why) : 'already so', By: dd.Persona ? 'rule for ' + dd.Persona : textOf(dd.Reason) }; }),
+        body.appendChild(table(x.decisions.map(function (dd) { return { TagType: dd.TagType, Now: textOf(dd.Current), Wanted: textOf(dd.Wanted), Action: dd.Action === 'Change' ? 'would change' : dd.Action === 'Skipped' ? 'skipped: ' + textOf(dd.Why) : '✔ correct in Entra', By: dd.Persona ? 'rule for ' + dd.Persona : textOf(dd.Reason) }; }),
           [{ key: 'TagType', label: 'Tag type' }, { key: 'Now', label: 'Now' }, { key: 'Wanted', label: 'The rules want' }, { key: 'Action', label: '', type: 'cat' }, { key: 'By', label: 'Decided by', wrap: true }], { sort: null }));
       }
       if (x.rules && x.rules.length) {
@@ -2019,7 +2514,8 @@ function schedPicker(current, job) {
           { key: 'tagType', label: 'Tag type', type: 'cat' },
           { key: 'value', label: 'The rule set', render: function (r) { return el('code', { text: r.value || '(empty)' }); } },
           { key: 'current', label: 'It had', render: function (r) { return el('code', { text: r.current || '(empty)' }); } },
-          { key: 'changed', label: '', type: 'cat', render: function (r) { return el('span', { class: r.changed ? 'c-warning' : 'c-good', text: r.changed ? (run.mode === 'Apply' ? 'changed' : 'would change') : 'already so' }); } }],
+          // 2.1.90 (owner 2026-12-05 "what does already so mean" / "maybe show as validated mark"): a check mark and what it means
+          { key: 'changed', label: 'Result', type: 'cat', render: function (r) { return r.changed ? el('span', { class: 'c-warning', text: run.mode === 'Apply' ? 'changed - written to Entra' : 'would change' }) : el('span', { class: 'c-good', title: 'Entra already had this value when the run read it - nothing to write', text: '✔ correct in Entra' }); } }],
           { sort: null, empty: 'No ' + noun + ' matches the search.' }));
         var pages = Math.max(1, Math.ceil(x.stored / x.pageSize));
         if (pages > 1) body.appendChild(el('div', { class: 'pager' },
@@ -2046,13 +2542,13 @@ function schedPicker(current, job) {
       p.appendChild(el('div', { class: 'guide', text: 'A test run tries the rules on the people you pick: Test writes nothing, Apply writes only their tags. Open one to see per person every tag and why. From a finished test of all tag types, Go live runs the same rules once on everyone. The scheduled tagging runs go on as they are.' }));
       if (!j.featureEnabled) p.appendChild(el('div', { class: 'bar bar-warn', text: (ot === 'User' ? 'User' : 'Device') + ' tagging is switched off (Settings): a test run is refused.' }));
       if (j.waiting.length) {
-        p.appendChild(el('h3', { text: 'Waiting for the engine (its next check, every 5 minutes)' }));
+        p.appendChild(el('h3', { text: 'Waiting to start (within 5 minutes)' }));
         p.appendChild(table(j.waiting, [{ key: 'kind', label: 'What', type: 'cat' }, { key: 'who', label: 'Who', wrap: true }, { key: 'status', label: 'Status', type: 'cat' }, { key: 'requestedBy', label: 'By' }, { key: 'requestedAtUtc', label: 'Asked', type: 'date' }], { sort: null }));
       }
       p.appendChild(el('h3', { text: 'Test runs and go lives' }));
       p.appendChild(table(j.rows, [
         { key: 'startedAtUtc', label: 'Started', type: 'date', render: function (r) { return el('a', { href: '#tagtest/run/' + r.runId }, timeEl(r.startedAtUtc)); } },
-        { key: 'kind', label: 'What', type: 'cat' }, { key: 'who', label: 'Who', wrap: true }, { key: 'status', label: 'Status', type: 'cat', cls: stCell('status') },
+        { key: 'kind', label: 'What', type: 'cat' }, { key: 'who', label: 'Who', wrap: true }, { key: 'status', label: 'Status', type: 'cat', cls: stCell('status'), render: stateCol('status') },
         { key: 'objects', label: 'In scope', type: 'num' }, { key: 'planned', label: 'Changes', type: 'num' }, { key: 'applied', label: 'Written', type: 'num' }, { key: 'failed', label: 'Failed', type: 'num' },
         { key: 'rulesSame', label: 'Rules', type: 'cat', render: function (r) { return el('span', { class: r.rulesSame ? 'c-good' : null, text: r.rulesSame ? 'as now' : 'changed since' }); } }],
         { sort: 'startedAtUtc', dir: -1, empty: 'No test run yet - start one from the rules (Test run).' }));
@@ -2086,7 +2582,7 @@ function schedPicker(current, job) {
         var acts = el('div', { class: 'toolbar' });
         if (j.kind !== 'Go live') {
           if (isRole('SuperAdmin')) acts.appendChild(el('button', { type: 'button', text: 'Go live - run these rules on everyone', disabled: !j.canGoLive, title: j.canGoLive ? null : j.goLiveWhy, onclick: function () {
-            withReason('Go live: ' + (ot === 'User' ? 'user' : 'device') + ' tagging on everyone', 'ONE Apply run on everyone with exactly the rules this test proved, at the engine\'s next check. It writes tags. The mass-change guard holds it if it changes too much. The scheduled runs go on as they are.', function (reason) { return api('POST', '/api/tagging/testruns/' + encodeURIComponent(runId) + '/golive', { reason: reason }); });
+            withReason('Go live: ' + (ot === 'User' ? 'user' : 'device') + ' tagging on everyone', 'ONE Apply run on everyone with exactly the rules this test proved, within 5 minutes. It writes tags. The mass-change guard holds it if it changes too much. The scheduled runs go on as they are.', function (reason) { return api('POST', '/api/tagging/testruns/' + encodeURIComponent(runId) + '/golive', { reason: reason }); });
           } }));
           if (isRole('Admin')) {
             acts.appendChild(el('button', { type: 'button', class: 'secondary', text: 'Test again', onclick: function () { withReason('Test again on the same people', 'A new test run: nothing is written.', function (reason) { return api('POST', '/api/tagging/' + ot + '/testrun', { fromRun: runId, how: 'Test', reason: reason }); }, { readOnly: true }); } }));
@@ -2123,12 +2619,26 @@ function schedPicker(current, job) {
   }
 
   // ---- tag types and their values (DESIGN §5.6a) -------------------------------------------------------------------
+  // the tag types as last read (the Tag types page, Get Started) - the attribute list says which attribute is in use
+  var TT_ALL = [];
   function tagTypeEditor(t, onDone) {
     var isNew = !t.Name;
     var box = el('div', { class: 'editor' }, el('h3', { text: isNew ? 'New tag type' : 'Edit ' + t.ObjectType.toLowerCase() + ' tag type ' + t.Name }));
     var ot = el('select', { 'aria-label': 'Object', disabled: !isNew }, el('option', { value: 'User', text: 'users' }), el('option', { value: 'Device', text: 'devices' })); ot.value = t.ObjectType || 'User';
     var name = el('input', { type: 'text', 'aria-label': 'Name', placeholder: 'e.g. Department', maxlength: 60, disabled: !isNew }); name.value = textOf(t.Name);
-    var attr = el('select', { 'aria-label': 'Attribute' }); for (var i = 1; i <= 15; i++) attr.appendChild(el('option', { value: 'extensionAttribute' + i, text: 'extensionAttribute' + i })); attr.value = t.Attribute || 'extensionAttribute10';
+    // WIZARD-1 PICK (2.1.89): extensionAttribute1..15, each said with the tag type that holds it (Active / Off) or "free"
+    var attr = el('select', { 'aria-label': 'Attribute' });
+    var attrFill = function () {
+      var keep = attr.value || t.Attribute || '';
+      clear(attr);
+      for (var i = 1; i <= 15; i++) {
+        var a = 'extensionAttribute' + i;
+        var u = TT_ALL.filter(function (x) { return x.ObjectType === ot.value && textOf(x.Attribute).toLowerCase() === a.toLowerCase() && x.Name !== t.Name; })[0];
+        attr.appendChild(el('option', { value: a, text: a + (u ? ' - used by ' + u.Name + (u.Enabled ? ' (Active)' : ' (Off)') : ' - free') }));
+      }
+      attr.value = keep || 'extensionAttribute10';
+    };
+    attrFill(); ot.addEventListener('change', attrFill);
     var mode = el('select', { 'aria-label': 'Value mode' }, ['First', 'Last', 'Multiple'].map(function (m) { return el('option', { value: m, text: m + ' - ' + valueModeText(m) }); })); mode.value = t.ValueMode || 'First';
     var multi = el('input', { type: 'checkbox' }); multi.checked = !!t.AllowMultiple;
     var en = el('input', { type: 'checkbox' }); en.checked = t.Enabled !== false;
@@ -2144,7 +2654,7 @@ function schedPicker(current, job) {
       var off = !isNew && t.Enabled && !en.checked;
       withReason(isNew ? 'Create tag type ' + name.value : 'Save tag type ' + t.Name, off ? 'Switched off, no rule sets this tag any more and the tamper monitor stops watching its attribute. Rules of it cannot be saved while it is off.' : 'The next run uses it.', function (reason) {
         return api('PUT', '/api/tagtypes/' + ot.value + '/' + encodeURIComponent(name.value.trim()), { attribute: attr.value, valueMode: mode.value, allowMultiple: multi.checked, enabled: en.checked, description: desc.value, fallbackAD: fa.value, fallbackCloud: fc.value, expected: isNew ? null : t.UpdatedAtUtc, reason: reason })
-          .catch(function (e) { errs.hidden = false; errs.textContent = 'Not saved: ' + e.message; throw e; });
+          .catch(function (e) { errs.hidden = false; errs.textContent = 'Not saved: ' + plainRefusal(e.message); throw e; });
       });
     } })));
     return box;
@@ -2183,6 +2693,7 @@ function schedPicker(current, job) {
   }
   function drawTagTypes(p, rows) {
     var admin = isRole('Admin'), panel = el('div');
+    TT_ALL = rows || [];
     if (admin) p.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', text: 'New tag type', onclick: function () { clear(panel).appendChild(tagTypeEditor({}, function () { clear(panel); })); } })));
     p.appendChild(panel);
     [['User', 'User tag types'], ['Device', 'Device tag types']].forEach(function (sec) {
@@ -2216,11 +2727,14 @@ function schedPicker(current, job) {
     var acts = el('div', { class: 'sacts' });
     if (admin) {
       acts.appendChild(el('button', { type: 'button', class: 'secondary', text: 'Edit', onclick: function () { clear(slot).appendChild(tagTypeEditor(t, function () { clear(slot); })); } }));
-      acts.appendChild(el('button', { type: 'button', class: 'secondary', text: 'Add value', onclick: function () {
+      // 2.1.90 UX-C (owner 2026-12-05 "where ae the menu item to manage the tag values"): "Add value" is at the END of the
+      // open values list - where a person looks for a missing value - not among the card's buttons
+      vals.appendChild(el('button', { type: 'button', class: 'secondary tt-addval', text: 'Add value', onclick: function () {
         var v = el('input', { type: 'text', 'aria-label': 'Value', maxlength: 1024 }), d = el('input', { type: 'text', 'aria-label': 'Description', placeholder: 'what it means', maxlength: 1000 }), pt = el('input', { type: 'checkbox' });
         clear(slot).appendChild(el('div', { class: 'editor' }, el('div', { class: 'form' }, el('label', null, 'Value ', v), el('label', { class: 'wide' }, 'Description ', d), el('label', null, pt, ' a pattern (wildcards, for generated values)')),
           el('div', { class: 'dlg-buttons' }, el('button', { type: 'button', class: 'secondary', text: 'Cancel', onclick: function () { clear(slot); } }), el('button', { type: 'button', text: 'Add', onclick: function () {
             withReason('Add a value to ' + t.Name, v.value, function (reason) { return api('PUT', '/api/tagtypes/' + t.ObjectType + '/' + encodeURIComponent(t.Name) + '/values', { value: v.value, description: d.value, isPattern: pt.checked, reason: reason }); }); } }))));
+        v.focus();
       } }));
       // On / Off through the tag type's own save (the same route as Edit > Save, every other field as stored)
       acts.appendChild(el('button', { type: 'button', class: t.Enabled ? 'danger' : '', text: t.Enabled ? 'Switch off' : 'Switch on', onclick: function () {
@@ -2229,8 +2743,10 @@ function schedPicker(current, job) {
       if (!t.Shipped) acts.appendChild(el('button', { type: 'button', class: 'danger', text: 'Delete', onclick: function () { withReason('Delete tag type ' + t.Name, 'Only a tag type without rules and values can be deleted.', function (reason) { return api('DELETE', '/api/tagtypes/' + t.ObjectType + '/' + encodeURIComponent(t.Name), { reason: reason }); }); } }));
     }
     var nVals = (t.Values || []).length;
-    var more = el('details', { class: 'tt-more' }, el('summary', { text: 'More info (' + fmtNum(nVals) + ' value' + (nVals === 1 ? '' : 's') + ')' }),
-      el('div', { class: 'smeta', text: 'Fallback: ' + tagTypeFallbackText(t) + '.' }), vals);
+    // 2.1.90 UX-C (owner 2026-12-05): the values are OPEN under "Values (n)"; only the fallback stays folded
+    var valsHead = el('div', { class: 'tt-vals-head', text: 'Values (' + fmtNum(nVals) + ')' });
+    var more = el('details', { class: 'tt-more' }, el('summary', { text: 'Fallback' }),
+      el('div', { class: 'smeta', text: 'Fallback: ' + tagTypeFallbackText(t) + '.' }));
     return el('div', { class: 'rule tt-card' + (t.Enabled ? '' : ' off') },
       el('div', { class: 'rhead' }, el('span', { class: 'slabel', text: t.Name }),
         el('span', { class: 'tt-state ' + (t.Enabled ? 'tt-on' : 'tt-off'), text: t.Enabled ? 'Active' : 'Off' }),
@@ -2239,7 +2755,7 @@ function schedPicker(current, job) {
       el('div', { class: 'tt-facts' }, el('span', { text: valueModeText(t.ValueMode) }), ' · ', el('a', { href: '#rules/' + t.ObjectType, text: fmtNum(t.Rules) + ' rule' + (Number(t.Rules) === 1 ? '' : 's') }),
         textOf(t.FallbackFromProperty) ? el('span', { class: 'tt-copies', text: ' · ' + tagTypeFallbackText(t) }) : null),
       t.Description ? el('div', { class: 'smeta', text: t.Description }) : null,
-      acts, more, slot);
+      acts, valsHead, vals, slot, more);
   }
 
   // ---- the customer's own condition types (DESIGN §5.6b kind 1) ---------------------------------------------------
@@ -2256,7 +2772,7 @@ function schedPicker(current, job) {
       clear(panel).appendChild(el('div', { class: 'editor' }, el('h3', { text: c.id ? 'Edit ' + c.id : 'New condition type' }),
         el('div', { class: 'form' }, el('label', null, 'For ', ot), el('label', null, 'Id ', id), el('label', null, 'Graph property ', prop), el('label', null, 'Compare ', op), el('label', null, 'Empty value ', g), el('label', null, en, ' enabled'), el('label', { class: 'wide' }, 'Description ', d)),
         el('div', { class: 'dlg-buttons' }, el('button', { type: 'button', class: 'secondary', text: 'Cancel', onclick: function () { clear(panel); } }), el('button', { type: 'button', text: 'Save', onclick: function () {
-          withReason((c.id ? 'Save ' : 'Create ') + (id.value || 'condition type'), 'The engine reads the property in its next run (one fetch for every rule).', function (reason) { return api('PUT', '/api/conditions/' + ot.value + '/' + encodeURIComponent(id.value.trim()), { property: prop.value, operator: op.value, guard: g.value, description: d.value, enabled: en.checked, reason: reason }); }); } }))));
+          withReason((c.id ? 'Save ' : 'Create ') + (id.value || 'condition type'), 'The next run reads the property (one fetch for every rule).', function (reason) { return api('PUT', '/api/conditions/' + ot.value + '/' + encodeURIComponent(id.value.trim()), { property: prop.value, operator: op.value, guard: g.value, description: d.value, enabled: en.checked, reason: reason }); }); } }))));
     };
     if (admin) p.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', text: 'New condition type', onclick: function () { edit({}); } })));
     p.appendChild(panel);
@@ -2417,7 +2933,7 @@ function schedPicker(current, job) {
           listBox.appendChild(el('label', { class: 'pitem pindent' }, cb, ' ', p.DisplayName, el('span', { class: 'skey', text: ' ' + textOf(p.State) }), out ? el('span', { class: 'mtag out', text: 'left out of this monitor' }) : null, tags));
         });
       });
-      if (!policies.length) listBox.appendChild(el('div', { class: 'smeta', text: 'No policy list yet: Refresh the list asks the engine to read it (read only).' }));
+      if (!policies.length) listBox.appendChild(el('div', { class: 'smeta', text: 'No policy list yet: Refresh the list reads it from your tenant (read only).' }));
       info();
     }
     var allOpen = el('button', { type: 'button', class: 'link', text: 'Expand all', onclick: function () { gnames.forEach(function (g) { st.open[g] = true; }); drawList(); } });
@@ -2425,7 +2941,7 @@ function schedPicker(current, job) {
     var noneBtn = el('button', { type: 'button', class: 'link', text: 'Clear', onclick: function () { st.picked = {}; st.personas = {}; st.excluded = {}; drawList(); } });
     var manageBtn = el('button', { type: 'button', class: 'secondary', text: 'Manage personas', onclick: function () { personaManager(data); } });
     filter.addEventListener('input', drawList);
-    var refresh = el('button', { type: 'button', class: 'link', text: 'Refresh the list', onclick: function () { withReason('Refresh the policy list', 'Read only: the engine reads the Conditional Access policies again.', function (reason) { return api('POST', '/api/ca/analyze', { listOnly: true, reason: reason }); }, { readOnly: true }); } });
+    var refresh = el('button', { type: 'button', class: 'link', text: 'Refresh the list', onclick: function () { withReason('Refresh the policy list', 'Read only: the Conditional Access policies are read again; nothing changes.', function (reason) { return api('POST', '/api/ca/analyze', { listOnly: true, reason: reason }); }, { readOnly: true }); } });
     var listInfo = el('span', { class: 'count' }, fmtNum(policies.length) + ' policies' + (policies.length ? ', read ' : ''), policies.length ? timeEl(policies[0].SeenAtUtc) : null, ' ', refresh);
 
     // 2. Which sign-ins: a period; the rest under More options (closed)
@@ -2481,7 +2997,7 @@ function schedPicker(current, job) {
       var b = read();
       if (wFrom.value || wTo.value) { if (!wFrom.value || !wTo.value) { notice('A fixed window needs both a from and a to.', 'warn'); return; } b.windowStart = isoUtc(wFrom.value); b.windowEnd = isoUtc(wTo.value); }
       if (!selection().length && !b.personas.length && !b.policyNumbers) { notice('Pick a persona or a policy first (step 1), or give policy numbers under More options.', 'warn'); return; }
-      withReason('Analyze ' + (st.mon ? 'monitor ' + st.mon + ': ' : '') + describe(b), 'Read only: the engine reads the policies and the sign-ins of ' + caPeriodText(b.lookbackHours) + ' and changes nothing.', function (reason) { b.reason = reason; return api('POST', '/api/ca/analyze', b); }, { readOnly: true, feature: 'CAPolicyAnalyzer' });
+      withReason('Analyze ' + (st.mon ? 'monitor ' + st.mon + ': ' : '') + describe(b), 'Read only: reads the policies and the sign-ins of ' + caPeriodText(b.lookbackHours) + ' and changes nothing.', function (reason) { b.reason = reason; return api('POST', '/api/ca/analyze', b); }, { readOnly: true, feature: 'CAPolicyAnalyzer' });
     }
     function save() {
       var n = st.mon || name.value.trim();
@@ -2533,7 +3049,7 @@ function schedPicker(current, job) {
     function list() {
       clear(body);
       body.appendChild(el('h3', { text: 'Personas' }));
-      body.appendChild(el('div', { class: 'smeta', text: 'A persona is a group of policies a monitor can name: picked policies and / or name rules (CA2 = every CA2xx, CA006 = the CA006 policies, CA6* = a wildcard). A monitor resolves its personas at each run, so a change here - or a new policy a rule takes - joins at its next run. A policy a rule takes can be unticked: it is left out of the persona. The starting list was made once from the built-in personas and your policies; change or delete any of them - an empty list stays empty.' + (data.seeded ? '' : ' (The starting list is made the first time the engine runs the analyzer or you change a persona.)') }));
+      body.appendChild(el('div', { class: 'smeta', text: 'A persona is a group of policies a monitor can name: picked policies and / or name rules (CA2 = every CA2xx, CA006 = the CA006 policies, CA6* = a wildcard). A monitor resolves its personas at each run, so a change here - or a new policy a rule takes - joins at its next run. A policy a rule takes can be unticked: it is left out of the persona. The starting list was made once from the built-in personas and your policies; change or delete any of them - an empty list stays empty.' + (data.seeded ? '' : ' (The starting list is made the first time the analyzer runs or you change a persona.)') }));
       body.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', text: 'New persona', onclick: function () { edit(null); } })));
       body.appendChild(table(data.personas.map(function (pe) { return { Name: pe.name, Source: pe.managed === false ? 'from the template (not managed yet - edit to manage it)' : (pe.source === 'custom' ? 'yours' : 'starting list'), Rules: (pe.rules || []).join(', '), Picked: (pe.policyIds || []).length, Out: (pe.excludeIds || []).length, Takes: (pe.takes || []).length, Monitors: (pe.monitors || []).join(', '), _pe: pe }; }), [
         { key: 'Name', label: 'Persona' }, { key: 'Rules', label: 'Name rules', wrap: true }, { key: 'Picked', label: 'Picked', type: 'num' }, { key: 'Out', label: 'Left out', type: 'num' }, { key: 'Takes', label: 'Takes now', type: 'num' },
@@ -2618,7 +3134,8 @@ function schedPicker(current, job) {
       p.appendChild(el('h3', { text: 'Monitors' }));
       // CA-MONPEND: a save the engine has not applied yet is not in the table - say it is on its way
       if ((all[1].pending || []).length) p.appendChild(el('div', { class: 'bar bar-info' }, caPendingText(all[1].pending) + ' ', el('button', { type: 'button', class: 'link', text: 'Reload', onclick: function () { render(); } })));
-      p.appendChild(el('div', { class: 'guide', text: 'A monitor is a saved analysis that runs on a schedule - several side by side, e.g. one per persona (Users-Internal, Admins, ...) and one for the global policies (CA00x). A persona takes all its policies, also ones added later. An alert mail goes out only when users are impacted, to the monitor\'s own recipients (a team) or else to the alert recipients in Settings. Edit loads a monitor into the form above.' }));
+      p.appendChild(guideMore('A monitor is a saved analysis that runs on a schedule and mails when users are impacted. Edit loads a monitor into the form above to change it.',
+        'Several run side by side, e.g. one per persona (Users-Internal, Admins, ...) and one for the global policies (CA00x). A persona takes all its policies, also ones added later. The alert mail goes to the monitor\'s own recipients (a team) or else to the alert recipients in Settings.'));
       var mcols = [{ key: 'Name', label: 'Monitor' }, { key: 'Schedule', label: 'Schedule' }, { key: 'Enabled', label: 'On', type: 'cat' },
         { key: 'Definition', label: 'Policies', wrap: true, render: function (m) { try { var d = JSON.parse(m.Definition); var ids = (d.policyIds || []).length; var old = (d.policyPrefixes || []).concat(d.policyPatterns || []); return [].concat((d.personas || []).map(function (x) { return 'persona ' + x; }), ids ? [ids + ' picked'] : [], old.length ? ['older series ' + old.join(', ')] : [], (d.excludePolicyIds || []).length ? [d.excludePolicyIds.length + ' left out'] : []).join(', ') + ((d.alertTo || []).length ? ' · alert to ' + d.alertTo.join(', ') : ''); } catch (e) { return ''; } } },
         { key: 'LastStartedUtc', label: 'Last start', type: 'date' }, { key: 'LastStartResult', label: 'Result', wrap: true }];
@@ -2645,12 +3162,12 @@ function schedPicker(current, job) {
       var d = el('dialog', { class: 'rg-dlg', 'aria-label': 'Pick the monitor' }); document.body.appendChild(d);
       var close = function () { if (d.open) d.close(); if (d.parentNode) d.parentNode.removeChild(d); };
       d.addEventListener('close', function () { if (d.parentNode) d.parentNode.removeChild(d); });
-      var pick = el('select', { 'aria-label': 'Monitor' }, mons.map(function (m) { return el('option', { value: m.Name, text: m.Name + (m.Enabled ? '' : ' (off)') + (waitFor(m.Name) ? ' (a change waits for the engine)' : '') }); }));
+      var pick = el('select', { 'aria-label': 'Monitor' }, mons.map(function (m) { return el('option', { value: m.Name, text: m.Name + (m.Enabled ? '' : ' (off)') + (waitFor(m.Name) ? ' (a change takes effect within 5 minutes)' : '') }); }));
       d.appendChild(el('h3', { text: (kind === 'add' ? 'Add ' : 'Remove ') + fmtNum(sel.length) + ' policy(ies) ' + (kind === 'add' ? 'to' : 'from') + ' a monitor' }));
       d.appendChild(el('div', { class: 'form' }, el('label', null, 'Monitor ', pick)));
       d.appendChild(el('div', { class: 'dlg-buttons' }, el('button', { type: 'button', class: 'secondary', text: 'Cancel', onclick: close }), el('button', { type: 'button', text: 'Next', onclick: function () {
         var m = mons.filter(function (x) { return x.Name === pick.value; })[0]; close(); if (!m) return;
-        if (waitFor(m.Name)) { notice('Monitor ' + m.Name + ' has a change waiting for the engine (its next check, within 5 minutes) - try again when it is applied, so this change does not overwrite it.', 'warn'); return; }
+        if (waitFor(m.Name)) { notice('Monitor ' + m.Name + ' has a change that takes effect within 5 minutes - try again after that, so this change does not overwrite it.', 'warn'); return; }
         var def = {}; try { def = JSON.parse(m.Definition || '{}') || {}; } catch (e) { def = {}; }
         var plan = caMonitorPlan(kind, def, sel, takes, pols);
         if (!plan.changed) { notice(plan.lines.join(' '), 'warn'); return; }
@@ -2663,7 +3180,7 @@ function schedPicker(current, job) {
   }
   // CA-MONPEND: the monitor saves / deletes the engine has not applied yet, in one sentence
   function caPendingText(waiting) {
-    return 'Waiting for the engine (it applies changes at its next check, every 5 minutes): ' + waiting.map(function (w) {
+    return 'Taking effect within 5 minutes: ' + waiting.map(function (w) {
       return (w.Method === 'DELETE' ? 'delete' : 'save') + ' monitor ' + w.Name + ' (requested ' + fmtTime(w.RequestedAtUtc) + (w.RequestedBy ? ' by ' + w.RequestedBy : '') + ')'; }).join('; ') + '.';
   }
   // the change to ONE monitor's definition and a plain line per policy - kept apart from the dialog so it can be read
@@ -2775,12 +3292,12 @@ function schedPicker(current, job) {
   // ADMIN-WALK-2: the audit trail in words - the action's area, then what was done; a target "Entity|key" as "Entity key";
   // the change as before -> after per field (never two raw JSON blobs)
   var AUDIT_AREA = { '': 'Area: any', access: 'Access', setting: 'Settings', rule: 'Tagging rules', rules: 'Tagging rules', tagtype: 'Tag types', tagvalue: 'Tag values', condition: 'Condition types', scope: 'Saved scopes',
-    queue: 'Commit queue', job: 'Jobs', tamper: 'Tamper', mail: 'Mail', audit: 'Audit', changes: 'Tag changes', runs: 'Runs', auth: 'Sign-in', web: 'Web requests', guard: 'Guards', identity: 'Identity report',
-    ca: 'Conditional Access', setup: 'Setup', update: 'Update', support: 'Invardia support', backup: 'Backups', v1import: 'Import v1', worker: 'Hybrid worker', optional: 'Optional components', onboarding: 'Get started', config: 'Configuration',
+    queue: 'Commit queue', job: 'Jobs', run: 'Jobs', tamper: 'Tamper', mail: 'Mail', audit: 'Audit', changes: 'Tag changes', runs: 'Runs', auth: 'Sign-in', web: 'Web requests', guard: 'Guards', identity: 'Identity report',
+    ca: 'Conditional Access', setup: 'Setup', update: 'Update', support: 'Invardia support', backup: 'Backups', v1import: 'Import v1', worker: 'Hybrid worker', optional: 'Optional components', onboarding: 'Get started', config: 'Configuration', directory: 'People and group search',
     view: 'Saved views', breakglass: 'Break-glass list' };
   var AUDIT_TEXT = { 'auth.signin': 'Signed in', 'auth.request.refused': 'Sign-in refused', 'web.request.refused': 'Request refused', 'guard.trip': 'A guard stopped a change', 'identity.view': 'Looked at the identity report',
     'ca.analysis.view': 'Looked at an analysis', 'queue.stage': 'Staged a change', 'queue.commit': 'Committed changes', 'queue.discard': 'Discarded changes', 'queue.discard-all': 'Discarded every waiting change',
-    'job.run.request': 'Asked for a job run', 'job.test.request': 'Started a test run', 'job.golive.request': 'Went live', 'job.run.undo': 'Undid a tagging run', 'config.request': 'Saved a change (applied by the engine)',
+    'job.run.request': 'Asked for a job run', 'job.test.request': 'Started a test run', 'job.golive.request': 'Went live', 'job.run.undo': 'Undid a tagging run', 'config.request': 'Saved a change',
     'tamper.event.accept': 'Accepted a foreign change', 'tamper.event.accept.request': 'Asked to accept a foreign change', 'tamper.event.restore.request': 'Asked to restore a value', 'tamper.event.restore': 'Restored a value' };
   function auditActionText(a) {
     var s = textOf(a); if (AUDIT_TEXT[s]) return AUDIT_TEXT[s];
@@ -2824,6 +3341,21 @@ function schedPicker(current, job) {
     hardwareOneTimePasscode: 'Hardware token code', mobilePhone: 'Phone (SMS / call)', alternateMobilePhone: 'Alternate phone', officePhone: 'Office phone', email: 'Email', fido2: 'FIDO2 security key',
     passKeyDeviceBound: 'Passkey (device-bound)', passKeyDeviceBoundAuthenticator: 'Passkey in Microsoft Authenticator', passKeyDeviceBoundWindowsHello: 'Passkey (Windows Hello)', windowsHelloForBusiness: 'Windows Hello for Business',
     temporaryAccessPass: 'Temporary Access Pass', securityQuestion: 'Security questions', appPassword: 'App password', password: 'Password', microsoftAuthenticatorOath: 'Authenticator code', macOsSecureEnclaveKey: 'macOS platform SSO key' };
+  // 2.1.90 UX-C (owner 2026-12-05 "messages is not customer fiendly"): an authentication strength's combinations
+  // (Graph's authenticationMethodModes, "fido2", "password,microsoftAuthenticatorPush") in the Entra admin center's names
+  var AUTH_MODE_TEXT = { password: 'Password', voice: 'Voice call', sms: 'SMS', hardwareOath: 'Hardware OATH token', softwareOath: 'Software OATH token',
+    fido2: 'FIDO2 security key', windowsHelloForBusiness: 'Windows Hello for Business', microsoftAuthenticatorPush: 'Microsoft Authenticator (push)',
+    deviceBasedPush: 'Microsoft Authenticator (passwordless phone sign-in)', temporaryAccessPassOneTime: 'Temporary Access Pass (one-time use)',
+    temporaryAccessPassMultiUse: 'Temporary Access Pass (multi-use)', temporaryAccessPass: 'Temporary Access Pass', microsoftAuthenticator: 'Microsoft Authenticator',
+    email: 'Email one-time passcode', x509CertificateSingleFactor: 'Certificate-based authentication (single-factor)',
+    x509CertificateMultiFactor: 'Certificate-based authentication (multifactor)', federatedSingleFactor: 'Federated single-factor', federatedMultiFactor: 'Federated multifactor', qrCodePin: 'QR code' };
+  // only the list after "allowed combinations:" / "combinations:" is turned into names (plain words elsewhere stay as they are)
+  function authMethodWords(t) {
+    var one = function (c) { return c.split(',').map(function (w) { w = w.trim(); return AUTH_MODE_TEXT[w] || ID_METHOD_TEXT[w] || w; }).join(' and '); };
+    return String(t === null || t === undefined ? '' : t).replace(/(combinations: )(.*)$/, function (m, a, rest) {
+      return a + rest.split(' -> ').map(function (side) { return side.split(' + ').map(one).join(' + '); }).join(' -> ');
+    });
+  }
   function idValText(col, v) {
     var s = String(v);
     if (!/method/i.test(String(col))) return s;
@@ -2917,7 +3449,7 @@ function schedPicker(current, job) {
         var box = el('div'); pane.appendChild(box);
         api('GET', '/api/identity/exposure').then(function (x) {
           if (!x.enabled || !x.setUp) {
-            box.appendChild(el('div', { class: 'bar bar-info', text: !x.setUp ? 'Not set up: run Initialize-EpsLogAnalytics.ps1 (it makes the table, the endpoint, the rule and the engine\'s two rights in your workspace), then switch on Settings > Identity report > Send the report to Log Analytics.' : 'Off: switch on Settings > Identity report > Send the report to Log Analytics (a SuperAdmin). The lists are read after the next report run.' }));
+            box.appendChild(el('div', { class: 'bar bar-info', text: !x.setUp ? 'Not set up: run Initialize-EpsLogAnalytics.ps1 (it makes the table, the endpoint, the rule and the two rights Entra Policy Suite needs in your workspace), then switch on Settings > Identity report > Send the report to Log Analytics.' : 'Off: switch on Settings > Identity report > Send the report to Log Analytics (a SuperAdmin). The lists are read after the next report run.' }));
             if (!x.run) return;
           }
           if (!x.run) { box.appendChild(el('div', { class: 'empty', text: 'Not read yet - the lists come after the next report run.' })); return; }
@@ -3030,7 +3562,7 @@ function schedPicker(current, job) {
             el('div', { class: 'dlg-buttons' }, el('button', { type: 'button', class: 'secondary', text: 'Cancel', onclick: function () { box.remove(); } }),
               el('button', { type: 'button', text: 'Save', onclick: function () {
                 api('PUT', '/api/identity/saved/' + (row ? row.ViewId : newUuid()), { name: nm.value, shared: sh.checked, isDefault: df.checked, definition: layoutOf() })
-                  .then(function (r) { notice(r.text); render(); }).catch(function (e) { notice('Refused: ' + e.message, 'warn'); }); } })));
+                  .then(function (r) { notice(r.text); render(); }).catch(function (e) { notice(friendlyError(e), 'warn'); }); } })));
           tools.parentNode.insertBefore(box, tools.nextSibling); nm.focus();
         };
         var tools = el('div', { class: 'toolbar' }, colBox, pr, pc, el('span', { class: 'count', text: 'Export:' }), exp('csv'), exp('xlsx'),
@@ -3134,7 +3666,7 @@ function schedPicker(current, job) {
     p.appendChild(seg);
   }
   function capReadButton() {
-    return el('button', { type: 'button', class: 'secondary', text: 'Read the policy list', onclick: function () { withReason('Read the Conditional Access policies again', 'Read only: the engine reads every policy and compares it with its template. Nothing in the tenant is changed.', function (reason) { return api('POST', '/api/ca/analyze', { listOnly: true, reason: reason }); }, { readOnly: true }); } });
+    return el('button', { type: 'button', class: 'secondary', text: 'Read the policy list', onclick: function () { withReason('Read the Conditional Access policies again', 'Read only: every policy is read and compared with its template. Nothing in the tenant is changed.', function (reason) { return api('POST', '/api/ca/analyze', { listOnly: true, reason: reason }); }, { readOnly: true }); } });
   }
   function capAdopt(r) {
     withReason('Adopt ' + r.DisplayName, 'Entra Policy Suite RECORDS that you adopt this policy as it is now: its body becomes the baseline the monitor compares with. Nothing in the tenant changes - not now, not later.', function (reason) {
@@ -3172,7 +3704,7 @@ function schedPicker(current, job) {
     document.body.appendChild(d); d.showModal();
     api('GET', '/api/capolicies/policies/' + encodeURIComponent(r.PolicyId) + '/stage-plan?' + qs({ to: to })).then(function (pl) {
       clear(body);
-      body.appendChild(el('div', { class: 'guide', text: 'This CHANGES the policy in your tenant: ' + textOf(pl.from) + ' -> ' + (to === 'Disabled' ? 'off' : to) + '. The engine applies it at its next check (within 5 minutes): it reads the policy again first and refuses if it changed since this view, or if the break-glass accounts would not stay excluded. Nothing else in the policy changes.' }));
+      body.appendChild(el('div', { class: 'guide', text: 'This CHANGES the policy in your tenant: ' + textOf(pl.from) + ' -> ' + (to === 'Disabled' ? 'off' : to) + '. It takes effect within 5 minutes: the policy is read again first and refuses if it changed since this view, or if the break-glass accounts would not stay excluded. Nothing else in the policy changes.' }));
       if (!pl.ok) {
         body.appendChild(el('p', { class: 'c-danger', text: 'Cannot move: ' + textOf(pl.reason) }));
         body.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', class: 'secondary', text: 'Close', onclick: close })));
@@ -3193,7 +3725,7 @@ function schedPicker(current, job) {
         var title = capMoveLabel(pl.from, to) + ': ' + r.DisplayName;
         notice('Sending: ' + title + ' ...');
         api('POST', '/api/capolicies/policies/' + encodeURIComponent(r.PolicyId) + '/stage', { to: to, expected: pl.expected, reason: reason.value.trim() })
-          .then(function (x) { afterAction(x, title); }).catch(function (e) { notice('Refused: ' + e.message, 'warn'); });
+          .then(function (x) { afterAction(x, title); }).catch(function (e) { notice(friendlyError(e), 'warn'); });
       });
       if (enforce) {
         // ADMIN-WALK (H): the analysis is right here - its last result, Analyze now, and the Analyzer with this policy ticked
@@ -3242,7 +3774,7 @@ function schedPicker(current, job) {
     return 'the sign-ins of the users it applied to';
   }
   function caAnalyseNow(policyId, name, win, onSent) {
-    withReason('Analyze ' + name, 'Read only: the engine reads the sign-ins of ' + win.text + ' where this policy applied - who it blocked or challenged (or would have, in report-only) - and changes nothing. The answer is on the CA Policy Analyzer page and on this page in a few minutes.', function (reason) {
+    withReason('Analyze ' + name, 'Read only: reads the sign-ins of ' + win.text + ' where this policy applied - who it blocked or challenged (or would have, in report-only) - and changes nothing. The answer is on the CA Policy Analyzer page and on this page in a few minutes.', function (reason) {
       return api('POST', '/api/ca/analyze', { personas: [], policyIds: [String(policyId).toLowerCase()], excludePolicyIds: [], policyNames: [], policyPrefixes: [], policyPatterns: [], mode: 'SignInLogs', lookbackHours: String(win.hours), sliceHours: '0',
         includeNonInteractive: false, includeGuests: false, includeDisabled: false, policyNumbers: '', policyStates: [], maxSignIns: '', reason: reason })
         .then(function (r) { if (onSent) onSent(); return r; });
@@ -3295,7 +3827,7 @@ function schedPicker(current, job) {
     var read = function () { return api('GET', '/api/ca/analyses?' + qs({ policy: policyId, pageSize: 1 })).then(function (d) { return (d.rows || [])[0]; }); };
     read().then(draw).catch(function () { box.textContent = 'Last analysis: could not be read.'; });
     box.refresh = function (sentAt) {
-      box.textContent = 'Analyzing ... the answer shows here when the engine is done (within a few minutes).';
+      box.textContent = 'Analyzing ... the answer shows here when it is done (within a few minutes).';
       var n = 0;
       var tick = function () {
         if (!box.isConnected || n++ > 40) return;
@@ -3468,7 +4000,7 @@ function schedPicker(current, job) {
       var ten = el('button', { type: 'button', class: 'secondary', text: 'Search the tenant' });
       ten.addEventListener('click', function () {
         var t = q.value.trim(); if (t.length < 2) { msg.textContent = 'Type at least 2 characters of the name first.'; q.focus(); return; }
-        ten.disabled = true; msg.textContent = 'The engine searches the tenant for names starting with "' + t + '" (reads only; within 5 minutes) ...';
+        ten.disabled = true; msg.textContent = 'Searching the tenant for names starting with "' + t + '" (reads only; within 5 minutes) ...';
         var since = new Date(Date.now() - 60000).toISOString();
         api('POST', '/api/directory/search', { kind: kind, q: t, reason: '' }).then(function (r) {
           var id = String(r.requestId || '').toLowerCase(), n = 0;
@@ -3477,14 +4009,14 @@ function schedPicker(current, job) {
               var row = (d.rows || []).filter(function (x) { return String(x.RequestId).toLowerCase() === id; })[0];
               if (row && row.Status === 'Done') { ten.disabled = false; msg.textContent = row.StatusText || 'Done.'; find(); return; }
               if (row && (row.Status === 'Failed' || row.Status === 'Refused')) { ten.disabled = false; msg.textContent = row.Status + ': ' + (row.StatusText || ''); return; }
-              if (++n < 90) setTimeout(poll, 4000); else { ten.disabled = false; msg.textContent = 'The engine has not answered yet - search again later.'; }
+              if (++n < 90) setTimeout(poll, 4000); else { ten.disabled = false; msg.textContent = 'No answer yet - search again in a minute.'; }
             }).catch(function () { if (++n < 90) setTimeout(poll, 4000); });
           };
           if (!id) { ten.disabled = false; msg.textContent = r && r.text ? r.text : 'Done.'; find(); return; }
           setTimeout(poll, 4000);
-        }).catch(function (e) { ten.disabled = false; msg.textContent = 'Refused: ' + e.message; });
+        }).catch(function (e) { ten.disabled = false; msg.textContent = friendlyError(e); });
       });
-      host.appendChild(el('div', { class: 'toolbar' }, ten, el('span', { class: 'smeta', text: 'not found above? the engine looks it up in the tenant' })));
+      host.appendChild(el('div', { class: 'toolbar' }, ten, el('span', { class: 'smeta', text: 'not found above? It is looked up in the tenant' })));
     }
     host.appendChild(msg); host.appendChild(list);
     find();
@@ -3526,7 +4058,7 @@ function schedPicker(current, job) {
     d.appendChild(el('h3', { text: title }));
     d.appendChild(el('div', { class: 'guide', text: (mode === 'Clone'
       ? 'A NEW policy, copied from this one with your changes. It is created OFF whatever this one\'s state is, and adopted - move it through the stages when it is ready.'
-      : 'Change any part of this policy. Check shows what changes before anything is sent; Apply CHANGES the policy in your tenant (the engine reads it again first and refuses if it changed since, or if the break-glass accounts would not stay excluded).')
+      : 'Change any part of this policy. Check shows what changes before anything is sent; Apply CHANGES the policy in your tenant (it is read again first; the change is refused if the policy changed since, or if the break-glass accounts would not stay excluded).')
       + ' Add picks users, groups, roles, applications and locations by name; the options of every other field come from Microsoft Graph' + (opts.discoveredAtUtc ? ' (read ' + fmtTime(opts.discoveredAtUtc) + ')' : ' (the list shipped with this release - the monthly read has not run yet)') + '.' }));
     var cx = { opts: opts, known: {} };
     Object.keys(names).forEach(function (k) { cx.known[k] = names[k]; cx.known[String(k).toLowerCase()] = names[k]; });
@@ -3565,7 +4097,7 @@ function schedPicker(current, job) {
     var as = el('select', { 'aria-label': 'Authentication strength' }, [el('option', { value: '', text: '(none)' })].concat(strengths.map(function (s) { return el('option', { value: s.id, text: s.name + (s.detail ? ' (' + s.detail + ')' : '') }); })));
     if (as0 && !strengths.some(function (s) { return s.id === as0; })) as.appendChild(el('option', { value: as0, text: (cx.known[as0] || as0) + ' (not in the last read)' }));
     as.value = as0; row('Require authentication strength', as);
-    if (tou0.length) row('Terms of use', el('span', { class: 'smeta', text: tou0.map(function (t) { return cx.known[t] || t; }).join(', ') + ' - kept as they are (the engine cannot read terms of use; change them in Advanced (JSON)).' }));
+    if (tou0.length) row('Terms of use', el('span', { class: 'smeta', text: tou0.map(function (t) { return cx.known[t] || t; }).join(', ') + ' - kept as they are (terms of use cannot be read here; change them in Advanced (JSON)).' }));
     var syncGrant = function () { var on = radios.grant.checked; ctlRow.querySelectorAll('input').forEach(function (i) { i.disabled = !on; }); op.disabled = !on; as.disabled = !on; };
     Object.keys(radios).forEach(function (k) { radios[k].addEventListener('change', syncGrant); }); syncGrant();
     // session
@@ -3626,7 +4158,7 @@ function schedPicker(current, job) {
         out.appendChild(table(pl.changes || [], [{ key: 'path', label: 'Setting', type: 'cat' }, { key: 'before', label: mode === 'Clone' ? 'This policy' : 'Now', wrap: true }, { key: 'after', label: mode === 'Clone' ? 'The copy' : 'After', wrap: true }], { empty: 'Only the name and the state.' }));
         var bg = pl.breakGlass || {};
         out.appendChild(el('p', { class: bg.ok === false ? 'c-danger' : null, text: 'Break-glass: ' + textOf(bg.text) + ' (checked again on the result before the change)' }));
-        if ((pl.unresolved || []).length) out.appendChild(el('ul', { class: 'hints' }, pl.unresolved.map(function (n) { return el('li', { text: 'looked up by the engine when it applies: ' + n }); })));
+        if ((pl.unresolved || []).length) out.appendChild(el('ul', { class: 'hints' }, pl.unresolved.map(function (n) { return el('li', { text: 'looked up in the tenant when it is applied: ' + n }); })));
         var reason = el('input', { type: 'text', placeholder: 'Reason (optional) - why this change', style: 'width:100%' });
         var ack = el('input', { type: 'checkbox' });
         var on = mode === 'Edit' && pl.stateAfter !== 'disabled';
@@ -3639,7 +4171,7 @@ function schedPicker(current, job) {
           notice('Sending: ' + t + ' ...');
           var payload = { policy: pending, expected: pl.expected, reason: reason.value.trim() };
           (mode === 'Clone' ? api('POST', '/api/capolicies/policies/' + encodeURIComponent(pol.PolicyId) + '/clone', payload) : api('POST', '/api/capolicies/policies/' + encodeURIComponent(pol.PolicyId) + '/edit', payload))
-            .then(function (x) { afterAction(x, t); }).catch(function (e) { notice('Refused: ' + e.message, 'warn'); });
+            .then(function (x) { afterAction(x, t); }).catch(function (e) { notice(friendlyError(e), 'warn'); });
         });
         if (on) out.appendChild(el('label', null, ack, ' I have checked who this policy is ON for after the change (the CA Policy Analyzer shows the sign-ins it would have blocked).'));
         out.appendChild(el('p', null, reason));
@@ -3682,7 +4214,7 @@ function schedPicker(current, job) {
         go.addEventListener('click', function () {
           go.disabled = true; close();
           notice('Sending: ' + o.title + ' ...');
-          o.send(pl, reason.value.trim(), stageSel ? stageSel.value : null, typed ? typed.value.trim() : null).then(function (x) { afterAction(x, o.title); }).catch(function (e) { notice('Refused: ' + e.message, 'warn'); });
+          o.send(pl, reason.value.trim(), stageSel ? stageSel.value : null, typed ? typed.value.trim() : null).then(function (x) { afterAction(x, o.title); }).catch(function (e) { notice(friendlyError(e), 'warn'); });
         });
         body.appendChild(el('p', null, reason));
         body.appendChild(el('div', { class: 'toolbar' }, go, el('button', { type: 'button', class: 'secondary', text: 'Cancel', onclick: close })));
@@ -3699,11 +4231,11 @@ function schedPicker(current, job) {
     box.appendChild(el('h4', { text: 'The new policy' }));
     box.appendChild(table(pl.rows || [], [{ key: 'path', label: 'Setting', type: 'cat' }, { key: 'value', label: 'Value', wrap: true }], { empty: 'Nothing.' }));
     var bg = pl.breakGlass || {};
-    box.appendChild(el('p', { class: bg.ok === false ? 'c-danger' : null, text: 'Break-glass: ' + textOf(bg.text) + ' (checked again by the engine on the result)' }));
+    box.appendChild(el('p', { class: bg.ok === false ? 'c-danger' : null, text: 'Break-glass: ' + textOf(bg.text) + ' (checked again on the result before anything is written)' }));
   }
   function capDeploy(t) {
     capPlanDialog({ title: 'Deploy ' + t.id + ' ' + t.version + ' as a new policy',
-      guide: 'Creates a NEW policy in your tenant from the template, as v1\'s Initial_Setup does: the groups it needs are created first when they are missing, then the policy - OFF, or report-only for the pilot group. It is adopted at once; move it through the stages from its page. The engine reads the tenant again first and refuses if the template is already there, a name or group cannot be found, or the break-glass accounts would not be excluded.',
+      guide: 'Creates a NEW policy in your tenant from the template, as v1\'s Initial_Setup does: the groups it needs are created first when they are missing, then the policy - OFF, or report-only for the pilot group. It is adopted at once; move it through the stages from its page. The tenant is read again first; it is refused if the template is already there, a name or group cannot be found, or the break-glass accounts would not be excluded.',
       stages: [['Initial', 'Initial - off'], ['Pilot1', 'Pilot1 - report-only for the pilot group']],
       load: function (stage) { return api('GET', '/api/catemplates/' + encodeURIComponent(t.id) + '/deploy-plan?' + qs({ stage: stage })); },
       show: capDeployShow, go: 'Create the policy',
@@ -3722,8 +4254,8 @@ function schedPicker(current, job) {
     box.appendChild(table(pl.changes || [], [{ key: 'policy', label: 'Policy', type: 'cat' }, { key: 'field', label: 'Setting', type: 'cat' }, { key: 'before', label: 'Now', wrap: true }, { key: 'after', label: 'After', wrap: true }], { empty: 'Nothing changes.' }));
   }
   var CAP_PAIR = {
-    promote: ['Promote', 'promote', 'The new version is turned ON in Prod first, then the old one OFF - it is kept, so Roll back can put it back as it is now. Both CHANGE in your tenant; the engine reads both again first and refuses if one changed since this view, or if the break-glass accounts would not stay excluded.'],
-    rollback: ['Roll back', 'rollback', 'The old version is turned back on as it was before the promote first, then the new one OFF (kept - promote it again when it is ready). Both CHANGE in your tenant; the engine reads both again first.'],
+    promote: ['Promote', 'promote', 'The new version is turned ON in Prod first, then the old one OFF - it is kept, so Roll back can put it back as it is now. Both CHANGE in your tenant; both are read again first; it is refused if one changed since this view, or if the break-glass accounts would not stay excluded.'],
+    rollback: ['Roll back', 'rollback', 'The old version is turned back on as it was before the promote first, then the new one OFF (kept - promote it again when it is ready). Both CHANGE in your tenant; both are read again first.'],
     removeold: ['Remove the old version', 'remove', 'DELETES the old version from your tenant. It must be off (after a promote). This cannot be rolled back from here: type its name to confirm.'] };
   function capPair(j, what) {
     var pol = j.policy, x = CAP_PAIR[what];
@@ -3819,7 +4351,7 @@ function schedPicker(current, job) {
   }
   function caRestoreDialog(backupId, ids) {
     capPlanDialog({ title: 'Put back from Conditional Access backup ' + backupId,
-      guide: 'Each policy is put back as it is in the backup: only the parts that differ are changed, and a policy that is no longer in your tenant is created again - always OFF, adopted, ready to move through the stages. The engine reads each policy again first, takes a backup of it as it is now, and refuses one that changed since this view or that would no longer exclude the break-glass accounts. This CHANGES your tenant.',
+      guide: 'Each policy is put back as it is in the backup: only the parts that differ are changed, and a policy that is no longer in your tenant is created again - always OFF, adopted, ready to move through the stages. Each policy is read again first and backed up as it is now; one is refused that changed since this view or that would no longer exclude the break-glass accounts. This CHANGES your tenant.',
       load: function () { return api('POST', '/api/backups/ca/' + backupId + '/restore-plan', { policyIds: ids }).then(function (pl) { pl.ok = (pl.items || []).some(function (r) { return r.ok && r.action !== 'none'; }); if (!pl.ok) pl.reason = 'nothing to put back: ' + ((pl.items || []).map(function (r) { return r.displayName + ' (' + textOf(r.reason || 'as in the backup already') + ')'; }).join('; ') || 'no policy'); return pl; }); },
       show: caRestoreShow, go: 'Put them back',
       send: function (pl, reason) { var todo = (pl.items || []).filter(function (r) { return r.ok && r.action !== 'none'; }), exp = {}; todo.forEach(function (r) { exp[r.policyId] = r.expected; });
@@ -3845,20 +4377,20 @@ function schedPicker(current, job) {
   function caObjectRestoreDialog(backupId, ids) {
     // UNDO-BACKUP left-over: named locations and authentication strengths put back (made again / their definition back)
     capPlanDialog({ title: 'Put back named locations and strengths from backup ' + backupId,
-      guide: 'Each one goes back as it is in the backup: one that is no longer in your tenant is made again, one that changed gets the backup\'s definition back. Nothing is deleted - one made after the backup stays. A built-in strength (Microsoft\'s) is never changed. The engine reads the tenant again first and takes a backup of what it changes. This CHANGES your tenant.',
+      guide: 'Each one goes back as it is in the backup: one that is no longer in your tenant is made again, one that changed gets the backup\'s definition back. Nothing is deleted - one made after the backup stays. A built-in strength (Microsoft\'s) is never changed. The tenant is read again first and what changes is backed up. This CHANGES your tenant.',
       load: function () { return api('POST', '/api/backups/ca/' + backupId + '/restore-other-plan', { objectIds: ids }).then(function (pl) { if (!pl.ok) pl.reason = 'nothing to put back: ' + ((pl.items || []).map(function (r) { return r.displayName + ' (' + textOf(r.reason || 'as in the backup already') + ')'; }).join('; ') || 'none picked'); return pl; }); },
       show: function (pl, box) {
         var s = pl.summary || {};
         box.appendChild(el('p', { text: fmtNum(s.create) + ' made again, ' + fmtNum(s.patch) + ' put back as in the backup, ' + fmtNum(s.same) + ' as in the backup already, ' + fmtNum(s.refused) + ' refused. Compared with ' + textOf(pl.comparedWith) + '.' }));
         box.appendChild(table(pl.items || [], [{ key: 'kind', label: 'Kind', type: 'cat' }, { key: 'displayName', label: 'Name', wrap: true }, { key: 'action', label: 'Does', type: 'cat', render: function (r) { return !r.ok ? 'refused' : { create: 'made again', patch: 'put back', none: 'nothing' }[r.action] || r.action; } },
-          { key: 'changes', label: 'What changes', wrap: true, render: function (r) { return (r.changes || []).join('\n') || textOf(r.reason); } }], { empty: 'None picked.' }));
+          { key: 'changes', label: 'What changes', wrap: true, render: function (r) { return (r.changes || []).map(authMethodWords).join('\n') || textOf(r.reason); } }], { empty: 'None picked.' }));
       },
       go: 'Put them back',
       send: function (pl, reason) { return api('POST', '/api/backups/ca/' + backupId + '/restore-other', { objectIds: (pl.items || []).filter(function (r) { return r.ok && r.action !== 'none'; }).map(function (r) { return r.objectId; }), reason: reason }); } });
   }
   function caUndoDialog(policyId, m) {
     capPlanDialog({ title: 'Undo: ' + textOf(m.DisplayName) + ' (' + textOf(m.FromStage) + ' -> ' + textOf(m.ToStage) + ', ' + fmtTime(m.MovedAtUtc) + ')',
-      guide: 'Puts the policy back as it was before this change - a NEW change, made like any other (a copy or a deploy is turned OFF, never deleted). The engine reads the policy again first, takes a backup of it as it is now, and refuses if it changed since this view or if the result would no longer exclude the break-glass accounts. This CHANGES your tenant.',
+      guide: 'Puts the policy back as it was before this change - a NEW change, made like any other (a copy or a deploy is turned OFF, never deleted). The policy is read again first and backed up as it is now; it is refused if it changed since this view or if the result would no longer exclude the break-glass accounts. This CHANGES your tenant.',
       load: function () { return api('GET', '/api/capolicies/policies/' + encodeURIComponent(policyId) + '/undo-plan?' + qs({ move: m.MoveId })).then(function (pl) { if (pl.ok && pl.action === 'none') { pl.ok = false; pl.reason = 'nothing to undo: ' + textOf(pl.reason); } return pl; }); },
       show: function (pl, box) { box.appendChild(el('p', { text: textOf(pl.label) })); caRestoreShow({ items: [pl], summary: { patch: pl.action === 'patch' ? 1 : 0, create: pl.action === 'create' ? 1 : 0, same: 0, refused: 0 } }, box); },
       go: 'Undo this change',
@@ -3890,7 +4422,8 @@ function schedPicker(current, job) {
       p.appendChild(el('h2', { text: 'Conditional Access backup ' + b.BackupId + ' - ' + fmtTime(b.TakenAtUtc) }));
       p.appendChild(el('p', { text: b.Kind + ' · ' + fmtNum(b.Policies) + ' policies, ' + fmtNum(b.NamedLocations) + ' named locations, ' + fmtNum(b.AuthStrengths) + ' authentication strengths · ' + textOf(b.TakenBy) + (b.Cause ? ' · ' + b.Cause : '') }));
       if (isRole('Admin')) p.appendChild(el('div', { class: 'toolbar' }, el('a', { href: '/api/backups/ca/' + b.BackupId + '/export', text: 'Download as JSON files (v1\'s export)' })));
-      p.appendChild(el('div', { class: 'guide', text: 'Pick the policies to put back' + (owner ? '' : ' (a SuperAdmin puts them back)') + '. Each one is shown first with what changes; a policy that is no longer in your tenant is created again, OFF. Named locations and authentication strengths (below) are put back the same way: made again when gone, their definition back when changed - nothing is ever deleted.' }));
+      p.appendChild(guideMore('Pick the policies to put back' + (owner ? '' : ' (a SuperAdmin puts them back)') + '. Each one is shown first with what changes.',
+        'A policy that is no longer in your tenant is created again, OFF. Named locations and authentication strengths (below) are put back the same way: made again when gone, their definition back when changed - nothing is ever deleted.'));
       var pol = (j.items || []).filter(function (r) { return r.ItemType === 'policy'; });
       p.appendChild(table(pol, [{ key: 'DisplayName', label: 'Policy', wrap: true }, { key: 'State', label: 'State in the backup', type: 'cat' }, { key: 'Now', label: 'Now', type: 'cat', cls: function (r) { return r.Now === 'not in the tenant' ? 'c-warning' : ''; } }, { key: 'ObjectId', label: 'Id' }],
         { sort: 'DisplayName', dir: 1, empty: 'No policy in this backup.', bulk: owner ? [{ label: 'Put back...', run: function (sel) { caRestoreDialog(b.BackupId, sel.map(function (r) { return r.ObjectId; })); } }] : [] }));
@@ -3902,7 +4435,8 @@ function schedPicker(current, job) {
   function drawBackups(p, arg) {
     if (/^ca-\d+$/.test(arg || '')) return drawBackupCa(p, arg.substring(3));
     var admin = isRole('Admin'), owner = isRole('SuperAdmin');
-    p.appendChild(el('div', { class: 'guide', text: 'Every night the Backup job stores every Conditional Access policy (adopted or not), named location and authentication strength, and the tagging configuration - the newest 30 are kept. A backup is also taken BEFORE every change Entra Policy Suite makes to a policy and before every commit of the tagging rules; a change whose backup cannot be written is refused. Putting something back is a new change: you see it first, and it goes through the same checks. Nothing is restored by itself.' }));
+    p.appendChild(guideMore('Every night your Conditional Access policies, named locations, authentication strengths and the tagging configuration are backed up - the newest 30 are kept. Putting something back always shows the change first.',
+        'A backup is also taken BEFORE every change Entra Policy Suite makes to a policy and before every commit of the tagging rules; a change whose backup cannot be written is refused. Every policy is backed up, adopted or not. Putting something back is a new change: you see it first, and it goes through the same checks. Nothing is restored by itself.'));
     return api('GET', '/api/backups').then(function (j) {
       if (admin) p.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', text: 'Back up now', onclick: backNow }), el('span', { class: 'count', text: 'Daily sets kept: ' + j.keepDaily + '; backups before a change and manual ones: ' + j.keepDays + ' days.' })));
       p.appendChild(el('h3', { text: 'Conditional Access backups' }));
@@ -3928,7 +4462,8 @@ function schedPicker(current, job) {
   }
   function drawCaPolicies(p) {
     var admin = isRole('Admin'), owner = isRole('SuperAdmin');   // Adopt / Release: SuperAdmin only (owner 2026-11-01)
-    p.appendChild(el('div', { class: 'guide', text: 'Your Conditional Access policies, each compared with its template (by the CA number in its name): the stage it is really in, what differs, and whether it excludes the break-glass accounts. Adopt RECORDS that you manage a policy from here (nothing in the tenant changes). An adopted policy is then managed from its row or its page (a SuperAdmin): move it to another stage, Edit or Clone it, analyze who it hits, undo a change; Templates deploys a new one and tests a new version next to the old one (Promote / Roll back); Remove deletes policies that are off. Every change shows what changes first and is your own action - nothing changes a policy by itself.' }));
+    p.appendChild(guideMore('Your Conditional Access policies, each compared with its template (by the CA number in its name): the stage it is really in, what differs, and whether it excludes the break-glass accounts. Start with Adopt: it RECORDS that you manage a policy from here (nothing in the tenant changes).',
+      'An adopted policy is then managed from its row or its page (a SuperAdmin): move it to another stage, Edit or Clone it, analyze who it hits, undo a change; Templates deploys a new one and tests a new version next to the old one (Promote / Roll back); Remove deletes policies that are off. Every change shows what changes first and is your own action - nothing changes a policy by itself.'));
     capSubnav(p, '');
     return api('GET', '/api/capolicies').then(function (j) {
       var rows = j.rows || [];
@@ -4023,7 +4558,7 @@ function schedPicker(current, job) {
   function capRemove(pick) {
     // the plan (which policies, each OFF only), the count typed to confirm, a reason - the engine takes a backup and deletes
     capPlanDialog({ title: 'Remove policies from the tenant' + (pick.pattern ? ': name like ' + pick.pattern : ''),
-      guide: 'DELETES the policies below from your tenant - only policies that are OFF (a policy that is on or report-only is refused: Disable it first). The engine reads each again first, takes a backup of every one before the first delete (Backups / Undo can create one again, OFF), and refuses one that changed since this view. This CHANGES your tenant.',
+      guide: 'DELETES the policies below from your tenant - only policies that are OFF (a policy that is on or report-only is refused: Disable it first). Each is read again first and every one is backed up before the first delete (Backups / Undo can create one again, OFF); one is refused that changed since this view. This CHANGES your tenant.',
       load: function () { return api('POST', '/api/capolicies/remove-plan', pick); },
       show: function (pl, box) {
         box.appendChild(el('p', { text: fmtNum(pl.count) + ' polic' + (pl.count === 1 ? 'y' : 'ies') + ' will be deleted' + ((pl.items || []).length > pl.count ? '; ' + fmtNum(pl.items.length - pl.count) + ' refused (below)' : '') + '.' }));
@@ -4107,7 +4642,7 @@ function schedPicker(current, job) {
   function drawCaDoc(p) {
     capSubnav(p, 'doc');
     var ids = store.get('eps.capDocIds', '') === '1';
-    p.appendChild(el('div', { class: 'guide', text: 'The Conditional Access documentation (v1: Entra-CA-Policies-Documentation): one row per policy, every id resolved to a name where the engine could read it with its read-only rights; an id it could not read stays an id.' }));
+    p.appendChild(el('div', { class: 'guide', text: 'The Conditional Access documentation (v1: Entra-CA-Policies-Documentation): one row per policy, every id resolved to a name where it could be read with read-only rights; an id it could not read stays an id.' }));
     var tg = el('input', { type: 'checkbox' }); tg.checked = ids;
     tg.addEventListener('change', function () { store.set('eps.capDocIds', tg.checked ? '1' : ''); render(); });
     // ADMIN-WALK-2: readable labels and states, the main columns by default (fits 1366), every column on a toggle
@@ -4174,7 +4709,8 @@ function schedPicker(current, job) {
   function drawCaTemplates(p) {
     capSubnav(p, 'templates');
     var owner = isRole('SuperAdmin');
-    p.appendChild(el('div', { class: 'guide', text: 'The template library of this release (v1\'s CA000-CA800, converted to data). A template names groups, accounts and names by their role ({breakGlassGroup}, {group:Admins_All}, ...): the values are your settings, never part of the template. A SuperAdmin deploys a template as a NEW policy (Deploy: off or report-only, the groups it needs created first, adopted at once - v1\'s Initial_Setup). A template already in your tenant is not deployed again: a newer version is TESTED next to its policy (Test a new version, on the policy\'s page), then promoted. Nothing is deployed by itself.' }));
+    p.appendChild(guideMore('The template library of this release (v1\'s CA000-CA800, converted to data). Open a template to see it; a SuperAdmin deploys one with its Deploy button.',
+      'A template names groups, accounts and names by their role ({breakGlassGroup}, {group:Admins_All}, ...): the values are your settings, never part of the template. A SuperAdmin deploys a template as a NEW policy (Deploy: off or report-only, the groups it needs created first, adopted at once - v1\'s Initial_Setup). A template already in your tenant is not deployed again: a newer version is TESTED next to its policy (Test a new version, on the policy\'s page), then promoted. Nothing is deployed by itself.'));
     var slot = el('div');
     return api('GET', '/api/capolicies/templates').then(function (j) {
       if (owner && !j.method) p.appendChild(el('p', { class: 'c-warning' }, 'The group targeting method is not set: set it before you deploy - ', el('a', { href: '#start', text: 'Get started, step 4' }), ' (or ', el('a', { href: '#settings/CA', text: 'Settings > Conditional Access' }), ').'));
@@ -4190,7 +4726,7 @@ function schedPicker(current, job) {
         if (!todo.length) { notice('Every selected template is in the tenant already (or incomplete in v1).'); return; }
         // ADMIN-WALK: the stage for the whole selection - Initial (off) or Pilot1 (report-only for the pilot group)
         capDeployStagePick(todo.length, function (stage) {
-          bulkAction('Deploy templates (' + (stage === 'Pilot1' ? 'Pilot1, report-only' : 'off') + ')', 'Each template becomes a NEW policy in your tenant, ' + (stage === 'Pilot1' ? 'REPORT-ONLY for its pilot group (Pilot1)' : 'OFF (v1\'s Initial_Setup)') + ', adopted at once; the groups each needs are created first when missing. The engine checks each again first and refuses one that is already there or would not exclude the break-glass accounts. Open one with its Deploy button first to see what it creates.', todo,
+          bulkAction('Deploy templates (' + (stage === 'Pilot1' ? 'Pilot1, report-only' : 'off') + ')', 'Each template becomes a NEW policy in your tenant, ' + (stage === 'Pilot1' ? 'REPORT-ONLY for its pilot group (Pilot1)' : 'OFF (v1\'s Initial_Setup)') + ', adopted at once; the groups each needs are created first when missing. Each is checked again first; one is refused that is already there or would not exclude the break-glass accounts. Open one with its Deploy button first to see what it creates.', todo,
             function (t, reason) { return api('POST', '/api/catemplates/' + encodeURIComponent(t.id) + '/deploy', { stage: stage, reason: reason }); }); }); } }] : [];
       p.appendChild(table(j.rows || [], cols, { sort: 'id', dir: 1, bulk: bulk }));
       p.appendChild(slot);
@@ -4237,7 +4773,8 @@ function schedPicker(current, job) {
       if (!x.diff || !x.diff.length) rows.push({ policyId: x.policyId, displayName: x.displayName, stage: x.stage, setting: t.kind === 'removed' ? '' : 'as the template', template: '', tenant: '' });
       else x.diff.forEach(function (d) { rows.push({ policyId: x.policyId, displayName: x.displayName, stage: x.stage, setting: d.setting, template: d.template, tenant: d.tenant }); });
     });
-    slot.appendChild(el('div', { class: 'guide', text: 'Marking a change as seen never changes a Conditional Access policy. To get what the new template does: "Test the new version next to it" on a policy (below, a SuperAdmin) creates the new version as a SECOND policy (report-only for the pilot group) next to the one you have - then Promote or Roll back on that policy\'s page. Or change your policy yourself with Edit.' }));
+    slot.appendChild(guideMore('Marking a change as seen never changes a Conditional Access policy. To get what the new template does, use "Test the new version next to it" on a policy below.',
+      '"Test the new version next to it" (a SuperAdmin) creates the new version as a SECOND policy (report-only for the pilot group) next to the one you have - then Promote or Roll back on that policy\'s page. Or change your policy yourself with Edit.'));
     slot.appendChild(table(rows, [{ key: '_nv', label: '', render: function (r) { return isRole('SuperAdmin') && t.kind === 'changed' ? el('button', { type: 'button', class: 'secondary', text: 'Test the new version next to it', onclick: function () { capAutoOpen = { id: String(r.policyId).toLowerCase(), what: 'newversion' }; location.hash = '#capolicies/' + r.policyId; } }) : null; } },
       { key: 'displayName', label: 'Policy', render: function (r) { return el('a', { href: '#capolicies/' + r.policyId, text: r.displayName }); } }, { key: 'stage', label: 'Stage', type: 'cat' },
       { key: 'setting', label: 'Setting', type: 'cat' }, { key: 'template', label: 'Template wants', wrap: true }, { key: 'tenant', label: 'Your policy has', wrap: true }], { sort: 'displayName', dir: 1 }));
@@ -4246,13 +4783,14 @@ function schedPicker(current, job) {
   function drawCaTemplateUpdates(p) {
     capSubnav(p, 'updates');
     var admin = isRole('Admin');
-    p.appendChild(el('div', { class: 'guide', text: 'A new release can bring a newer template library. Nothing changes by itself: this page shows what is new or changed since the library this install took, and you decide. A persona change is applied to your persona (or skipped). A template change is shown - with your policies against the new template and an export - and marked as seen; open it and press "Test the new version next to it" on a policy to try the new version as a second policy (report-only), then Promote or Roll back on the policy\'s page. Nothing here changes a policy by itself.' }));
+    p.appendChild(guideMore('A new release can bring a newer template library: this page shows what is new or changed since the library this install took. Nothing changes by itself - open a change and decide.',
+      'A persona change is applied to your persona (or skipped). A template change is shown - with your policies against the new template and an export - and marked as seen; open it and press "Test the new version next to it" on a policy to try the new version as a second policy (report-only), then Promote or Roll back on the policy\'s page. Nothing here changes a policy by itself.'));
     var slot = el('div');
     return api('GET', '/api/ca/template-updates').then(function (j) {
       var tpl = j.templates || [], per = j.personas || [];
       p.appendChild(el('div', { class: 'toolbar' }, el('span', { class: 'count', text: 'This release: library ' + textOf(j.library) + ' · this install took: ' + ((j.taken || []).length ? j.taken.join(', ') : 'not recorded yet') })));
       if (!j.recorded) {
-        p.appendChild(el('p', { text: 'Not recorded yet: the engine records the library this install imported at its next read of the policy list.' }));
+        p.appendChild(el('p', { text: 'Not recorded yet: the library this install imported is recorded at the next read of the policy list.' }));
         if (admin) p.appendChild(el('div', { class: 'toolbar' }, capReadButton()));
         return;
       }
@@ -4285,7 +4823,135 @@ function schedPicker(current, job) {
   // for groups etc. see all req in v1 scripts"; DESIGN §5.10): each step with what the engine found in the tenant. The
   // check only reads; what is missing is created step by step in later releases ("Check + create on approval").
   var GS_STATE = { ok: 'ready', missing: 'missing', check: 'check', info: 'info', unknown: 'not checked' };
-  var GS_CLS = { missing: 'c-danger', check: 'c-warning', unknown: 'smeta' };
+  // 2.1.90 (owner 2026-12-05 "where is the reen if it is ok"): ready is green, as missing is red and check is amber
+  // 2.1.90 UX-B (owner 2026-12-05): info has its colour too
+  var GS_CLS = { ok: 'c-good', missing: 'c-danger', check: 'c-warning', unknown: 'smeta', info: 'c-info' };
+  // 2.1.90 UX-B: inside a step the findings come worst first - missing, check, unknown, ready, info
+  var GS_RANK = { missing: 0, check: 1, unknown: 2, ok: 3, info: 4 };
+  // 2.1.90 (owner 2026-12-05 "yes name the missing item in the heading"): the step's heading names what is missing
+  // (at most 3, then "+n more"); 2.1.90 UX-B: the items to check the same way (gsStateNames)
+  function gsStateNames(s, state) {
+    var m = (s.items || []).filter(function (r) { return gsRowState(r) === state; }).map(function (r) { return textOf(r.title || r.item); });
+    if (!m.length) return '';
+    return ': ' + m.slice(0, 3).join('; ') + (m.length > 3 ? ' +' + (m.length - 3) + ' more' : '');
+  }
+  function gsMissingNames(s) { return gsStateNames(s, 'missing'); }
+  // 2.1.90 UX-B (owner 2026-12-05): breakglass:fido2 cannot be checked yet - "Comes in a later release" (info), also on a
+  // row stored by an older check as 'unknown'
+  function gsRowState(r) { return r.item === 'fido2' && r.state === 'unknown' ? 'info' : r.state; }
+  // 2.1.90 UX-B (owner 2026-12-05): the heading drops the state word when there are counts - "2. Break-glass - 1 missing:
+  // X · 4 to check: A; B; C +1 more"; without counts it says the state word (GS_STATE)
+  function gsHeadText(s) {
+    var c = s.counts || {}, parts = [];
+    if (c.missing) parts.push(c.missing + ' missing' + gsMissingNames(s));
+    if (c.check) parts.push(c.check + ' to check' + gsStateNames(s, 'check'));
+    return '- ' + (parts.length ? parts.join(' · ') : (GS_STATE[s.state] || s.state));
+  }
+  function gsHeadCls(s) { var c = s.counts || {}; return c.missing ? 'c-danger' : (c.check ? 'c-warning' : (GS_CLS[s.state] || null)); }
+  // 2.1.90 UX-B (owner 2026-12-05): a fix button. A SuperAdmin presses it; anyone else sees it DISABLED with who presses it
+  // (until now they saw nothing)
+  var GS_SUPER_ONLY = 'A SuperAdmin presses this';
+  function gsBtn(text, fn, cls) {
+    var owner = isRole('SuperAdmin');
+    var b = el('button', { type: 'button', class: cls || null, text: text, onclick: owner ? fn : null });
+    if (owner) return b;
+    b.disabled = true; b.title = GS_SUPER_ONLY;
+    return el('span', { class: 'gs-super' }, b, el('span', { class: 'smeta', text: ' ' + GS_SUPER_ONLY }));
+  }
+  // a command to run outside the app: the exact line with this install's values, a Copy button and who runs it
+  function gsCopy(text, what) {
+    return el('button', { type: 'button', class: 'link', 'data-copy': '1', text: 'Copy', onclick: function () {
+      try { navigator.clipboard.writeText(text).then(function () { notice('Copied: ' + what); }); } catch (e) { notice(what + ': ' + text); } } });
+  }
+  function gsCmd(fc, perm) {
+    if (!fc || !fc.command) return null;
+    var cmd = perm ? fc.command.replace('<permission>', perm) : fc.command;
+    return el('div', { class: 'gs-cmd' }, el('code', { text: cmd }), ' ', gsCopy(cmd, fc.script + '.ps1 with this install\'s values'), scriptDocLink(fc.script),
+      el('div', { class: 'smeta', text: 'Run as: ' + textOf(fc.who) + '. A <value> in angle brackets is yours to fill in.' }));
+  }
+  // a place in a Microsoft admin center (the page names no other origin - tests/Test-EpsWeb.ps1 - so the path is said in
+  // words, with the value to search for to copy)
+  function gsWhere(text, who, copy) {
+    return el('div', null, el('span', { text: text }), copy ? el('span', null, ' ', gsCopy(copy, copy)) : null, who ? el('div', { class: 'smeta', text: 'Run as: ' + who + '.' }) : null);
+  }
+  function gsLinks(links) {
+    var x = el('span');
+    links.forEach(function (l, i) { if (i) x.appendChild(document.createTextNode(' · ')); x.appendChild(el('a', { href: l[0], text: l[1] })); });
+    return x;
+  }
+  // 2.1.90 UX-B (owner 2026-12-05 "have you thought about what i as admin needs, like a button to create or info about that
+  // is missing or cmdlets on how t fix"): the "How to fix" of ONE finding, by the prefix of its item id. Each gives ONE of:
+  // a button that creates / fixes it (the create actions already wired: grpDialog, onbDialog, onbTrusted,
+  // gsBreakGlassEdit - each the plan first, then the engine), the exact command with this install's values (from
+  // Get-EpsOnboardFixCommands), or a link to the page in the app / the place in the admin center. A ready row shows nothing.
+  // x = { s: the step, j: the page's data, fc: j.fixCommands }
+  var GS_ROW_FIX = {
+    'graph': function (r, x) { return gsCmd(r.item === 'graph' ? x.fc.rights : x.fc.graph, r.item.substring(6)); },
+    'exchange': function (r, x) { return gsCmd(x.fc.exchange); },
+    'licence': function (r) { return gsWhere('A licence: bought and assigned in the Microsoft 365 admin center (Billing > Purchase services) - or leave the templates that need it out.', 'a Billing administrator'); },
+    'licences': function (r, x) { return gsCmd(x.fc.rights); },
+    'accounts': function (r) { return gsBtn('Add a break-glass account', function () { gsBreakGlassEdit(null); }); },
+    'account': function (r) {
+      var upn = r.item.substring(8);
+      if (r.state === 'missing') return gsBtn('Create ' + upn, function () { onbDialog('breakglass', { names: [upn] }, 'Create the break-glass account ' + upn); });
+      return gsWhere('Microsoft Entra admin center > Users > ' + upn + ': fix what is listed. The Global Administrator role is given under Roles & admins.', 'a Privileged Role Administrator (the role) / a User Administrator (the account)', upn);
+    },
+    'group': function (r, x) {
+      var n = r.item.substring(6);
+      if (r.state === 'missing') return gsBtn('Create', function () { grpDialog('create', { names: [n] }, 'Create ' + n); });
+      return el('span', null, el('span', { text: r.state === 'check' ? 'Add members or check its rule on ' : 'Read it again on ' }), gsLinks([['#capolicies/groups', 'Conditional Access > Groups']]));
+    },
+    'excluded': function (r, x) {
+      // item 9: each policy links to its own page (Edit there adds the exclusion - a SuperAdmin, the engine checks the
+      // break-glass exclusion before it writes). No bulk write: a new Conditional Access write path is not invented here.
+      var ps = x.j.breakGlassPolicies || [];
+      var box = el('div', null, el('span', { text: 'Open each policy and Edit it: add the break-glass group or accounts under Exclude (a SuperAdmin).' }));
+      if (ps.length) { var l = el('div'); ps.forEach(function (p, i) { if (i) l.appendChild(document.createTextNode(' · ')); l.appendChild(el('a', { href: '#capolicies/' + p.PolicyId, text: p.DisplayName })); }); box.appendChild(l); }
+      else box.appendChild(gsLinks([['#capolicies', 'Conditional Access policies']]));
+      return box;
+    },
+    'fido2': function () { return el('span', { class: 'smeta', text: 'Comes in a later release.' }); },
+    'strength': function (r) {
+      var k = r.item.substring(9);
+      if (r.state === 'missing') return gsBtn('Create', function () { onbDialog('strengths', { names: [k] }, 'Create the authentication strength'); });
+      return gsWhere('Microsoft Entra admin center > Protection > Authentication methods > Authentication strengths: compare it with what is listed.', 'an Authentication Policy Administrator');
+    },
+    'method': function (r, x) {
+      if (x.s.key === 'method') return el('span', { text: 'Choose it in the field above and save the step (an Admin).' });
+      if (x.s.key !== 'auth') return gsLinks([['#start/method', 'Set step "Group targeting method" first']]);
+      return gsWhere('Microsoft Entra admin center > Protection > Authentication methods > Policies > ' + r.item.substring(7) + ': switch it on.', 'an Authentication Policy Administrator');
+    },
+    'methods': function (r, x) { return gsCmd(x.fc.rights); },
+    'au': function (r, x) {
+      if (r.state === 'unknown') return gsCmd(x.fc.aus);
+      return gsBtn('Create and place', function () { grpDialog('au', {}, 'Administrative units: create and place'); });
+    },
+    'none': function (r, x) { return x.s.key === 'pilots' ? gsLinks([['#capolicies', 'Adopt your policies']]) : gsLinks([['#capolicies/groups', 'Conditional Access > Groups']]); },
+    'denied': function (r) { return gsBtn(r.state === 'missing' ? 'Create the denied-countries location' : 'Add v1\'s missing countries', function () { onbDialog('deniedcountries', {}, r.state === 'missing' ? 'Create the denied-countries location' : 'Add v1\'s countries to the denied-countries location'); }); },
+    'trusted': function () { return gsBtn('Add a trusted location', onbTrusted); },
+    'read': function (r, x) { return gsCmd(x.fc.rights); },
+    'tagtype': function () { return gsLinks([['#tagtypes', 'Tag types & conditions']]); },
+    'rules': function () { return gsLinks([['#rules', 'Tagging rules'], ['#v1import', 'Import v1']]); },
+    'syncaccount': function () { return el('span', null, el('span', { text: 'Add it to "Never tag these users" in ' }), gsLinks([['#settings/UserTagging', 'Settings > User tagging']])); },
+    'sender': function (r, x) { return el('div', null, el('div', { text: 'An Exchange admin creates the shared mailbox and its right with this script, then it shows in ' }, gsLinks([['#settings/Mail', 'Settings > Alert mail']])), gsCmd(x.fc.mail)); },
+    'recipients': function () { return gsLinks([['#settings/Mail', 'Settings > Alert mail: add who receives the alerts']]); },
+    'worker': function (r, x) {
+      if (r.item !== 'worker' || r.state !== 'missing') return gsLinks([['#worker', 'Hybrid worker']]);
+      var h = x.fc.hybrid || {}, box = el('div', null, el('span', { text: 'Three commands, in order (also on ' }), gsLinks([['#worker', 'Hybrid worker']]), el('span', { text: '):' }));
+      (h.steps || []).forEach(function (st) { box.appendChild(el('div', { class: 'smeta', text: st.step + '. ' + textOf(st.where) })); box.appendChild(gsCmd({ script: st.script, command: st.command, who: st.where })); });
+      return box;
+    },
+    'adou': function () { return gsLinks([['#settings/IdentityReport', 'Settings > Identity report']]); },
+    'template': function () { return gsLinks([['#capolicies/templates', 'Templates']]); }
+  };
+  function gsRowFix(r, x) {
+    var st = gsRowState(r);
+    // info rows show a fix only where there is something to do (an OU to set, a template's input, a policy to adopt)
+    if (st === 'ok' || (st === 'info' && r.item !== 'fido2' && !/^(adou:|template:|none$)/.test(r.item || ''))) return null;
+    var id = String(r.item || ''), k = id.indexOf(':') < 0 ? id : id.substring(0, id.indexOf(':'));
+    var f = GS_ROW_FIX[k];
+    return f ? f(r, x) : null;
+  }
   function gsBreakGlassEdit(a) {
     var d = el('dialog', { class: 'dlg-wide', 'aria-label': 'Break-glass account' });
     var closed = false;
@@ -4315,19 +4981,12 @@ function schedPicker(current, job) {
     Manual_Assignment_Advanced: 'Assigned groups per policy - Pilot1 / Pilot2 / Pilot3 groups for every policy, members added by hand',
     Manual_Assignment_Simple: 'Assigned groups per persona - one set of Pilot1 / Pilot2 / Pilot3 groups shared by a persona\'s policies'
   };
-  function gsMethodPicker(j) {
-    var sel = el('select', null, [''].concat(j.methods || []).map(function (v) { var o = el('option', { value: v, text: v ? (GS_METHOD_TEXT[v] || v) : '(choose)' }); if (v === j.method) o.selected = true; return o; }));
-    var go = el('button', { type: 'button', class: 'secondary', text: 'Save the method', onclick: function () {
-      if (!sel.value || sel.value === j.method) return;
-      withReason('Group targeting method: ' + sel.value, 'Which pilot and target group names the templates expect (v1\'s Group_Targeting_Method). Changes no group and no policy.', function (reason) {
-        return api('PUT', '/api/settings/CA.GroupTargetingMethod', { value: sel.value, expected: j.method || null, reason: reason }); }); } });
-    return el('div', { class: 'toolbar' }, el('span', { text: 'Method: ' }), sel, go);
-  }
   // IMPORT v1 (SEC-08 row 8, 2.0.69: no person needs database rights to import v1): upload the v1 files, the server
   // reads them and shows the plan (POST /api/v1import/check - nothing saved), a SuperAdmin approves (POST /api/v1import)
   // and the engine writes it from the signed request
   function drawV1Import(p) {
-    p.appendChild(el('div', { class: 'guide', text: 'Brings a v1 install over in one go: the tagging rules, the tag types and their values, the settings, the break-glass accounts, the administrative units, the target groups and the service tags. Choose the files from v1\'s DATA folder (and Entra-Policy-Suite\\Entra-ID-User-Tagging.ps1 for the attribute per tag type; FUNCTIONS\\Automation-DefaultVariables.psm1 for the identity report\'s mail and OUs and the mail relay - only those values are read from it). Reading them saves nothing; you see what is added and what changes first. A new import replaces the rules an earlier v1 import made; rules made in this app are never touched. v1\'s files are only read. A demo file is never read.' }));
+    p.appendChild(guideMore('Brings a v1 install over in one go: the tagging rules, the tag types and their values, the settings, the break-glass accounts, the administrative units, the target groups and the service tags. Choose the files from v1\'s DATA folder - reading them saves nothing; you see what is added and what changes first.',
+      'Also choose Entra-Policy-Suite\\Entra-ID-User-Tagging.ps1 for the attribute per tag type, and FUNCTIONS\\Automation-DefaultVariables.psm1 for the identity report\'s mail and OUs and the mail relay - only those values are read from it. A new import replaces the rules an earlier v1 import made; rules made in this app are never touched. v1\'s files are only read.'));
     var file = el('input', { type: 'file', multiple: true, accept: '.csv,.config,.ps1,.psm1', 'aria-label': 'v1 files' });
     var errs = el('div', { class: 'errors', hidden: true });
     var out = el('div');
@@ -4406,7 +5065,7 @@ function schedPicker(current, job) {
     document.body.appendChild(d); d.showModal();
     api('GET', '/api/groups/plan?' + qs(grpQuery(Object.assign({ action: action }, payload)))).then(function (pl) {
       clear(body);
-      body.appendChild(el('div', { class: 'guide', text: 'This CHANGES groups in your tenant, as v1 does. The engine applies it at its next check (within 5 minutes): it reads the groups again first and plans again from what it finds; each change is read back. Only the groups Entra Policy Suite manages are ever touched.' }));
+      body.appendChild(el('div', { class: 'guide', text: 'This CHANGES groups in your tenant, as v1 does. It takes effect within 5 minutes: the groups are read again first and the plan is made again from what is found; each change is read back. Only the groups Entra Policy Suite manages are ever touched.' }));
       body.appendChild(table(pl.items || [], [{ key: 'name', label: 'Group', wrap: true }, { key: 'do', label: 'Change', type: 'cat', render: function (r) { return el('span', { class: r.do === 'refused' ? 'c-danger' : null, text: GRP_DO[r.do] || r.do }); } }, { key: 'detail', label: 'What', wrap: true }], { sort: null, empty: 'Nothing.' }));
       if (!pl.ok) {
         body.appendChild(el('p', { class: 'c-danger', text: 'Nothing to send: ' + textOf(pl.reason) }));
@@ -4419,7 +5078,7 @@ function schedPicker(current, job) {
         go.disabled = true; close();
         notice('Sending: ' + title + ' ...');
         api('POST', GRP_PATH[action], Object.assign({}, payload, { reason: reason.value.trim() }))
-          .then(function (x) { afterAction(x, title); }).catch(function (e) { notice('Refused: ' + e.message, 'warn'); });
+          .then(function (x) { afterAction(x, title); }).catch(function (e) { notice(friendlyError(e), 'warn'); });
       });
       body.appendChild(el('p', null, reason));
       body.appendChild(el('div', { class: 'toolbar' }, go, el('button', { type: 'button', class: 'secondary', text: 'Cancel', onclick: close })));
@@ -4501,7 +5160,7 @@ function schedPicker(current, job) {
     d.appendChild(vout);
     var showV = function (q) {
       if (closed) return;
-      if (!q || ['Done', 'Failed', 'Refused'].indexOf(q.Status) < 0) { vout.className = 'smeta'; vout.textContent = 'Waiting for the engine (within 5 minutes) - nothing is changed.'; return false; }
+      if (!q || ['Done', 'Failed', 'Refused'].indexOf(q.Status) < 0) { vout.className = 'smeta'; vout.textContent = 'Checking (within 5 minutes) - nothing is changed.'; return false; }
       var t = textOf(q.StatusText);
       vout.className = /refuses|NOT valid|could not/i.test(t) || q.Status !== 'Done' ? 'errors' : 'guide';
       vout.textContent = (q.Status !== 'Done' ? q.Status + ': ' : '') + t; return true;
@@ -4510,10 +5169,10 @@ function schedPicker(current, job) {
     var btns = el('div', { class: 'toolbar' });
     if (admin) btns.appendChild(el('button', { type: 'button', class: 'secondary', text: 'Validate', onclick: function () {
       if (!ed.value.trim()) { ed.focus(); return; }
-      vout.className = 'smeta'; vout.textContent = 'Sending the rule to the engine to check ...';
+      vout.className = 'smeta'; vout.textContent = 'Sending the rule to be checked ...';
       api('POST', '/api/groups/validate', { rule: ed.value.trim(), user: user.value.trim(), reason: 'validate a membership rule for ' + r.name + ' (nothing changes)' })
         .then(function (x) { if (x && x.requestId) { vreq = x.requestId; showV(null); setTimeout(function () { poll(x.requestId, 0); }, 4000); } else { vout.textContent = textOf(x && x.text); } })
-        .catch(function (e) { vout.className = 'errors'; vout.textContent = 'Refused: ' + e.message; });
+        .catch(function (e) { vout.className = 'errors'; vout.textContent = friendlyError(e); });
     } }));
     if (owner) {
       btns.appendChild(el('button', { type: 'button', text: 'Save this rule', onclick: function () {
@@ -4530,16 +5189,17 @@ function schedPicker(current, job) {
   function grpCheck(names, label) {
     // GROUPS-ACTIONS "Check": the engine reads these groups now (reads only); the page redraws when it is done
     notice('Sending: ' + label + ' ...');
-    api('POST', '/api/groups/check', { names: names, reason: label + ' (read only)' }).then(function (x) { afterAction(x, label); }).catch(function (e) { notice('Refused: ' + e.message, 'warn'); });
+    api('POST', '/api/groups/check', { names: names, reason: label + ' (read only)' }).then(function (x) { afterAction(x, label); }).catch(function (e) { notice(friendlyError(e), 'warn'); });
   }
   function drawCaGroups(p) {
     var admin = isRole('Admin'), owner = isRole('SuperAdmin');
-    p.appendChild(el('div', { class: 'guide', text: 'The groups your Conditional Access policies use, as v1 makes them: the target groups of your group targeting method, the break-glass group, the registration group, and for each adopted policy its exclude group and pilot group(s). Each row has its actions first: Check reads that group now (it changes nothing); a SuperAdmin can Create a missing group, Edit a dynamic group\'s rule (validated by Microsoft Entra first), change the Members of an assigned pilot, exclude or break-glass group, and run v1\'s group force update - always after seeing the change. A stage move sets the dynamic pilot group\'s rule for the stage, as v1 does.' }));
+    p.appendChild(guideMore('The groups your Conditional Access policies use, as v1 makes them. Each row has its actions first - start with Check: it reads that group now and changes nothing.',
+      'The list: the target groups of your group targeting method, the break-glass group, the registration group, and for each adopted policy its exclude group and pilot group(s). A SuperAdmin can Create a missing group, Edit a dynamic group\'s rule (validated by Microsoft Entra first), change the Members of an assigned pilot, exclude or break-glass group, and run v1\'s group force update - always after seeing the change. A stage move sets the dynamic pilot group\'s rule for the stage, as v1 does.'));
     capSubnav(p, 'groups');
     return api('GET', '/api/groups').then(function (j) {
       var rows = j.rows || [];
       var missing = rows.filter(function (r) { return r.inTenant === 'missing' && r.canCreate; }), ruleOff = rows.filter(function (r) { return r.canRule; });
-      var readAll = function () { withReason('Read the groups', 'The engine reads the managed groups and administrative units in the tenant. Read only: nothing changes. The page shows the result when the engine is done.', function (reason) { return api('POST', '/api/groups/check', { reason: reason }); }, { readOnly: true }); };
+      var readAll = function () { withReason('Read the groups', 'Reads the managed groups and administrative units in the tenant. Read only: nothing changes. The page shows the result within 5 minutes.', function (reason) { return api('POST', '/api/groups/check', { reason: reason }); }, { readOnly: true }); };
       p.appendChild(el('div', { class: 'cards' }, card(rows.length, 'groups managed'), (j.checkedAtUtc ? card(missing.length, 'missing', missing.length > 0) : card('-', 'missing: not read yet')),
         (j.checkedAtUtc ? card(ruleOff.length, 'dynamic rule differs', ruleOff.length > 0) : card('-', 'rules: not read yet')), card(rows.filter(function (r) { return r.inAdminUnit === false; }).length, 'not in their administrative unit')));
       // not read yet: every row is 'unknown' - say so where it is seen, with the button next to it
@@ -4560,7 +5220,7 @@ function schedPicker(current, job) {
       var cols = [{ key: '_act', label: 'Actions', render: function (r) {
           var b = [];
           if (admin) b.push(el('button', { type: 'button', class: 'link', text: 'Check', title: 'Read this group in the tenant now (changes nothing)', onclick: function () { grpCheck([r.name], 'Check ' + r.name); } }));
-          if (owner && r.canCreate && r.inTenant !== 'present') b.push(el('button', { type: 'button', class: r.inTenant === 'missing' ? null : 'secondary', text: 'Create', title: r.inTenant === 'unknown' ? 'Not read yet: the engine checks first and skips it when it is there' : 'Create it as v1 does', onclick: function () { grpDialog('create', { names: [r.name] }, 'Create ' + r.name); } }));
+          if (owner && r.canCreate && r.inTenant !== 'present') b.push(el('button', { type: 'button', class: r.inTenant === 'missing' ? null : 'secondary', text: 'Create', title: r.inTenant === 'unknown' ? 'Not read yet: it is checked first and skipped when it is there' : 'Create it as v1 does', onclick: function () { grpDialog('create', { names: [r.name] }, 'Create ' + r.name); } }));
           if (r.canEditRule) b.push(el('button', { type: 'button', class: 'secondary', text: owner ? 'Edit rule' : 'Rule', onclick: function () { grpRule(r); } }));
           if (owner && r.canRule) b.push(el('button', { type: 'button', class: 'secondary', text: 'Set rule', title: 'Set it back to Entra Policy Suite\'s rule' + (r.custom ? ' (yours)' : ' (v1\'s)'), onclick: function () { grpDialog('rule', { names: [r.name] }, 'Set the rule of ' + r.name); } }));
           if (owner && r.canMembers) b.push(el('button', { type: 'button', class: 'secondary', text: 'Members', onclick: function () { grpMembers(r); } }));
@@ -4635,23 +5295,26 @@ function schedPicker(current, job) {
     document.body.appendChild(d); d.showModal();
   }
   function onbButtons(s) {
-    // the create buttons of a step (SuperAdmin), from what the last check found
+    // the create buttons of a step, from what the last check found - 2.1.90 UX-B (owner 2026-12-05): shown to everyone,
+    // pressed by a SuperAdmin (gsBtn: disabled for anyone else, "A SuperAdmin presses this")
     var it = s.items || [];
     var st = function (k) { var x = it.filter(function (r) { return r.item === k; })[0]; return x ? x.state : null; };
     var b = [];
     if (s.key === 'auth') {
       var miss = ['FIDO', 'WHfB'].filter(function (k) { return st('strength:' + k) === 'missing'; });
-      if (miss.length) b.push(el('button', { type: 'button', text: 'Create the missing strengths (' + miss.length + ')', onclick: function () { onbDialog('strengths', { names: miss }, 'Create the authentication strengths'); } }));
+      if (miss.length) b.push(gsBtn('Create the missing strengths (' + miss.length + ')', function () { onbDialog('strengths', { names: miss }, 'Create the authentication strengths'); }));
     }
     if (s.key === 'locations') {
-      if (st('denied') === 'missing') b.push(el('button', { type: 'button', text: 'Create the denied-countries location', onclick: function () { onbDialog('deniedcountries', {}, 'Create the denied-countries location'); } }));
-      if (st('denied') === 'check') b.push(el('button', { type: 'button', class: 'secondary', text: 'Add v1\'s missing countries', onclick: function () { onbDialog('deniedcountries', {}, 'Add v1\'s countries to the denied-countries location'); } }));
-      b.push(el('button', { type: 'button', class: 'secondary', text: 'Add or set a trusted location', onclick: onbTrusted }));
+      // (the denied-countries create / add is on its own row now - GS_ROW_FIX 'denied'; a trusted location can always be added)
+      b.push(gsBtn('Add or set a trusted location', onbTrusted, 'secondary'));
     }
     if (s.key === 'breakglass') {
       var acc = it.filter(function (r) { return /^account:/.test(r.item || '') && r.state === 'missing'; }).map(function (r) { return r.item.substring(8); });
-      if (acc.length) b.push(el('button', { type: 'button', text: 'Create the missing accounts (' + acc.length + ')', onclick: function () { onbDialog('breakglass', { names: acc }, 'Create the break-glass accounts'); } }));
+      if (acc.length) b.push(gsBtn('Create the missing accounts (' + acc.length + ')', function () { onbDialog('breakglass', { names: acc }, 'Create the break-glass accounts'); }));
     }
+    // CA-GROUPS (Get started phase 2): a missing group is created from here - the plan first, then the engine
+    var gsMissing = it.filter(function (r) { return /^group:/.test(r.item || '') && r.state === 'missing'; }).map(function (r) { return r.item.substring(6); });
+    if (gsMissing.length) b.push(gsBtn('Create the missing groups (' + gsMissing.length + ')', function () { grpDialog('create', { names: gsMissing }, 'Create the missing groups: ' + s.title); }));
     return b.length ? el('div', { class: 'toolbar' }, b) : null;
   }
   // ADMIN-WALK (2026-11-05): every step has a way to fix what it found, and a step waits (greyed, with why) while the
@@ -4672,7 +5335,9 @@ function schedPicker(current, job) {
   var GS_OWNER_ONLY = { auth: 'the missing authentication strengths', locations: 'the denied-countries and trusted locations', breakglass: 'the missing break-glass accounts' };
   function gsFix(s, j) {
     var f = GS_FIX[s.key];
-    var ownerOnly = GS_OWNER_ONLY[s.key] && s.state !== 'ok' && !isRole('SuperAdmin');
+    // 2.1.90 UX-B (owner 2026-12-05): shown also before the first check - the links and the command do not depend on it;
+    // only the "ask a SuperAdmin for the missing ..." line does (it names what the check found)
+    var ownerOnly = GS_OWNER_ONLY[s.key] && j && j.checkedAtUtc && s.state !== 'ok' && !isRole('SuperAdmin');
     if ((!f && !ownerOnly) || s.state === 'ok') return null;
     var box = el('div', { class: 'gs-fix' }, el('strong', { text: 'Fix it: ' }));
     ((f && f.links) || []).forEach(function (l, i) { if (i) box.appendChild(document.createTextNode(' · ')); box.appendChild(el('a', { href: l[0], text: l[1] })); });
@@ -4681,78 +5346,337 @@ function schedPicker(current, job) {
     if (fc && fc.command) {
       var cmd = fc.command;
       box.appendChild(el('div', null, el('span', { class: 'smeta', text: (f.text || '') + ' Run as ' + textOf(fc.who) + '; a <value> in angle brackets is yours to fill in. ' }), el('code', { text: cmd }), ' ',
-        el('button', { type: 'button', class: 'link', text: 'Copy', onclick: function () { if (navigator.clipboard) navigator.clipboard.writeText(cmd).then(function () { notice('Copied: ' + fc.script + '.ps1 with this install\'s values.'); }); } })));
+        el('button', { type: 'button', class: 'link', 'data-copy': '1', text: 'Copy', onclick: function () { if (navigator.clipboard) navigator.clipboard.writeText(cmd).then(function () { notice('Copied: ' + fc.script + '.ps1 with this install\'s values.'); }); } }), scriptDocLink(fc.script)));
     }
     if (ownerOnly) box.appendChild(el('div', { class: 'smeta', text: 'A SuperAdmin creates ' + GS_OWNER_ONLY[s.key] + ' from this step (each after a plan and an OK). Ask one of them - they find it here, step "' + s.title + '".' }));
     return box;
   }
-  function drawGetStarted(p) {
-    var admin = isRole('Admin'), owner = isRole('SuperAdmin');
-    p.appendChild(el('div', { class: 'guide', text: 'Everything Entra Policy Suite needs before the templates, tagging and reports work - what v1\'s scripts set up first: the engine\'s rights, the break-glass accounts, the authentication strengths, the group targeting method and the groups, administrative units, named locations, the tag attributes, mail, the hybrid worker. "Check now" reads the tenant (it changes nothing); each step says what is ready, missing or worth a look, and how to fix it. Work top down: a step that needs an earlier one waits until that one is ready.' }));
-    // V1-IMPORT-GUIDE (owner 2026-11-03: "i am missing instructions on how to import v1 csv files for eps, where is the
-    // docs for that in the gui"): the two ways in, step by step
-    // GUI-WALK round 2 (owner 2026-11-09 "impossible to read"): collapsed by default - one line until it is opened
-    var v1 = el('details', { class: 'gs-step' });
-    v1.appendChild(el('summary', null, el('strong', { text: 'Coming from v1? Import it first' })));
-    v1.appendChild(el('p', { text: 'Two ways, depending on what you want to bring over. v1\'s files are only read, never changed.' }));
-    v1.appendChild(el('h4', { text: 'A. Only the tagging rules - here in the browser (Admin)' }));
-    v1.appendChild(el('ol', null,
-      el('li', { text: 'Open Tagging > Tagging Rules, pick Users (or Devices), and press "Import CSV ...".' }),
-      el('li', { text: 'Choose "v1 files" and pick the files from v1\'s DATA folder: for users Identity_Tagging.csv and Identity_Tagging_AccountInfo.csv; for devices Device_Tagging.csv and Device_Tagging_AccountInfo.csv. Leave out Identity_Tagging_Demo_Reset.csv.' }),
-      el('li', { text: 'Look at the plan it shows (the rule cards it makes, any row it cannot read, the hints) and confirm. "Replace" swaps out an earlier v1 import; rules made here are never touched.' })));
-    // SEC-08 row 8 (2.0.69): B is the Import v1 page - no database right, no script; the engine writes it
-    v1.appendChild(el('h4', { text: 'B. Everything - rules, tag types, settings, break-glass accounts, target groups, admin units, service tags (SuperAdmin)' }));
-    v1.appendChild(el('ol', null,
-      el('li', null, 'Open ', el('a', { href: '#v1import', text: 'Overview > Import v1' }), ' and choose the files from v1\'s DATA folder (Identity_Tagging*.csv, Device_Tagging*.csv, EntraNamedLocations_AzureNetworkServiceTags.csv, Entra_Policy_Suite_custom.config, Entra_Policy_Suite_locked.config) and, for the attribute per tag type, Entra-Policy-Suite\\Entra-ID-User-Tagging.ps1 - plus FUNCTIONS\\Automation-DefaultVariables.psm1 for the identity report\'s mail and OUs and the mail relay.'),
-      el('li', { text: 'Read the files: the plan shows what is added and what changes, area by area, with the hints. Nothing is saved yet.' }),
-      el('li', { text: 'Import: Entra Policy Suite writes it within 5 minutes. A new import replaces the rules an earlier v1 import made; rules made here are never touched.' }),
-      el('li', { text: 'Then press "Check now" below: every step shows what the import filled and what is still missing.' })));
-    p.appendChild(v1);
-    return api('GET', '/api/onboarding').then(function (j) {
-      var steps = j.steps || [];
-      var done = steps.filter(function (s) { return s.state === 'ok' || s.state === 'info'; }).length;   // the same count as the Overview bar
-      p.appendChild(el('div', { class: 'cards' }, card(done + ' / ' + steps.length, 'steps ready'),
-        card(steps.reduce(function (n, s) { return n + (s.counts.missing || 0); }, 0), 'items missing', steps.some(function (s) { return s.counts.missing; })),
-        card(steps.reduce(function (n, s) { return n + (s.counts.check || 0); }, 0), 'items to check')));
-      p.appendChild(el('div', { class: 'toolbar' },
-        admin ? el('button', { type: 'button', text: 'Check now', onclick: function () { withReason('Check the onboarding steps', 'The engine reads the tenant and compares it with what Entra Policy Suite needs. Read only: nothing in the tenant changes.', function (reason) { return api('POST', '/api/onboarding/check', { reason: reason }); }, { readOnly: true }); } }) : null,
-        el('span', { class: 'count', text: j.checkedAtUtc ? 'Last checked ' : 'Not checked yet.' }), j.checkedAtUtc ? timeEl(j.checkedAtUtc) : null, j.checkedBy ? el('span', { class: 'count', text: ' by ' + j.checkedBy }) : null));
-      // ONE banner before the first check (not a line per step)
-      if (!j.checkedAtUtc) p.appendChild(el('div', { class: 'bar bar-info', text: 'Not checked yet: ' + (admin ? 'press Check now - it only reads the tenant; each step then shows what is ready and how to fix the rest.' : 'an Admin presses Check now (it only reads the tenant).') }));
-      var byKey = {}; steps.forEach(function (s, i) { byKey[s.key] = { s: s, n: i + 1 }; });
-      steps.forEach(function (s, i) {
-        var box = el('details', { class: 'gs-step' });
-        var waits = (GS_NEEDS[s.key] || []).filter(function (k) { return byKey[k] && byKey[k].s.state !== 'ok' && byKey[k].s.state !== 'info'; }).map(function (k) { return byKey[k].n + '. ' + byKey[k].s.title; });
-        if (j.checkedAtUtc && waits.length) box.classList.add('gs-waits');
-        if (s.state !== 'ok') box.open = true;
-        box.appendChild(el('summary', null, el('strong', { text: (i + 1) + '. ' + s.title }), ' ', el('span', { class: GS_CLS[s.state] || null, text: '- ' + (GS_STATE[s.state] || s.state) + (s.counts.missing ? ', ' + s.counts.missing + ' missing' : '') + (s.counts.check ? ', ' + s.counts.check + ' to check' : '') })));
-        box.appendChild(el('p', { class: 'smeta', text: s.what }));
-        if (j.checkedAtUtc && waits.length) box.appendChild(el('p', { class: 'c-warning', text: 'Do this first: ' + waits.join(', ') + ' - this step needs it.' }));
-        var fx = j.checkedAtUtc ? gsFix(s, j) : null; if (fx) box.appendChild(fx);
-        if (s.key === 'breakglass') {
-          box.appendChild(table(j.breakGlass || [], [{ key: 'UserPrincipalName', label: 'Account' }, { key: 'DisplayName', label: 'Name' }, { key: 'AuthenticationMethod', label: 'Method', type: 'cat' },
-            // V1-PARITY P15: v1's tag values per account (Entra_Policy_Suite_custom.config), imported and SHOWN - tagging does not use them (the owner confirms first)
-            { key: 'ClassificationTagValue', label: 'v1 Classification tag', type: 'cat' }, { key: 'AuthenticationTagValue', label: 'v1 Authentication tag', type: 'cat' },
-            { key: 'Placement', label: 'Kept', wrap: true }, { key: 'Enabled', label: 'In use', type: 'cat' }, owner ? { key: '_e', label: '', render: function (a) { return el('button', { type: 'button', class: 'link', text: 'Edit', onclick: function () { gsBreakGlassEdit(a); } }); } } : null].filter(Boolean),
-            { empty: 'No break-glass account in the list.' }));
-          if (owner) box.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', class: 'secondary', text: 'Add a break-glass account', onclick: function () { gsBreakGlassEdit(null); } })));
-        }
-        if (s.key === 'method' && admin) box.appendChild(gsMethodPicker(j));
-        // CA-GROUPS (Get started phase 2): a missing group is created from here - the plan first, then the engine
-        var gsMissing = (s.items || []).filter(function (r) { return /^group:/.test(r.item || '') && r.state === 'missing'; }).map(function (r) { return r.item.substring(6); });
-        if (owner && gsMissing.length) box.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', text: 'Create the missing groups (' + gsMissing.length + ')', onclick: function () { grpDialog('create', { names: gsMissing }, 'Create the missing groups: ' + s.title); } }), el('a', { href: '#capolicies/groups', text: 'All groups' })));
-        // GET-STARTED phase 2: the strengths, the locations, the break-glass accounts (the plan first, then the engine)
-        var ob = owner ? onbButtons(s) : null; if (ob) box.appendChild(ob);
-        if ((s.items || []).length) box.appendChild(table(s.items, [{ key: 'title', label: 'Item', wrap: true }, { key: 'state', label: 'State', type: 'cat', cls: function (r) { return GS_CLS[r.state] || ''; }, render: function (r) { return el('span', { text: GS_STATE[r.state] || r.state }); } },
-          { key: 'detail', label: 'What was found', wrap: true },
-          owner ? { key: '_g', label: '', render: function (r) { return /^group:/.test(r.item || '') && r.state === 'missing' ? el('button', { type: 'button', class: 'secondary', text: 'Create', onclick: function () { grpDialog('create', { names: [r.item.substring(6)] }, 'Create ' + r.item.substring(6)); } }) : null; } } : null].filter(Boolean), { sort: null }));
-        // ADMIN-WALK-2: a waiting step's actions are DISABLED (not only greyed) until the step it needs is ready
-        if (j.checkedAtUtc && waits.length) Array.prototype.forEach.call(box.querySelectorAll('button'), function (b) { b.disabled = true; b.title = 'Do this first: ' + waits.join(', '); });
-        p.appendChild(box);
-      });
-    });
+  // ---- the tenant check (GET-STARTED, 2.0.28): what the engine found per check step - shown INSIDE the Get Started step it
+  // belongs to (2.1.89), with its "Fix it" and create buttons. The steps come in their dependency order from the engine.
+  function gsCheckHeader(p, j) {
+    var admin = isRole('Admin');
+    var steps = j.steps || [];
+    var done = steps.filter(function (s) { return s.state === 'ok' || s.state === 'info'; }).length;   // the tenant check's own count
+    p.appendChild(el('div', { class: 'toolbar' },
+      admin ? el('button', { type: 'button', class: 'secondary', text: 'Check the tenant', onclick: function () { withReason('Check the tenant', 'The engine reads the tenant and compares it with what Entra Policy Suite needs. Read only: nothing in the tenant changes.', function (reason) { return api('POST', '/api/onboarding/check', { reason: reason }); }, { readOnly: true }); } }) : null,
+      el('span', { class: 'count', text: j.checkedAtUtc ? 'Tenant checked ' : 'Not checked yet.' }), j.checkedAtUtc ? timeEl(j.checkedAtUtc) : null, j.checkedBy ? el('span', { class: 'count', text: ' by ' + j.checkedBy }) : null,
+      j.checkedAtUtc ? el('span', { class: 'count', text: ' - ' + fmtNum(done) + ' of ' + fmtNum(steps.length) + ' checks ready' }) : null));
+    // ONE banner before the first check (not a line per step)
+    if (!j.checkedAtUtc) p.appendChild(el('div', { class: 'bar bar-info', text: 'Not checked yet: ' + (admin ? 'press Check the tenant - it only reads the tenant; each step then shows what is ready and how to fix the rest.' : 'an Admin presses Check the tenant (it only reads the tenant).') }));
   }
-  // ---- WORKER-GUI (2.0.82, owner 2026-11-05: "i didnt see the ad hybrid worker anywhere in the gui or where to configure
+  // 2.1.92: 2.1.90's per-check behaviour (owner 2026-12-05 "messages is not customer fiendly") inside the wizard's step card -
+  // the heading names what is missing / to check (ready in green), the findings worst first with their "How to fix", the
+  // fix buttons shown to everyone and pressed by a SuperAdmin (gsBtn), the box anchored as #start/<check key> (gs-<key>)
+  function gsCheckBox(s, i, j, byKey, arg) {
+    var box = el('details', { class: 'gs-step', id: 'gs-' + s.key });
+    var waits = (GS_NEEDS[s.key] || []).filter(function (k) { return byKey[k] && byKey[k].s.state !== 'ok' && byKey[k].s.state !== 'info'; }).map(function (k) { return byKey[k].s.title; });
+    if (j.checkedAtUtc && waits.length) box.classList.add('gs-waits');
+    if (s.state !== 'ok' || arg === s.key) box.open = true;
+    // 2.1.90 UX-B (owner 2026-12-05 "yes name the missing item in the heading"): no state word when there are counts -
+    // the missing items AND the items to check are named (gsHeadText)
+    box.appendChild(el('summary', null, el('strong', { text: 'In the tenant: ' + s.title }), ' ', el('span', { class: gsHeadCls(s), text: gsHeadText(s) })));
+    box.appendChild(el('p', { class: 'smeta', text: s.what }));
+    if (j.checkedAtUtc && waits.length) box.appendChild(el('p', { class: 'c-warning', text: 'Do this first: ' + waits.join(', ') + ' - this step needs it.' }));
+    // 2.1.90 UX-B (owner 2026-12-05): the step's "Fix it" box also before the first check (gsFix itself leaves out what
+    // depends on the check)
+    var fx = gsFix(s, j); if (fx) box.appendChild(fx);
+    // GET-STARTED phase 2 + CA-GROUPS: the strengths, the locations, the break-glass accounts, the missing groups (the plan
+    // first, then the engine) - 2.1.90 UX-B: shown to everyone, a SuperAdmin presses them
+    var ob = onbButtons(s); if (ob) box.appendChild(ob);
+    // 2.1.90 UX-B (owner 2026-12-05): the findings worst first (missing, check, unknown, ready, info), each with its
+    // "How to fix" (GS_ROW_FIX: a button, the exact command, or where to go); a ready row shows nothing
+    var items = (s.items || []).slice().sort(function (a, b) { return (GS_RANK[gsRowState(a)] - GS_RANK[gsRowState(b)]) || 0; });
+    var x = { s: s, j: j, fc: j.fixCommands || {} };
+    if (items.length) box.appendChild(table(items, [{ key: 'title', label: 'Item', wrap: true }, { key: 'state', label: 'State', type: 'cat', cls: function (r) { return GS_CLS[gsRowState(r)] || ''; }, render: function (r) { return el('span', { text: GS_STATE[gsRowState(r)] || r.state }); } },
+      { key: 'detail', label: 'What was found', wrap: true },
+      { key: '_fix', label: 'How to fix', wrap: true, render: function (r) { return gsRowFix(r, x); } }], { sort: null }));
+    else if (!j.checkedAtUtc) box.appendChild(el('p', { class: 'smeta', text: 'Nothing read yet - Check the tenant reads this step.' }));
+    // ADMIN-WALK-2: a waiting step's actions are DISABLED (not only greyed) until the step it needs is ready (a Copy stays)
+    if (j.checkedAtUtc && waits.length) Array.prototype.forEach.call(box.querySelectorAll('button:not([data-copy])'), function (b) { b.disabled = true; b.title = 'Do this first: ' + waits.join(', '); });
+    return box;
+  }
+
+  // ---- WIZARD-1 (framework §12.4; owner on a customer screenshot 2026-12-04: "where is the get started in eps. it doesnt
+  // follow framework"; Invardia's plan for 2.1.89): Get Started is ONE page - "N of M steps done", a progress bar and a
+  // chip per step (✓ done, ! required and open, plain = optional); ONE card per step (#start/<step>) with "STEP X OF N",
+  // the title, one sentence and the step's REAL fields: each setting is the Settings page's own control, saved through the
+  // SAME route (PUT /api/settings/{key}: checked, applied by the engine, read back, audited); Previous / Save & exit /
+  // Save & next. A refused save stays on the step with the reason under its field (NO-SILENT-ACTION-1). "Done" comes from
+  // the server, computed from the data - never a stored tick. The setting keys come from the server (GET /api/getstarted).
+  var WIZ = { sent: {} };   // setting key -> the last save from this page: { status: sent | refused | failed, text }
+  function wizHref(k) { return '#start/' + encodeURIComponent(k); }
+  // a refusal shown until the setting is saved again (here or on the Settings page: a newer change in the store clears it)
+  function wizSent(r) { var st = WIZ.sent[r.key]; if (st && st.at && r.updatedAtUtc && Date.parse(r.updatedAtUtc) > st.at) { delete WIZ.sent[r.key]; return null; } return st || null; }
+  function wizField(r, s) {
+    var canEdit = r.editable && isRole(r.role);
+    var c = canEdit ? settingControl(r) : null;
+    var info = el('div', { class: 'spanel', hidden: true });
+    var err = el('div', { class: 'errors wiz-err', hidden: true });
+    var st = wizSent(r);
+    if (st && st.status === 'sent') { err.className = 'smeta wiz-err'; err.hidden = false; err.textContent = 'Saving - it takes effect within 5 minutes.'; }
+    else if (st && (st.status === 'refused' || st.status === 'failed')) { err.hidden = false; err.textContent = 'Not saved - ' + st.text; }
+    var node = el('div', { class: 'wiz-field' },
+      el('div', { class: 'wiz-label' }, el('span', { class: 'slabel', text: r.label, title: r.key }), s.decide && !r.isSet ? el('span', { class: 'badge', text: 'not chosen yet' }) : null),
+      c ? c.node : el('div', { class: 'sctl sval', text: showValue(r, r.isSet ? r.value : r.default) }),
+      el('div', { class: 'sacts' }, el('button', { type: 'button', class: 'link', text: 'More info', onclick: function () { info.hidden = !info.hidden; if (!info.firstChild) info.appendChild(infoPanel(r)); } })),
+      settingMeta(r, canEdit), err, info);
+    return { node: node, r: r, err: err, read: c ? c.read : null, changed: function () { return !!c && (c.changed() || (!!s.decide && !r.isSet)); } };
+  }
+  // TAGMODE: the two settings of a feature (Enabled + Mode) as ONE choice - Off / Preview / Live - saved as those two settings
+  function wizModeField(rEn, rMode, s) {
+    var canEdit = rEn.editable && rMode.editable && isRole(rEn.role) && isRole(rMode.role);
+    var enNow = String(rEn.isSet ? rEn.value : rEn.default), modeNow = String(rMode.isSet ? rMode.value : rMode.default);
+    var now = enNow !== 'true' ? 'off' : (modeNow === 'Apply' ? 'live' : 'preview');
+    var sel = el('select', { 'aria-label': rEn.label, disabled: !canEdit }, el('option', { value: 'off', text: 'Off - nothing runs' }), el('option', { value: 'preview', text: 'Preview - computes the changes, writes nothing' }), el('option', { value: 'live', text: 'Live - writes the tags' }));
+    sel.value = now;
+    var err = el('div', { class: 'errors wiz-err', hidden: true });
+    [rEn, rMode].forEach(function (r) { var st = wizSent(r); if (st && (st.status === 'refused' || st.status === 'failed')) { err.hidden = false; err.textContent = 'Not saved - ' + r.label + ': ' + st.text; } else if (st && st.status === 'sent' && err.hidden) { err.className = 'smeta wiz-err'; err.hidden = false; err.textContent = 'Saving - it takes effect within 5 minutes.'; } });
+    var info = el('div', { class: 'spanel', hidden: true });
+    var node = el('div', { class: 'wiz-field' },
+      el('div', { class: 'wiz-label' }, el('span', { class: 'slabel', text: rEn.label, title: rEn.key + ' + ' + rMode.key }), !rEn.isSet ? el('span', { class: 'badge', text: 'not chosen yet' }) : null),
+      el('div', { class: 'sctl' }, sel),
+      el('div', { class: 'sacts' }, el('button', { type: 'button', class: 'link', text: 'More info', onclick: function () { info.hidden = !info.hidden; if (!info.firstChild) { info.appendChild(infoPanel(rEn)); info.appendChild(infoPanel(rMode)); } } })),
+      err, info);
+    // the Mode first (a feature switched on runs in the mode chosen), then Enabled
+    var fMode = { r: rMode, err: err, read: function () { return sel.value === 'live' ? 'Apply' : 'Preview'; }, changed: function () { return canEdit && sel.value !== 'off' && (sel.value === 'live' ? 'Apply' : 'Preview') !== modeNow; } };
+    var fEn = { r: rEn, err: err, read: function () { return sel.value === 'off' ? 'false' : 'true'; }, changed: function () { return canEdit && ((sel.value === 'off' ? 'false' : 'true') !== enNow || (!!s.decide && !rEn.isSet)); } };
+    return { node: node, fields: [fMode, fEn] };
+  }
+  function wizFields(s, rows, body) {
+    var fields = [], pairOf = {}, inPair = {};
+    (s.pairs || []).forEach(function (p) { var k = String(p).split('|'); pairOf[k[0]] = k[1]; inPair[k[1]] = true; });
+    var missing = 0;
+    (s.settings || []).forEach(function (key) {
+      if (inPair[key]) return;   // a Mode is shown with its Enabled
+      var r = rows[key];
+      if (!r) { missing++; return; }
+      if (pairOf[key]) { var m = rows[pairOf[key]]; if (m) { var mf = wizModeField(r, m, s); body.appendChild(mf.node); fields = fields.concat(mf.fields); return; } }
+      var f = wizField(r, s); body.appendChild(f.node); fields.push(f);
+    });
+    if (missing) body.appendChild(el('div', { class: 'smeta', text: missing === 1 ? 'One field of this step comes with an update of Entra Policy Suite.' : fmtNum(missing) + ' fields of this step come with an update of Entra Policy Suite.' }));
+    return fields;
+  }
+  // Save: ONE confirmation for the step's changes, then one PUT /api/settings/{key} per change (the Settings page's route);
+  // each request is followed to its outcome, the values are READ BACK from the store once all are done, a refusal is shown
+  // under its field (and in the bar, with a link back to the step). A save the server refuses at once stays on the step.
+  function wizSave(s, fields, errs, then) {
+    fields.forEach(function (f) { if (f.err && !WIZ.sent[f.r.key]) { f.err.hidden = true; f.err.textContent = ''; } });
+    errs.hidden = true;
+    var ch = fields.filter(function (f) { return f.changed && f.changed(); });
+    if (!ch.length) { then(); return; }
+    var nowOf = function (f) { return f.r.isSet ? f.r.value : f.r.default; };
+    var lines = ch.map(function (f) { return f.r.label + ': ' + showValue(f.r, nowOf(f)) + ' -> ' + showValue(f.r, f.read()); });
+    var conf = ch.map(function (f) { return confirmFor(f.r, nowOf(f), f.read()); }).filter(Boolean);
+    var text = (conf.length ? conf.map(function (c) { return c.title + ' ' + c.body; }).join(' ') + ' ' : '') + lines.join('; ') + '. The engine applies it within 5 minutes and the page reads it back.';
+    var byReq = {}, finished = 0;
+    withReason('Save step ' + s.n + ': ' + s.title, text, function (reason) {
+      var ids = [], bad = [], i = 0;
+      var next = function () {
+        if (i >= ch.length) return Promise.resolve({ requestIds: ids, errors: bad, count: ch.length });
+        var f = ch[i++], v = f.read();
+        return api('PUT', '/api/settings/' + encodeURIComponent(f.r.key), { value: v, expected: f.r.isSet ? f.r.value : null, reason: reason }).then(function (res) {
+          if (res && res.requestId) { ids.push(res.requestId); byReq[String(res.requestId).toLowerCase()] = { f: f, v: v }; WIZ.sent[f.r.key] = { status: 'sent' }; }
+          else finished++;
+        }, function (e) {
+          finished++;
+          var t = friendlyError(e);
+          bad.push(f.r.label + ': ' + t);
+          if (f.err) { f.err.className = 'errors wiz-err'; f.err.hidden = false; f.err.textContent = 'Not saved: ' + t; }
+        }).then(next);
+      };
+      return next().then(function (res) {
+        if (res.errors.length) { errs.hidden = false; errs.textContent = 'Not saved: ' + res.errors.join('; ') + '. The step stays open - correct it and save again.'; }
+        else setTimeout(then, 0);
+        return res;
+      });
+    }, { onResult: function (q) {
+      var hit = byReq[String(q.RequestId).toLowerCase()]; if (!hit) return;
+      hit.q = q;
+      if (q.Status !== 'Done') WIZ.sent[hit.f.r.key] = { status: 'refused', at: Date.now(), text: String(q.Status).toLowerCase() + (q.StatusText ? ': ' + q.StatusText : '') };
+      if (++finished >= ch.length) wizReadBack(s, byReq);
+    } });
+  }
+  // NO-SILENT-ACTION-1 point 3: what the store holds after the step's save, said once for the step
+  function wizReadBack(s, byReq) {
+    api('GET', '/api/settings').then(function (j) {
+      featCache = null;
+      var by = {}; (j.rows || []).forEach(function (x) { by[x.key] = x; });
+      var ok = [], off = [];
+      Object.keys(byReq).forEach(function (id) {
+        var h = byReq[id], r = h.f.r, row = by[r.key];
+        if (h.q && h.q.Status !== 'Done') { off.push(r.label + ' - ' + WIZ.sent[r.key].text); return; }
+        var got = row ? (row.isSet ? row.value : row.default) : null;
+        if (row && settingNorm(r, got) === settingNorm(r, h.v)) { ok.push(r.label + ' = ' + showValue(row, got)); delete WIZ.sent[r.key]; }
+        else { WIZ.sent[r.key] = { status: 'failed', at: Date.now(), text: 'it was applied, but the setting now reads ' + (row ? showValue(row, got) : 'no such setting') }; off.push(r.label + ' - ' + WIZ.sent[r.key].text); }
+      });
+      if (off.length) { noticeClosed = false; notice('Step ' + s.n + ' (' + s.title + '): not everything was saved - ' + off.join('; ') + '.', 'warn', [wizHref(s.key), 'Open step ' + s.n]); }
+      else resultNotice('Step ' + s.n + ' (' + s.title + ') saved: ' + ok.join('; ') + ' (read back from the store).');
+      if (current().id === 'start') render();
+    }).catch(function (e) { noticeClosed = false; notice('Step ' + s.n + ': applied, but it could not be read back: ' + friendlyError(e), 'warn', [wizHref(s.key), 'Open step ' + s.n]); });
+  }
+  // the parts of a step that are not plain settings - each with its REAL action in the card (never only a link)
+  var WIZ_STEP = {
+    access: function (body, s, g) {
+      var a = g.access || {};
+      body.appendChild(el('p', { text: fmtNum(a.superAdmins) + ' SuperAdmin' + (a.superAdmins === 1 ? '' : 's') + ' and ' + fmtNum(a.admins) + ' Admin' + (a.admins === 1 ? '' : 's') + ' named. Name at least ' + fmtNum(a.needed || 2) + ' SuperAdmins, so one can stand in for the other. Anyone else in your tenant who signs in is a Reader: they see everything except the audit trail and this list, and change nothing.' }));
+      if (!isRole('Admin')) { body.appendChild(el('p', { class: 'smeta', text: 'An Admin sees who is named; a SuperAdmin names people here.' })); return; }
+      var host = el('div'); body.appendChild(host);
+      api('GET', '/api/access').then(function (j) {
+        if (isRole('SuperAdmin')) {
+          var who = peoplePicker('Name a person', { single: true });
+          var role = el('select', { 'aria-label': 'Role' }, ['SuperAdmin', 'Admin', 'Reader'].map(function (x) { return el('option', { value: x, text: x }); }));
+          host.appendChild(el('div', { class: 'toolbar access-grant' }, el('span', { text: 'Give ' }), who.node, el('span', { text: ' the role ' }), role, el('button', { type: 'button', text: 'Give the role', onclick: function () {
+            var p0 = who.get()[0]; if (!p0) { notice('Pick a person first.', 'warn'); return; }
+            withReason('Grant ' + role.value, p0 + ' becomes ' + role.value + '.', function (reason) { return api('PUT', '/api/access', { principal: p0, role: role.value, reason: reason }); },
+              { onResult: function (q) { if (q.Status === 'Done' && current().id === 'start') render(); } });
+          } })));
+        }
+        host.appendChild(table(j.rows || [], [{ key: 'Principal', label: 'Person' }, { key: 'Role', label: 'Role', type: 'cat' }, { key: 'GrantedBy', label: 'Named by' }, { key: 'GrantedAtUtc', label: 'Since', type: 'date' }], { sort: 'Role', dir: -1, empty: 'Nobody is named yet.' }));
+      }).catch(function (e) { host.appendChild(el('p', { class: 'c-danger', text: 'Could not read the access list: ' + friendlyError(e) })); });
+    },
+    breakglass: function (body, s, g, o) {
+      // 2.1.90 UX-B: the account list comes AFTER the findings (WIZ_AFTER_CHECKS), under its own heading
+      var owner = isRole('SuperAdmin');
+      body.appendChild(el('h4', { text: 'Your break-glass accounts' }));
+      body.appendChild(table(o.breakGlass || [], [{ key: 'UserPrincipalName', label: 'Account' }, { key: 'DisplayName', label: 'Name' }, { key: 'AuthenticationMethod', label: 'Method', type: 'cat' },
+        // V1-PARITY P15: v1's tag values per account (Entra_Policy_Suite_custom.config), imported and SHOWN - tagging does not use them (the owner confirms first)
+        { key: 'ClassificationTagValue', label: 'v1 Classification tag', type: 'cat' }, { key: 'AuthenticationTagValue', label: 'v1 Authentication tag', type: 'cat' },
+        { key: 'Placement', label: 'Kept', wrap: true }, { key: 'Enabled', label: 'In use', type: 'cat' }, owner ? { key: '_e', label: '', render: function (a) { return el('button', { type: 'button', class: 'link', text: 'Edit', onclick: function () { gsBreakGlassEdit(a); } }); } } : null].filter(Boolean),
+        { empty: 'No break-glass account in the list yet - add the two (at least) every policy must exclude.' }));
+      // 2.1.90 UX-B: shown to everyone, pressed by a SuperAdmin (gsBtn: disabled for anyone else, with who presses it)
+      body.appendChild(el('div', { class: 'toolbar' }, gsBtn('Add a break-glass account', function () { gsBreakGlassEdit(null); }, 'secondary')));
+    },
+    mail: function (body) {
+      // the Settings page's own test mail (review C there: a TamperMonitor request - said at the click while that is off)
+      if (isRole('Admin')) body.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', class: 'secondary', text: 'Send a test mail', onclick: function () {
+        withReason('Send a test mail', 'One mail goes from the sender mailbox to the alert recipients, sent the way every alert goes.', function (reason) { return api('POST', '/api/mail/test', { reason: reason }); }, { feature: 'TamperMonitor' }); } }),
+        el('span', { class: 'smeta', text: 'after the fields above are saved' })));
+    },
+    method: function (body) {
+      body.appendChild(el('ul', { class: 'smeta' }, Object.keys(GS_METHOD_TEXT).map(function (k) { return el('li', null, el('code', { text: k }), ': ' + GS_METHOD_TEXT[k]); })));
+    },
+    v1import: function (body) {
+      if (isRole('SuperAdmin')) { drawV1Import(body); return; }
+      body.appendChild(el('p', { class: 'smeta' }, 'A SuperAdmin uploads the v1 files and approves the import in this step (also on ', el('a', { href: '#v1import', text: 'Overview > Import v1' }), ').'));
+    },
+    tags: function (body) {
+      var host = el('div'), slot = el('div'); body.appendChild(host); body.appendChild(slot);
+      api('GET', '/api/tagtypes').then(function (j) {
+        TT_ALL = j.rows || [];
+        [['User', 'Users'], ['Device', 'Devices']].forEach(function (sec) {
+          var list = TT_ALL.filter(function (t) { return t.ObjectType === sec[0]; });
+          host.appendChild(el('h4', { text: sec[1] + ': ' + fmtNum(list.filter(function (t) { return t.Enabled; }).length) + ' active tag type(s), ' + fmtNum(list.reduce(function (n, t) { return n + (Number(t.Rules) || 0); }, 0)) + ' rule(s)' }));
+          host.appendChild(tagAttrOverview(list));
+        });
+        if (isRole('Admin')) host.appendChild(el('div', { class: 'toolbar' },
+          el('button', { type: 'button', class: 'secondary', text: 'New tag type', onclick: function () { clear(slot).appendChild(tagTypeEditor({}, function () { clear(slot); })); } }),
+          el('button', { type: 'button', class: 'secondary', text: 'Open the user rules', onclick: function () { location.hash = '#rules/User'; } }),
+          el('button', { type: 'button', class: 'secondary', text: 'Open the device rules', onclick: function () { location.hash = '#rules/Device'; } })));
+      }).catch(function (e) { host.appendChild(el('p', { class: 'c-danger', text: 'Could not read the tag types: ' + friendlyError(e) })); });
+    },
+    tagmode: function (body) {
+      body.appendChild(el('p', { class: 'smeta', text: 'Start with Preview: the scheduled runs compute every change and write nothing - look at a Preview run (Jobs) and switch to Live when it shows what you expect. After a v1 import, Live waits until a Preview shows 0 changes against v1.' }));
+    },
+    hybrid: function (body) {
+      var host = el('div'); body.appendChild(host);
+      api('GET', '/api/worker').then(function (j) {
+        var ws = j.workers || [];
+        host.appendChild(el('p', { class: ws.length ? null : 'c-warning', text: ws.length ? fmtNum(ws.length) + ' worker(s): ' + ws.map(function (w) { return workerLine(w, j.staleMinutes); }).join('; ') : workerLine(null) }));
+        host.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', class: 'secondary', text: 'Add a worker - the install commands', onclick: function () { location.hash = '#worker'; } })));
+      }).catch(function (e) { host.appendChild(el('p', { class: 'c-danger', text: 'Could not read the workers: ' + friendlyError(e) })); });
+    },
+    templates: function (body) {
+      body.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', class: 'secondary', text: 'Open the templates', onclick: function () { location.hash = '#capolicies/templates'; } })));
+    },
+    support: function (body, s, g) {
+      var su = g.support || {}, ses = su.session;
+      var LEVEL = { none: 'None - Invardia support has no access', read: 'Read only', admin: 'Read, and admin access only during an open support session (at most 8 hours)' };
+      var dl = el('dl', { class: 'info' });
+      [['Support level', su.level ? (LEVEL[su.level] || su.level) + (su.levelAtUtc ? ' (applied ' + fmtTime(su.levelAtUtc) + ')' : '') : 'not reported to this install yet'],
+       ['Support session', ses ? (ses.active ? 'OPEN until ' + fmtTime(ses.untilUtc) + (ses.level ? ', level ' + ses.level : '') : 'none open') : 'none recorded'],
+       ['Invardia support link', (su.uplinkOn ? 'on' : 'off') + (su.heartbeatUtc ? ', last report ' + fmtTime(su.heartbeatUtc) : ', not reported yet')]].forEach(function (x) { dl.appendChild(el('dt', { text: x[0] })); dl.appendChild(el('dd', { text: x[1] })); });
+      body.appendChild(dl);
+      body.appendChild(el('p', { class: 'guide', text: 'You set the support level in the Invardia customer portal (invardia.com), not here: none, read only, or extra access only during an open support session. Entra Policy Suite applies what you set there and records every change in the audit trail.' }));
+    },
+    webca: function (body) {
+      body.appendChild(el('ol', { class: 'smeta' },
+        el('li', { text: 'In the Microsoft Entra admin center, open Conditional Access and make (or pick) a policy that targets the enterprise application "Entra Policy Suite".' }),
+        el('li', { text: 'Require multifactor authentication - ideally a phishing-resistant strength and a compliant device - for everyone who may sign in here.' }),
+        el('li', { text: 'Switch the confirmation below on and save. Entra Policy Suite does not create this policy for you.' })));
+    },
+    alwayson: function (body) {
+      body.appendChild(el('p', { class: 'smeta', text: 'The update job applies the choice at its next run (within a day); nothing changes for the people who use the pages, except how fast the first page opens.' }));
+    }
+  };
+  // the steps whose own part (WIZ_STEP) comes AFTER the tenant check's findings (2.1.90 UX-B: the break-glass account list
+  // after the findings)
+  var WIZ_AFTER_CHECKS = { breakglass: true };
+  // the tenant check's findings each step shows (its "checks" from the server); arg = #start/<check key> opens that box
+  function wizChecks(body, s, o, arg) {
+    if (!(s.checks || []).length) return;
+    var steps = o.steps || [], byKey = {};
+    steps.forEach(function (x, i) { byKey[x.key] = { s: x, n: i + 1 }; });
+    var wrap = el('div', { class: 'wiz-checks' });
+    gsCheckHeader(wrap, o);
+    s.checks.forEach(function (k) { var b = byKey[k]; if (b) wrap.appendChild(gsCheckBox(b.s, b.n - 1, o, byKey, arg)); });
+    body.appendChild(wrap);
+  }
+  function wizCard(s, steps, g, o, rows, arg) {
+    var idx = steps.indexOf(s), prev = steps[idx - 1], next = steps[idx + 1];
+    var card = el('section', { class: 'wiz-card', 'aria-labelledby': 'wiz-title' });
+    card.appendChild(el('div', { class: 'wiz-stepno', text: 'STEP ' + s.n + ' OF ' + steps.length + (s.required ? ' · REQUIRED' : ' · OPTIONAL') }));
+    card.appendChild(el('h3', { id: 'wiz-title', text: s.title }));
+    card.appendChild(el('p', { text: s.what }));
+    card.appendChild(el('div', { class: 'wiz-state wiz-' + s.state, text: s.state === 'done' ? '✓ Done.' : s.state === 'na' ? 'Not needed in this tenant.' : (s.required ? '! Open: ' : 'Open (optional): ') + s.why + '.' }));
+    var body = el('div', { class: 'wiz-body' }); card.appendChild(body);
+    var fields = wizFields(s, rows, body);
+    if (WIZ_STEP[s.key] && !WIZ_AFTER_CHECKS[s.key]) WIZ_STEP[s.key](body, s, g, o, rows);
+    wizChecks(body, s, o, arg);
+    if (WIZ_STEP[s.key] && WIZ_AFTER_CHECKS[s.key]) WIZ_STEP[s.key](body, s, g, o, rows);
+    var errs = el('div', { class: 'errors', hidden: true }); card.appendChild(errs);
+    var go = function (st) { location.hash = st ? wizHref(st.key) : '#overview'; };
+    var canSave = fields.some(function (f) { return !!f.read; });
+    card.appendChild(el('div', { class: 'wiz-buttons' },
+      prev ? el('button', { type: 'button', class: 'secondary', text: 'Previous', onclick: function () { go(prev); } }) : el('span'),
+      el('span', { class: 'wiz-right' },
+        el('button', { type: 'button', class: 'secondary', text: canSave ? 'Save & exit' : 'Exit', onclick: function () { wizSave(s, fields, errs, function () { go(null); }); } }),
+        el('button', { type: 'button', text: next ? (canSave ? 'Save & next' : 'Next') : (canSave ? 'Save & finish' : 'Finish'), onclick: function () { wizSave(s, fields, errs, function () { go(next || null); }); } }))));
+    return card;
+  }
+  function drawGetStarted(p, arg) {
+    p.appendChild(el('div', { class: 'guide', text: 'Everything Entra Policy Suite needs before the templates, tagging and reports work, one step at a time - what v1\'s scripts set up first. Each step shows its real fields: Save & next saves them the same way as the Settings page (checked, applied by the engine, read back) and opens the next step. A step is done when the data says so - nothing is ticked by hand. Required steps carry a "!"; until they are done, the alert recipients get one reminder mail a day.' }));
+    return Promise.all([api('GET', '/api/getstarted'), api('GET', '/api/settings'), api('GET', '/api/onboarding')]).then(function (all) {
+      var g = all[0], sv = all[1], o = all[2];
+      paintSetup(g.requiredOpen);
+      var rows = {}; (sv.rows || []).forEach(function (r) { rows[r.key] = r; });
+      var steps = g.steps || [];
+      // #start/<step>, or #start/<check key> (2.1.90's anchors: the step that shows that tenant check)
+      var byCheck = steps.filter(function (s) { return (s.checks || []).indexOf(arg) >= 0; })[0];
+      var cur = steps.filter(function (s) { return s.key === arg; })[0] || byCheck || steps.filter(function (s) { return s.required && !s.done; })[0] || steps.filter(function (s) { return s.state === 'open'; })[0] || steps[0];
+      var saving = function (s) { return (s.settings || []).some(function (k) { return WIZ.sent[k] && WIZ.sent[k].status === 'sent'; }); };
+      var pct = g.total ? Math.round(100 * g.done / g.total) : 0;
+      p.appendChild(el('div', { class: 'wiz-head' }, el('strong', { text: fmtNum(g.done) + ' of ' + fmtNum(g.total) + ' steps done' }),
+        el('span', { class: g.requiredOpen ? 'c-danger' : 'smeta', text: g.requiredOpen ? ' - ' + fmtNum(g.requiredOpen) + ' required step' + (g.requiredOpen === 1 ? '' : 's') + ' still open' : ' - every required step is done' })));
+      p.appendChild(el('div', { class: 'wiz-bar', role: 'progressbar', 'aria-label': 'Steps done', 'aria-valuemin': '0', 'aria-valuemax': String(g.total), 'aria-valuenow': String(g.done) }, el('div', { class: 'wiz-bar-fill', style: 'width:' + pct + '%' })));
+      p.appendChild(el('nav', { class: 'wiz-chips', 'aria-label': 'Get Started steps' }, steps.map(function (s) {
+        var cls = s.done ? 'wiz-done' : s.required ? 'wiz-req' : 'wiz-opt';
+        return el('a', { href: wizHref(s.key), class: 'wiz-chip ' + cls + (s === cur ? ' wiz-cur' : ''), 'aria-current': s === cur ? 'step' : null,
+          title: s.title + (saving(s) ? ' - saving' : s.done ? ' - done' : s.required ? ' - required, open: ' + s.why : ' - optional' + (s.why ? ': ' + s.why : '')) },
+          el('span', { class: 'wiz-mark', 'aria-hidden': 'true', text: saving(s) ? '…' : s.done ? '✓' : s.required ? '!' : '·' }), ' ' + s.n + '. ' + s.title);
+      })));
+      // 2.1.90 UX-B (owner 2026-12-05): the tenant check's steps as anchor links, coloured by what it found (#start/<check
+      // key> opens the Get Started step that shows that check and goes to it)
+      var ck = o.steps || [];
+      if (ck.length) {
+        var nav = el('div', { class: 'gs-nav' }, el('strong', { text: 'In the tenant: ' }));
+        ck.forEach(function (s, i) { if (i) nav.appendChild(document.createTextNode(' · ')); nav.appendChild(el('a', { href: '#start/' + s.key, class: gsHeadCls(s) || null, text: s.title })); });
+        p.appendChild(nav);
+      }
+      if (cur) p.appendChild(wizCard(cur, steps, g, o, rows, arg));
+      // #start/<check key>: go to that check's box in the step
+      if (arg && cur && arg !== cur.key && byCheck === cur) setTimeout(function () { var t = document.getElementById('gs-' + arg); if (t && t.scrollIntoView) t.scrollIntoView({ block: 'start' }); }, 0);
+    });
+  }  // ---- WORKER-GUI (2.0.82, owner 2026-11-05: "i didnt see the ad hybrid worker anywhere in the gui or where to configure
   // it or see the services" / "is that not built"): Administration > Hybrid worker - each worker with its scheduled task,
   // AD domain, environment, version and last report; the AD work queue (waiting / failed, Try again); a connection test;
   // the three commands that add a worker to THIS install; the AD environments (V1-PARITY P14)
@@ -4786,7 +5710,8 @@ function schedPicker(current, job) {
   }
   // RIGHTS-1.7 point 2: each optional component, its state, the rights it is missing and the script that adds exactly those
   function drawOptional(p) {
-    p.appendChild(el('div', { class: 'guide', text: 'Optional components hold no rights until you turn them on. This page shows each one, whether it is on, which of its rights are missing, and the script that adds exactly those rights. Turning a component off removes nothing. Rights come from the last check on the Get started page; "not read" means this page cannot see that right, and its script reads it back when you run it.' }));
+    p.appendChild(guideMore('Optional components hold no rights until you turn them on. Each one shows whether it is on, which of its rights are missing, and the script that adds exactly those rights.',
+      'Turning a component off removes nothing. Rights come from the last check on the Get started page; "not read" means this page cannot see that right, and its script reads it back when you run it.'));
     return api('GET', '/api/optional-components').then(function (j) {
       var rows = j.components || [];
       var short = rows.filter(function (c) { return (c.missing || []).length; });
@@ -4802,13 +5727,14 @@ function schedPicker(current, job) {
           el('p', { text: c.what }),
           (c.switchedOnBy || []).length ? el('p', { text: 'Switched on by: ' + c.switchedOnBy.join(', ') }) : null,
           (c.rights || []).length ? table(c.rights, [{ key: 'right', label: 'Right', wrap: true }, { key: 'scope', label: 'Where', wrap: true }, { key: 'feature', label: 'What it is for', wrap: true }, { key: 'state', label: 'State', type: 'cat', cls: function (r) { return r.state === 'missing' ? 'c-danger' : ''; } }]) : null,
-          c.command ? el('pre', { text: c.command }) : el('p', { text: c.how })));
+          c.command ? el('pre', { text: c.command }) : el('p', { text: c.how }), c.command ? scriptDocLink(c.script) : null));
       });
     });
   }
 
   function drawWorker(p) {
-    p.appendChild(el('div', { class: 'guide', text: 'The hybrid worker is a small program on a domain-joined Windows server in your network. It writes the tags of AD-synced users in Active Directory and reads AD group members for the rules. It runs as the scheduled task \'EntraPolicySuite Hybrid Worker\' every 5 minutes, as its gMSA, and talks to Entra Policy Suite only through the database - nothing comes in to it. It needs no password.' }));
+    p.appendChild(guideMore('The hybrid worker is a small program on a domain-joined Windows server in your network: it writes the tags of AD-synced users in Active Directory and reads AD group members for the rules. To add one, follow "Add a worker" below.',
+      'It runs as the scheduled task \'EntraPolicySuite Hybrid Worker\' every 5 minutes, as its gMSA, and talks to Entra Policy Suite only through the database - nothing comes in to it. It needs no password.'));
     return api('GET', '/api/worker').then(function (j) {
       var admin = isRole('Admin');
       // the workers
@@ -4840,13 +5766,13 @@ function schedPicker(current, job) {
       var fcols = pkgCols.concat([{ key: 'error', label: 'Why', wrap: true }, { key: 'doneAtUtc', label: 'Failed at', type: 'date' }]);
       if (admin) fcols.push({ key: '_r', label: '', render: function (r) {
         if (r.retried) return el('span', { class: 'smeta', text: 'tried again' });
-        if (!r.canRetry) return el('span', { class: 'smeta', text: 'not retried (did not match the engine\'s record)' });
+        if (!r.canRetry) return el('span', { class: 'smeta', text: 'not retried (it did not match what was recorded)' });
         return el('button', { type: 'button', class: 'secondary', text: 'Try again', onclick: function () {
           withReason('Try again: ' + r.upn + ' ' + r.attribute, 'A new change and a new work package for the same user, attribute and value; the failed ones stay in the history. A worker takes it on its next cycle.', function (reason) { return api('POST', '/api/worker/retry', { packageId: r.packageId, reason: reason }); }); } }); } });
       // ADMIN-WALK: several at once (only those that can be tried again)
       var retryBulk = admin ? [{ label: 'Try again', run: function (sel) {
         var todo = sel.filter(function (r) { return r.canRetry && !r.retried; });
-        if (!todo.length) { notice('None of the selected can be tried again (tried already, or not matching the engine\'s record).', 'warn'); return; }
+        if (!todo.length) { notice('None of the selected can be tried again (tried already, or not matching what was recorded).', 'warn'); return; }
         bulkAction('Try again', 'A new change and a new work package for each: the same user, attribute and value; the failed ones stay in the history. A worker takes them on its next cycle.', todo,
           function (r, reason) { return api('POST', '/api/worker/retry', { packageId: r.packageId, reason: reason }); }); } }] : [];
       p.appendChild(table(j.failed || [], fcols, { sort: 'doneAtUtc', dir: -1, empty: 'No AD change failed.', bulk: retryBulk }));
@@ -4864,7 +5790,7 @@ function schedPicker(current, job) {
             var sent = new Date(Date.now() - 60000).toISOString();
             return api('POST', '/api/worker/test', { environment: es.value, reason: reason }).then(function (x) { workerTestFollow(sent, 0); return x; }); }, { readOnly: true }); } })));
       }
-      p.appendChild(table(j.tests || [], [{ key: 'queuedAtUtc', label: 'Asked', type: 'date' }, { key: 'requestedBy', label: 'By' }, { key: 'environment', label: 'Environment', type: 'cat' }, { key: 'status', label: 'State', type: 'cat', cls: stCell('status') },
+      p.appendChild(table(j.tests || [], [{ key: 'queuedAtUtc', label: 'Asked', type: 'date' }, { key: 'requestedBy', label: 'By' }, { key: 'environment', label: 'Environment', type: 'cat' }, { key: 'status', label: 'State', type: 'cat', cls: stCell('status'), render: stateCol('status') },
         { key: 'worker', label: 'Answered by' }, { key: 'answer', label: 'Answer', wrap: true, render: function (t) { return t.answer || (t.status === 'Queued' ? 'waiting for the next worker cycle' : ''); } }], { sort: 'queuedAtUtc', dir: -1, empty: 'No test yet.' }));
       // add a worker
       p.appendChild(el('h3', { text: 'Add a worker' }));
@@ -4874,7 +5800,7 @@ function schedPicker(current, job) {
         p.appendChild(el('div', { class: 'card' },
           el('div', { class: 'lbl', text: 'Step ' + s.step + ': ' + s.script + ' - ' + s.where }),
           el('p', { text: s.what }), el('p', { class: 'smeta', text: 'Needs: ' + s.needs }), code,
-          el('button', { type: 'button', class: 'secondary', text: 'Copy', onclick: function () { if (navigator.clipboard) navigator.clipboard.writeText(s.command).then(function () { status('Copied step ' + s.step + '.'); }); } })));
+          el('button', { type: 'button', class: 'secondary', text: 'Copy', onclick: function () { if (navigator.clipboard) navigator.clipboard.writeText(s.command).then(function () { status('Copied step ' + s.step + '.'); }); } }), scriptDocLink(s.script)));
       });
       // the AD environments (P14)
       p.appendChild(el('h3', { text: 'AD environments' }));
@@ -4976,17 +5902,23 @@ function schedPicker(current, job) {
       // INSTALL-PRO: the Pro Business cap - a warning at 90 % and at / over the cap (nothing stops)
       var licBar = el('div'); p.appendChild(licBar);
       api('GET', '/api/license').then(function (l) { var b = licenseBanner(l); if (b) licBar.appendChild(b); }).catch(function () { });
-      api('GET', '/api/onboarding').then(function (g) {
-        // ADMIN-WALK-2: 'info' is fine (e.g. no hybrid worker on a cloud-only tenant), as Get started treats it - else the bar never reaches n of n
-        var steps = g.steps || [], done = steps.filter(function (s) { return s.state === 'ok' || s.state === 'info'; }).length;
-        if (!g.checkedAtUtc) setupBar.appendChild(el('div', { class: 'bar bar-warn' }, el('strong', { text: 'Not set up yet? ' }), 'Get started checks the ' + fmtNum(steps.length) + ' things Entra Policy Suite needs and creates what is missing. ', el('a', { href: '#start', text: 'Open Get started' })));
-        else if (done < steps.length) setupBar.appendChild(el('div', { class: 'bar bar-warn' }, el('strong', { text: 'Finish setup: ' + fmtNum(done) + ' of ' + fmtNum(steps.length) + ' steps ready. ' }), el('a', { href: '#start', text: 'Open Get started' })));
+      // WIZARD-1 (2.1.89): the Get Started counts - "done" computed by the server from the data, the same as the menu badge
+      api('GET', '/api/getstarted').then(function (g) {
+        if (g.requiredOpen) {
+          // 2.1.90 UX-B (owner 2026-12-05), on the Get Started steps (2.1.92): the bar names the next open required step and
+          // what is open in it - "Finish setup - next: 3. Mail sender and alert recipients - no alert recipient", a link to it
+          var nx = (g.openRequired || [])[0] || (g.steps || []).filter(function (s) { return s.required && !s.done; })[0];
+          var nxText = nx ? nx.n + '. ' + nx.title : '';
+          setupBar.appendChild(el('div', { class: 'bar bar-warn' }, el('strong', { text: 'Finish setup - next: ' }), nx ? el('a', { href: '#start/' + nx.key, text: nxText }) : null,
+            el('span', { text: (nx && nx.why ? ' - ' + nx.why : '') + '. ' + fmtNum(g.done) + ' of ' + fmtNum(g.total) + ' steps done, ' + fmtNum(g.requiredOpen) + ' required still open. ' }), el('a', { href: '#start', text: 'Open Get started' })));
+        }
       }).catch(function () { /* the overview still shows */ });
       // framework §12.5 PENDING-1: one line per thing that waits for you, with its link (the same counts as the red menu marks)
       var waitBar = el('div'); p.appendChild(waitBar);
       api('GET', '/api/attention').then(function (a) {
         paintAttention(a);
-        var go = { queue: ['#queue', 'Open the commit queue'], tamper: ['#tamper', 'Open Tamper'], runs: ['#runs', 'Open Runs'], worker: ['#worker', 'Open Hybrid worker'] };
+        // 2.1.90 UX-A: the runs line opens the list of WHAT failed and why (#runs/attention), not the whole run history
+        var go = { queue: ['#queue', 'Open the commit queue'], tamper: ['#tamper', 'Open Tamper'], runs: ['#runs/attention', 'See what failed and why'], worker: ['#worker', 'Open Hybrid worker'] };
         Object.keys(go).forEach(function (k) { var n = parseInt(a[k], 10) || 0; if (n) waitBar.appendChild(el('div', { class: 'bar bar-block' }, el('span', { class: 'nav-block-badge', text: String(n) }), ' ' + attWords(k, n) + '. ', el('a', { href: go[k][0], text: go[k][1] }))); });
       }).catch(function () { });
       return api('GET', '/api/overview').then(function (o) {
@@ -4996,7 +5928,7 @@ function schedPicker(current, job) {
           card(o.requestsOpen, 'job requests waiting or running', false, '#jobs'), card(o.workPackagesQueued, 'AD changes queued for the worker', false, '#worker')));
         p.appendChild(el('h3', { text: 'The last run of each job' }));
         p.appendChild(table(o.lastRuns, [
-          { key: 'Job', label: 'Job', type: 'cat', render: function (r) { return jobName(r.Job); } }, { key: 'Mode', label: 'Mode', type: 'cat' }, { key: 'Status', label: 'Status', type: 'cat', cls: stCell('Status') },
+          { key: 'Job', label: 'Job', type: 'cat', render: function (r) { return jobName(r.Job); } }, { key: 'Mode', label: 'Mode', type: 'cat', render: function (r) { return modeName(r.Mode); } }, { key: 'Status', label: 'Status', type: 'cat', cls: stCell('Status') },
           // ADMIN-WALK-2: each row opens its run (its log and counts)
           { key: 'StartedAtUtc', label: 'Started', type: 'date', render: function (r) { return r.RunId ? el('a', { href: '#run/' + r.RunId, title: 'Open this run', text: fmtTime(r.StartedAtUtc) }) : fmtTime(r.StartedAtUtc); } }, { key: 'Objects', label: 'Objects', type: 'num' }, { key: 'Planned', label: 'Planned', type: 'num' },
           { key: 'Applied', label: 'Applied', type: 'num' }, { key: 'Failed', label: 'Failed', type: 'num' }, { key: 'HeldReason', label: 'Held because', wrap: true }], { empty: 'No job has run yet.' }));
@@ -5033,10 +5965,10 @@ function schedPicker(current, job) {
         if (o.tamperOpen) sc.appendChild(el('span', { class: 'c-danger', text: fmtNum(o.tamperOpen) + ' open tamper event(s)' }));
       });
     } },
-    { id: 'start', label: 'Get Started', role: 'Reader', draw: function (p) { return drawGetStarted(p); } },
+    { id: 'start', label: 'Get Started', role: 'Reader', draw: function (p, arg) { return drawGetStarted(p, arg); } },
     { id: 'v1import', label: 'Import v1', role: 'SuperAdmin', draw: function (p) { return drawV1Import(p); } },
     { id: 'tamper', label: 'Tamper', role: 'Reader', draw: function (p) {
-      p.appendChild(el('div', { class: 'guide', text: 'Changes to watched tags that the engine did not make. Accept one that was legitimate, or Restore: the engine writes its value back at its next run. Both need a reason and are audited.' }));
+      p.appendChild(el('div', { class: 'guide', text: 'Changes to watched tags that Entra Policy Suite did not make. Accept one that was legitimate, or Restore: its value is written back at the next run. Both need a reason and are audited.' }));
       // SEC-08 row 10: the external Azure Monitor alarm's inputs as a file for Deploy-EpsAzureMonitorAlerts.ps1 -InputFile (no database right)
       if (isRole('Admin')) p.appendChild(el('p', null, el('button', { type: 'button', class: 'secondary', text: 'Download the alarm inputs', onclick: function () {
         api('GET', '/api/tamper/alarm-inputs').then(function (j) {
@@ -5056,34 +5988,53 @@ function schedPicker(current, job) {
           if (r.Status !== 'Open') return null;
           return el('span', null,
             el('button', { type: 'button', class: 'secondary', text: 'Accept', onclick: function () { withReason('Accept this change', r.ObjectName + ': ' + r.Attribute + ' = ' + r.NewValue + '. It stays as it is; the event closes at the next monitor run.', function (reason) { return api('POST', '/api/tamper/' + r.EventId + '/accept', { reason: reason }); }); } }), ' ',
-            el('button', { type: 'button', text: 'Restore', onclick: function () { withReason('Restore the value', r.ObjectName + ': ' + r.Attribute + ' goes back to the engine\'s value at the next monitor run.', function (reason) { return api('POST', '/api/tamper/' + r.EventId + '/restore', { reason: reason }); }); } }));
+            el('button', { type: 'button', text: 'Restore', onclick: function () { withReason('Restore the value', r.ObjectName + ': ' + r.Attribute + ' goes back to the tagged value at the next monitor run.', function (reason) { return api('POST', '/api/tamper/' + r.EventId + '/restore', { reason: reason }); }); } }));
         } });
         var openOnly = function (sel) { return sel.filter(function (r) { return r.Status === 'Open'; }); };
         p.appendChild(table(j.rows, cols, { sort: 'FoundAtUtc', dir: -1, empty: 'No foreign change found.', bulk: isRole('Admin') ? [
           { label: 'Accept', run: function (sel) { var t = openOnly(sel); if (!t.length) { notice('None of the selected changes is open.'); return; } bulkAction('Accept changes', 'They stay as they are; the events close at the next monitor run.', t, function (r, reason) { return api('POST', '/api/tamper/' + r.EventId + '/accept', { reason: reason }); }); } },
-          { label: 'Restore', run: function (sel) { var t = openOnly(sel); if (!t.length) { notice('None of the selected changes is open.'); return; } bulkAction('Restore values', 'The engine writes its value back at the next monitor run.', t, function (r, reason) { return api('POST', '/api/tamper/' + r.EventId + '/restore', { reason: reason }); }); } }] : [] }));
+          { label: 'Restore', run: function (sel) { var t = openOnly(sel); if (!t.length) { notice('None of the selected changes is open.'); return; } bulkAction('Restore values', 'Its value is written back at the next monitor run.', t, function (r, reason) { return api('POST', '/api/tamper/' + r.EventId + '/restore', { reason: reason }); }); } }] : [] }));
       });
     } },
     { id: 'runs', label: 'Runs', role: 'Reader', draw: function (p, arg) {
+      // 2.1.90 UX-A (owner 2026-12-05 "here it is red, but what is the problem"): #runs/attention (where the red count
+      // links) - and #runs when something needs attention - starts with "Needs your attention (n)": one line per run,
+      // what failed, why, and the way out. #runs/<Job> opens the list filtered as before.
+      var att = arg === 'attention', jobArg = att ? '' : (arg || '');
+      var attHost = el('div'); p.appendChild(attHost);
+      var attP = drawAttentionBox(attHost, att);
       // ADMIN-WALK: the job filter lists EVERY job (from /api/jobs), not four; #runs/<Job> opens it filtered
       return api('GET', '/api/jobs').then(function (j) { return ['Tick'].concat(j.rows.map(function (r) { return r.Job; })); }).catch(function () { return Object.keys(JOB_NAMES); }).then(function (jobs) {
-        p.appendChild(pagedTable('/api/runs', [{ key: 'job', label: 'Job', options: [''].concat(jobs), value: arg || '' }, { key: 'status', label: 'Status', options: ['', 'Running', 'Succeeded', 'Failed', 'Held', 'PartlyFailed', 'Cancelled'] }], [
-          { key: 'StartedAtUtc', label: 'Started', type: 'date' }, { key: 'Job', label: 'Job', type: 'cat', render: function (r) { return jobName(r.Job); } }, { key: 'Mode', label: 'Mode', type: 'cat' },
-          { key: 'Status', label: 'Status', type: 'cat', cls: stCell('Status') }, { key: 'Objects', label: 'Objects', type: 'num' }, { key: 'Planned', label: 'Planned', type: 'num' },
-          { key: 'Overwrites', label: 'Overwrites', type: 'num' }, { key: 'Applied', label: 'Applied', type: 'num' }, { key: 'Failed', label: 'Failed', type: 'num' },
-          { key: 'HeldReason', label: 'Held because', wrap: true }, { key: '_RunId', label: '', render: function (r) { return el('a', { href: '#run/' + r.RunId, text: 'details' }); } }]));
+        // the background checks (the engine check every 5 minutes, configuration changes, support access, sign-in methods,
+        // the tamper monitor) fill the list - hidden unless ticked (a job picked in the filter is always shown)
+        var showBg = store.get('eps.runs.background', '0') === '1';
+        var bg = el('input', { type: 'checkbox', id: 'runsShowBg' }); bg.checked = showBg;
+        var listHost = el('div');
+        var drawList = function () {
+          clear(listHost).appendChild(pagedTable('/api/runs', [{ key: 'job', label: 'Job', options: [''].concat(jobs), value: jobArg }, { key: 'status', label: 'Status', options: ['', 'Running', 'Succeeded', 'Failed', 'Held', 'PartlyFailed', 'Cancelled'], optionText: stateOptionText(['Running', 'Succeeded', 'Failed', 'Held', 'PartlyFailed', 'Cancelled']) }, { key: 'background', hidden: true, value: bg.checked ? '1' : '0' }], [
+            { key: 'StartedAtUtc', label: 'Started', type: 'date', render: function (r) { return el('a', { href: '#run/' + r.RunId, title: 'Open this run (its log and what went wrong)', text: fmtTime(r.StartedAtUtc) }); } }, { key: 'Job', label: 'Job', type: 'cat', render: function (r) { return jobName(r.Job); } }, { key: 'Mode', label: 'Mode', type: 'cat', render: function (r) { return modeName(r.Mode); } },
+            { key: 'Status', label: 'Status', type: 'cat', cls: stCell('Status'), render: function (r) { return stateName(r.Status) + (r.AckedAtUtc ? ' (seen)' : ''); } }, { key: 'Objects', label: 'Objects', type: 'num' }, { key: 'Planned', label: 'Planned', type: 'num' },
+            { key: 'Overwrites', label: 'Overwrites', type: 'num' }, { key: 'Applied', label: 'Applied', type: 'num' }, { key: 'Failed', label: 'Failed', type: 'num' },
+            { key: 'HeldReason', label: 'Held / failed because', wrap: true }, { key: '_RunId', label: '', render: function (r) { return el('a', { href: '#run/' + r.RunId, text: 'details' }); } }]));
+        };
+        bg.addEventListener('change', function () { store.set('eps.runs.background', bg.checked ? '1' : '0'); drawList(); });
+        p.appendChild(el('div', { class: 'toolbar' }, el('label', { for: 'runsShowBg' }, bg, ' Show background checks (the engine check, configuration changes, support access, sign-in methods, the tamper monitor)')));
+        p.appendChild(listHost); drawList();
+        return attP;
       });
     } },
     { id: 'changes', label: 'Tag changes', role: 'Reader', draw: function (p, arg) {
       // ADMIN-WALK: no free-text run id box - a run's page links here (#changes/<runId>), the Tamper page per object
       // (#changes/q:<name>); with a run picked it says so and offers all changes
-      var a0 = arg || '', runPick = /^[0-9a-fA-F-]{36}$/.test(a0) ? a0 : '', qPick = a0.indexOf('q:') === 0 ? a0.substring(2) : '';
-      if (runPick) p.appendChild(el('div', { class: 'bar bar-info' }, 'The changes of one run. ', el('a', { href: '#run/' + runPick, text: 'The run' }), ' · ', el('a', { href: '#changes', text: 'All changes' })));
-      p.appendChild(pagedTable('/api/changes', [{ key: 'q', label: 'Search object, value, persona', value: qPick }, { key: 'status', label: 'Status', options: ['', 'Planned', 'Applied', 'Failed', 'Skipped', 'Queued'] }].concat(runPick ? [{ key: 'runId', hidden: true, value: runPick }] : []), [
+      // 2.1.90 UX-A: #changes/<runId>/<Status> opens one run's changes with that status picked ("Show the n failed tag writes")
+      var a0 = arg || '', a1 = a0.split('/'), runPick = /^[0-9a-fA-F-]{36}$/.test(a1[0]) ? a1[0] : '', qPick = a0.indexOf('q:') === 0 ? a0.substring(2) : '';
+      var CHANGE_STATUSES = ['', 'Planned', 'Applied', 'Failed', 'Skipped', 'Queued'], stPick = runPick && CHANGE_STATUSES.indexOf(a1[1] || '') > 0 ? a1[1] : '';
+      if (runPick) p.appendChild(el('div', { class: 'bar bar-info' }, 'The changes of one run' + (stPick ? ' with status ' + stPick : '') + '. ', el('a', { href: '#run/' + runPick, text: 'The run' }), ' · ', stPick ? el('a', { href: '#changes/' + runPick, text: 'All its changes' }) : null, stPick ? ' · ' : null, el('a', { href: '#changes', text: 'All changes' })));
+      p.appendChild(pagedTable('/api/changes', [{ key: 'q', label: 'Search object, value, persona', value: qPick }, { key: 'status', label: 'Status', options: CHANGE_STATUSES, value: stPick, optionText: stateOptionText(['Planned', 'Applied', 'Failed', 'Skipped', 'Queued']) }].concat(runPick ? [{ key: 'runId', hidden: true, value: runPick }] : []), [
         // ADMIN-WALK-2: the date on one line and linked to its run; a device row shows no "persona" (personas are users')
         { key: 'AtUtc', label: 'When', type: 'date', render: function (r) { return r.RunId ? el('a', { href: '#run/' + r.RunId, title: 'Open the run that made this change', text: fmtTime(r.AtUtc) }) : fmtTime(r.AtUtc); } }, { key: 'ObjectType', label: 'Type', type: 'cat' }, { key: 'ObjectName', label: 'Object' }, { key: 'Directory', label: 'Written to', type: 'cat' },
         { key: 'TagType', label: 'Tag type', type: 'cat', render: function (r) { return el('span', { title: textOf(r.Attribute), text: textOf(r.TagType) || textOf(r.Attribute) }); } }, { key: 'OldValue', label: 'Was' }, { key: 'NewValue', label: 'Now' },
-        { key: 'Reason', label: 'Why', type: 'cat' }, { key: 'Persona', label: 'Persona (users)', render: function (r) { return r.ObjectType === 'Device' ? '' : textOf(r.Persona); } }, { key: 'Status', label: 'Status', type: 'cat', cls: stCell('Status') }, { key: 'Via', label: 'Via', type: 'cat' }, { key: 'Error', label: 'Error', wrap: true }],
+        { key: 'Reason', label: 'Why', type: 'cat' }, { key: 'Persona', label: 'Persona (users)', render: function (r) { return r.ObjectType === 'Device' ? '' : textOf(r.Persona); } }, { key: 'Status', label: 'Status', type: 'cat', cls: stCell('Status'), render: stateCol('Status') }, { key: 'Via', label: 'Via', type: 'cat' }, { key: 'Error', label: 'Error', wrap: true }],
         { exportPath: '/api/changes/export' }));
       return Promise.resolve();
     } },
@@ -5095,7 +6046,8 @@ function schedPicker(current, job) {
     } },
     { id: 'identity', label: 'Identity', role: 'Reader', draw: function (p, arg) { return drawIdentity(p, arg); } },
     { id: 'tagtypes', label: 'Tag types', role: 'Reader', draw: function (p) {
-      p.appendChild(el('div', { class: 'guide', text: 'A tag type is a tag the engine writes, each in its own extension attribute, with the values a rule may set. A value a rule sets cannot be removed, and two tag types cannot share an attribute. Moving a tag type that rules use to another attribute is a planned move, not a save. Dynamic groups and Conditional Access policies that read a value are not checked here: look before you remove one.' }));
+      p.appendChild(guideMore('A tag type is one tag Entra Policy Suite writes, each in its own extension attribute. Each card lists the values a rule may set - add a missing one with "Add value" at the end of its list.',
+        'A value a rule sets cannot be removed, and two tag types cannot share an attribute. Moving a tag type that rules use to another attribute is a planned move, not a save. Dynamic groups and Conditional Access policies that read a value are not checked here: look before you remove one. A new or removed value waits in the Commit queue when it is on; once committed, the rule editors offer it at once.'));
       queueBanner(p);
       return api('GET', '/api/tagtypes').then(function (j) { drawTagTypes(p, j.rows); });
     } },
@@ -5120,7 +6072,7 @@ function schedPicker(current, job) {
     // MENU-2 (owner 2026-12-04): under Security, named "Release timeline"; the address #secimg stays (old links work)
     { id: 'secimg', label: 'Release timeline', role: 'Reader', draw: function (p, arg) {
       var days = secImgDays(arg);
-      p.appendChild(el('div', { class: 'guide', text: 'Each security image release of Entra Policy Suite for this install: when the new base image was detected, when the work started, and when each update ring got it. The engine reads this list from Invardia with every heartbeat (every 4 hours) and once after a security image update.' }));
+      p.appendChild(el('div', { class: 'guide', text: 'Each security image release of Entra Policy Suite for this install: when the new base image was detected, when the work started, and when each update ring got it. This list is read from Invardia with every heartbeat (every hour) and once after a security image update.' }));
       var pick = el('select', { 'aria-label': 'Show the releases of the last' }, SECIMG_DAYS.map(function (d) { return el('option', { value: String(d), text: d + ' days' }); }));
       pick.value = String(days);
       pick.addEventListener('change', function () { location.hash = '#secimg/' + pick.value; });
@@ -5151,16 +6103,10 @@ function schedPicker(current, job) {
         var rows = j.rows.filter(function (r) { return r.Job !== 'Config' && r.Job !== 'PolicyDeploy'; });
         // ADMIN-WALK-2 N3: the schedule and the next run in ONE zone - the install's (Platform.TimeZone), named in the headers
         var tz = j.timeZone || 'UTC';
-        var cols = [{ key: 'Job', label: 'Job', render: function (r) { return jobName(r.Job); } }, { key: 'Schedule', label: 'Schedule (' + tz + ')', render: function (r) { return schedText(r.Schedule); } },
-          { key: 'Enabled', label: 'On', type: 'cat', render: function (r) { return r.Enabled ? 'On' : 'Off'; } },
-          { key: 'NextRunLocal', label: 'Next run (' + tz + ')', render: function (r) { return r.NextRunLocal ? el('span', { title: 'UTC ' + textOf(r.NextRunUtc), text: r.NextRunLocal }) : (r.Enabled ? '-' : 'off'); } },
-          { key: 'LastRunUtc', label: 'Last run', type: 'date' },
-          { key: 'LastStatus', label: 'Last status', type: 'cat', cls: stCell('LastStatus') }, { key: 'LastStartResult', label: 'Last start', wrap: true, render: function (r) { return lastStartText(r.LastStartResult); } }];
-        p.appendChild(el('p', { class: 'smeta', text: 'Times in the schedule and Next run are in the install\'s time zone, ' + tz + ' (Settings > General). Last run is shown in your browser\'s time.' }));
         // the schedule and on / off per job (owner 2026-10-31: "i must be able to configure this in the patform") - a picker,
-        // never free text (owner 2026-11-05 "too shaky for a text field")
-        if (isRole('Admin')) cols.push({ key: '_sched', label: 'Change schedule', render: function (r) {
-          if (!r.Implemented || r.Job === 'CAPolicyAnalyzer') return null;
+        // never free text (owner 2026-11-05 "too shaky for a text field"). 2.1.90 UX-A (owner 2026-12-05 "where is the run
+        // now button"): the wide picker column is gone - "Change..." opens the picker IN PLACE in the Schedule cell
+        var schedEditor = function (r, close) {
           var sp = schedPicker(r.Schedule, r.Job);
           var on = el('select', { 'aria-label': jobName(r.Job) + ' on or off' }, el('option', { value: 'true', text: 'On' }), el('option', { value: 'false', text: 'Off' })); on.value = r.Enabled ? 'true' : 'false';
           return el('span', { class: 'schedpick' }, sp.node, ' ', on, ' ', el('button', { type: 'button', class: 'secondary', text: 'Save', onclick: function () {
@@ -5176,23 +6122,32 @@ function schedPicker(current, job) {
                   if (row && textOf(row.Schedule).trim().toLowerCase() === textOf(s).trim().toLowerCase() && !!row.Enabled === en) resultNotice(jobName(r.Job) + ' saved: ' + schedText(row.Schedule) + (row.Enabled ? '' : ' (off)') + (row.NextRunLocal ? ' - next run ' + row.NextRunLocal + ' (' + (jj.timeZone || 'UTC') + ')' : '') + '.');
                   else { noticeClosed = false; notice(jobName(r.Job) + ': the engine reported it applied, but the schedule reads ' + (row ? schedText(row.Schedule) + (row.Enabled ? '' : ' (off)') : 'nothing') + ' - not ' + schedText(s) + '.', 'warn'); }
                   if (current().id === 'jobs') render();
-                }).catch(function (e) { noticeClosed = false; notice(jobName(r.Job) + ': applied, but the schedule could not be read back: ' + e.message + (e.status ? ' (HTTP ' + e.status + ')' : ''), 'warn'); });
-              } }); } }));
-        } });
-        // Run now per kind of job (ADMIN-WALK: scope + Preview / Apply only where they mean something - tagging)
-        var RUN_ONLY = { Backup: { text: 'Back up now', what: 'Stores every Conditional Access policy, named location and authentication strength, and the tagging configuration, now. It only reads the tenant.', ro: true },
-          CaOptions: { text: 'Read the options now', what: 'Reads which values Graph offers per Conditional Access setting, and the tenant\'s strengths, locations and roles. It only reads.', ro: true },
-          IdentityReport: { text: 'Run the report now', what: 'Builds a new identity report snapshot. It only reads the tenant and AD.', ro: true },
-          NamedLocations: { text: 'Run now', what: 'Reads the Azure service tags and updates the Azure.Network.ServiceTag.* named locations whose ranges changed (as on its schedule).', ro: false },
-          Uplink: { text: 'Send now', what: 'Sends Entra Policy Suite\'s health and run results to Invardia support now.', ro: false },
-          Update: { text: 'Check for an update now', what: 'Checks which release is approved for this install\'s ring, and installs it if it is newer (between runs, as on its schedule).', ro: false } };
-        if (isRole('Admin')) cols.push({ key: '_run', label: 'Run now', render: function (r) {
-          if (!r.Implemented || r.Job === 'TamperMonitor') return null;
-          if (r.Job === 'CAPolicyAnalyzer') return el('a', { href: '#ca', text: 'Analyze on its page' });
+                }).catch(function (e) { noticeClosed = false; notice(jobName(r.Job) + ': saved, but the schedule could not be read back - ' + friendlyError(e), 'warn'); });
+              } }); } }), ' ', el('button', { type: 'button', class: 'link', text: 'Cancel', onclick: close }));
+        };
+        var schedCell = function (r) {
+          var txt = el('span', { text: schedText(r.Schedule) });
+          if (!isRole('Admin') || !r.Implemented || r.Job === 'CAPolicyAnalyzer') return txt;
+          var host = el('span', { class: 'schedcell' }, txt, ' ');
+          var link = el('button', { type: 'button', class: 'link', text: 'Change...', title: 'Change when ' + jobName(r.Job) + ' runs, or switch it off' });
+          link.addEventListener('click', function () {
+            link.hidden = true; txt.hidden = true;
+            var ed = schedEditor(r, function () { host.removeChild(ed); link.hidden = false; txt.hidden = false; });
+            host.appendChild(ed);
+          });
+          host.appendChild(link);
+          return host;
+        };
+        // Run now (shared RUN_ONLY / runOnlyNow): every button reads "Run now", the job's own explanation is its tooltip and
+        // its confirm text; tagging keeps the scope + Preview / Apply; a job nobody starts by hand says when it runs by itself
+        var runCell = function (r) {
+          if (!r.Implemented) return null;
+          if (r.Job === 'CAPolicyAnalyzer') return el('a', { href: '#ca', title: 'The CA Policy Analyzer runs from its own page (Analyse now / a monitor)', text: 'Run now' });
+          var self = el('span', { class: 'smeta', text: selfRunText(r.Schedule) });
+          if (!isRole('Admin')) return self;
           var ro = RUN_ONLY[r.Job];
-          // SILENT-REFUSAL-1: a job whose feature is off says so at the click (feature: r.Job), and its outcome is followed
-          if (ro) return el('button', { type: 'button', class: 'secondary', text: ro.text, onclick: function () { withReason(ro.text + ': ' + jobName(r.Job), ro.what, function (reason) { return api('POST', '/api/jobs/' + r.Job + '/run', { mode: 'Apply', reason: reason }); }, { readOnly: ro.ro, feature: r.Job === 'Backup' ? null : r.Job }); } });
-          if (!otOf[r.Job]) return null;
+          if (ro) return el('button', { type: 'button', class: 'secondary', title: ro.text + ': ' + ro.what, text: 'Run now', onclick: function () { runOnlyNow(r); } });
+          if (!otOf[r.Job]) return self;
           var pick = el('select', { 'aria-label': 'Scope for ' + r.Job }, el('option', { value: '', text: 'everyone' }),
             scopes.filter(function (s) { return s.ObjectType === otOf[r.Job]; }).map(function (s) { return el('option', { value: 'saved:' + s.Name, text: 'scope ' + s.Name }); }), el('option', { value: 'adhoc', text: 'named now ...' }));
           var adhoc = scopeFields(); adhoc.node.hidden = true;
@@ -5203,8 +6158,46 @@ function schedPicker(current, job) {
             var who = pick.value ? 'the objects in the scope' : 'EVERYONE';
             withReason((mode === 'Apply' ? 'Apply' : 'Preview') + ': ' + jobName(r.Job) + (pick.value ? ' (scoped)' : ''), mode === 'Apply' ? 'The job CHANGES the directory for ' + who + ' (the mass-change guard still applies).' : 'The job computes every change for ' + who + ' and writes none.', function (reason) { body.reason = reason; return api('POST', '/api/jobs/' + r.Job + '/run', body); }, { readOnly: mode !== 'Apply', feature: mode === 'Apply' ? r.Job : null }); }; };
           return el('span', null, pick, ' ', el('button', { type: 'button', text: 'Preview', title: 'Computes every change and writes none', onclick: run('Preview') }), ' ', el('button', { type: 'button', class: 'danger', text: 'Apply (writes tags)...', title: 'Writes the tags in the directory for the chosen scope', onclick: run('Apply') }), ' ', el('a', { href: '#tagtest/' + otOf[r.Job], text: 'Test runs' }), adhoc.node);
-        } });
-        p.appendChild(table(rows, cols));
+        };
+        // 2.1.90 UX-A (owner "here it is red, but what is the problem"): the last REAL run's status (the rule of the red
+        // count); a failed one says why and offers the way out - Open the run, Run again (failLine)
+        var lastCell = function (r) {
+          if (!r.LastStatus) return '';
+          var failed = ['Failed', 'PartlyFailed', 'Held'].indexOf(r.LastStatus) >= 0;
+          var open = r.LastRunId ? { text: 'Open the run', href: '#run/' + r.LastRunId } : null;
+          if (failed && !r.LastAckedAtUtc) {
+            var acts = [open, runAgainAction(r.Job, r.LastMode, r.Schedule)];
+            if (r.LastStatus === 'PartlyFailed' && r.LastRunId) acts.push({ text: 'Show the failed tag writes', href: '#changes/' + r.LastRunId + '/Failed' });
+            return failLine({ Failed: 'Failed', PartlyFailed: 'Partly failed', Held: 'Held' }[r.LastStatus], r.LastError || r.LastHeldReason, acts);
+          }
+          if (r.LastUnread && !r.LastAckedAtUtc) return failLine('Succeeded, but ' + sourceGapWords(r.LastUnread) + ' could not be read', fmtNum(r.LastUnread.UnknownTags) + ' tag(s) were left as they are, so the Matched counts are too low', [open, { text: 'Tagging Rules', href: '#rules/' + (r.Job === 'DeviceTagging' ? 'Device' : 'User') }]);
+          var t = { Succeeded: 'Succeeded', PartlyFailed: 'Partly failed', Running: 'Running', Cancelled: 'Cancelled' }[r.LastStatus] || r.LastStatus;
+          return el('span', null, r.LastRunId ? el('a', { href: '#run/' + r.LastRunId, title: 'Open the run', text: t }) : t, r.LastAckedAtUtc ? el('span', { class: 'smeta', text: ' (marked as seen)' }) : null);
+        };
+        // 2.1.90 UX-A: Run now is the SECOND column (right after the job), never cut off at the right edge
+        var cols = [{ key: 'Job', label: 'Job', render: function (r) { return jobName(r.Job); } },
+          { key: '_run', label: 'Run now', render: runCell },
+          { key: 'Schedule', label: 'Schedule (' + tz + ')', render: schedCell },
+          { key: 'Enabled', label: 'On', type: 'cat', render: function (r) { return r.Enabled ? 'On' : 'Off'; } },
+          { key: 'NextRunLocal', label: 'Next run (' + tz + ')', render: function (r) { return r.NextRunLocal ? el('span', { title: 'UTC ' + textOf(r.NextRunUtc), text: r.NextRunLocal }) : (r.Enabled ? '-' : 'off'); } },
+          { key: 'LastRunUtc', label: 'Last run', type: 'date', render: function (r) { return r.LastRunId ? el('a', { href: '#run/' + r.LastRunId, title: 'Open the run' + (r.LastAnyRunUtc && r.LastAnyRunUtc !== r.LastRunUtc ? ' (a Preview or a test run ran ' + fmtTime(r.LastAnyRunUtc) + ')' : ''), text: fmtTime(r.LastRunUtc) }) : fmtTime(r.LastAnyRunUtc); } },
+          { key: 'LastStatus', label: 'Last status', wrap: true, cls: stCell('LastStatus'), render: lastCell }, { key: 'LastStartResult', label: 'Last start', wrap: true, render: function (r) { return lastStartText(r.LastStartResult); } }];
+        p.appendChild(el('p', { class: 'smeta', text: 'Times in the schedule and Next run are in the install\'s time zone, ' + tz + ' (Settings > General). Last run is shown in your browser\'s time; it is the last run on everyone that counts (a Preview or a test run on a few people does not).' }));
+        // JOBS-GROUPED (owner 2026-12-05 "structure the jobs into usage, ike tagging, conditional access, identity
+        // reporting"): one table per area, in this order; a job not named here lands under Platform, never left out
+        var JOB_AREAS = [['Tagging', ['UserTagging', 'DeviceTagging', 'TamperMonitor']],
+          ['Conditional Access', ['CAPolicyAnalyzer', 'CaOptions', 'NamedLocations']],
+          ['Identity reporting', ['IdentityReport', 'SignInMethods']],
+          ['Platform', null]];
+        var placed = {};
+        JOB_AREAS.forEach(function (a) { (a[1] || []).forEach(function (n) { placed[n] = true; }); });
+        JOB_AREAS.forEach(function (a) {
+          var mine = rows.filter(function (r) { return a[1] ? a[1].indexOf(r.Job) >= 0 : !placed[r.Job]; })
+            .sort(function (x, y) { return a[1] ? a[1].indexOf(x.Job) - a[1].indexOf(y.Job) : jobName(x.Job).localeCompare(jobName(y.Job)); });
+          if (!mine.length) return;
+          p.appendChild(el('h3', { class: 'jobs-area', text: a[0] }));
+          p.appendChild(table(mine, cols));
+        });
         p.appendChild(el('h3', { text: 'Saved scopes' }));
         var sp = el('div');
         if (isRole('Admin')) {
@@ -5219,7 +6212,7 @@ function schedPicker(current, job) {
         sp.appendChild(table(scopes, scols, { sort: 'Name', dir: 1, empty: 'No saved scope yet.', bulk: isRole('Admin') ? [{ label: 'Delete', run: function (sel) { bulkAction('Delete scopes', 'Requests already made with them keep their copy.', sel, function (s, reason) { return api('DELETE', '/api/scopes/' + encodeURIComponent(s.Name), { reason: reason }); }); } }] : [] }));
         p.appendChild(sp);
         p.appendChild(el('h3', { text: 'Requests' }));
-        p.appendChild(table(j.requests, [{ key: 'RequestedAtUtc', label: 'Requested', type: 'date' }, { key: 'Job', label: 'Job', type: 'cat', render: function (r) { return jobName(r.Job); } }, { key: 'Mode', label: 'Mode', type: 'cat' },
+        p.appendChild(table(j.requests, [{ key: 'RequestedAtUtc', label: 'Requested', type: 'date' }, { key: 'Job', label: 'Job', type: 'cat', render: function (r) { return jobName(r.Job); } }, { key: 'Mode', label: 'Mode', type: 'cat', render: function (r) { return modeName(r.Mode); } },
           { key: 'RequestedBy', label: 'By' }, { key: 'Reason', label: 'Reason', wrap: true }, { key: 'Status', label: 'Status', type: 'cat', cls: stCell('Status') }, { key: 'StatusText', label: 'Result', wrap: true },
           { key: 'RunId', label: '', render: function (r) { return r.RunId ? el('a', { href: '#run/' + r.RunId, text: 'run' }) : null; } }], { sort: 'RequestedAtUtc', dir: -1, empty: 'No requests yet.' }));
       });
@@ -5243,13 +6236,53 @@ function schedPicker(current, job) {
         var search = el('input', { type: 'search', placeholder: 'Find a setting - its name, key or what it does', 'aria-label': 'Find a setting', style: 'flex:1 1 360px' });
         var nores = el('p', { class: 'smeta', hidden: true, text: 'No setting matches.' });
         p.appendChild(el('div', { class: 'toolbar settings-find' }, search));
-        p.appendChild(el('div', { class: 'settings-index' }, el('span', { class: 'smeta', text: 'Go to: ' }), shown.map(function (g) { return el('a', { href: '#settings/' + g.id, text: g.label }); })));
+        // SETTINGS-PAGE-1 (framework §12.4c; owner via Invardia 2026-12-04: "it would also be nice that the settings page in
+        // eps would look similar as si and pim with quicklinks"): PIM's category bar - one quick link per area, in the
+        // catalog's order, with its count, and "Show all"; ONE area at a time (2.1.92, as PIM's settingsCatBar), remembered
+        // per browser; #settings/<area> (and #settings/<setting key>) opens that area. A search looks in every area.
+        var ALL_AREAS = 'all';
+        var keyRow = j.rows.filter(function (r) { return r.key === arg; })[0];
+        var area = keyRow ? keyRow.group : arg;
+        if (area !== ALL_AREAS && !shown.some(function (g) { return g.id === area; })) area = store.get('eps.settings.area', '');
+        if (area !== ALL_AREAS && !shown.some(function (g) { return g.id === area; })) area = shown.length ? shown[0].id : ALL_AREAS;
+        var catLinks = shown.map(function (g) {
+          var n = j.rows.filter(function (r) { return r.group === g.id; }).length;
+          return el('a', { href: '#settings/' + g.id, class: 'set-catbtn', 'data-cat': g.id, 'aria-current': 'false' }, g.label, el('span', { class: 'badge', text: fmtNum(n) }));
+        }).concat([el('a', { href: '#settings/' + ALL_AREAS, class: 'set-catbtn', 'data-cat': ALL_AREAS, 'aria-current': 'false', text: 'Show all' })]);
+        var catBar = el('nav', { class: 'set-catbar settings-index', 'aria-label': 'Settings areas' }, catLinks);
+        p.appendChild(catBar);
         p.appendChild(nores);
         var blocks = [];
+        // which areas show: the chosen one (or all); while the search has text, every area with a match
+        var showArea = function () {
+          var q = search.value.trim().toLowerCase(), any = false;
+          blocks.forEach(function (b) {
+            var n = 0, inArea = q || area === ALL_AREAS || b.id === area;
+            Array.prototype.forEach.call(b.list.children, function (row) { var hit = inArea && (!q || (row.getAttribute('data-find') || '').indexOf(q) >= 0); row.hidden = !hit; if (hit) n++; });
+            b.h.hidden = b.list.hidden = !n; if (b.extra) b.extra.hidden = !n; if (n) any = true;
+          });
+          nores.hidden = any || !q;
+          catLinks.forEach(function (a) {
+            var id = a.getAttribute('data-cat'), b = blocks.filter(function (x) { return x.id === id; })[0];
+            a.hidden = !!(q && b && b.h.hidden) || !!(q && id === ALL_AREAS);
+            a.setAttribute('aria-current', !q && id === area ? 'true' : 'false');
+          });
+        };
+        catLinks.forEach(function (a) {
+          a.addEventListener('click', function (ev) {
+            // shown here, without a reload (an edit in another area stays in its field); the address follows
+            ev.preventDefault();
+            area = a.getAttribute('data-cat'); store.set('eps.settings.area', area);
+            if (search.value) search.value = '';
+            try { history.replaceState(null, '', '#settings/' + area); } catch (e) { /* the area still shows */ }
+            showArea();
+            if (catBar.scrollIntoView) catBar.scrollIntoView({ block: 'start' });
+          });
+        });
         j.groups.forEach(function (g) {
           var rows = j.rows.filter(function (r) { return r.group === g.id; });
           if (!rows.length) return;
-          var h = el('h3', { id: 'set-' + g.id, text: g.label });
+          var h = el('h3', { id: 'set-' + g.id, class: 'set-cat-h', text: g.label });
           p.appendChild(h);
           var list = el('div', { class: 'settings' });
           rows.forEach(function (r) {
@@ -5258,7 +6291,7 @@ function schedPicker(current, job) {
             list.appendChild(row);
           });
           p.appendChild(list);
-          blocks.push({ h: h, list: list });
+          blocks.push({ h: h, list: list, id: g.id });
           if (g.id === 'Mail' && isRole('Admin')) {
             // 2.1.76 (Invardia 2026-11-27, item 1 B): while an SMTP relay still sends from the address it accepted before,
             // one line beside the test mail button (GET /api/mail/status, read only); nothing shows otherwise or on an error
@@ -5269,7 +6302,7 @@ function schedPicker(current, job) {
               if (s && s.drift && s.drift.provenFrom && s.drift.sender) { mailDrift.textContent = 'Mail still comes from ' + s.drift.provenFrom + '. ' + s.drift.sender + ' takes over when its test mail passes.'; mailDrift.hidden = false; }
             }).catch(function () { /* the settings still work; the status report shows the drift */ });
             mailBox.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', class: 'secondary', text: 'Send a test mail', onclick: function () {
-              withReason('Send a test mail', 'The engine sends one mail from the sender mailbox to the alert recipients, as its own identity - the way every alert goes.', function (reason) { return api('POST', '/api/mail/test', { reason: reason }); }, { feature: 'TamperMonitor' }); } })));   // review C: the test mail is a TamperMonitor request - refused while the tamper monitor is off
+              withReason('Send a test mail', 'One mail goes from the sender mailbox to the alert recipients, sent the way every alert goes.', function (reason) { return api('POST', '/api/mail/test', { reason: reason }); }, { feature: 'TamperMonitor' }); } })));   // review C: the test mail is a TamperMonitor request - refused while the tamper monitor is off
           }
         });
         if (j.unknown.length) {
@@ -5277,16 +6310,11 @@ function schedPicker(current, job) {
           p.appendChild(el('div', { class: 'guide', text: 'Stored in the database but not in this version\'s settings catalog: nothing reads them. Shown so that nothing is hidden.' }));
           p.appendChild(table(j.unknown, [{ key: 'key', label: 'Setting' }, { key: 'value', label: 'Value', wrap: true }, { key: 'updatedAtUtc', label: 'Changed', type: 'date' }, { key: 'updatedBy', label: 'By' }], { sort: 'key', dir: 1 }));
         }
-        search.addEventListener('input', function () {
-          var q = search.value.trim().toLowerCase(), any = false;
-          blocks.forEach(function (b) {
-            var n = 0;
-            Array.prototype.forEach.call(b.list.children, function (row) { var hit = !q || (row.getAttribute('data-find') || '').indexOf(q) >= 0; row.hidden = !hit; if (hit) n++; });
-            b.h.hidden = b.list.hidden = !n; if (b.extra) b.extra.hidden = !n; if (n) any = true;
-          });
-          nores.hidden = any;
-        });
-        if (arg) { var tgt = document.getElementById('set-' + arg); if (tgt) setTimeout(function () { tgt.scrollIntoView({ block: 'start' }); }, 0); }
+        search.addEventListener('input', showArea);
+        if (area !== ALL_AREAS) store.set('eps.settings.area', area);
+        showArea();
+        // #settings/<setting key>: go to that setting's card in its area
+        if (keyRow) { var tgt = document.getElementById('s-' + String(keyRow.key).replace(/[^A-Za-z0-9]/g, '-')); if (tgt) setTimeout(function () { tgt.scrollIntoView({ block: 'start' }); }, 0); }
       });
     } },
     { id: 'access', label: 'Access', role: 'Admin', draw: function (p) {
@@ -5324,7 +6352,7 @@ function schedPicker(current, job) {
       // away), the change as before -> after per field, a what-if said in words
       p.appendChild(pagedTable('/api/audit', [{ key: 'kind', label: 'Show', options: ['changes', 'reads', ''], optionText: { changes: 'Changes only', reads: 'Reads only (views, exports, checks, sign-ins)', '': 'Changes and reads' }, value: 'changes' },
         { key: 'q', label: 'Search actor, action, target, change' },
-        { key: 'category', label: 'Area', options: ['', 'access', 'setting', 'rule', 'tagtype', 'tagvalue', 'condition', 'scope', 'queue', 'job', 'tamper', 'mail', 'audit', 'changes', 'auth', 'web', 'guard', 'identity', 'ca', 'setup', 'update', 'support', 'backup', 'v1import', 'worker', 'onboarding', 'config', 'view', 'breakglass'], optionText: AUDIT_AREA }, { key: 'outcome', label: 'Outcome', options: ['', 'ok', 'error', 'refused', 'held'] },
+        { key: 'category', label: 'Area', options: ['', 'access', 'setting', 'rule', 'tagtype', 'tagvalue', 'condition', 'scope', 'queue', 'job', 'tamper', 'mail', 'audit', 'changes', 'auth', 'web', 'guard', 'identity', 'ca', 'setup', 'update', 'support', 'backup', 'v1import', 'worker', 'onboarding', 'config', 'view', 'breakglass', 'directory'], optionText: AUDIT_AREA }, { key: 'outcome', label: 'Outcome', options: ['', 'ok', 'error', 'refused', 'held'] },
         { key: 'from', label: 'From', type: 'date' }, { key: 'to', label: 'To', type: 'date' }], [
         { key: 'TsUtc', label: 'When', type: 'date' }, { key: 'Action', label: 'Action', type: 'cat', render: function (r) { return el('span', { title: textOf(r.Action), text: auditActionText(r.Action) + (r.WhatIf ? ' (a plan only)' : '') }); } }, { key: 'Actor', label: 'Who' }, { key: 'ActorSource', label: 'From', type: 'cat' },
         { key: 'Target', label: 'Target', wrap: true, render: function (r) { return auditTargetText(r.Target); } }, { key: 'Reason', label: 'Reason', wrap: true }, { key: 'Outcome', label: 'Outcome', type: 'cat', cls: stCell('Outcome') }, { key: 'OutcomeText', label: 'Detail', wrap: true },
@@ -5387,6 +6415,7 @@ function schedPicker(current, job) {
         if (r.Job === 'Tick') {
           var dec = tickDecisions(r.SummaryJson);
           p.appendChild(el('div', { class: 'cards' }, card(r.Applied, 'jobs started'), card(r.Failed, 'failed to start', r.Failed > 0)));
+          var wwT = whatWentWrong(r, j.log, j.changes); if (wwT) p.appendChild(wwT);   // 2.1.90 UX-A
           p.appendChild(el('p', null, 'Started ', timeEl(r.StartedAtUtc), r.EndedAtUtc ? ', ended ' : '', r.EndedAtUtc ? timeEl(r.EndedAtUtc) : null, '.'));
           if (r.HeldReason) p.appendChild(el('div', { class: 'guide', text: r.HeldReason }));
           p.appendChild(el('h3', { text: 'What the engine check decided' }));
@@ -5395,6 +6424,9 @@ function schedPicker(current, job) {
           if (j.log && j.log.length) { p.appendChild(el('h3', { text: 'Log' })); p.appendChild(el('pre', { class: 'log', text: j.log.map(function (l) { return fmtTime(l.AtUtc) + '  ' + l.Level + '  ' + l.Message; }).join('\n') })); }
           return;
         }
+        // 2.1.90 UX-A (owner 2026-12-05 "here it is red, but what is the problem"): a failed / held / partly failed run - or
+        // one that could not read a source - says what went wrong and the way out FIRST, before the counts and the raw log
+        var ww = whatWentWrong(r, j.log, j.changes); if (ww) p.appendChild(ww);
         p.appendChild(el('div', { class: 'cards' }, card(r.Objects, 'objects'), card(r.Planned, 'planned'), card(r.Overwrites, 'overwrites'), card(r.Applied, 'applied'), card(r.Failed, 'failed', r.Failed > 0)));
         p.appendChild(el('p', null, 'Started ', timeEl(r.StartedAtUtc), r.EndedAtUtc ? ', ended ' : '', r.EndedAtUtc ? timeEl(r.EndedAtUtc) : null, '. ', el('a', { href: '#changes/' + r.RunId, text: 'Its tag changes' })));
         if (r.HeldReason) p.appendChild(el('div', { class: 'guide', text: (r.Status === 'Succeeded' ? '' : r.Status === 'Cancelled' ? (/^cancelled\b/i.test(r.HeldReason) ? '' : 'Cancelled: ') : 'HELD: ') + r.HeldReason }));
@@ -5419,14 +6451,14 @@ function schedPicker(current, job) {
   // everything is done, without a number. "Security" is its own area; the security image releases are its "Release timeline".
   var NAV_GROUPS = [
     { label: 'Get Started', direct: 'start', items: [
-      { hash: 'start', label: 'Get Started', desc: 'What Entra Policy Suite needs before it works - checked against your tenant.' }] },
+      { hash: 'start', label: 'Get Started', desc: 'What Entra Policy Suite needs before it works - step by step, with the real fields.' }] },
     { label: 'Overview', items: [
       { hash: 'overview', label: 'Overview', desc: 'What needs attention: open tag changes, runs, findings.' },
       { hash: 'v1import', label: 'Import v1', desc: 'Bring a v1 install over: upload its files, see the plan, approve.' }] },
     { label: 'Tagging', items: [
       { hash: 'rules', label: 'Tagging Rules', desc: 'The rules that set the tags on users and devices.' },
       { hash: 'tagtest', label: 'Test runs', desc: 'Test the rules on the people you pick, see per person why, then go live.' },
-      { hash: 'tagtypes', label: 'Tag types', desc: 'The tags Entra Policy Suite writes, each in its own attribute, with its values.' },
+      { hash: 'tagtypes', label: 'Tag types', desc: 'The tags Entra Policy Suite writes and the values each tag can have - add or remove values here.' },   // 2.1.90 UX-C (owner 2026-12-05 "where ae the menu item to manage the tag values")
       { hash: 'conditions', label: 'Condition types', desc: 'What a rule can test.' },
       { hash: 'queue', label: 'Commit queue', desc: 'Rule changes waiting for an admin to commit them.' },
       { hash: 'changes', label: 'Tag changes', desc: 'Every tag Entra Policy Suite wrote, when and why.' },
@@ -5475,6 +6507,8 @@ function schedPicker(current, job) {
         var k = it.getAttribute('data-att'), n = Math.max(0, parseInt(a[k], 10) || 0), b = it.querySelector('.nav-block-badge');
         it.classList.toggle('has-block', n > 0);
         if (b) { b.hidden = !n; b.textContent = n ? String(n) : ''; if (n) { b.title = attWords(k, n); b.setAttribute('aria-label', attWords(k, n)); } }
+        // 2.1.90 UX-A: a red Runs item opens what needs attention (#runs/attention); without a count, the run list
+        if (k === 'runs') it.setAttribute('href', n ? '#runs/attention' : '#runs');
         if (n) { sum += n; tips.push(attWords(k, n)); }
       });
       var c = g.querySelector('.nav-block-count');
@@ -5482,24 +6516,31 @@ function schedPicker(current, job) {
       if (c) { c.hidden = !sum; c.textContent = sum ? String(sum) : ''; if (sum) { c.title = tips.join('; '); c.setAttribute('aria-label', tips.join('; ')); } }
     });
   }
-  function loadAttention() { if (!isRole('Reader')) return; api('GET', '/api/attention').then(paintAttention).catch(function () { }); }
-  // MENU-2: the open setup steps on "Get Started" - counted exactly as the Overview's "Finish setup: n of m" bar ('ok' and
-  // 'info' are ready); none open = no number (the entry stays)
+  // 2.1.90 review W: many results in one poll round (a bulk action) = ONE read, not one per result
+  var attTimer = null;
+  function loadAttention() { if (!isRole('Reader')) return; if (attTimer) return; attTimer = setTimeout(function () { attTimer = null; api('GET', '/api/attention').then(paintAttention).catch(function () { }); }, 300); }
+  // 2.1.90 UX-A (owner 2026-12-05 "if a job has cleared, then it must clear the red"): the counts are read again every
+  // 60 s while the tab is visible, when it becomes visible again, and after every action's result (requestResult)
+  setInterval(function () { if (document.visibilityState === 'visible' && me) loadAttention(); }, 60000);
+  document.addEventListener('visibilitychange', function () { if (document.visibilityState === 'visible' && me) loadAttention(); });
+  // MENU-2 + WIZARD-1 (2.1.89): the open REQUIRED Get Started steps on "Get Started" (PENDING-1) - the server's count
+  // (GET /api/getstarted, done computed from the data), the same as the Overview's "Finish setup" bar; none open = no
+  // number (the entry stays)
   var setupOpen = null;
-  function setupOpenOf(g) { var steps = (g && g.steps) || []; return steps.length - steps.filter(function (s) { return s.state === 'ok' || s.state === 'info'; }).length; }
+  function setupOpenOf(g) { return Math.max(0, parseInt(g && g.requiredOpen, 10) || 0); }
   function paintSetup(n) {
     if (n !== undefined) setupOpen = n;
     var b = document.querySelector('#tabs .nav-setup-count'); if (!b) return;
     var k = Math.max(0, parseInt(setupOpen, 10) || 0);
     b.hidden = !k; b.textContent = k ? String(k) : '';
-    if (k) { var w = k + ' required setup step' + (k === 1 ? '' : 's') + ' still open'; b.title = w; b.setAttribute('aria-label', w); }
+    if (k) { var w = k + ' setup step' + (k === 1 ? ' is' : 's are') + ' not ready yet'; b.title = w; b.setAttribute('aria-label', w); }
   }
   // (review C: read at most once a minute - render() runs on every page change)
   var setupAt = 0;
   function loadSetup() {
     if (!isRole('Reader') || Date.now() - setupAt < 60000) return;
     setupAt = Date.now();
-    api('GET', '/api/onboarding').then(function (g) { paintSetup(setupOpenOf(g)); }).catch(function () { setupAt = 0; });
+    api('GET', '/api/getstarted').then(function (g) { paintSetup(setupOpenOf(g)); }).catch(function () { setupAt = 0; });
   }
   function pageOf(id) { return PAGES.filter(function (x) { return x.id === id; })[0]; }
   function closeMenus() { Array.prototype.forEach.call(document.querySelectorAll('.nav-grp.open'), function (g) { g.classList.remove('open'); g.firstChild.setAttribute('aria-expanded', 'false'); }); }
@@ -5637,7 +6678,7 @@ function schedPicker(current, job) {
   // loadProFeatures loads ONLY when /api/me lists the feature (INSTALL-PRO); otherwise the entry opens a page that says so.
   var PRO_PAGES = [
     { feature: 'passkey-tracker', hash: 'passkey', label: 'Passkey rollout', menu: 'Identity report', desc: 'Per persona: who has a passkey or another phishing-resistant method, the target date, who to chase.' },
-    { feature: 'stale-identities', hash: 'stale', label: 'Stale identities', menu: 'Identity report', desc: 'Inactive users and guests: review them, approve, and the engine disables them (and can put them back).' },
+    { feature: 'stale-identities', hash: 'stale', label: 'Stale identities', menu: 'Identity report', desc: 'Inactive users and guests: review them and approve - they are disabled (and can be put back).' },
     { feature: 'licence-optimisation', hash: 'license-optimization', label: 'License optimization', menu: 'Identity report', desc: 'Licenses to review - unused, held twice, plans off for everyone - priced with your own prices. Read only.' },
     { feature: 'policy-as-code', hash: 'policy-as-code', label: 'Policy as code', menu: 'Conditional Access', desc: 'Your policies as JSON in Git: push them, read a reviewed commit back, apply what you pick.' },
     { feature: 'mcp', hash: 'api-mcp', label: 'API and MCP', menu: 'Administration', desc: 'Your own scripts (API) and AI assistants (MCP) use Entra Policy Suite with your own sign-in and your own role.' }];

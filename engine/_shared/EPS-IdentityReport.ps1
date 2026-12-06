@@ -125,7 +125,6 @@ function Get-EpsIntuneReadVerdict {
     @{ Partial = $Approved; Kind = $(if ($Approved) { 'missing-right' } else { 'not-applicable' }) }
 }
 
-$script:EpsPimGroupReadMax = 500   # PIM for Groups: at most this many groups read per run (role groups + nested chains)
 function Get-EpsIdentityAdminMap {
     <#
       IDREPORT-VALIDATE (owner 2026-11-09 "also looks wrong" on Admins without MFA = 0; the live check found the registration
@@ -164,33 +163,41 @@ function Get-EpsIdentityAdminMap {
             # IDREPORT-PIM400 (owner 2026-11-25, the Identity report: "PIM for Groups could not be read (... 400: The required
             # parameters GroupId or PrincipalId is missing.)"): Graph reads these schedules only BY GROUP (or by principal),
             # never for the whole tenant. So: per role group, and upward through nested groups - a group that is itself a
-            # PIM member of a group on the chain is read the same way (each group once, at most $script:EpsPimGroupReadMax).
-            # Reads only; the rights are unchanged.
-            $pim = @{}; $isGroup = @{}
+            # PIM member of a group on the chain is read the same way (each group once).
+            # PIM-DELEGATION-1 (framework §12.28 point 3, 2.1.92): NO depth or group cap - the walk follows until no more
+            # schedules, the cycle guard ($asked: each group read once) ends it; and a group OWNER (accessId 'owner', eligible
+            # or active) is a path too - an owner can add members, so the owner reaches the group's chain.
+            # Reads only; the rights are unchanged (the same two schedule reads carry both access kinds).
+            $pim = @{}; $pimOwner = @{}; $isGroup = @{}
             $todo = [System.Collections.Generic.Queue[string]]::new(); foreach ($g in @($roleGroups.Keys)) { $todo.Enqueue([string]$g) }
             $asked = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            while ($todo.Count -and $asked.Count -lt $script:EpsPimGroupReadMax) {
+            while ($todo.Count) {
                 $g = $todo.Dequeue(); if (-not $asked.Add($g)) { continue }
                 foreach ($kind in 'eligibilitySchedules', 'assignmentSchedules') {
                     foreach ($s in @(Invoke-EpsGraph -Path "v1.0/identityGovernance/privilegedAccess/group/$($kind)?`$filter=groupId eq '$g'&`$select=principalId,groupId,accessId" -All)) {
-                        if ("$($s.accessId)" -and "$($s.accessId)" -ne 'member') { continue }   # an owner of the group is not a member
-                        $p = [string]$s.principalId; if (-not $pim[$p]) { $pim[$p] = [System.Collections.Generic.List[string]]::new() }; if (-not $pim[$p].Contains($g)) { $pim[$p].Add($g) }
+                        $acc = "$($s.accessId)".ToLowerInvariant()
+                        if ($acc -and $acc -notin 'member', 'owner') { continue }
+                        $edges = if ($acc -eq 'owner') { $pimOwner } else { $pim }
+                        $p = [string]$s.principalId; if (-not $edges[$p]) { $edges[$p] = [System.Collections.Generic.List[string]]::new() }; if (-not $edges[$p].Contains($g)) { $edges[$p].Add($g) }
                         # a principal that is a GROUP: its own PIM members reach this chain too - read it next
                         if (-not $isGroup.ContainsKey($p)) { $isGroup[$p] = $(if ($groupMembers.ContainsKey($p)) { $null -ne $groupMembers[$p] } else { try { [void](Invoke-EpsGraph -Path "v1.0/groups/$($p)?`$select=id"); $true } catch { if ("$_" -match '-> 404') { $false } else { throw } } }) }
                         if ($isGroup[$p]) { $todo.Enqueue($p) }
                     }
                 }
             }
-            if ($todo.Count) { & $Log 'Warn' "PIM for Groups: more than $($script:EpsPimGroupReadMax) groups on the chains - the rest is not read this run" }
+            # the walk upward follows member AND owner hops (a group that owns a group on the chain reaches it too)
             $walk = $null
-            $walk = { param([string[]]$gids, $seen, $found) foreach ($g in $gids) { if (-not $seen.Add($g)) { continue }; if ($roleGroups[$g]) { foreach ($x in $roleGroups[$g]) { [void]$found.Add($x) } }; if ($pim[$g]) { & $walk @($pim[$g]) $seen $found } } }
+            $walk = { param([string[]]$gids, $seen, $found) foreach ($g in $gids) { if (-not $seen.Add($g)) { continue }; if ($roleGroups[$g]) { foreach ($x in $roleGroups[$g]) { [void]$found.Add($x) } }; if ($pim[$g]) { & $walk @($pim[$g]) $seen $found }; if ($pimOwner[$g]) { & $walk @($pimOwner[$g]) $seen $found } } }
             $viaPim = 0
-            foreach ($p in @($pim.Keys)) {
-                $found = [System.Collections.Generic.HashSet[string]]::new(); & $walk @($pim[$p]) ([System.Collections.Generic.HashSet[string]]::new()) $found
-                if (-not $found.Count) { continue }
+            foreach ($p in @(@($pim.Keys) + @($pimOwner.Keys) | Select-Object -Unique)) {
+                $found = [System.Collections.Generic.HashSet[string]]::new(); if ($pim[$p]) { & $walk @($pim[$p]) ([System.Collections.Generic.HashSet[string]]::new()) $found }
+                # PIM-DELEGATION-1: a role reached ONLY as an owner of a group on the chain is said as such
+                $foundOwner = [System.Collections.Generic.HashSet[string]]::new(); if ($pimOwner[$p]) { & $walk @($pimOwner[$p]) ([System.Collections.Generic.HashSet[string]]::new()) $foundOwner }
+                $foundOwner.ExceptWith($found)
+                if (-not $found.Count -and -not $foundOwner.Count) { continue }
                 # the principal may itself be a group: its members get the chain's roles too
                 $who = if ($groupMembers.ContainsKey($p) -and $null -ne $groupMembers[$p]) { $groupMembers[$p] } else { @(try { @(Invoke-EpsGraph -Path "v1.0/groups/$p/transitiveMembers/microsoft.graph.user?`$select=id" -All | ForEach-Object { [string]$_.id }) } catch { $p }) }
-                foreach ($u in $who) { foreach ($x in $found) { & $add $u "$x (eligible through PIM for Groups)" }; $viaPim++ }
+                foreach ($u in $who) { foreach ($x in $found) { & $add $u "$x (eligible through PIM for Groups)" }; foreach ($x in $foundOwner) { & $add $u "$x (as owner of a group through PIM for Groups)" }; $viaPim++ }
             }
             $pimNote = "PIM for Groups read ($viaPim principal(s) reach a role through it)"
         } catch {

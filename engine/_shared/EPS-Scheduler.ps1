@@ -604,6 +604,22 @@ function Get-EpsForceFullRunDecision {
     $r
 }
 
+function Get-EpsImageOnlyGate {
+    <#
+      PURE. 2.1.92 SEC-AUTO-UPDATE-1 (Invardia code audit 2026-12-05; SEC-LANE-1 G5, IMAGE-30MIN-1 point 3): what
+      holds an IMAGE-ONLY security update the 15-minute check found. -Why: the update job's usual guard ($blocked 'Update').
+      Only two things hold it: an install that cannot run the update job ('no schedule row' / 'not in this release') and an
+      image-only swap that runs now (-SwapRunning { } -> count; a failed read counts as running). The master switch
+      (Platform.JobsEnabled), the update job's own switch and Update.Enabled NEVER hold it - their words come back as OffNote so
+      the start says what it ran over. A running NORMAL update never holds it (G3). -> @{ Why; OffNote }
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Why, [scriptblock]$SwapRunning)
+    if ("$Why" -match 'no schedule row|not in this release') { return @{ Why = "$Why"; OffNote = '' } }
+    $off = if ("$Why".Trim() -and "$Why" -notmatch 'overlap guard|update hold') { "$Why".Trim() } else { '' }
+    $busy = if ($SwapRunning) { try { [int](& $SwapRunning) } catch { 1 } } else { 0 }
+    @{ Why = $(if ($busy -gt 0) { 'an image-only swap runs now' } else { $null }); OffNote = $off }
+}
+
 function Invoke-EpsTick {
     <#
     .SYNOPSIS
@@ -672,10 +688,10 @@ function Invoke-EpsTick {
             # and writes only its own state, and a new version must be reported at once (the ring proof waits on it)
             if ($updateHold -and $job -notin 'Update', 'Uplink') { return 'an update is being installed (update hold) - starts when it is done' }
             if ($alwaysOn[$job]) { return $null }   # the Config job: configuration changes always get applied (SEC-AUDIT-1 S1)
-            if (-not $master) { return 'all jobs are switched off (Platform.JobsEnabled)' }
+            if (-not $master) { return (Get-EpsSwitchedOffText -Key 'Platform.JobsEnabled') }   # 2.1.90 UX-C: plain words, no setting key
             if (-not $r.Enabled) { return 'the job is switched off' }
             # every feature is off until the customer switches it on - except a job whose default is on (the uplink, inert without its key)
-            if (-not $NoFeatureCheck -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$job.Enabled" -Default $(if ($enDef[$job]) { 'true' } else { 'false' }))" -ne 'true') { return "the feature is switched off ($job.Enabled)" }
+            if (-not $NoFeatureCheck -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$job.Enabled" -Default $(if ($enDef[$job]) { 'true' } else { 'false' }))" -ne 'true') { return (Get-EpsSwitchedOffText -Key "$job.Enabled") }
             if ($parallel[$job]) { return $null }   # several executions side by side: the guard is per monitor (below)
             $running = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = @j AND Status = 'Running'"
             $dispatched = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(RequestId) FROM eps.JobRequest WHERE Job = @j AND Status IN ('Dispatched', 'Running')"
@@ -1054,7 +1070,8 @@ function Invoke-EpsTick {
         # 4. UPD-03 (2.0.97, framework §8.18 "update now"): every 15 minutes Invardia is asked whether this install should
         # update NOW; yes = the update job starts at once (its own queue message, as the nightly start), ONCE per version -
         # an earlier tick's record of it (UpdateNow, "update now for <version>:") is the guard. Off when the update job is off or held
-        # back by the usual reasons; never fails the tick.
+        # back by the usual reasons - EXCEPT an image-only security release (2.1.92 SEC-AUTO-UPDATE-1: no switch holds it); never
+        # fails the tick.
         if (-not (@($decisions | Where-Object { $_.Job -eq 'Update' -and $_.Action -eq 'Started' }).Count) -and $byJob['Update']) {
             if ($un -and $un.Checked -and -not $forceStarted) {
                 if (-not $un.Start) { $decisions.Add(@{ Job = 'UpdateNow'; Action = 'NotDue'; Reason = "$($un.Reason)" }) }
@@ -1064,16 +1081,21 @@ function Invoke-EpsTick {
                     # head starts the update job's SHORT mode (EPS_UPDATE_MODE=ImageOnly) at once - a running NORMAL update
                     # never holds it back (the overlap guard is for normal runs); a running image-only swap does
                     $img = [bool]$un.ImageOnly
-                    if ($img -and "$why" -match 'overlap guard') {
-                        $busy = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query (Get-EpsImageOnlyRunningSql)) } catch { 1 }
-                        $why = if ($busy -gt 0) { 'an image-only swap runs now' } else { $null }
+                    # 2.1.92 SEC-AUTO-UPDATE-1 (Invardia code audit 2026-12-05; SEC-LANE-1 G5): a SECURITY
+                    # (image-only) release is applied at EVERY install at once - it is NOT held by the master switch
+                    # (Platform.JobsEnabled), the update job's own switch or Update.Enabled (Get-EpsImageOnlyGate); only an
+                    # install that cannot run the update job, or an image-only swap that runs now, holds it
+                    $imgOff = ''
+                    if ($img) {
+                        $ig = Get-EpsImageOnlyGate -Why $why -SwapRunning { try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query (Get-EpsImageOnlyRunningSql)) } catch { 1 } }
+                        $why = $ig.Why; $imgOff = "$($ig.OffNote)"
                     }
                     if ($why) { $decisions.Add(@{ Job = 'UpdateNow'; Action = 'Skipped'; Reason = "$why ($($un.Version): update now waits)" }) }
                     else {
                         $d = & $start 'Update' "update now for $($un.Version): $($un.Reason)" $false $(if ($img) { @{ EPS_UPDATE_MODE = 'ImageOnly' } })
                         $d.Job = 'UpdateNow'
                         if ($img) { $d.Mode = 'ImageOnly' }
-                        if ($d.Action -eq 'Started') { $d.Reason = "update now for $($un.Version): $($un.Reason)" }
+                        if ($d.Action -eq 'Started') { $d.Reason = "update now for $($un.Version): $($un.Reason)$(if ($imgOff) { " (a security update - applied although $imgOff, SEC-AUTO-UPDATE-1)" })" }
                         $decisions.Add($d)
                     }
                 }

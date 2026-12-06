@@ -18,9 +18,9 @@ $script:EpsStallMinMinutes = 30         # the twice-its-usual rule never stops a
 $script:EpsStallSlowQuietMinutes = 15   # ... nor one whose progress moved in the last 15 min (slow, not stalled)
 $script:EpsStallRestartAfterMinutes = 2 # the marked execution ends within a minute (its watchdog reads the mark)
 $script:EpsStallNeverStop = @('Update') # an update is never stopped half-way: reported only
-$script:EpsLocalNeverStop = @('DbInit', 'Config')
+$script:EpsLocalNeverStop = @('DbInit', 'Config')   # review I (7): reported after 60 min quiet, stopped only as a hang ($script:EpsLocalHangHours below)
 $script:EpsLocalHangHours = 6   # review Q SF3 (JOB-RUN-LIMIT: a hang is detected and stopped): DbInit / Config are REPORTED after 60 min quiet and STOPPED only after 6 h with no progress at all (every SQL statement has a 120-600 s timeout - 6 h without one finishing is a hang)
-$script:EpsNoRunRowWatchdogJobs = @('TamperRestore', 'Config', 'DbInit', 'SupportAccess', 'SupportRead', 'Wake', 'MailProbe') # review J S2: their runs carry no progress row - never closed by the tick's stall rule # review I (7): a migration / an undo is never killed mid-way by the local no-progress rule: reported only
+$script:EpsNoRunRowWatchdogJobs = @('TamperRestore', 'Config', 'DbInit', 'SupportAccess', 'SupportRead', 'Wake', 'MailProbe') # review J S2: their runs carry no progress row - never closed by the tick's stall rule
 
 if (-not ('EpsRunWatchdog' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -67,15 +67,16 @@ public static class EpsRunWatchdog {
     // JOB-RUN-LIMIT (framework 12.24, owner 2026-10-15: every job 7 days, no run-time cap) + STALE-RUN-1 (2.1.89): a job WITHOUT
     // a running run row (the engine check, the wake check, the database setup, the support access / support read jobs, the
     // configuration job, the mail probe) has nothing the engine can mark stalled - its watchdog judges NO PROGRESS itself: no
-    // SQL statement or Graph page for -quietMinutes = the execution ends (exit 3), said in its log. Never a time cap: a job
+    // SQL statement or Graph page for -quietMinutes = the execution ends (exit 3; DbInit / Config: reported then, ended only after
+    // hangMinutes), said in its log. Never a time cap: a job
     // that keeps making progress runs as long as it needs (up to the platform's 7 days).
     static bool _local;
     static int _quietMinutes;
     static long _lastSeen = -1;
     static DateTime _movedUtc;
     public static void StartLocal(string job, int quietMinutes, int intervalSeconds) { StartLocal(job, quietMinutes, intervalSeconds, true); }
-    // review I (7) + Q SF3: -mayStop false = REPORTED after quietMinutes, ended only after hangMinutes with no progress at all (a hang) - (the database setup and the configuration job: a long migration statement or a
-    // long undo is never killed mid-way - the quiet stretch is said in the log, once)
+    // review I (7) + Q SF3: -mayStop false = REPORTED after quietMinutes (said in the log, once) and ended only after hangMinutes
+    // with no progress at all - a hang (the database setup and the configuration job: a long migration statement, a long undo)
     static bool _reported;
     static int _hangMinutes;   // review Q SF3: report-only jobs end after this many minutes with no progress at all (0 = never)
     public static void StartLocal(string job, int quietMinutes, int intervalSeconds, bool mayStop) { StartLocal(job, quietMinutes, intervalSeconds, mayStop, 0); }

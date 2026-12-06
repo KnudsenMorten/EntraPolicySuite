@@ -318,6 +318,45 @@ function Invoke-EpsInstallKeyClaim {
     @{ action = 'retry'; message = "the claim did not answer (HTTP $st) - asked again next run"; hash = $lh }
 }
 
+function Invoke-EpsEnrollmentClaim {
+    <#
+      UPLINK-ENROL (framework §8.6 "LIVE on invardia.com", SINGLE-TENANT enrollment; 2.1.92): the update job claims with the
+      enrollment key the install handed it -
+        POST <base>/api/enrollments/claim { enrollmentKey; tenantId; subscriptionId; product } (no sign-in)
+      -> 201 first / 200 again { installKey: 'inv-...', licence, managing } -> -SetKey stores the key (the install's Key
+      Vault uplink-key) BEFORE anything uses it: EVERY claim issues a NEW key, the old one stops working. 200 with
+      alreadyInstalled = the tenant is installed with its key already - nothing is overwritten. A managing block = an MSP
+      key (EPS installs single tenants) - refused. 401 / 403 / 409 / 422 = refused with Invardia's code (never its text);
+      anything else = retry. The licence is not taken from the answer: it reaches the install through the licence pull the
+      next step runs. The enrollment key and the install key are NEVER in a message.
+      -Http { param($method, $url, $body, $headers) } -> @{ status; body }. Returns @{ action = claimed | refused | retry; message; key }.
+    #>
+    param([Parameter(Mandatory)][scriptblock]$Http, [Parameter(Mandatory)][string]$EnrollmentKey, [string]$TenantId, [string]$SubscriptionId,
+          [scriptblock]$SetKey, [string]$BaseUrl = $script:EpsLicenceBase)
+    if ("$EnrollmentKey" -notmatch '^ek-[A-Za-z0-9_-]{43}$') { return @{ action = 'refused'; message = 'the enrollment key is not in the expected form (ek- followed by 43 letters, digits, - or _)'; key = '' } }
+    if ("$TenantId" -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { return @{ action = 'retry'; message = 'the tenant id is not known - nothing is sent'; key = '' } }
+    $base = "$BaseUrl".Trim().TrimEnd('/'); if ($base -notmatch '^(?i)https://') { return @{ action = 'retry'; message = 'the claim address is not https'; key = '' } }
+    $body = [ordered]@{ enrollmentKey = "$EnrollmentKey"; tenantId = "$TenantId".ToLowerInvariant(); product = $script:EpsLicenceClaimProduct }
+    if ("$SubscriptionId" -match '^[0-9a-fA-F-]{36}$') { $body.subscriptionId = "$SubscriptionId".ToLowerInvariant() }
+    $r = try { & $Http 'POST' "$base/api/enrollments/claim" $body @{} } catch { @{ status = 0 } }
+    $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
+    $code = if ("$($r.body.error)" -match '^[A-Za-z]{1,40}$') { "$($r.body.error)" } else { '' }
+    # 2.1.92 review J (as PIM's Kind Single): ANY managing block that is not null is an MSP key - also one whose fields are
+    # still null (the managing tenant has not reported yet); a single-tenant key answers managing: null
+    if ($st -in 200, 201 -and $null -ne $r.body.managing) { return @{ action = 'refused'; message = 'the enrollment key is an MSP (managed tenant) key - Entra Policy Suite installs single tenants: ask Invardia for a single-tenant enrollment key'; key = '' } }
+    if ($st -eq 200 -and $r.body.alreadyInstalled) { return @{ action = 'claimed'; message = 'Invardia has this tenant installed with its key already - the key in the install''s Key Vault stays'; key = '' } }
+    $k = if ($st -in 200, 201 -and "$($r.body.installKey)" -match '^inv-[A-Za-z0-9_-]{20,100}$') { "$($r.body.installKey)" } else { '' }
+    if ($k) {
+        # 2.1.92 review H #1: a key that was NOT stored is never handed on (key = '') - nothing may use a key the install's Key
+        # Vault does not hold (UPLINK-ENROL: stored BEFORE anything uses it)
+        if ($SetKey) { $sk = & $SetKey $k; if ($sk -and -not $sk.Ok) { return @{ action = 'retry'; message = "claimed, but the install key was not stored: $($sk.Reason)"; key = '' } } }
+        return @{ action = 'claimed'; message = 'the install key was claimed with the enrollment key and stored in the install''s Key Vault'; key = $k }
+    }
+    if ($st -in 200, 201) { return @{ action = 'retry'; message = 'Invardia answered without a usable install key'; key = '' } }
+    if ($st -in 401, 403, 409, 422) { return @{ action = 'refused'; message = "Invardia refused the enrollment key (HTTP $st$(if ($code) { ", $code" })) - ask Invardia for a new enrollment key and run the install again with it"; key = '' } }
+    @{ action = 'retry'; message = "the enrollment claim did not answer (HTTP $st) - run the install again with the enrollment key"; key = '' }
+}
+
 $script:EpsCommunityClaimHash = 'community-opt-in'   # ClaimLicenceHash of a Community claim (no licence to hash)
 function Invoke-EpsCommunityKeyClaim {
     <#
@@ -736,6 +775,11 @@ function Get-EpsProUpdateTarget {
     if (-not $v.ok) { $res.State = 'refused'; $res.Reason = $v.reason; return $res }
     $res.Version = "$($v.version)"; $res.Sequence = [int]$v.sequence; $res.Size = [int64]$v.size; $res.Sha256 = "$($v.sha256)"; $res.DownloadUrl = "$($v.downloadUrl)"
     if ($v.hold) { $res.State = 'held'; $res.Reason = $v.reason; return $res }
+    # PUB-8 (2.1.92): a major jump is held, never installed by the automatic update (Test-EpsUpdateMajorJump, EPS-Updater.ps1)
+    if (Get-Command Test-EpsUpdateMajorJump -ErrorAction SilentlyContinue) {
+        $mj = Test-EpsUpdateMajorJump -RunningVersion $RunningVersion -Target "$($v.version)" -AllowMajor:("$env:EPS_UPDATE_ALLOW_MAJOR".Trim() -eq '1')
+        if (-not $mj.ok) { $res.State = 'held'; $res.Reason = $mj.reason; return $res }
+    }
     $cmp = Compare-InvardiaReleaseVersion $v.version $RunningVersion
     $res.State = if ($cmp -gt 0) { 'available' } elseif ($cmp -lt 0) { 'ahead' } else { 'current' }
     $res.Reason = "$($v.reason) (the signed Pro package)"

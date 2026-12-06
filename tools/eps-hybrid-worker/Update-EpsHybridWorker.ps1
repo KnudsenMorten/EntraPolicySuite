@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     The Entra Policy Suite hybrid worker's update - what the scheduled task 'EntraPolicySuite Hybrid Worker Update'
@@ -17,6 +18,11 @@
     Only the self-test of the code this script belongs to (the update runs the NEW version's script with it).
 .LINK
     https://invardia.com/docs/eps/scripts/Install-EpsHybridWorker
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows Server (the hybrid worker), PowerShell 7 in Program Files); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Run by: nobody by hand - the scheduled task 'EntraPolicySuite Hybrid Worker Update' runs it as SYSTEM (Install-EpsHybridWorker.ps1 registers it).
+      - Hosts it calls: https://invardia.com (the signed release of the install's ring) and the release download it names, <server>.database.windows.net.
 #>
 [CmdletBinding()] param([string]$Root = 'C:\EntraPolicySuite', [switch]$SelfTest, [string]$Version = '')
 $ErrorActionPreference = 'Stop'

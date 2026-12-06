@@ -23,5 +23,6 @@
   "readsOnly": [ "Exchange: the organization config, the service principals, the management role and its entries, the role group", "Entra: the engine identity's role assignments" ],
   "network": [ "login.microsoftonline.com", "management.azure.com", "graph.microsoft.com", "outlook.office365.com" ],
   "whatIf": "Every step it would take; nothing is changed.",
-  "undo": "Run Enable-EpsExchangeAccess.ps1 to give the engine the Entra role again; remove the role group and the role in Exchange."
+  "undo": "Run Enable-EpsExchangeAccess.ps1 to give the engine the Entra role again; remove the role group and the role in Exchange.",
+  "docUrl": "https://invardia.com/docs/eps/scripts/Initialize-EpsExchangeTagRole"
 }

@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Gives the Entra Policy Suite update identity (id-eps-updater) the Microsoft Graph permissions it is missing - or takes
@@ -20,6 +21,12 @@
     ./Grant-EpsUpdaterPermissions.ps1 -TenantId <tenant> -SubscriptionId <sub> -GraphPermission GroupMember.Read.All
 .LINK
     https://invardia.com/docs/eps/scripts/Grant-EpsUpdaterPermissions
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: Privileged Role Administrator (or Global Administrator) (the tenant).
+      - Rights of the person running it: Reader (the Entra Policy Suite resource group).
+      - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -30,7 +37,7 @@ param(
     [switch]$Remove
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Grant-EpsUpdaterPermissions when EPS is public there (DOC-LINKS)
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Grant-EpsUpdaterPermissions'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-EnginePermissions') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false

@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Installs Entra Policy Suite 2.1 in your own Azure subscription (Container Apps + Azure SQL), as yourself, in a browser.
@@ -73,9 +74,17 @@
     if it cannot sign in, the admin is moved back and read back. Plan it first with -WhatIf.
 .PARAMETER SqlAdminGroupName
     The display name of that group (shown as the SQL admin).
-.PARAMETER Ring
-    The update ring to use only when Invardia cannot be reached (0-3 in use). An install with an install key takes its updates on the ring
-    Invardia has on record for it, and reports that ring on the heartbeat. Empty: a re-run keeps the ring the install has.
+.PARAMETER EnrollmentKey
+    An enrollment key from Invardia (ek-...). The install hands it to its own update job as a protected job secret; the
+    first update run claims the install key with it, stores the key in the install's Key Vault and removes the job secret.
+    It is never shown or logged.
+.PARAMETER StepReporter
+    For an install run through the Invardia Support app: called with one event per install step and once at the end
+    (@{ installId; step = @{ id; title }; state; message }). Without it nothing is reported.
+.PARAMETER UpdateRing
+    The update ring to use only when Invardia cannot be reached (0-3 in use; -Ring is the older name and still works). A new
+    install without it takes ring 3. An install with an install key takes its updates on the ring Invardia has on record
+    for it, and reports that ring on the heartbeat. Empty: a re-run keeps the ring the install has.
 .PARAMETER ExcludeGraphRole
     A Graph role of the engine your approver did not approve. It is never granted; the feature that needs it reports
     its data as unavailable (Organization.Read.All: the licence lookup of the Teams Rooms rule condition).
@@ -145,6 +154,12 @@
     ./Start-EpsInstall.ps1 -TenantId <tenant id> -SubscriptionId <subscription id> -PrivateNetwork -VnetId <network id> -AppsSubnetName snet-eps-apps -EndpointsSubnetName snet-eps-endpoints -PrivateDnsZonesResourceGroupId <zones resource group id> -HubVnetId <hub network id> -PeerToHub
 .LINK
     https://invardia.com/docs/eps/scripts/Install-EntraPolicySuite
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: Owner (the subscription).
+      - Rights of the person running it: Global Administrator or Privileged Role Administrator (the tenant).
+      - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com, <server>.database.windows.net, ca-eps-web.<environment>.<region>.azurecontainerapps.io (the verify step), private install: <registry>.azurecr.io and <registry>.<region>.data.azurecr.io, <server>.database.windows.net through their private endpoints - run it from a machine inside your network.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -166,8 +181,9 @@ param(
     # NAMING-PROGRAMME-1: move an older install's scheduler and update jobs to the standard names (caj-eps-engine,
     # caj-eps-updater) - a step the operator starts once the install's plan is approved; without it the plan is shown only
     [switch]$RenameJobs,
-    # the update ring (framework §3; TEL-01: the heartbeat's Ring) - empty = keep the install's, or none
-    [ValidatePattern('^$|^([0-9]|10)$')][string]$Ring = '',
+    # the update ring (framework §3; TEL-01: the heartbeat's Ring; INSTALL-1 point 4: -UpdateRing, ring 3 for a new install -
+    # the engine's own default when none is set) - empty = a re-run keeps the install's ring. -Ring is the older name, kept.
+    [Alias('Ring')][ValidatePattern('^$|^([0-9]|10)$')][string]$UpdateRing = '',
     # a Graph role of the engine that the approver did not approve: never granted (the feature that needs it then
     # reports its data as unavailable). e.g. -ExcludeGraphRole Organization.Read.All
     [ValidateSet('User.ReadWrite.All', 'Device.ReadWrite.All', 'GroupMember.Read.All', 'Organization.Read.All', 'AuditLog.Read.All', 'Policy.Read.All', 'RoleManagement.Read.Directory', 'DeviceManagementManagedDevices.Read.All', 'Application.Read.All', 'Policy.ReadWrite.ConditionalAccess', 'Group.ReadWrite.All', 'AdministrativeUnit.ReadWrite.All', 'Policy.ReadWrite.AuthenticationMethod')][string[]]$ExcludeGraphRole = @(),
@@ -201,17 +217,31 @@ param(
     [ValidateSet('', 'yes', 'no')][string]$ConnectToInvardia = '',
     # WEBAPP-ONDEMAND-1 (owner 2026-11-29): the web app around the clock (24x7) instead of on demand (the default). Written as
     # the setting Platform.WebAppAlwaysOn; from then on the setting decides and the update job applies it (never the web app)
-    [switch]$WebAppAlwaysOn
+    [switch]$WebAppAlwaysOn,
+    # UPLINK-ENROL (framework §8.6, 2.1.92): an enrollment key from Invardia (ek-...). It is handed to the update job's FIRST run
+    # as a Container Apps job SECRET (never a plain value); that run claims the install key, stores it in the install's Key
+    # Vault and removes the job secret. Never printed or logged.
+    [ValidatePattern('^$|^ek-[A-Za-z0-9_-]{43}$')][string]$EnrollmentKey = '',
+    # UPLINK-FIX (framework §8.5, 2.1.92, as PIM's -Reporter): called with one event per install step (started / ok / failed /
+    # waiting / skipped) and once at the end (completed / failed / waiting) - the Invardia Support app's install run passes
+    # it; a run without it reports nothing. Event: @{ installId; step = @{ id; title }; state; message }
+    [scriptblock]$StepReporter
 )
 $ErrorActionPreference = 'Stop'
-$docUrl = 'https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Install-EntraPolicySuite when EPS is public there (DOC-LINKS)
+$docUrl = 'https://invardia.com/docs/eps/scripts/Install-EntraPolicySuite'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 Write-Host "Documentation: $docUrl"
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-Onboarding', 'EPS-EnginePermissions', 'EPS-Exchange', 'EPS-ExchangeTagRole') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $version = (Get-Content -LiteralPath (Join-Path $sol 'VERSION') -Raw).Trim()
 $what = [bool]$WhatIfPreference
 $WhatIfPreference = $false   # the install decides what -WhatIf means: read, plan, change nothing (its own calls stay real reads)
-function Finish([int]$code, [string]$msg) { if ($msg) { Write-Host $msg -ForegroundColor $(if ($code -eq 4) { 'Yellow' } elseif ($code) { 'Red' } else { 'Green' }) }; exit $code }
+$script:EpsInstallStartUtc = [datetime]::UtcNow   # DEPLOY-REPORT-1 (b): the start the report's command names
+# UPLINK-FIX (2.1.92): the step reporter - a failing reporter never stops the install; a plan (-WhatIf) reports nothing
+$script:EpsReportInstallId = ''
+$script:EpsStepReport = { param($ev) if ($StepReporter -and $ev -and -not $what) { try { & $StepReporter $ev | Out-Null } catch { Write-Verbose "step reporter failed: $($_.Exception.Message)" } } }
+function Finish([int]$code, [string]$msg) { if ($msg) { Write-Host $msg -ForegroundColor $(if ($code -eq 4) { 'Yellow' } elseif ($code) { 'Red' } else { 'Green' }) }
+    if ($StepReporter -and -not $what) { & $script:EpsStepReport (ConvertTo-EpsInstallStepEvent -InstallId $script:EpsReportInstallId -StepId 'install' -Title 'Entra Policy Suite install' -State $(if ($code -eq 0) { 'completed' } elseif ($code -eq 4) { 'waiting' } else { 'failed' }) -Message "$msg") }
+    exit $code }
 
 # ---- the network parameters (NET-1): checked before the sign-in, a wrong range or id is refused (exit 2) ----
 $netPlan = Get-EpsNetworkPlan -P @{ PrivateNetwork = [bool]$PrivateNetwork; VnetId = $VnetId; VnetAddressPrefix = $VnetAddressPrefix; VnetName = $VnetName
@@ -253,12 +283,20 @@ if (-not $subInfo) {
 if ("$($subInfo.tenantId)" -ne "$TenantId") { Finish 2 "Subscription $SubscriptionId belongs to tenant $($subInfo.tenantId), not $TenantId - refused." }
 # HWLAB-1 (found live 2026-11-29): every resource provider the install creates resources of - Microsoft.Storage too (the
 # queues' storage account; a subscription that never used Storage stopped at "409 MissingSubscriptionRegistration")
-$need = 'Microsoft.App', 'Microsoft.ContainerRegistry', 'Microsoft.Sql', 'Microsoft.OperationalInsights', 'Microsoft.ManagedIdentity', 'Microsoft.KeyVault', 'Microsoft.Storage'
-if ($netPlan.Private) { $need += 'Microsoft.Network' }
-$unregistered = if ($rgOnly) { @() } else { @(foreach ($p in $need) { $r = Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/providers/$p" -ApiVersion '2021-04-01'; if ($r.registrationState -ne 'Registered') { $p } }) }
-if ($rgOnly) { Write-Host "Rights on resource group $ResourceGroup only: the resource providers ($($need -join ', ')) are taken as registered (they cannot be checked or registered without a subscription right)." -ForegroundColor Yellow }
+# INSTALL-PROVIDERS-1 (2.1.92): the ONE list (Get-EpsRequiredProviders); registered and WAITED for before the first write
+$need = @(Get-EpsRequiredProviders -Private:([bool]$netPlan.Private))
+$provState = @{}
+foreach ($p in $need) { $provState[$p] = try { "$((Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/providers/$p" -ApiVersion '2021-04-01').registrationState)" } catch { if ($rgOnly) { '?' } else { Finish 2 "The state of the resource provider $p in subscription $SubscriptionId cannot be read as $($person.Upn): $($_.Exception.Message)" } } }
+$unregistered = @($need | Where-Object { $provState[$_] -ne 'Registered' -and $provState[$_] -ne '?' })
+if ($rgOnly) {
+    # a resource-group-only install cannot register: a provider it can SEE is not registered = stop BEFORE any write, named
+    if ($unregistered.Count) { Finish 2 "Rights on resource group $ResourceGroup only, and the resource provider(s) $($unregistered -join ', ') are not registered in subscription $SubscriptionId - NOTHING was created. A subscription Owner or Contributor registers them (Azure portal > Subscriptions > Resource providers > Register), then run the same command again." }
+    $unseen = @($need | Where-Object { $provState[$_] -eq '?' })
+    if ($unseen.Count) { Write-Host "Rights on resource group $ResourceGroup only: the state of $($unseen -join ', ') cannot be read - taken as registered; a create Azure refuses as not registered stops with the provider named." -ForegroundColor Yellow }
+}
 
 $names = Resolve-EpsInstallNames -TenantId "$TenantId" -SubscriptionId "$SubscriptionId" -ResourceGroup $ResourceGroup -Private:([bool]$netPlan.Private)
+$script:EpsReportInstallId = "$($names.InstallId)"   # UPLINK-FIX: the step events carry the install id
 if ($names.Legacy) { Write-Host "An install made before 2.0.55: it keeps its Azure resource names (suffix $($names.Suffix))." -ForegroundColor Cyan }
 elseif ("$($names.Suffix)".Length -eq 6) { Write-Host "An existing install (made before 2.1.89): it keeps its Azure resource names (token $($names.Suffix))." -ForegroundColor Cyan }
 if (-not $netPlan.Private) {
@@ -267,7 +305,7 @@ if (-not $netPlan.Private) {
     $pe = try { Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/managedEnvironments/$privEnv" -ApiVersion '2024-03-01' -AllowNotFound } catch { $null }
     if ($pe -and "$($pe.name)" -eq $privEnv) { Finish 2 "$ResourceGroup holds a PRIVATE install ($privEnv): run the same command with -PrivateNetwork (and its network parameters)." }
 }
-$ctx = @{ TenantId = "$TenantId"; SubscriptionId = "$SubscriptionId"; Location = $Location; Names = $names; Version = $version; SolutionRoot = $sol; Person = $person; Identities = @{}; ExcludeGraphRoles = @($ExcludeGraphRole); RenameJobs = [bool]$RenameJobs; Ring = $Ring; SqlLocation = $SqlLocation
+$ctx = @{ TenantId = "$TenantId"; SubscriptionId = "$SubscriptionId"; Location = $Location; Names = $names; Version = $version; SolutionRoot = $sol; Person = $person; Identities = @{}; ExcludeGraphRoles = @($ExcludeGraphRole); RenameJobs = [bool]$RenameJobs; Ring = $UpdateRing;SqlLocation = $SqlLocation
     SqlAdminGroup = $(if ($SqlAdminGroupId) { @{ ObjectId = $SqlAdminGroupId.ToLowerInvariant(); Name = $(if ($SqlAdminGroupName) { $SqlAdminGroupName } else { "group $SqlAdminGroupId" }) } })
     ReplaceSqlAdminGroup = [bool]$ReplaceSqlAdminGroup
     # WEBAPP-ONDEMAND-1: $true only when -WebAppAlwaysOn is given (a NEW web app starts with one replica + the tag, and the
@@ -291,6 +329,8 @@ if ($ctx.Edition -ne 'pro') {
     }
     if ($ans) { $ctx.ConnectInvardia = $ans }
 }
+# UPLINK-ENROL (2.1.92): the enrollment key goes to the update job as a job secret only (Get-EpsJobBodies); never printed
+if ($EnrollmentKey) { $ctx.EnrollmentKey = $EnrollmentKey; Write-Host 'Enrollment key: handed to the install''s update job as a protected job secret - its first run claims the install key and removes it.' -ForegroundColor Cyan }
 
 if (-not $StatePath) {
     $base = if ((Test-EpsCloudShell) -and (Test-Path (Join-Path $HOME 'clouddrive'))) { Join-Path $HOME 'clouddrive/invardia' } else { Join-Path $HOME 'invardia' }
@@ -341,9 +381,15 @@ if ($what) {
     Finish 0 "`nWhatIf: nothing was changed. Run again without -WhatIf to install."
 }
 
-foreach ($p in $unregistered) { [void](Invoke-EpsArm -Method POST -Path "/subscriptions/$SubscriptionId/providers/$p/register" -ApiVersion '2021-04-01' -Body @{}); Write-Host "  registered $p" }
+if ($unregistered.Count) {
+    # INSTALL-PROVIDERS-1 point 2: register, then WAIT until Registered (a line at least every minute, a time limit); an
+    # account that may not register stops HERE - before any write - with the exact providers named
+    $pw = Wait-EpsProvidersRegistered -SubscriptionId "$SubscriptionId" -Providers $unregistered -Log { param($l) Write-Host "  $l" }
+    if (-not $pw.Ok) { Finish 2 "`nNOTHING was created: $($pw.Why)." }
+}
 New-Item -ItemType Directory -Force -Path $StatePath | Out-Null
 $journal = { param($e) & $print $e
+    & $script:EpsStepReport (ConvertTo-EpsInstallStepEvent -Event $e -InstallId $script:EpsReportInstallId)   # UPLINK-FIX
     if ($e.State -eq 'ok') { [ordered]@{ schema = 1; product = 'EntraPolicySuite'; version = $version; resourceGroup = $ResourceGroup; completed = @($e.Completed); updatedUtc = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding utf8 } }
 try { [void](Invoke-EpsInstall -Ctx $ctx -Completed $completed -OnStep $journal) }
 catch {
@@ -354,7 +400,9 @@ catch {
     if ($ctx.Network.HandoffPath) { $hint += "`nThe network hand-off for your network team: $($ctx.Network.HandoffPath)$(if ($ctx.Network.HubScriptPath) { " (and the hub owner's script $($ctx.Network.HubScriptPath))" })" }
     # framework rule 14: waiting is not a failure - its own exit code (4), its own words
     if ($m.StartsWith('EPS-WAITING: ')) { Finish 4 "`nThe install is WAITING (nothing failed): $($m.Substring(13))$hint`nWhen that is done, run the same command again - it resumes here ($stateFile)." }
-    Finish 1 "`nThe install stopped: $m$hint`nFix the cause and run the same command again - it resumes ($stateFile)."
+    # DEPLOY-REPORT-1 (b) (2.1.92): run through an Invardia Support session = its last line is the deploy report's command
+    $drl = Get-EpsSupportDeployReportLine -TenantId "$TenantId" -Result stopped -StartedUtc $script:EpsInstallStartUtc -EndedUtc ([datetime]::UtcNow) -ResourceGroup $ResourceGroup -Why $m
+    Finish 1 "`nThe install stopped: $m$hint`nFix the cause and run the same command again - it resumes ($stateFile).$(if ($drl) { "`n$drl" })"
 }
 if ($ctx.Network.Private) {
     # written again at the end: it then shows the final state (a resumed run may have skipped the step)
@@ -371,4 +419,6 @@ $url = if ($ctx.Web -and $ctx.Web.Url) { "`nThe web app: $($ctx.Web.Url) - sign 
 if ($ctx.Renamed -and $ctx.Renamed.Count) { Write-Host "`nChanged to the standard (each read back):" -ForegroundColor Cyan; foreach ($r in $ctx.Renamed) { Write-Host "  $r" } }
 # SECAUDIT-1a: who owns the web app registration (the updater identity; the Support app never)
 if ($ctx.OwnerLines -and @($ctx.OwnerLines).Count) { Write-Host "`nThe web app registration's owner:" -ForegroundColor Cyan; foreach ($r in $ctx.OwnerLines) { Write-Host "  $r" -ForegroundColor $(if ("$r" -like 'WARNING*') { 'Yellow' } else { 'Gray' }) } }
+$drl = Get-EpsSupportDeployReportLine -TenantId "$TenantId" -Result succeeded -StartedUtc $script:EpsInstallStartUtc -EndedUtc ([datetime]::UtcNow) -ResourceGroup $ResourceGroup   # DEPLOY-REPORT-1 (b)
+if ($drl) { $url += "`n$drl" }
 Finish 0 "`nEntra Policy Suite $version is installed in $ResourceGroup. Every feature that changes your directory is off; switch one on in the settings, preview, then go live.$url"

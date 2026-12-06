@@ -5,6 +5,7 @@
   "note": "Framework §12.9 SETTING-INFO-1: every setting the product reads, with its More info text. The web app renders from this file and validates every save against it; tests/Test-EpsSettings.ps1 fails when the code reads a setting that is not here, or an entry misses an info field. Values are stored as text: booleans 'true' / 'false', lists as a JSON array.",
   "groups": [
     { "id": "Platform", "label": "General" },
+    { "id": "GetStarted", "label": "Get Started" },
     { "id": "Security", "label": "Security" },
     { "id": "CommitQueue", "label": "Commit queue" },
     { "id": "UserTagging", "label": "User tagging" },
@@ -115,7 +116,7 @@
       }
     },
     {
-      "key": "Security.ApiApps", "group": "Security", "label": "API applications", "type": "list", "maxItems": 20, "itemMaxLength": 50,
+      "key": "Security.ApiApps", "pick": "apiApp", "group": "Security", "label": "API applications", "type": "list", "maxItems": 20, "itemMaxLength": 50,
       "itemPattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}:(Reader|Admin)$",
       "itemHint": "an application (client) id and its role, e.g. 00000000-0000-0000-0000-000000000000:Reader",
       "default": "[]", "role": "SuperAdmin",
@@ -315,7 +316,7 @@
       }
     },
     {
-      "key": "DeviceTagging.ExcludeObjects", "group": "DeviceTagging", "label": "Never tag these devices", "type": "list", "maxItems": 200, "itemMaxLength": 320, "itemPattern": "^[^\\u0000-\\u001f]+$", "itemHint": "a UPN, display name or object id; wildcards allowed (e.g. Sync_*@contoso.com)", "default": "[]", "role": "Admin",
+      "key": "DeviceTagging.ExcludeObjects", "pick": "device", "group": "DeviceTagging", "label": "Never tag these devices", "type": "list", "maxItems": 200, "itemMaxLength": 320, "itemPattern": "^[^\\u0000-\\u001f]+$", "itemHint": "a UPN, display name or object id; wildcards allowed (e.g. Sync_*@contoso.com)", "default": "[]", "role": "Admin",
       "confirm": [ { "when": "widen", "title": "Stop tagging these ", "body": "They are left out of every run from now on: no tag is set, changed or cleared on them, and no fallback is given." } ],
       "info": {
         "what": "Devices that the tagging job never touches - e.g. a directory sync service account. They are left out before the plan is made.",
@@ -407,7 +408,7 @@
       }
     },
     {
-      "key": "TamperMonitor.AllowList", "group": "TamperMonitor", "label": "Known writers (allow list)", "type": "list", "maxItems": 50, "itemMaxLength": 320, "itemPattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[^@\\s]+@[^@\\s]+\\.[^@\\s]+)$", "itemHint": "an application (client) id or a user principal name", "default": "[]", "role": "SuperAdmin",
+      "key": "TamperMonitor.AllowList", "pick": "writer", "group": "TamperMonitor", "label": "Known writers (allow list)", "type": "list", "maxItems": 50, "itemMaxLength": 320, "itemPattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|[^@\\s]+@[^@\\s]+\\.[^@\\s]+)$", "itemHint": "an application (client) id or a user principal name", "default": "[]", "role": "SuperAdmin",
       "confirm": [ { "when": "widen", "title": "Trust another writer?", "body": "Changes made by this application or person are recorded as Allowed and NOT alerted. If it is ever misused, its changes go unnoticed." } ],
       "info": {
         "what": "Applications (by client id) and people (by user principal name) that are allowed to change the watched tags, e.g. an HR provisioning app. Their changes are recorded as Allowed, not raised as tamper events.",
@@ -420,7 +421,7 @@
       }
     },
     {
-      "key": "TamperMonitor.HighValues", "group": "TamperMonitor", "label": "High-severity tag values", "type": "list", "maxItems": 50, "itemMaxLength": 200, "itemPattern": "^[^\\u0000-\\u001f]+$", "itemHint": "a value or a wildcard pattern, e.g. *Break_Glass*", "default": "[\"*Break_Glass*\"]", "role": "Admin",
+      "key": "TamperMonitor.HighValues", "pick": "tagValue", "group": "TamperMonitor", "label": "High-severity tag values", "type": "list", "maxItems": 50, "itemMaxLength": 200, "itemPattern": "^[^\\u0000-\\u001f]+$", "itemHint": "a value or a wildcard pattern, e.g. *Break_Glass*", "default": "[\"*Break_Glass*\"]", "role": "Admin",
       "confirm": [ { "when": "narrow", "title": "Lower the severity of some changes?", "body": "A foreign change from or to the values you removed is then Normal, not High." } ],
       "info": {
         "what": "Tag values (wildcards allowed) whose change is HIGH severity: a foreign change from or to a matching value is flagged High on the Tamper page and in the alert. A cleared authentication tag is always High.",
@@ -483,7 +484,7 @@
       }
     },
     {
-      "key": "Mail.Recipients", "group": "Mail", "label": "Alert recipients", "type": "list", "maxItems": 20, "itemMaxLength": 320, "itemPattern": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", "itemHint": "an e-mail address", "default": "[]", "role": "SuperAdmin",
+      "key": "Mail.Recipients", "pick": "mail", "group": "Mail", "label": "Alert recipients", "type": "list", "maxItems": 20, "itemMaxLength": 320, "itemPattern": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", "itemHint": "an e-mail address", "default": "[]", "role": "SuperAdmin",
       "confirm": [ { "when": "change", "title": "Change who gets the security alerts?", "body": "Tamper alerts go to the new list from the next run. Removed addresses are no longer told about foreign changes." } ],
       "info": {
         "what": "The addresses every alert mail goes to, e.g. your security team's mailbox.",
@@ -726,7 +727,7 @@
       }
     },
     {
-      "key": "IdentityReport.MailRecipients", "group": "IdentityReport", "label": "Who gets the workbook", "type": "list", "maxItems": 20, "itemMaxLength": 320, "itemPattern": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", "itemHint": "an e-mail address", "default": "[]", "role": "Admin",
+      "key": "IdentityReport.MailRecipients", "pick": "mail", "group": "IdentityReport", "label": "Who gets the workbook", "type": "list", "maxItems": 20, "itemMaxLength": 320, "itemPattern": "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", "itemHint": "an e-mail address", "default": "[]", "role": "Admin",
       "info": {
         "what": "The addresses the identity report workbook goes to (v1: $global:Mail_Identity_Maintenance_TO), e.g. the identity team rather than the security alert list.",
         "enabled": "With 'Mail the workbook after each run' on, the workbook goes to these addresses.",
@@ -884,7 +885,7 @@
       }
     },
     {
-      "key": "IdentityReport.ExcludeObjects", "group": "IdentityReport", "label": "Leave these users out of the report", "type": "list", "maxItems": 200, "itemMaxLength": 320, "itemPattern": "^[^\\u0000-\\u001f]+$", "itemHint": "a UPN or display name; wildcards allowed", "default": "[\"On-Premises Directory Synchronization Service Account\"]", "role": "Admin",
+      "key": "IdentityReport.ExcludeObjects", "pick": "user", "group": "IdentityReport", "label": "Leave these users out of the report", "type": "list", "maxItems": 200, "itemMaxLength": 320, "itemPattern": "^[^\\u0000-\\u001f]+$", "itemHint": "a UPN or display name; wildcards allowed", "default": "[\"On-Premises Directory Synchronization Service Account\"]", "role": "Admin",
       "info": {
         "what": "Users the report never lists, by UPN or display name (wildcards allowed). v1 left out the directory synchronization account.",
         "enabled": "Used from the next report run.",
@@ -933,7 +934,7 @@
       }
     },
     {
-      "key": "ProPasskey.PersonaColumn",
+      "key": "ProPasskey.PersonaColumn", "pick": "reportColumn",
       "group": "ProPasskey",
       "proFeature": "passkey-tracker",
       "label": "The identity report column that names the persona",
@@ -1047,7 +1048,7 @@
       }
     },
     {
-      "key": "HybridWorker.EnvironmentByUpnSuffix",
+      "key": "HybridWorker.EnvironmentByUpnSuffix", "pick": "upnSuffix",
       "group": "HybridWorker",
       "label": "AD environments (one worker each)",
       "type": "list",
@@ -1271,6 +1272,33 @@
         "requires": "SuperAdmin; a Pro license; a Key Vault administrator to store the key and give the engine read on it.",
         "recommended": "A fine-grained access key for the one repository, with an expiry, in your own Key Vault.",
         "docUrl": "https://invardia.com/docs/eps/settings/ProPolicyCode.TokenSecret/"
+      }
+    },
+    {
+      "key": "GetStarted.ImportNotNeeded", "group": "GetStarted", "label": "No v1 to import", "type": "boolean", "default": "false", "role": "SuperAdmin",
+      "info": {
+        "what": "Get Started, step Import v1: says that this install does not come from Entra Policy Suite v1, so there is nothing to import. Get Started counts the step as done.",
+        "enabled": "The Import v1 step is done without an import. Importing v1 later still works.",
+        "disabled": "Off (the default): the Import v1 step stays open until a v1 import is done or this is switched on.",
+        "risk": "None: it only marks the optional step. Nothing is imported, written or removed. Reversible.",
+        "requires": "SuperAdmin (who imports v1).",
+        "recommended": "On when you start without v1; leave it off when you will import v1.",
+        "docUrl": "https://invardia.com/docs/eps/settings/GetStarted.ImportNotNeeded/"
+      }
+    },
+    {
+      "key": "GetStarted.WebAppCaConfirmed", "group": "GetStarted", "label": "Conditional Access protects the sign-in to Entra Policy Suite", "type": "boolean", "default": "false", "role": "SuperAdmin",
+      "confirm": [
+        { "when": "off", "title": "Take back the confirmation?", "body": "Get Started shows the Conditional Access step as open again, and the daily Get Started mail names it until it is confirmed." }
+      ],
+      "info": {
+        "what": "Get Started, step Conditional Access for this app: your confirmation that one of your own Conditional Access policies covers the sign-in to Entra Policy Suite (its enterprise application), e.g. multifactor authentication and a compliant device. Entra Policy Suite does not create that policy; you do, in Microsoft Entra.",
+        "enabled": "The step is done. Nothing in the tenant changes.",
+        "disabled": "Off (the default): the step stays open and the daily Get Started mail names it.",
+        "risk": "Entra Policy Suite changes your Conditional Access and tags; the people who sign in to it should meet your strongest sign-in policy. Confirm only when such a policy covers this app. Reversible.",
+        "requires": "SuperAdmin; a Conditional Access policy that targets the Entra Policy Suite enterprise application.",
+        "recommended": "On, after you have checked in Microsoft Entra that a policy requiring multifactor authentication (and ideally a compliant device) targets this app.",
+        "docUrl": "https://invardia.com/docs/eps/settings/GetStarted.WebAppCaConfirmed/"
       }
     }
   ]

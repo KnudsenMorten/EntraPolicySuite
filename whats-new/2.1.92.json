@@ -1,0 +1,50 @@
+{
+  "version": "2.1.92",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "Get Started as a step-by-step guide, Settings one area at a time.",
+  "new": [
+    {
+      "title": "Get Started as a step-by-step guide",
+      "text": "Get Started is first in the menu with the number of required steps still open. Each step has its own fields and Save & next; each check names what is missing, worst first, with how to fix it."
+    },
+    {
+      "title": "Settings one area at a time",
+      "text": "Settings shows one area at a time with quick links and a search across all areas. After each save it shows the value read back. Every setting links to Read more on invardia.com."
+    },
+    {
+      "title": "Tag types in the v1 structure",
+      "text": "Users and devices apart, one row per rule, the extension attribute shown clearly, values and fallbacks under More info. Pickers for people and groups search a list the engine keeps."
+    },
+    {
+      "title": "Setup reminder mail",
+      "text": "A daily mail lists required setup steps not done yet. On an existing install, steps new in this version join it 14 days after the update. The Overview names the next step to finish."
+    },
+    {
+      "title": "Install and identity report",
+      "text": "The install parameter is now -UpdateRing (-Ring still works), and the install registers the Azure resource providers it needs. The identity report also follows owners of groups managed with PIM for Groups."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Security image updates always within 15 minutes",
+      "text": "A security update that only changes the container images is installed within 15 minutes, also when the jobs or the update job are switched off."
+    },
+    {
+      "title": "No major version by itself",
+      "text": "The update job never installs a new major version by itself; it waits until that version is planned."
+    },
+    {
+      "title": "A busy update check waits",
+      "text": "When Invardia answers an update check with busy, the check waits for the next scheduled check instead of using the install's own ring."
+    },
+    {
+      "title": "Install re-run keeps your sizes",
+      "text": "Running the install again keeps the sizes you pinned and the database's own tags."
+    },
+    {
+      "title": "New badge colour",
+      "text": "The New badge on What's new has the brand colour in the light theme too."
+    }
+  ]
+}

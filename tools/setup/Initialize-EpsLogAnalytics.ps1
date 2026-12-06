@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Sets up Entra Policy Suite's Log Analytics integration (v1: EPSIntegration): the identity report's users go to the
@@ -18,6 +19,12 @@
     ./Initialize-EpsLogAnalytics.ps1 -TenantId <tenant> -SubscriptionId <sub> -WorkspaceResourceId /subscriptions/<sub>/resourceGroups/rg-logs/providers/Microsoft.OperationalInsights/workspaces/log-security -WhatIf
 .LINK
     https://invardia.com/docs/eps/scripts/Initialize-EpsLogAnalytics
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: Contributor + User Access Administrator (or Owner) (the workspace's resource group (and the data collection resource group, if another)).
+      - Rights of the person running it: Contributor (or any role that may start a Container Apps job) (the install's resource group).
+      - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -30,7 +37,7 @@ param(
     [string]$ResourceGroup = ''
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme'
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Initialize-EpsLogAnalytics'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-InstallWeb', 'EPS-IdentityReport', 'EPS-LogAnalytics') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false

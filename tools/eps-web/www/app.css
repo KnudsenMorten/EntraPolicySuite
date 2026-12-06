@@ -75,8 +75,12 @@ footer .spacer { flex:1; }
 .card.alert { border-color:var(--danger); background:var(--danger-bg); }
 .guide { background:var(--surface-alt); border-left:3px solid var(--accent); padding:8px 12px; margin:8px 0 12px; }
 .guide.id-incomplete { border-left-color:var(--warn, #b26a00); }
-/* WHATS-NEW-1: the "New" badge on Help > What's new (the page itself is Invardia's whats-new.css, unchanged) */
-.wn-nav-new { display:inline-block; margin-left:6px; padding:0 6px; border-radius:9px; font-size:12px; line-height:16px; background:var(--accent); color:#fff; }
+/* WHATS-NEW-1: the "New" badge on Help > What's new (the page itself is Invardia's whats-new.css, unchanged). Badge colour
+   (owner 2026-11-29 "standardize across all"): the Invardia brand blue #1B4FE4 in the light theme, #4493F8 in the dark theme,
+   white text - never red or amber */
+.wn-nav-new { display:inline-block; margin-left:6px; padding:0 6px; border-radius:9px; font-size:12px; line-height:16px; background:#1B4FE4; color:#fff; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .wn-nav-new { background:#4493F8; } }
+:root[data-theme="dark"] .wn-nav-new { background:#4493F8; }
 /* GUI-WALK (owner 2026-11-09 "impossible to read"): a page's explanation shows its first two lines; a click opens all */
 .guide.clamp { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:pointer; position:relative; padding-right:110px; }
 .guide.clamp::after { content:"Read more"; position:absolute; right:12px; bottom:8px; color:var(--link); background:var(--surface-alt); padding-left:6px; }
@@ -421,6 +425,11 @@ table.grid tr.idrow { cursor:pointer; }
 .gs-step.gs-waits { opacity:.7; border-style:dashed; }
 .gs-fix { background:var(--surface-alt); border-left:3px solid var(--accent); padding:6px 10px; margin:6px 0; }
 .gs-fix code, .smeta code { font-size:12.5px; word-break:break-all; }
+/* 2.1.90 UX-B (owner 2026-12-05): info has a colour, the step list on top, a fix command in the "How to fix" column */
+.c-info { color:var(--accent); font-weight:600; }
+.gs-nav { margin:8px 0; line-height:1.8; }
+.gs-cmd { margin:2px 0 6px; } .gs-cmd code { font-size:12px; word-break:break-all; }
+.gs-super .smeta { margin-left:4px; }
 .settings-index { display:flex; flex-wrap:wrap; gap:4px 12px; margin:0 0 8px; }
 .access-grant .chip-field { display:inline-block; min-width:260px; vertical-align:middle; }
 .card.card-link { cursor:pointer; } .card.card-link:hover, .card.on { border-color:var(--accent); box-shadow:0 0 0 2px var(--accent) inset; }
@@ -461,4 +470,56 @@ a.tab { display:inline-block; text-decoration:none; }
 .tt-state.tt-off { background:var(--surface-alt); color:var(--text-muted); border:1px solid var(--border); }
 .tt-facts { color:var(--text-secondary); }
 .tt-more > summary { cursor:pointer; color:var(--link); }
+/* 2.1.90 UX-C (owner 2026-12-05): the values open under "Values (n)", "Add value" at the end of the list */
+.tt-vals-head { font-weight:600; margin-top:4px; }
+.tt-card .values { align-items:center; }
+.tt-addval { padding:1px 10px; font-size:12.5px; }
+/* 2.1.90 UX-C: a page explanation cut to its first sentences; the rest behind "Read more" */
+.guide .guide-more[hidden] { display:none; }
+.guide .guide-toggle { margin-left:6px; }
 @media (max-width:700px) { .tt-cards { grid-template-columns:minmax(0, 1fr); } }
+/* 2.1.90 UX-A (owner 2026-12-05 "here it is red, but what is the problem"): failLine - what failed, why, the way out */
+.att-box { padding:8px 12px; }
+.att-box h3 { margin:2px 0 6px; font-size:15px; }
+.failline { margin:4px 0; line-height:1.45; }
+.failline-what { font-weight:600; }
+.failline-why { color:var(--text); word-break:break-word; }
+.failline-acts { display:inline-flex; flex-wrap:wrap; gap:4px 10px; align-items:center; margin-left:10px; }
+.failline-acts button { padding:2px 8px; }
+td .failline { margin:0; }
+td .failline-acts { display:flex; margin:4px 0 0; }
+.schedcell button.link { padding:0 4px; }
+/* WIZARD-1 (framework §12.4, 2.1.89): Get Started - "N of M steps done", the bar, a chip per step, one card per step */
+.wiz-head { margin:4px 0 6px; }
+.wiz-bar { height:8px; background:var(--surface-alt); border:1px solid var(--border); border-radius:5px; overflow:hidden; margin:0 0 10px; max-width:1100px; }
+.wiz-bar-fill { height:100%; background:var(--accent-fill); }
+.wiz-chips { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 14px; max-width:1100px; }
+.wiz-chip { display:inline-flex; align-items:center; gap:2px; padding:3px 10px; border:1px solid var(--border); border-radius:999px; background:var(--surface-card); color:var(--text); text-decoration:none; font-size:13px; }
+.wiz-chip .wiz-mark { display:inline-block; min-width:10px; text-align:center; font-weight:700; }
+.wiz-chip.wiz-done .wiz-mark { color:var(--good); }
+.wiz-chip.wiz-req { border-color:var(--danger); }
+.wiz-chip.wiz-req .wiz-mark { color:var(--danger); }
+.wiz-chip.wiz-opt { color:var(--text-muted); }
+.wiz-chip.wiz-cur { border-color:var(--accent); box-shadow:0 0 0 2px var(--accent) inset; font-weight:600; }
+.wiz-card { border:1px solid var(--border); border-radius:8px; background:var(--surface-card); padding:14px 16px; max-width:1100px; }
+.wiz-stepno { font-size:12px; letter-spacing:.5px; color:var(--text-muted); }
+.wiz-card > h3 { margin:2px 0 4px; }
+.wiz-state { margin:6px 0 10px; font-weight:600; }
+.wiz-state.wiz-done { color:var(--good); } .wiz-state.wiz-open { color:var(--warning); } .wiz-state.wiz-na { color:var(--text-muted); }
+.wiz-field { display:grid; grid-template-columns:minmax(200px, 1fr) minmax(0, 1.6fr) auto; gap:4px 12px; align-items:start; padding:8px 0; border-top:1px solid var(--border); }
+.wiz-field > .smeta, .wiz-field > .wiz-err, .wiz-field > .spanel { grid-column:1 / -1; }
+.wiz-checks { margin-top:12px; }
+.wiz-buttons { display:flex; justify-content:space-between; gap:8px; margin-top:14px; padding-top:10px; border-top:1px solid var(--border); }
+.wiz-right { display:inline-flex; gap:8px; }
+@media (max-width: 760px) { .wiz-field { grid-template-columns:minmax(0, 1fr); } }
+/* SETTINGS-PAGE-1 (framework §12.4c, 2.1.89): SI's / PIM's category bar - a quick link per area, kept at the top, the area in view marked */
+.set-catbar { display:flex; flex-wrap:wrap; gap:6px; position:sticky; top:41px; z-index:15; background:var(--surface); padding:6px 0; margin:0 0 12px; border-bottom:1px solid var(--border); }
+.set-catbtn { display:inline-flex; align-items:center; gap:2px; padding:3px 10px; border:1px solid var(--border); border-radius:999px; background:var(--surface-alt); color:var(--text); text-decoration:none; font-size:13px; }
+.set-catbtn[aria-current="true"] { border-color:var(--accent); color:var(--accent); font-weight:700; }
+.set-catbtn[hidden] { display:none; }
+h3.set-cat-h { scroll-margin-top:120px; }
+/* TAGTYPES-PAGE-1 (2.1.89): the rules in v1's layout - one row per rule, real buttons */
+.rx-v1 td { vertical-align:top; }
+.rx-v1-acts { white-space:nowrap; }
+.rx-v1-acts button { padding:3px 8px; margin:0 2px 2px 0; font-size:12.5px; }
+.rx-more > summary { cursor:pointer; color:var(--link); font-size:12.5px; }

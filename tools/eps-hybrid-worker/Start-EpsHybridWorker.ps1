@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     One Entra Policy Suite hybrid worker cycle - what the scheduled task 'EntraPolicySuite Hybrid Worker' runs every 5
@@ -11,6 +12,11 @@
     Log: <Root>\logs\worker-<yyyyMMdd>.log (kept 30 days). Exit 0 = the cycle ran, 1 = it failed, 2 = misconfigured.
 .LINK
     https://invardia.com/docs/eps/scripts/Install-EpsHybridWorker
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows Server (the hybrid worker), PowerShell 7 in Program Files); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Run by: nobody by hand - the scheduled task 'EntraPolicySuite Hybrid Worker' runs it as the worker's gMSA (Install-EpsHybridWorker.ps1 registers it).
+      - Hosts it calls: <server>.database.windows.net (the worker's database, with the machine's managed identity), the domain controllers (LDAP).
 #>
 [CmdletBinding()] param([string]$Root = 'C:\EntraPolicySuite', [switch]$Once)
 $ErrorActionPreference = 'Stop'

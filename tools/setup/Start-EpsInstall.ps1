@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Downloads Entra Policy Suite 2.1 from its GitHub release and starts the install (the launcher is an asset of every
@@ -16,6 +17,11 @@
     Exit code: the installer's (0 done, 1 a step failed, 2 a check failed, 4 waiting for a step of yours - run again when done), 3 = the download failed or did not match.
 .LINK
     https://invardia.com/docs/eps/scripts/Start-EpsInstall
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: the rights Install-EntraPolicySuite.ps1 needs (see its page).
+      - Hosts it calls: api.github.com, github.com, objects.githubusercontent.com (the Community copy from GitHub); invardia.com (the Pro copy from invardia.com); then the hosts of Install-EntraPolicySuite.ps1.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -31,7 +37,7 @@ param(
     [string]$SqlAdminGroupName,
     [switch]$ReplaceSqlAdminGroup,
     [switch]$RenameJobs,
-    [string]$Ring,
+    [Alias('Ring')][string]$UpdateRing,   # INSTALL-1 point 4 (-Ring: the older name, kept)
     # PUB-9 / PUB-10: a test ring's build is a GitHub PRE-release v<version>-ring<N> (Publish-EpsRingPrerelease) - take that one
     [ValidatePattern('^$|^ring[0-2]$')][string]$ReleaseTag = '',
     [string[]]$ExcludeGraphRole,
@@ -59,6 +65,10 @@ param(
     [ValidateSet('', 'yes', 'no')][string]$ConnectToInvardia,
     # WEBAPP-ONDEMAND-1: the web app around the clock (24x7) instead of on demand - the install writes the setting
     [switch]$WebAppAlwaysOn,
+    # UPLINK-ENROL / UPLINK-FIX (2.1.92): the enrollment key (handed to the install's updater as a job secret) and the step
+    # reporter of an Invardia Support app install run - both the installer's own, passed on
+    [string]$EnrollmentKey,
+    [scriptblock]$StepReporter,
     [ValidatePattern('^$|^2\.\d+\.\d+(\.\d{1,4})?$')][string]$Version,
     # test seams (as PIM's launcher): the release lookup, the download, the hand-over; the signed Community answer + its keys
     [scriptblock]$GetRelease, [scriptblock]$Download, [scriptblock]$RunInstaller, [scriptblock]$GetSigned, [object[]]$TrustedKeys,
@@ -332,7 +342,7 @@ function Test-InvardiaArchiveFile {
     return @{ ok = $true; bytes = $len; reason = '' }
 }
 # <<< INLINE <<<
-Write-Host $(if ($script:EpsInstallChannel -eq 'pro') { 'Entra Policy Suite Pro: the signed Pro package from Invardia. Documentation: https://invardia.com/docs/eps/scripts/Start-EpsInstall' } else { 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme' })   # INS-05 (2.0.97): the Pro copy names its own source
+Write-Host $(if ($script:EpsInstallChannel -eq 'pro') { 'Entra Policy Suite Pro: the signed Pro package from Invardia. Documentation: https://invardia.com/docs/eps/scripts/Start-EpsInstall' } else { 'Documentation: https://invardia.com/docs/eps/scripts/Start-EpsInstall' })   # INS-05 (2.0.97): the Pro copy names its own source; SCRIPT-DOC-1: both print its documentation page
 # -WhatIf is for the INSTALLER (its plan, nothing changed in Azure); the download, the check and the unpack into a temp
 # folder are real, or there is nothing to run (2026-10-30: the preference reached New-Item / Copy-Item and nothing was
 # downloaded)
@@ -346,7 +356,7 @@ if (-not $RunInstaller) { $RunInstaller = { param($script, $params) & $script @p
 
 if ($script:EpsInstallChannel -eq 'pro') {
     # the Pro copy: the signed package from Invardia (never GitHub); the installer is then run exactly as below
-    $pr = if ("$Ring" -match '^[0-3]$') { [int]$Ring } else { 3 }
+    $pr = if ("$UpdateRing" -match '^[0-3]$') { [int]$UpdateRing } else { 3 }
     $pk = Get-EpsProPackage -Tenant "$TenantId" -Ring $pr -WantVersion "$Version" -Http $ProHttp -GetToken $ProToken -Fetch $(if ($ProFetch) { $ProFetch } else { { param($u, $f) Invoke-WebRequest -Uri $u -OutFile $f -Headers @{ 'User-Agent' = 'EntraPolicySuite-install' } } })
     if (-not $pk.ok) { Write-Host "Entra Policy Suite Pro: $($pk.reason)" -ForegroundColor Red; exit 3 }
     Write-Host "Entra Policy Suite Pro $($pk.version) (ring $pr, signed by Invardia, SHA-256 checked)"
@@ -358,7 +368,7 @@ if ($script:EpsInstallChannel -eq 'pro') {
 # The first install is checked like every update: the release Invardia SIGNED for the ring (the anonymous Community channel,
 # the verifier inlined below with Invardia's embedded keys), then the download's size + SHA-256 the signed ones. Only that
 # release installs (Invardia 2026-11-24): an older -Version is refused - install the current release, it updates by itself.
-$cr = if ($ReleaseTag -match '^ring([0-2])$') { [int]$Matches[1] } elseif ("$Ring" -match '^[0-3]$') { [int]$Ring } else { 3 }
+$cr = if ($ReleaseTag -match '^ring([0-2])$') { [int]$Matches[1] } elseif ("$UpdateRing" -match '^[0-3]$') { [int]$UpdateRing } else { 3 }
 if (-not $GetSigned) { $GetSigned = { param($r) try { $w = Invoke-WebRequest -Uri "https://invardia.com/api/updates/entrapolicysuite/community/$r" -Headers @{ 'User-Agent' = 'EntraPolicySuite-install' } -UseBasicParsing -TimeoutSec 60 -SkipHttpErrorCheck; @{ status = [int]$w.StatusCode; body = $(try { "$($w.Content)" | ConvertFrom-Json } catch { $null }) } } catch { @{ status = 0; body = $null } } } }
 $sg = & $GetSigned $cr
 $sv = if ([int]$sg.status -eq 200 -and $sg.body) { Test-InvardiaManifest -Response $sg.body -TrustedKeys $(if ($TrustedKeys) { $TrustedKeys } else { $script:InvardiaUpdateTrustedKeys }) -Kind 'community' -Product 'entrapolicysuite' -Ring $cr } else { @{ ok = $false; reason = "the release Invardia signed for ring $cr could not be read (HTTP $([int]$sg.status))" } }
@@ -399,5 +409,11 @@ if (-not $installer) { Write-Host 'The release has no tools/setup/Install-EntraP
 $pass = @{ TenantId = $TenantId; SubscriptionId = $SubscriptionId }
 # the installer's parameters as given (the launcher's own - the version and the test seams - stay here)
 foreach ($k in @($PSBoundParameters.Keys)) { if ($k -notin 'TenantId', 'SubscriptionId', 'Version', 'ReleaseTag', 'GetRelease', 'Download', 'RunInstaller', 'GetSigned', 'TrustedKeys', 'ProHttp', 'ProToken', 'ProFetch', 'WhatIf', 'Confirm', 'Verbose', 'Debug', 'ErrorAction', 'WarningAction', 'InformationAction', 'ErrorVariable', 'WarningVariable', 'InformationVariable', 'OutVariable', 'OutBuffer', 'PipelineVariable', 'ProgressAction') { $pass[$k] = $PSBoundParameters[$k] } }
+# INSTALL-1 point 4 (2.1.92): an installer made before 2.1.92 (the release of a slower ring) knows only -Ring - pass that name
+if ($pass.ContainsKey('UpdateRing') -and -not (Select-String -LiteralPath $installer.FullName -Pattern '\$UpdateRing\b' -Quiet)) { $pass['Ring'] = $pass['UpdateRing']; $pass.Remove('UpdateRing') }
+# 2.1.92: an installer made before 2.1.92 takes neither -EnrollmentKey nor -StepReporter - said, and left out (never a failed start)
+foreach ($nw in 'EnrollmentKey', 'StepReporter') {
+    if ($pass.ContainsKey($nw) -and -not (Select-String -LiteralPath $installer.FullName -Pattern "\`$$nw\b" -Quiet)) { $pass.Remove($nw); Write-Host "This release's installer does not take -$nw - it is left out$(if ($nw -eq 'EnrollmentKey') { ': the install claims its key with its licence instead' })." -ForegroundColor Yellow }
+}
 if ($what) { $pass.WhatIf = $true }
 exit (& $RunInstaller $installer.FullName $pass)

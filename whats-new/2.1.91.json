@@ -1,0 +1,21 @@
+{
+  "version": "2.1.91",
+  "date": "2026-12-05",
+  "type": "fix-only",
+  "summary": "Database auditing turns on at the first update check.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Database auditing turns on at once",
+      "text": "Database auditing is checked and put right on every run of the update job, so it turns on at the first update check on this version instead of with the next update."
+    },
+    {
+      "title": "Alert mail command with several recipients",
+      "text": "The How to fix command for alert mail lists each recipient separately and takes only plain mail addresses."
+    },
+    {
+      "title": "Marked as seen, then failed",
+      "text": "A stuck run marked as seen shows as needing attention again if it then ends with an error, and can then be marked again."
+    }
+  ]
+}

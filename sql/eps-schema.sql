@@ -76,6 +76,45 @@ CREATE TABLE eps.TagValue (
     CONSTRAINT FK_TagValue_Type FOREIGN KEY (ObjectType, TagType) REFERENCES eps.TagType (ObjectType, Name)
 );
 
+-- ---- the people store (framework PEOPLE-SEARCH-1, 2.1.89): the web app makes no Graph call - its pickers search THIS
+-- table, which only the ENGINE fills with its own read rights: (a) a scoped collect of the principals EPS's own rows name
+-- (alert recipients, exclude lists, the access list, the break-glass accounts, the allow list, the group conditions,
+-- the verified domains), (b) a targeted lookup of a typed name (eps.DirectoryLookup). Names only - no secret, no token.
+IF OBJECT_ID('eps.DirectoryObject') IS NULL
+CREATE TABLE eps.DirectoryObject (
+    Kind          NVARCHAR(20)   NOT NULL,               -- user | group | device | application | domain
+    ObjectId      NVARCHAR(100)  NOT NULL,               -- the Entra object id (a domain: its name)
+    DisplayName   NVARCHAR(400)  NULL,
+    Principal     NVARCHAR(320)  NULL,                   -- user: UPN; application: appId; device: deviceId; domain: its name
+    Mail          NVARCHAR(320)  NULL,
+    Detail        NVARCHAR(400)  NULL,                   -- a device's operating system, a domain's "default" / "initial"
+    Source        NVARCHAR(20)   NOT NULL CONSTRAINT DF_DirectoryObject_Source DEFAULT 'collect',   -- collect | lookup
+    SeenAtUtc     DATETIME2      NOT NULL CONSTRAINT DF_DirectoryObject_Seen DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_DirectoryObject PRIMARY KEY (Kind, ObjectId),
+    CONSTRAINT CK_DirectoryObject_Kind CHECK (Kind IN ('user', 'group', 'device', 'application', 'domain')),
+    CONSTRAINT CK_DirectoryObject_Source CHECK (Source IN ('collect', 'lookup'))
+);
+-- ONE validated lookup request per typed name, written by the web app (kind + key only - never a Graph path or filter
+-- text); the engine builds the Graph read itself, answers it and marks it Done / Failed
+IF OBJECT_ID('eps.DirectoryLookup') IS NULL
+CREATE TABLE eps.DirectoryLookup (
+    LookupId       BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    Kind           NVARCHAR(20)   NOT NULL,              -- user | group | device | application | domain
+    KeyType        NVARCHAR(10)   NOT NULL,              -- prefix | upn | id
+    KeyText        NVARCHAR(100)  NOT NULL,
+    RequestedBy    NVARCHAR(320)  NOT NULL,
+    RequestedAtUtc DATETIME2      NOT NULL CONSTRAINT DF_DirectoryLookup_At DEFAULT SYSUTCDATETIME(),
+    Status         NVARCHAR(12)   NOT NULL CONSTRAINT DF_DirectoryLookup_Status DEFAULT 'Pending',   -- Pending | Done | Failed
+    AnsweredAtUtc  DATETIME2      NULL,
+    Found          INT            NULL,
+    Error          NVARCHAR(400)  NULL,
+    CONSTRAINT CK_DirectoryLookup_Kind CHECK (Kind IN ('user', 'group', 'device', 'application', 'domain')),
+    CONSTRAINT CK_DirectoryLookup_KeyType CHECK (KeyType IN ('prefix', 'upn', 'id')),
+    CONSTRAINT CK_DirectoryLookup_Status CHECK (Status IN ('Pending', 'Done', 'Failed'))
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_DirectoryLookup_Key' AND object_id = OBJECT_ID('eps.DirectoryLookup'))
+CREATE INDEX IX_DirectoryLookup_Key ON eps.DirectoryLookup (Kind, KeyType, KeyText, RequestedAtUtc);
+
 -- ---- condition types (DESIGN §5.6b): the customer's own property conditions; shipped ones live in the release ------
 IF OBJECT_ID('eps.ConditionType') IS NULL
 CREATE TABLE eps.ConditionType (
@@ -1613,3 +1652,27 @@ ALTER TABLE eps.SupportJitMarker ADD ClosedUtc DATETIME2(0) NULL;
 GO
 IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 45)
 INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (45, '2.1.89');
+GO
+-- 2.1.90 (Invardia 1.0.1557, SUPPORT-SQL-JIT-1 hard max 8 h): the marker keeps the support session's id - the 8 h run from
+-- the session's FIRST start (the consent's openedUtc); a new session id = a new window
+IF COL_LENGTH('eps.SupportJitMarker', 'SessionId') IS NULL
+ALTER TABLE eps.SupportJitMarker ADD SessionId UNIQUEIDENTIFIER NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 46)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (46, '2.1.90');
+GO
+-- 2.1.90 UX-A (owner 2026-12-05 "if a job has cleared, then it must clear the red"): "Mark as seen" of ONE run - an Admin's
+-- signed request, written by the engine (the web identity only reads eps.Run). A run marked seen no longer counts as
+-- needing attention; the job's next run that fails counts again (the mark is per run)
+IF COL_LENGTH('eps.Run', 'AckedBy') IS NULL
+ALTER TABLE eps.Run ADD AckedBy NVARCHAR(256) NULL;
+IF COL_LENGTH('eps.Run', 'AckedAtUtc') IS NULL
+ALTER TABLE eps.Run ADD AckedAtUtc DATETIME2 NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 47)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (47, '2.1.90');
+GO
+-- v48 (2.1.92, framework PEOPLE-SEARCH-1, lane C): the people store eps.DirectoryObject + eps.DirectoryLookup (created after
+-- eps.TagValue at the top of this file); a database below v48 gets the full setup run, never grants only
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 48)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (48, '2.1.92');

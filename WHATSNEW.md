@@ -1,13 +1,64 @@
 # What's new in Entra Policy Suite
 
+## 2.1.92 · 2026-12-05 · Feature update
+
+Get Started as a step-by-step guide, Settings one area at a time.
+
+### New features
+
+- **Get Started as a step-by-step guide** - Get Started is first in the menu with the number of required steps still open. Each step has its own fields and Save & next; each check names what is missing, worst first, with how to fix it.
+- **Settings one area at a time** - Settings shows one area at a time with quick links and a search across all areas. After each save it shows the value read back. Every setting links to Read more on invardia.com.
+- **Tag types in the v1 structure** - Users and devices apart, one row per rule, the extension attribute shown clearly, values and fallbacks under More info. Pickers for people and groups search a list the engine keeps.
+- **Setup reminder mail** - A daily mail lists required setup steps not done yet. On an existing install, steps new in this version join it 14 days after the update. The Overview names the next step to finish.
+- **Install and identity report** - The install parameter is now -UpdateRing (-Ring still works), and the install registers the Azure resource providers it needs. The identity report also follows owners of groups managed with PIM for Groups.
+
+### Fixes
+
+- **Security image updates always within 15 minutes** - A security update that only changes the container images is installed within 15 minutes, also when the jobs or the update job are switched off.
+- **No major version by itself** - The update job never installs a new major version by itself; it waits until that version is planned.
+- **A busy update check waits** - When Invardia answers an update check with busy, the check waits for the next scheduled check instead of using the install's own ring.
+- **Install re-run keeps your sizes** - Running the install again keeps the sizes you pinned and the database's own tags.
+- **New badge colour** - The New badge on What's new has the brand colour in the light theme too.
+
+## 2.1.91 · 2026-12-05 · Fix-only
+
+Database auditing turns on at the first update check.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Database auditing turns on at once** - Database auditing is checked and put right on every run of the update job, so it turns on at the first update check on this version instead of with the next update.
+- **Alert mail command with several recipients** - The How to fix command for alert mail lists each recipient separately and takes only plain mail addresses.
+- **Marked as seen, then failed** - A stuck run marked as seen shows as needing attention again if it then ends with an error, and can then be marked again.
+
+## 2.1.90 · 2026-12-05 · Feature update
+
+Clearer screens: what is wrong and how to fix it.
+
+### New features
+
+- **What is wrong, and how to fix it** - A red count opens Needs your attention: each problem in one line, with Open the run, Run again and Mark as seen. The counts refresh every minute and clear when the job's next real run succeeds.
+- **How to fix, on every setup check** - Get started shows for every check a button that creates it, the exact command with your values and who must run it, or a link to where it is set. Each step's heading names what is missing; ready is green.
+- **Jobs, tag values and plain words** - Jobs are grouped by area, with Run now and why a job failed. Tag types show their values with Add value; a value already right is marked correct in Entra. Plain words: no error codes or setting keys.
+- **Database auditing** - Turns on with the next update (2.1.91): the database then records every sign-in and every change to rights and structure in your Log Analytics workspace, kept 90 days.
+- **New Community licence** - The Community edition is now licensed under the PolyForm Shield License 1.0.0. The Pro terms ship only in the Pro package.
+
+### Fixes
+
+- **Exchange read on large tenants** - Reading Exchange recipients failed on the second page, so the identity report failed and tagging rules that need mailbox data decided nobody. Fixed; such a run now shows as needing attention instead of green.
+- **Support sessions limited to 8 hours** - An Invardia support session gets database admin rights for at most 8 hours from when it was first opened, also when it is renewed. A new session starts a new window.
+- **Runs that never started** - A job run that Azure scheduled but never started is stopped and closed by the update job and shown in its log.
+
 ## 2.1.89 · 2026-12-05 · Feature update
 
-Tighter support access, safer updates, database auditing and a signed licence check.
+Tighter support access, safer updates and a signed licence check.
 
 ### New features
 
 - **Web app on demand or 24x7** - The web app runs on demand by default. A new setting keeps it running around the clock.
-- **Database auditing** - Database auditing is on and goes to the installation's own Log Analytics workspace, so every change shows who made it.
 - **Hourly status report** - The status report to Invardia is sent every hour.
 
 ### Fixes

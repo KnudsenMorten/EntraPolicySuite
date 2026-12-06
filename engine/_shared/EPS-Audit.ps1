@@ -15,6 +15,7 @@ $script:EpsAuditActions = @(
     'config.request'                # a configuration change queued as a signed Config request (2.0.8; was missing from
                                     # this list until 2.0.10, so the queueing itself was not audited - the engine's apply was)
     'job.schedule.change'           # the schedule and on / off of a job, on the Jobs page (journaled)
+    'run.ack'                       # 2.1.90 UX-A: an Admin marks a failed / held / stuck run as seen - it no longer counts as needing attention (the engine writes eps.Run.AckedBy)
     'queue.stage', 'queue.commit', 'queue.discard', 'queue.discard-all'   # the commit queue (owner 2026-10-31, PIM's setup)
     'mail.test.request'             # "Send a test mail" (the engine sends it as its own identity)
     'setting.change'                # a setting saved (or refused) on the Settings page; the journal row is in the ConfigChange table
@@ -78,6 +79,9 @@ $script:EpsAuditActions = @(
     # (preview, nothing written) / a Support fix applied through its route
     'api.app.call', 'api.app.refused', 'api.app.settings.export', 'api.app.settings.import.check', 'support.fix'
     'support.enrol'                 # the update enrolled (or refused) the Invardia Support app found by its InvardiaSupport tag
+    # 2.1.89 (framework PEOPLE-SEARCH-1 / WIZARD-1): an Admin asks the engine to look a typed name up in the tenant (one
+    # validated request row; reads only) / the engine's daily "Get Started not completed" mail to the alert recipients
+    'directory.lookup', 'mail.getstarted'
 )
 
 function Get-EpsAuditActions { $script:EpsAuditActions }

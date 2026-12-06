@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Names who may use the Entra Policy Suite web app: SuperAdmin, Admin or Reader. Used once to name the first SuperAdmin.
@@ -13,6 +14,13 @@
     ./Set-EpsWebAccess.ps1 -TenantId <tenant> -SubscriptionId <sub> -UserPrincipalName admin@contoso.com -Role SuperAdmin -Reason 'first SuperAdmin after the install'
 .LINK
     https://invardia.com/docs/eps/scripts/Set-EpsWebAccess
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: Contributor (or any role that may start a Container Apps job) (the install's resource group).
+      - Rights of the person running it: the Entra Policy Suite SQL server's Entra admin - only for an install made before 2.0.59 (no database setup job) (the Entra Policy Suite database).
+      - Rights of the person running it: any user who can read users (Directory Readers is enough) (the tenant).
+      - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com, <server>.database.windows.net.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -24,7 +32,7 @@ param(
     [string]$ResourceGroup = ''
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Set-EpsWebAccess when EPS is public there (DOC-LINKS)
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Set-EpsWebAccess'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false

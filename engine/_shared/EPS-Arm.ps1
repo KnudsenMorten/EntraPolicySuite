@@ -96,6 +96,20 @@ function Invoke-EpsArm {
     }
     if ($r.Status -ge 400) {
         $e = try { ($r.Body | ConvertFrom-Json).error } catch { $null }
+        # INSTALL-PROVIDERS-1 point 3 (2.1.92): a create refused because the subscription is not registered for the resource
+        # provider (409 MissingSubscriptionRegistration) - register it, wait until Registered, then the SAME call once more
+        # (never a bare warning followed by a failing step). Only once per call; a second refusal throws as before.
+        if (-not $script:EpsArmProviderRetrying -and $Method -in 'PUT', 'PATCH', 'POST' -and "$($e.code)" -match '^MissingSubscriptionRegistration$' -and $uri -match '/subscriptions/(?<s>[0-9a-fA-F-]{36})/') {
+            $sid = $Matches.s; $ns = Get-EpsProviderNamespaceFromError -Text "$($e.message)"
+            if ($ns) {
+                $script:EpsArmProviderRetrying = $true
+                try {
+                    $w = Wait-EpsProvidersRegistered -SubscriptionId $sid -Providers @($ns) -Log { param($l) if ($script:EpsArmNotice) { try { & $script:EpsArmNotice $l } catch { Write-Warning $l } } else { Write-Warning $l } }
+                    if ($w.Ok) { return (Invoke-EpsArm -Method $Method -Path $Path -ApiVersion $ApiVersion -Body $Body -AllowNotFound:$AllowNotFound -MaxRetry $MaxRetry -WaitSeconds $WaitSeconds -PollSeconds $PollSeconds -TimeoutRetry $TimeoutRetry -ConflictWaitSeconds $ConflictWaitSeconds) }
+                    throw "ARM $Method $($uri -replace '\?.*$', '') -> $($r.Status): $($e.code): $($e.message) - $($w.Why)"
+                } finally { $script:EpsArmProviderRetrying = $false }
+            }
+        }
         throw "ARM $Method $($uri -replace '\?.*$', '') -> $($r.Status): $(if ($e) { "$($e.code): $($e.message)" } else { $r.Body })"
     }
     $async = Get-EpsHeader $r 'Azure-AsyncOperation'; $loc = Get-EpsHeader $r 'Location'
@@ -117,6 +131,70 @@ function Invoke-EpsArm {
         return $null
     }
     if ($r.Body) { $r.Body | ConvertFrom-Json -Depth 30 }
+}
+
+# ---- INSTALL-PROVIDERS-1 (framework, 2026-11-29; EPS 2.1.92): the resource providers, registered and WAITED for -------------
+$script:EpsProviderApi = '2021-04-01'
+$script:EpsProviderWait = @{ TimeoutSeconds = 900; PollSeconds = 10; LogEverySeconds = 60 }
+
+function Get-EpsRequiredProviders {
+    # PURE. Point 1: the ONE list of every resource provider EPS creates resources with (its own code's truth - the install
+    # steps in EPS-Install.ps1 / EPS-InstallWeb.ps1 / EPS-InstallNetwork.ps1). -Private adds the network (endpoints, zones).
+    param([switch]$Private)
+    $p = @('Microsoft.App', 'Microsoft.ContainerRegistry', 'Microsoft.Sql', 'Microsoft.OperationalInsights', 'Microsoft.ManagedIdentity', 'Microsoft.KeyVault', 'Microsoft.Storage')
+    if ($Private) { $p += 'Microsoft.Network' }
+    $p
+}
+
+function Get-EpsProviderNamespaceFromError {
+    # PURE. The provider namespace a MissingSubscriptionRegistration names ("... not registered to use namespace
+    # 'Microsoft.Storage'"); '' when none is named.
+    param([AllowEmptyString()][string]$Text)
+    if ("$Text" -match "(?i)namespace\s+'(?<n>[A-Za-z0-9]+(\.[A-Za-z0-9]+)+)'") { return $Matches.n }
+    ''
+}
+
+function Wait-EpsProvidersRegistered {
+    <#
+      INSTALL-PROVIDERS-1 point 2: read each provider's state in -SubscriptionId; register the missing ones (POST
+      /providers/<ns>/register) and WAIT until each is Registered - a progress line at least every minute (-Log), a time
+      limit. -> @{ Ok; Missing (not Registered at the end); Denied (this account may not register them); Unknown (the state
+      could not be read - the caller decides); Registered (the ones this call registered); Why }. Never throws for a provider:
+      a refusal is returned, so the caller can stop BEFORE any write with the exact names.
+    #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string[]]$Providers, [scriptblock]$Log = { param($l) },
+          [int]$TimeoutSeconds = $script:EpsProviderWait.TimeoutSeconds, [int]$PollSeconds = $script:EpsProviderWait.PollSeconds)
+    $state = { param($p) try { $x = Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/providers/$p" -ApiVersion $script:EpsProviderApi; "$($x.registrationState)" } catch { if ("$_" -match '-> (401|403):|AuthorizationFailed') { '?denied' } else { "?$((("$($_.Exception.Message)") -split "`n")[0])" } } }
+    $unknown = [System.Collections.Generic.List[string]]::new(); $denied = [System.Collections.Generic.List[string]]::new(); $reg = [System.Collections.Generic.List[string]]::new()
+    $wait = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in @($Providers | Where-Object { "$_".Trim() } | Select-Object -Unique)) {
+        $s = & $state $p
+        if ($s -eq 'Registered') { continue }
+        if ($s.StartsWith('?')) { $unknown.Add($p); continue }
+        if ($s -ne 'Registering') {
+            try { [void](Invoke-EpsArm -Method POST -Path "/subscriptions/$SubscriptionId/providers/$p/register" -ApiVersion $script:EpsProviderApi -Body @{}); $reg.Add($p); & $Log "registering the resource provider $p in subscription $SubscriptionId" }
+            catch { if ("$_" -match '-> (401|403):|AuthorizationFailed') { $denied.Add($p); continue }; $unknown.Add($p); & $Log "the resource provider $p could not be registered: $((("$($_.Exception.Message)") -split "`n")[0])"; continue }
+        }
+        $wait.Add($p)
+    }
+    if ($denied.Count) {
+        return @{ Ok = $false; Missing = @($denied) + @($wait); Denied = @($denied); Unknown = @($unknown); Registered = @($reg)
+                  Why = "this account may not register the resource provider(s) $(@($denied) -join ', ') in subscription $SubscriptionId - a subscription Owner or Contributor registers them (Azure portal > Subscriptions > Resource providers > Register), then run the same command again" }
+    }
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $lastLog = -[double]$script:EpsProviderWait.LogEverySeconds
+    while ($wait.Count) {
+        $still = @(foreach ($p in $wait) { if ((& $state $p) -ne 'Registered') { $p } })
+        $wait.Clear(); foreach ($p in $still) { $wait.Add($p) }
+        if (-not $wait.Count) { break }
+        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+            return @{ Ok = $false; Missing = @($wait); Denied = @(); Unknown = @($unknown); Registered = @($reg)
+                      Why = "the resource provider(s) $(@($wait) -join ', ') are still not Registered after $([int]($TimeoutSeconds / 60)) min in subscription $SubscriptionId - Azure is slow to register; run the same command again later (finished steps are kept)" }
+        }
+        if ($sw.Elapsed.TotalSeconds - $lastLog -ge $script:EpsProviderWait.LogEverySeconds) { & $Log "waiting for the resource provider(s) $(@($wait) -join ', ') to be Registered ($([int]$sw.Elapsed.TotalSeconds) s of at most $TimeoutSeconds s)"; $lastLog = $sw.Elapsed.TotalSeconds }
+        Start-Sleep -Seconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { [math]::Max(1, $PollSeconds) }); Invoke-EpsWaitBeat
+    }
+    if ($reg.Count) { & $Log "the resource provider(s) $(@($reg) -join ', ') are Registered" }
+    @{ Ok = $true; Missing = @(); Denied = @(); Unknown = @($unknown); Registered = @($reg); Why = '' }
 }
 
 # ---- the image, built in the customer's registry (no docker, no az) ----------------------------------------------

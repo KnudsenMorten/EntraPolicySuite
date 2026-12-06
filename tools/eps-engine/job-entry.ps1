@@ -19,7 +19,7 @@
 [CmdletBinding()] param([string]$Job = $env:EPS_JOB, [string]$ConnectionString = $env:EPS_SQL_CONNECTION)
 $ErrorActionPreference = 'Stop'
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-foreach ($f in 'EPS-Conditions', 'EPS-TagEngine', 'EPS-Guard', 'EPS-SqlStore', 'EPS-Graph', 'EPS-Exchange', 'EPS-TagJob', 'EPS-Scheduler', 'EPS-TamperMonitor', 'EPS-HybridWorker', 'EPS-WorkerPage', 'EPS-Mail', 'EPS-WebAuth', 'EPS-Audit', 'EPS-CaAnalyzer', 'EPS-CaManage', 'EPS-CaWrite', 'EPS-CaOptions', 'EPS-Backup', 'EPS-Onboarding', 'EPS-GroupManage', 'EPS-GroupWrite', 'EPS-OnboardManage', 'EPS-OnboardWrite', 'EPS-IdentityReport', 'EPS-SignInMethods', 'EPS-LogAnalytics', 'EPS-Settings', 'EPS-Rules', 'EPS-V1Import', 'EPS-WebApi', 'EPS-ConfigEngine', 'EPS-Uplink', 'InvardiaUpdate.verify', 'EPS-Updater', 'EPS-Licence', 'EPS-SupportRead', 'EPS-Watchdog', 'EPS-SqlAdminPersons') { . (Join-Path $sol "engine\_shared\$f.ps1") }
+foreach ($f in 'EPS-Conditions', 'EPS-TagEngine', 'EPS-Guard', 'EPS-SqlStore', 'EPS-Graph', 'EPS-Exchange', 'EPS-TagJob', 'EPS-Scheduler', 'EPS-TamperMonitor', 'EPS-HybridWorker', 'EPS-WorkerPage', 'EPS-Mail', 'EPS-WebAuth', 'EPS-Audit', 'EPS-CaAnalyzer', 'EPS-CaManage', 'EPS-CaWrite', 'EPS-CaOptions', 'EPS-Backup', 'EPS-Onboarding', 'EPS-GroupManage', 'EPS-GroupWrite', 'EPS-OnboardManage', 'EPS-OnboardWrite', 'EPS-IdentityReport', 'EPS-SignInMethods', 'EPS-LogAnalytics', 'EPS-Settings', 'EPS-Rules', 'EPS-V1Import', 'EPS-WebApi', 'EPS-ConfigEngine', 'EPS-Uplink', 'InvardiaUpdate.verify', 'EPS-Updater', 'EPS-Licence', 'EPS-SupportRead', 'EPS-Watchdog', 'EPS-SqlAdminPersons', 'EPS-Wizard', 'EPS-DirectoryEngine') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 # EPS PRO: the Pro package's modules (pro/engine/*.ps1, their engine-only writes included); absent without the Pro package
 $proEngine = Join-Path $sol 'pro\engine'
 if (Test-Path -LiteralPath $proEngine) { foreach ($pf in @(Get-ChildItem -LiteralPath $proEngine -Filter '*.ps1' -File | Sort-Object Name)) { . $pf.FullName } }
@@ -108,7 +108,13 @@ try {
         if ([datetime]::UtcNow.Minute -lt 5) {
             try { $ar = Invoke-EpsCaAlertResend -ConnectionString $ConnectionString -Version $version; foreach ($l in $ar.Lines) { Say $l } } catch { Say "analyzer alert resend: $($_.Exception.Message)" }
             try { $nr = Invoke-EpsSupportNoticeResend -ConnectionString $ConnectionString -Version $version; foreach ($l in $nr.Lines) { Say $l } } catch { Say "support notice resend: $($_.Exception.Message)" }
+            # PEOPLE-SEARCH-1 (2.1.89): the people store's scoped collect, at most once a day (EPS-DirectoryEngine.ps1)
+            try { $dc = Update-EpsDirectoryStore -ConnectionString $ConnectionString; foreach ($l in $dc.Lines) { Say $l } } catch { Say "people store: $($_.Exception.Message)" }
+            # WIZARD-1 (2.1.89): the daily "Get Started not completed" mail while a required step is open
+            try { $gr = Send-EpsGetStartedReminder -ConnectionString $ConnectionString -Version $version; foreach ($l in $gr.Lines) { Say $l } } catch { Say "Get Started reminder: $($_.Exception.Message)" }
         }
+        # PEOPLE-SEARCH-1: the names the web app asked to look up (at most 10 per check)
+        try { $dl = Invoke-EpsDirectoryLookups -ConnectionString $ConnectionString; foreach ($l in $dl.Lines) { Say $l } } catch { Say "people store lookups: $($_.Exception.Message)" }
         exit $(if ($t.Status -eq 'Failed') { 1 } else { 0 })
     }
     if ($Job -eq 'DbInit') {
@@ -174,6 +180,8 @@ try {
         $t = Invoke-EpsTick -ConnectionString $ConnectionString
         foreach ($d in $t.Decisions) { Say ("{0,-15} {1,-11} {2}" -f $d.Job, $d.Action, $d.Reason) }
         Say "wake-up check $($t.RunId): $($t.Status)"
+        # PEOPLE-SEARCH-1 (2.1.89): a lookup the web app queued is answered at once (the wake-up it sent)
+        try { $dl = Invoke-EpsDirectoryLookups -ConnectionString $ConnectionString; foreach ($l in $dl.Lines) { Say $l } } catch { Say "people store lookups: $($_.Exception.Message)" }
         exit $(if ($t.Status -eq 'Failed') { 1 } else { 0 })
     }
     if ($Job -eq 'Uplink') {
@@ -400,7 +408,10 @@ WHERE q.Job = 'Config' AND q.Status = 'Dispatched'
                 $sc = $q.Scope | ConvertFrom-Json
                 $r = Invoke-EpsEngineConfigRequest -ConnectionString $ConnectionString -Scope $sc -Identity $gate.Identity -ObjectId $gate.ObjectId -Token $q.SignedToken -CorrelationId $q.CorrelationId
                 $st = if ($r.Status -lt 400) { 'Done' } elseif ($r.Status -in 400, 403, 404, 409) { 'Refused' } else { 'Failed' }
-                $txt = "$($sc.method) $($sc.path): $($r.Text)"
+                # 2.1.90 (owner 2026-12-05 "messages is not customer fiendly"): the person sees the answer only; the route
+                # stays in the run log and the Support mail (What)
+                $txt = "$($r.Text)"; if (-not $txt.Trim()) { $txt = $(if ($st -eq 'Done') { 'Done.' } else { "Not done ($st)." }) }
+                Say "request $($q.RequestId): $($sc.method) $($sc.path)"
             } else { $txt = "REFUSED (a configuration change must carry a verified signature): $($gate.Text)" }
             if ($txt.Length -gt 1000) { $txt = $txt.Substring(0, 997) + '...' }
             Say "request $($q.RequestId) by $($q.RequestedBy): $st - $txt"

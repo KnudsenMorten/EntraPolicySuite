@@ -102,5 +102,8 @@ Log Analytics workspace and a Key Vault. The installer's help (`Get-Help ./tools
 
 ## Licence
 
-MIT - see [LICENSE](LICENSE). What each release brings, in plain words: [WHATSNEW.md](WHATSNEW.md) (also in the app under
+The Community edition: PolyForm Shield 1.0.0 - see [LICENSE](LICENSE) (use, change and run it, also commercially in
+your own organisation - not to offer a product that competes with it). Entra Policy Suite Pro is not part of this copy; it
+comes under its own commercial licence with the Pro package. Versions published before this licence keep the licence
+they were published with. What each release brings, in plain words: [WHATSNEW.md](WHATSNEW.md) (also in the app under
 Help > What's new). The full release notes: [RELEASENOTES.md](RELEASENOTES.md).

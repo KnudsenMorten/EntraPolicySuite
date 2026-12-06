@@ -10,20 +10,23 @@
 Set-StrictMode -Off
 
 $script:EpsOnboardingDefaultsCache = $null
+# 2.1.90 UX-B (owner 2026-12-05 "have you thought about what i as admin needs, like a button to create or info about that is
+# missing or cmdlets on how t fix" / "where is the shared mailbox setup in the get started"): each step names its task and,
+# where a person outside the app must act, who does it and with what
 $script:EpsOnboardingSteps = @(
-    [ordered]@{ key = 'rights';    title = 'Tenant and rights';                    what = 'The engine''s Microsoft Graph rights and the Exchange role, and the licences the templates need.' }
-    [ordered]@{ key = 'breakglass'; title = 'Break-glass';                        what = 'The emergency accounts every Conditional Access policy excludes, their group, and the principles they must meet.' }
-    [ordered]@{ key = 'auth';      title = 'Authentication methods and strengths'; what = 'The FIDO2 and Windows Hello strengths the templates name, and the methods the tenant allows.' }
-    [ordered]@{ key = 'method';    title = 'Group targeting method and names';     what = 'How the policies target groups (v1''s three methods), and the group names that follow from it.' }
-    [ordered]@{ key = 'targets';   title = 'Target groups';                       what = 'Every group the templates name: in the tenant, with members, its dynamic rule as stored.' }
-    [ordered]@{ key = 'pilots';    title = 'Pilot and exclude groups';            what = 'For the templates of your adopted policies: the pilot and exclude groups.' }
-    [ordered]@{ key = 'aus';       title = 'Administrative units';                what = 'The administrative units the Conditional Access groups belong in.' }
-    [ordered]@{ key = 'locations'; title = 'Named locations';                     what = 'Denied countries, your trusted locations (office IPs) and the service tags.' }
-    [ordered]@{ key = 'tags';      title = 'Tag attributes and rules';            what = 'Which extension attribute holds which tag, the rules, and the AD Connect sync account left out.' }
-    [ordered]@{ key = 'mail';      title = 'Mail and alerts';                     what = 'Who the alerts are sent from and to.' }
-    [ordered]@{ key = 'hybrid';    title = 'Hybrid AD';                           what = 'The worker that writes the tags of AD-synced users.' }
-    [ordered]@{ key = 'reports';   title = 'Reports';                             what = 'The identity report''s AD OU patterns.' }
-    [ordered]@{ key = 'templates'; title = 'Templates that need an input';        what = 'Templates that ship without a value only you can give.' }
+    [ordered]@{ key = 'rights';    title = 'Tenant and rights';                    what = 'The engine''s Microsoft Graph rights and the Exchange role - a Global Administrator (or Privileged Role Administrator) grants a missing one with Grant-EpsEnginePermissions.ps1 - and the licences the templates need.' }
+    [ordered]@{ key = 'breakglass'; title = 'Break-glass';                        what = 'The emergency accounts every Conditional Access policy excludes, their group, and the principles they must meet. A SuperAdmin adds them to the list and creates a missing account here; a Global Administrator registers their FIDO2 keys in the Microsoft Entra admin center.' }
+    [ordered]@{ key = 'auth';      title = 'Authentication methods and strengths'; what = 'The FIDO2 and Windows Hello strengths the templates name (a SuperAdmin creates a missing one here), and the methods the tenant allows (an Authentication Policy Administrator switches one on in the Microsoft Entra admin center).' }
+    [ordered]@{ key = 'method';    title = 'Group targeting method and names';     what = 'How the policies target groups (v1''s three methods), and the group names that follow from it - an Admin chooses it here.' }
+    [ordered]@{ key = 'targets';   title = 'Target groups';                       what = 'Every group the templates name: in the tenant, with members, its dynamic rule as stored. A SuperAdmin creates a missing group here.' }
+    [ordered]@{ key = 'pilots';    title = 'Pilot and exclude groups';            what = 'For the templates of your adopted policies: the pilot and exclude groups. A SuperAdmin creates a missing group here.' }
+    [ordered]@{ key = 'aus';       title = 'Administrative units';                what = 'The administrative units the Conditional Access groups belong in - a SuperAdmin creates them here.' }
+    [ordered]@{ key = 'locations'; title = 'Named locations';                     what = 'Denied countries, your trusted locations (your office / NAT IPs - a SuperAdmin adds them here) and the service tags.' }
+    [ordered]@{ key = 'tags';      title = 'Tag attributes and rules';            what = 'Which extension attribute holds which tag, the rules, and the AD Connect sync account left out - an Admin sets them on the Tag types, Tagging rules and Settings pages.' }
+    [ordered]@{ key = 'mail';      title = 'Mail and alerts';                     what = 'The mailbox the alerts are sent from - a shared mailbox an Exchange admin creates with Initialize-EpsMailSender.ps1 - and who receives them.' }
+    [ordered]@{ key = 'hybrid';    title = 'Hybrid AD';                           what = 'The worker that writes the tags of AD-synced users - an AD admin and a server admin install it with the three commands on the Hybrid worker page.' }
+    [ordered]@{ key = 'reports';   title = 'Reports';                             what = 'The identity report''s AD OU patterns - an Admin sets them in Settings > Identity report.' }
+    [ordered]@{ key = 'templates'; title = 'Templates that need an input';        what = 'Templates that ship without a value only you can give - you give it when you adopt a policy of the template.' }
 )
 $script:EpsOnboardingStates = @('ok', 'missing', 'check', 'info', 'unknown')
 
@@ -283,7 +286,8 @@ function Invoke-EpsOnboardingCheck {
     foreach ($n in $bgNames) { $gi = $groupInfo[$n]; & $add 'breakglass' "group:$n" "Break-glass group $n" $(if ($gi.Found) { if ($gi.Members -ge 1) { 'ok' } else { 'check' } } elseif ($null -eq $gi.Found) { 'unknown' } else { 'missing' }) $(if ($gi.Found) { "in the tenant, $($gi.Members) member(s); every template excludes it" } elseif ($gi.Error) { $gi.Error } else { 'not in the tenant - every template excludes it' }) }
     $bad = @(& $sql "SELECT DisplayName FROM eps.CaPolicy WHERE JSON_VALUE(ReviewJson, '$.breakGlass.ok') = 'false' AND ISNULL(JSON_VALUE(ReviewJson, '$.breakGlass.enforced'), 'true') <> 'false'" | ForEach-Object { "$($_.DisplayName)" })
     & $add 'breakglass' 'excluded' 'Excluded from every Conditional Access policy' $(if ($bad.Count) { 'missing' } else { 'ok' }) $(if ($bad.Count) { "$($bad.Count) policy(ies) do not exclude them: $(@($bad | Select-Object -First 5) -join ', ')$(if ($bad.Count -gt 5) { ', ...' })" } else { 'every policy read excludes the break-glass group or accounts (or is the break-glass policy)' })
-    & $add 'breakglass' 'fido2' 'FIDO2 keys registered' 'unknown' 'read with the break-glass step (it needs UserAuthenticationMethod.Read.All, not granted yet)'
+    # 2.1.90 UX-B (owner 2026-12-05): the FIDO2 key check is not built yet - info (comes in a later release), never an 'unknown' nobody can fix
+    & $add 'breakglass' 'fido2' 'FIDO2 keys registered' 'info' 'Comes in a later release: the check that each break-glass account has its FIDO2 keys registered'
 
     # 3 authentication strengths and methods
     $sp = Invoke-EpsOnboardingGraph -Path 'v1.0/policies/authenticationStrengthPolicies?$filter=policyType eq ''custom''' -All
@@ -364,7 +368,7 @@ function Invoke-EpsOnboardingCheck {
     if (-not $aus.Count) { & $add 'aus' 'none' 'Administrative units' 'info' 'none configured (v1 used three: target, pilot and exclude groups)' }
     foreach ($x in $aus) {
         $n = "$($x.DisplayName)"
-        & $add 'aus' "au:$n" "$n ($($x.Purpose))" $(if (-not $au.Ok) { 'unknown' } elseif (@($au.Value | Where-Object { "$($_.displayName)" -eq $n }).Count) { 'ok' } else { 'missing' }) $(if (-not $au.Ok) { "cannot be read yet ($(if ($au.Denied) { 'it needs AdministrativeUnit.ReadWrite.All, which comes with the administrative-unit step' } else { $au.Error }))" } elseif (@($au.Value | Where-Object { "$($_.displayName)" -eq $n }).Count) { 'in the tenant' } else { 'not in the tenant (v1 created it)' })
+        & $add 'aus' "au:$n" "$n ($($x.Purpose))" $(if (-not $au.Ok) { 'unknown' } elseif (@($au.Value | Where-Object { "$($_.displayName)" -eq $n }).Count) { 'ok' } else { 'missing' }) $(if (-not $au.Ok) { "cannot be read yet ($(if ($au.Denied) { 'the engine needs AdministrativeUnit.ReadWrite.All - grant it with Grant-EpsEnginePermissions -GraphPermission AdministrativeUnit.ReadWrite.All' } else { $au.Error }))" } elseif (@($au.Value | Where-Object { "$($_.displayName)" -eq $n }).Count) { 'in the tenant' } else { 'not in the tenant (v1 created it)' })
     }
 
     # 8 named locations

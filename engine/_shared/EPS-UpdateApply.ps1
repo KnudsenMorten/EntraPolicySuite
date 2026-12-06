@@ -22,6 +22,27 @@ $script:EpsUpdateApplySteps = [ordered]@{
     migrate = 'Update the database'; apply = 'Roll out the new version'; health = 'Check the new version'; done = 'Done'; failed = 'Failed'
 }
 
+# UPLINK-ENROL (2.1.92): the job secret's removal is an ARM WRITE - it lives here with the other writes of the update job (the
+# update cycle in EPS-Updater.ps1 only reads ARM); job-entry loads this file for EPS_JOB = Update before the cycle runs
+function Remove-EpsEnrollmentJobSecret {
+    <# UPLINK-ENROL (2.1.92): the update job's enrollment secret removed - as the updater identity (Contributor on the
+       install's resource group, a right it holds), one PATCH, read back. Never throws, never logs a value: @{ Ok; Reason }. #>
+    param([string]$TenantId = $env:EPS_TENANT_ID, [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [string]$ResourceGroup = $env:EPS_RESOURCE_GROUP, [string]$SelfKey = 'caj-eps-update')
+    try {
+        $n = Resolve-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+        $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$(Get-EpsAcaJobResourceName -Names $n -Key $SelfKey)"
+        $job = Invoke-EpsArm -Path $path -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1
+        $names = @(@($job.properties.configuration.secrets) | Where-Object { $_ } | ForEach-Object { "$($_.name)" })
+        $others = if (@($names | Where-Object { $_ -ne $script:EpsEnrollmentSecretName }).Count) { @((Invoke-EpsArm -Method POST -Path "$path/listSecrets" -ApiVersion $script:EpsApi.acajob -Body @{}).value) } else { @() }
+        $rm = Get-EpsEnrollmentSecretRemoval -Job $job -SecretName $script:EpsEnrollmentSecretName -OtherSecrets $others
+        if (-not $rm) { return @{ Ok = -not ($names -contains $script:EpsEnrollmentSecretName); Reason = $(if ($names -contains $script:EpsEnrollmentSecretName) { 'the job''s other secrets could not be read - the enrollment secret is left; the next run tries again' } else { 'no enrollment secret on the update job' }) } }
+        [void](Invoke-EpsArm -Method PATCH -Path $path -ApiVersion $script:EpsApi.acajob -Body $rm.Body -TimeoutRetry 1)
+        $back = Invoke-EpsArm -Path $path -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1
+        if (@(@($back.properties.configuration.secrets) | Where-Object { "$($_.name)" -eq $script:EpsEnrollmentSecretName }).Count) { return @{ Ok = $false; Reason = 'the enrollment secret still reads back on the update job - the next run tries again' } }
+        @{ Ok = $true; Reason = 'the enrollment secret was removed from the update job (read back)' }
+    } catch { @{ Ok = $false; Reason = "the enrollment secret could not be removed ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again" } }
+}
+
 function Stop-EpsStuckJobExecution {
     <#
       UPD-STUCK-RUN (found live 2026-11-06 at internal; framework UPD-06): stops ONE Container Apps job execution the update
@@ -30,7 +51,9 @@ function Stop-EpsStuckJobExecution {
     #>
     param([Parameter(Mandatory)][string]$JobsPath, [Parameter(Mandatory)][ValidatePattern('^caj-eps-[a-z0-9-]{1,40}$')][string]$Job,
           [Parameter(Mandatory)][ValidatePattern('^caj-eps-[a-z0-9-]{1,60}$')][string]$Execution, [Parameter(Mandatory)][string]$ApiVersion)
-    [void](Invoke-EpsArm -Method POST -Path "$JobsPath/$Job/executions/$Execution/stop" -ApiVersion $ApiVersion)
+    # review T (ACA-STUCK-RUN-1 pt 2, as PIM's Stop-PimUpdaterHungExecution): the stop POST carries an EMPTY JSON body - without
+    # one Azure answers 415 Unsupported Media Type and NOTHING is stopped
+    [void](Invoke-EpsArm -Method POST -Path "$JobsPath/$Job/executions/$Execution/stop" -ApiVersion $ApiVersion -Body @{})
 }
 
 # ROLL-HUNG-1 (framework, Invardia 2026-11-20): the updater's stop of a HUNG execution (Get-EpsHungExecutionVerdict and the
@@ -44,8 +67,8 @@ function Stop-EpsHungExecution {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$JobsPath, [Parameter(Mandatory)][ValidatePattern('^caj-eps-[a-z0-9-]{1,40}$')][string]$Job,
           [Parameter(Mandatory)][ValidatePattern('^caj-eps-[a-z0-9-]{1,60}$')][string]$Execution, [Parameter(Mandatory)][string]$ApiVersion,
           [string]$EpsJob, $RunId, [datetime]$StartedUtc, [string]$Why, [scriptblock]$Arm, [scriptblock]$Sleep = { param($s) Start-Sleep -Seconds $s })
-    if (-not $Arm) { $Arm = { param($m, $p) Invoke-EpsArm -Method $m -Path $p -ApiVersion $ApiVersion }.GetNewClosure() }
-    try { [void](& $Arm 'POST' "$JobsPath/$Job/executions/$Execution/stop") }
+    if (-not $Arm) { $Arm = { param($m, $p, $b) Invoke-EpsArm -Method $m -Path $p -ApiVersion $ApiVersion -Body $b }.GetNewClosure() }
+    try { [void](& $Arm 'POST' "$JobsPath/$Job/executions/$Execution/stop" @{}) }   # review T: an EMPTY JSON body (without one: 415, nothing stopped)
     catch { return @{ Stopped = $false; State = ''; Reason = "stopping it failed: $((("$($_.Exception.Message)") -split "`n")[0]) - still waited for" } }
     $state = ''
     for ($i = 0; $i -lt $script:EpsRollHung.ReadBackTries; $i++) {
@@ -66,6 +89,131 @@ function Stop-EpsHungExecution {
     @{ Stopped = $true; State = $state; Reason = $text }
 }
 
+# ---- ACA-STUCK-RUN-1 (2.1.90; PIM's STUCK-RUN-TELEMETRY-1 (3), Invoke-PimNeverStartedScan): a run the PLATFORM never started -
+# Container Apps gave an execution a place to run (AssigningReplica) but never created or started its container; no EPS code
+# runs in it and it stays Running / Processing until Azure suspends it. EVERY updater run reads the executions of
+# every EPS job (one ARM read per job; the system log only for an execution past the bound) and STOPS such a run (read back),
+# records it (its run row "stalled: hung (stopped by the update): NEVER STARTED ...") and says it in the run log - never
+# silently (NO-SILENT-ACTION-1). FAIL SAFE as PIM (ACA-STUCK-RUN-1 pt 3, review U): a log that cannot be read, or one with no
+# scheduling line, NEVER stops a run - only a positive read of "scheduled, never started" does; the database setup job included,
+# no exception (an unfinished database setup that does not read as never-started is presumed hung after 24 h by its busy check
+# - EPS-DbInit.ps1, as PIM's Get-PimSchemaQuiesceStaleRunHours - and then no longer blocks; it is never stopped for it).
+$script:EpsNeverStarted = @{ Minutes = 10 }
+
+function ConvertTo-EpsNeverStartedLog {
+    <# PURE (PIM's ConvertTo-PimNeverStartedLog). What -ReadStart answered -> @{ readable; scheduled; started; error }: readable
+       ONLY with whole, non-negative counts scheduled (AssigningReplica lines), started (container created / started / ended -
+       a pulled image alone is NOT a start) and console (its console lines; started = started + console). #>
+    param([AllowNull()][object]$Answer)
+    $bad = { param($e) [pscustomobject]@{ readable = $false; scheduled = $null; started = $null; error = $e } }
+    if ($null -eq $Answer) { return (& $bad 'no answer') }
+    $get = { param($k) if ($Answer -is [System.Collections.IDictionary]) { if ($Answer.Contains($k)) { $Answer[$k] } else { $null } } elseif ($Answer.PSObject.Properties[$k]) { $Answer.$k } else { $null } }
+    if ((& $get 'readable') -eq $false) { $e = "$(& $get 'error')".Trim(); return (& $bad $(if ($e) { (($e -split "`n")[0]).Trim() } else { 'not readable' })) }
+    $n = @{}
+    foreach ($k in 'scheduled', 'started', 'console') {
+        $v = & $get $k; $x = [long]-1
+        if ($null -eq $v -or -not [long]::TryParse("$v", [ref]$x) -or $x -lt 0) { return (& $bad "the answer holds no $k count") }
+        $n[$k] = $x
+    }
+    [pscustomobject]@{ readable = $true; scheduled = $n.scheduled; started = ($n.started + $n.console); error = '' }
+}
+
+function Get-EpsNeverStartedVerdict {
+    <# PURE. THE decision for ONE execution: @{ neverStarted; state; line; ranMinutes }. state = not-candidate | unreadable |
+       not-scheduled | started | never-started. -Run @{ job; execution; status; startUtc }; -Log as above. #>
+    param([Parameter(Mandatory)]$Run, [AllowNull()][object]$Log, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Minutes = $script:EpsNeverStarted.Minutes)
+    $out = [ordered]@{ neverStarted = $false; state = 'not-candidate'; line = ''; ranMinutes = $null }
+    if ("$($Run.status)".Trim() -notmatch '^(?i)(Running|Processing)$') { return [pscustomobject]$out }
+    $st = [datetime]::MinValue
+    if ($Run.startUtc -is [datetime]) { $st = $Run.startUtc.ToUniversalTime() }
+    elseif (-not [datetime]::TryParse("$($Run.startUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$st)) { return [pscustomobject]$out }
+    $ran = ($NowUtc.ToUniversalTime() - $st).TotalMinutes; $out.ranMinutes = [math]::Round($ran, 1)
+    if ($ran -lt $Minutes) { return [pscustomobject]$out }
+    $what = '{0} ({1}) has been {2} {3} min' -f $Run.job, $Run.execution, "$($Run.status)", [math]::Round($ran)
+    $lg = if ($null -eq $Log) { ConvertTo-EpsNeverStartedLog $null } else { $Log }
+    if (-not $lg.readable) {
+        $out.state = 'unreadable'; $out.line = "never-started check: $what; its system log could not be read ($($lg.error)), so it is NOT called never-started and is NOT stopped"; return [pscustomobject]$out
+    }
+    if ([long]$lg.started -gt 0) { $out.state = 'started'; return [pscustomobject]$out }
+    if ([long]$lg.scheduled -le 0) {
+        $out.state = 'not-scheduled'; $out.line = "never-started check: $what with no container start, but the system log holds no scheduling line for it either, so it is NOT called never-started and is NOT stopped"; return [pscustomobject]$out
+    }
+    $out.neverStarted = $true; $out.state = 'never-started'
+    $out.line = "never-started check: $what; the platform scheduled it onto a node but never created or started its container, so no EPS code runs in it - the updater stops this one run"
+    [pscustomobject]$out
+}
+
+function Invoke-EpsNeverStartedScan {
+    <# The scan over every EPS job (never the update job itself). Seams: -ReadExecutions { param($job) } -> the ARM executions
+       answer (a throw = that job skipped); -ReadStart { param($job, $execution) } -> @{ scheduled; started; console } (a throw =
+       unreadable); -StopExecution { param($job, $execution, $why, $startUtc) } -> @{ Stopped; Reason }. The log is read ONLY for an
+       execution past the bound. Returns @{ Checked; Found; Stopped; StopFailed; Lines }. NEVER throws. #>
+    param([AllowNull()][string[]]$Jobs, [Parameter(Mandatory)][scriptblock]$ReadExecutions, [Parameter(Mandatory)][scriptblock]$ReadStart,
+          [Parameter(Mandatory)][scriptblock]$StopExecution, [datetime]$NowUtc = [datetime]::UtcNow)
+    $res = @{ Checked = 0; Found = 0; Stopped = 0; StopFailed = 0; Lines = [System.Collections.Generic.List[string]]::new() }
+    foreach ($j in @($Jobs | Where-Object { "$_".Trim() -and "$_" -notin 'caj-eps-update', 'caj-eps-updater' })) {
+        $ex = $null; try { $ex = & $ReadExecutions "$j" } catch { $ex = $null }
+        if ($null -eq $ex) { continue }
+        foreach ($e in @(@($ex.value) | Where-Object { $_ })) {
+            $run = [pscustomobject]@{ job = "$j"; execution = "$($e.name)"; status = "$($e.properties.status)"; startUtc = $e.properties.startTime }
+            $pre = Get-EpsNeverStartedVerdict -Run $run -Log ([pscustomobject]@{ readable = $true; scheduled = 1; started = 0; error = '' }) -NowUtc $NowUtc
+            if ($pre.state -eq 'not-candidate') { continue }
+            $res.Checked++
+            $ans = $null; try { $ans = & $ReadStart "$j" "$($e.name)" } catch { $ans = [pscustomobject]@{ readable = $false; error = "$($_.Exception.Message)" } }
+            $v = Get-EpsNeverStartedVerdict -Run $run -Log (ConvertTo-EpsNeverStartedLog $ans) -NowUtc $NowUtc
+            if ($v.line) { $res.Lines.Add($v.line) }
+            if (-not $v.neverStarted) { continue }
+            $res.Found++
+            $sr = try { & $StopExecution "$j" "$($e.name)" $v.line $e.properties.startTime } catch { @{ Stopped = $false; Reason = ((("$($_.Exception.Message)") -split "`n")[0]) } }
+            if ($sr -and $sr.Stopped) { $res.Stopped++; $res.Lines.Add("never-started check: $j ($($e.name)) stopped, read back Stopped, its run closed (ACA-STUCK-RUN-1)") }
+            else { $res.StopFailed++; $res.Lines.Add("never-started check: $j ($($e.name)) could NOT be stopped ($(if ($sr) { $sr.Reason } else { 'no answer' })) - the next updater run tries again") }
+        }
+    }
+    @{ Checked = $res.Checked; Found = $res.Found; Stopped = $res.Stopped; StopFailed = $res.StopFailed; Lines = @($res.Lines) }
+}
+
+function Get-EpsReplicaStartCounts {
+    <# The start evidence of ONE execution from the job environment's Log Analytics workspace (READ ONLY, as the updater - its
+       Contributor on the resource group reads the workspace): AssigningReplica lines, container created / started / ended lines,
+       console lines. THROWS when the log cannot be read, so "could not read" is never taken for "never started". #>
+    param([Parameter(Mandatory)][string]$JobsPath, [Parameter(Mandatory)][string]$Job, [Parameter(Mandatory)][string]$Execution, [Parameter(Mandatory)][string]$ApiVersion)
+    if (-not $script:EpsNsLogCid) {
+        $jo = Invoke-EpsArm -Path "$JobsPath/$Job" -ApiVersion $ApiVersion
+        $en = Invoke-EpsArm -Path "$($jo.properties.environmentId)" -ApiVersion $ApiVersion
+        $script:EpsNsLogCid = "$($en.properties.appLogsConfiguration.logAnalyticsConfiguration.customerId)".Trim()
+    }
+    if (-not $script:EpsNsLogCid) { throw 'the job environment sends its logs to no Log Analytics workspace' }
+    $x = "$Execution".Replace("'", "''")
+    $q = "let x = '$x'; let sys = ContainerAppSystemLogs_CL | where TimeGenerated > ago(2d) and ReplicaName_s startswith strcat(x, '-'); " +
+         "print scheduled = toscalar(sys | where Reason_s =~ 'AssigningReplica' | count), " +
+         "started = toscalar(sys | where Reason_s in~ ('ContainerCreated', 'ContainerStarted', 'ContainerTerminated', 'ProcessExited') | count), " +
+         "console = toscalar(ContainerAppConsoleLogs_CL | where TimeGenerated > ago(2d) and ContainerGroupName_s startswith x | count)"
+    $r = Invoke-EpsLaQuery -WorkspaceId $script:EpsNsLogCid -Query $q -Timespan 'P2D'
+    if (-not $r.Ok) { throw "the log could not be read: $($r.Error)" }
+    $row = @($r.Rows)[0]
+    if (-not $row) { throw 'the log query returned no row' }
+    @{ scheduled = $row.scheduled; started = $row.started; console = $row.console }
+}
+
+function Invoke-EpsUpdaterNeverStartedScan {
+    <# ACA-STUCK-RUN-1: the scan as the updater (the caller set its token), every updater run. EPS's own jobs only; the stop =
+       Stop-EpsHungExecution (read back Stopped; the run closed "stalled: hung (stopped by the update)"). NEVER throws; @{ Lines }. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($script:EpsNeverStartedScanOff) { return @{ Lines = @(); Found = 0; Stopped = 0 } }   # the test seam (the update-flow suites; the scan has its own tests)
+    try {
+        $api = if ($script:EpsApi -and "$($script:EpsApi.acajob)") { "$($script:EpsApi.acajob)" } else { '2024-03-01' }
+        $jp = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs"
+        $jobs = @(@((Invoke-EpsArm -Path $jp -ApiVersion $api).value) | ForEach-Object { "$($_.name)" } | Where-Object { $_ -like 'caj-eps-*' })
+        $epsJobOf = @{}; if (Get-Command Get-EpsDefaultJobSchedule -ErrorAction SilentlyContinue) { foreach ($s in @(Get-EpsDefaultJobSchedule)) { if ($s.AcaJobName) { $epsJobOf["$($s.AcaJobName)"] = "$($s.Job)" } } }
+        if (-not $epsJobOf.Contains('caj-eps-dbinit')) { $epsJobOf['caj-eps-dbinit'] = 'DbInit' }
+        $cs = $ConnectionString
+        $r = Invoke-EpsNeverStartedScan -Jobs $jobs -NowUtc $NowUtc `
+            -ReadExecutions { param($j) Invoke-EpsArm -Path "$jp/$j/executions" -ApiVersion $api } `
+            -ReadStart { param($j, $x) Get-EpsReplicaStartCounts -JobsPath $jp -Job $j -Execution $x -ApiVersion $api } `
+            -StopExecution { param($j, $x, $why, $stu) Stop-EpsHungExecution -ConnectionString $cs -JobsPath $jp -Job $j -Execution $x -ApiVersion $api -EpsJob $(if ($epsJobOf.Contains($j)) { $epsJobOf[$j] } else { '' }) -StartedUtc $($sd = [datetime]::MinValue; if ($stu -is [datetime]) { $stu.ToUniversalTime() } elseif ([datetime]::TryParse("$stu", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$sd)) { $sd } else { $NowUtc }) -Why "NEVER STARTED - $why" }
+        @{ Lines = @($r.Lines); Found = $r.Found; Stopped = $r.Stopped }
+    } catch { @{ Lines = @("never-started check: not run ($((("$($_.Exception.Message)") -split "`n")[0]))"); Found = 0; Stopped = 0 } }
+}
 function Save-EpsReleaseArchive {
     <#
       The release zip from the signed manifest's link: https only, the size and SHA-256 the signature names, then the zip's
@@ -490,6 +638,29 @@ function Sync-EpsSupportAppEnrolment {
 }
 
 
+function Sync-EpsSqlAuditOnCheck {
+    <#
+      2.1.91 SQL-AUDIT-EVERY-RUN (found at internal 2026-12-05: the converge ran only inside an update APPLY, so a fixed
+      converge waited for the NEXT release - and 2.1.89's own converge was refused by Azure, empty predicate): every update
+      run that installs nothing converges the SQL server's auditing exactly as the apply does (Invoke-EpsSqlAuditConverge:
+      plan first, writes only what differs, retention raised only, read back; framework SECURITY-BASELINE-1). As the
+      updater (no new right). Never throws: the lines it logged.
+    #>
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup,
+          [string]$SelfKey = 'caj-eps-update', [scriptblock]$Log = { param($l, $m) }, [int]$PollSeconds = 10)
+    try {
+        $f = Get-EpsUpdateFacts -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SelfKey $SelfKey
+        $n = $f.Names
+        $lawU = try { Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.OperationalInsights/workspaces/$($n.Logs)" -ApiVersion $script:EpsApi.law -AllowNotFound } catch { $null }
+        $sqlAu = Invoke-EpsSqlAuditConverge -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -ServerName $n.SqlServer -TenantId $TenantId -WorkspaceId "$($lawU.id)" -ExcludeClientIds @("$($f.Identities.EngineIdentity.ClientId)", "$($f.Identities.WebIdentity.ClientId)" | Where-Object { $_ }) -KeepClientIds @("$($f.Identities.UpdaterIdentity.ClientId)", "$($f.Identities.DbInitIdentity.ClientId)" | Where-Object { $_ }) -PollSeconds $PollSeconds
+        foreach ($l in $sqlAu.Lines) { & $Log $(if ($l -match 'WARNING') { 'Warning' } else { 'Info' }) $l }
+        @($sqlAu.Lines)
+    } catch {
+        $w = "SQL audit: WARNING - the check on this run could not complete: $((("$($_.Exception.Message)") -split "`n")[0]) - the next run tries again"
+        & $Log 'Warning' $w; @($w)
+    }
+}
+
 function Get-EpsUpdateFacts {
     <#
       What the apply needs, read from Azure as the updater: the names (an older install keeps its names), the update job
@@ -627,6 +798,15 @@ function Invoke-EpsUpdateApply {
         $f = Get-EpsUpdateFacts -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SelfKey $SelfKey
         $n = $f.Names
         if (-not $f.Identities.DbInitIdentity) { return (& $fail 'migrate' "the database setup identity $($n.DbInitIdentity) is not there yet - this install needs one install run with 2.0.59 or later first (a setup step); nothing was changed") }
+        # INSTALL-PROVIDERS-1 point 4 (2.1.92): the updater runs the install's provider check before its own creates (a release
+        # that adds a resource type never 409s on an existing install) - registered and waited for where the updater may;
+        # one it may not register stops HERE, named, before anything is built or moved. A state the updater cannot read is
+        # said and left to Invoke-EpsArm's register-and-retry-once on a refused create.
+        if (-not $ImageOnly) {
+            $pv = Wait-EpsProvidersRegistered -SubscriptionId $SubscriptionId -Providers @(Get-EpsRequiredProviders) -Log { param($l) & $Log 'Info' "resource providers: $l" }
+            if (@($pv.Unknown).Count) { & $Log 'Info' "resource providers: the state of $(@($pv.Unknown) -join ', ') could not be read as the updater - a create Azure refuses as not registered is registered and sent once more then" }
+            if (-not $pv.Ok) { return (& $fail 'build' "$($pv.Why) - nothing was built or moved") }
+        }
         # IMAGE-PRUNE CONTRACT point 2: what ran BEFORE the roll, read now (before anything is built or moved)
         $ranBefore = if ($Prune) { Get-EpsInstallRunningImages -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup } else { $null }
         $image = "$($n.Registry).azurecr.io/$($n.Image):$($Target.Version)"
@@ -668,7 +848,7 @@ function Invoke-EpsUpdateApply {
         # reads it back. As the updater (Contributor on the resource group - no new right); a failure is a warning, never a stop.
         if (-not $ImageOnly) {
             $lawU = try { Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.OperationalInsights/workspaces/$($n.Logs)" -ApiVersion $script:EpsApi.law -AllowNotFound } catch { $null }
-            $sqlAu = Invoke-EpsSqlAuditConverge -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -ServerName $n.SqlServer -TenantId $TenantId -WorkspaceId "$($lawU.id)" -ExcludeClientIds @("$($f.Identities.EngineIdentity.ClientId)", "$($f.Identities.WebIdentity.ClientId)" | Where-Object { $_ }) -PollSeconds $PollSeconds
+            $sqlAu = Invoke-EpsSqlAuditConverge -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -ServerName $n.SqlServer -TenantId $TenantId -WorkspaceId "$($lawU.id)" -ExcludeClientIds @("$($f.Identities.EngineIdentity.ClientId)", "$($f.Identities.WebIdentity.ClientId)" | Where-Object { $_ }) -KeepClientIds @("$($f.Identities.UpdaterIdentity.ClientId)", "$($f.Identities.DbInitIdentity.ClientId)" | Where-Object { $_ }) -PollSeconds $PollSeconds
             foreach ($l in $sqlAu.Lines) { & $Log $(if ($l -match 'WARNING') { 'Warning' } else { 'Info' }) $l }
         }
         $step = 'migrate'
@@ -683,7 +863,7 @@ function Invoke-EpsUpdateApply {
         $ctx = @{ TenantId = $TenantId; SubscriptionId = $SubscriptionId; Location = $f.Location; Names = $n; Version = $Target.Version; SolutionRoot = $a.Root; Identities = $f.Identities; PollSeconds = $PollSeconds }
         # 2.1.40: the web app runs no sign-in front (Microsoft's built-in sign-in) = its old schema signin is dropped
         $noFront = $f.Web -and -not @($f.Web.properties.template.containers | Where-Object { "$($_.name)" -eq 'signin-front' }).Count
-        $j = Invoke-EpsDbInitJob -Ctx $ctx -DropSignin:([bool]$noFront)
+        $j = Invoke-EpsDbInitJob -Ctx $ctx -DropSignin:([bool]$noFront) -Log $Log
         & $Emit 'migrate' 'ok' "$($n.DbInitJob) ($($j.Execution)) read every principal back"
         }
         & $refreshMark
@@ -1090,7 +1270,7 @@ function Get-EpsForceOtherUpdateRuns {
     param([Parameter(Mandatory)][string]$JobsPath, [Parameter(Mandatory)][string]$ApiVersion, [string]$Self = "$env:CONTAINER_APP_JOB_EXECUTION_NAME",
           [Parameter(Mandatory)][string[]]$UpdateJob, [scriptblock]$Arm, [datetime]$NowUtc = [datetime]::UtcNow)
     if (-not "$Self".Trim()) { return @{ Read = $false; Active = @(); Reason = 'this execution''s own name is not known (CONTAINER_APP_JOB_EXECUTION_NAME)' } }
-    if (-not $Arm) { $Arm = { param($m, $p) Invoke-EpsArm -Method $m -Path $p -ApiVersion $ApiVersion }.GetNewClosure() }
+    if (-not $Arm) { $Arm = { param($m, $p, $b) Invoke-EpsArm -Method $m -Path $p -ApiVersion $ApiVersion -Body $b }.GetNewClosure() }
     $ended = @('Stopped', 'Succeeded', 'Failed')
     # round 10 AG L1: every name given (the standard AND the legacy update job - a half-renamed install has both) is read and the
     # executions merged; a job that is not there (404 / not found) is skipped. Not read = a list failed, or no name exists at all.
@@ -1175,7 +1355,7 @@ function Invoke-EpsForceCancel {
           # review round 4 M L5: the order's raisedAt - only the CURRENT work's rows (started within 12 h before it, or after) are
           # closed Cancelled and waited for; an older dead row keeps the existing dead-row handling (the stall watch, the run limit)
           [string]$RaisedAt = '')
-    if (-not $Arm) { $Arm = { param($m, $p) Invoke-EpsArm -Method $m -Path $p -ApiVersion $ApiVersion }.GetNewClosure() }
+    if (-not $Arm) { $Arm = { param($m, $p, $b) Invoke-EpsArm -Method $m -Path $p -ApiVersion $ApiVersion -Body $b }.GetNewClosure() }
     # round 7 W2 (AB M2; framework §8.18 point 8 - ARM pages job lists at 20): every list is read IN FULL, following nextLink
     # (Get-EpsArmAll's rule, through the -Arm seam). A page that fails, or a list that does not end, throws - the caller then
     # counts the list as not read: nothing is closed Cancelled on it and "nothing runs" is never said
@@ -1220,7 +1400,7 @@ function Invoke-EpsForceCancel {
                 $told["$j/$en"] = $true
                 # review round 2 C L1: a refused stop is sent once more
                 $sent = $false; $err = ''
-                foreach ($try in 1, 2) { try { [void](& $Arm 'POST' "$JobsPath/$j/executions/$en/stop"); $sent = $true; break } catch { $err = (("$($_.Exception.Message)") -split "`n")[0] } }
+                foreach ($try in 1, 2) { try { [void](& $Arm 'POST' "$JobsPath/$j/executions/$en/stop" @{}); $sent = $true; break } catch { $err = (("$($_.Exception.Message)") -split "`n")[0] } }
                 if ($sent -and $j -eq 'caj-eps-config') { $cfgStopped = $true }
                 if ($sent) { $stopped++; $lines.Add("stopped $j execution $en") } else { $lines.Add("WARNING could not stop $j execution $en (2 tries): $err") }
             }

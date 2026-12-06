@@ -1,0 +1,31 @@
+{
+  "script": "Import-EpsConfig.ps1",
+  "product": "eps",
+  "version": "2.1.89",
+  "title": "Import an Entra Policy Suite configuration file, every change shown first",
+  "purpose": "Takes a configuration file (from Export-EpsConfig.ps1 or the web app), has the web app check it and show the plan - per item new, changed, the same or refused with the reason - and then sends each change through the page that makes it: its checks, its journal and its audit entry with your name and reason. With the commit queue on, rules and tag types are staged for a commit as on the page. A file from a newer version is refused; a secret is never imported.",
+  "whenToRun": "To copy a configuration between installs (test to production), or to put back an exported configuration.",
+  "runAs": [
+    { "kind": "other", "name": "SuperAdmin in the Entra Policy Suite web app", "scope": "the Entra Policy Suite install", "why": "the import check is a SuperAdmin action, and each change needs the role its own page needs" }
+  ],
+  "changes": [
+    { "target": "Entra Policy Suite", "action": "update", "object": "the tagging rules of each object type in the file (rules not in the file are deleted), tag types, tag values and condition types", "scope": "the Entra Policy Suite install", "why": "the configuration in the file", "undo": "Undo this commit on the Backups / Undo page, or import the export you took before" },
+    { "target": "Entra Policy Suite", "action": "update", "object": "the settings in the file (the file holds no secret)", "scope": "the Entra Policy Suite install", "why": "the configuration in the file", "undo": "change the setting back on the Settings page (its history shows the old value)" },
+    { "target": "Entra Policy Suite", "action": "update", "object": "the personas and monitors of the CA Policy Analyzer in the file", "scope": "the Entra Policy Suite install", "why": "the configuration in the file", "undo": "change or delete them on the CA Policy Analyzer page" }
+  ],
+  "parameters": [
+    { "name": "EpsUrl", "required": true, "default": null, "help": "the web address of your Entra Policy Suite web app" },
+    { "name": "TenantId", "required": true, "default": null, "help": "your Entra tenant" },
+    { "name": "Path", "required": true, "default": null, "help": "the configuration file" },
+    { "name": "Section", "required": false, "default": "all", "help": "only these sections: Rules, TagType, TagValue, ConditionType, Scope, Setting, Persona, Monitor" },
+    { "name": "Item", "required": false, "default": "all", "help": "only items whose key matches one of these wildcards (e.g. 'Mail.*')" },
+    { "name": "Reason", "required": true, "default": null, "help": "why (goes into the audit trail with every change)" },
+    { "name": "WaitMinutes", "required": false, "default": "10", "help": "how long to follow the changes until the engine applied them (0 = do not wait)" },
+    { "name": "WebClientId", "required": false, "default": null, "help": "the application id of the web app's sign-in registration, only when the web app does not name it itself" }
+  ],
+  "readsOnly": [ "the Entra Policy Suite web app: who you are in it, the check of the file (the plan) and the state of each change sent" ],
+  "network": [ "login.microsoftonline.com", "<your Entra Policy Suite web address>" ],
+  "whatIf": "Signs in, has the web app check the file and lists every change it would make (new or changed, with the reason for any refused item); nothing is changed.",
+  "undo": "Take an export before the import (Export-EpsConfig.ps1) and import it again, or undo the commit on the Backups / Undo page.",
+  "docUrl": "https://invardia.com/docs/eps/scripts/Import-EpsConfig"
+}

@@ -24,17 +24,22 @@ function Get-EpsInteractiveToken {
         A token for -Resource as the signed-in person. The first call opens the browser (auth code + PKCE, loopback);
         later calls for any audience use the refresh token in memory. The token's tenant must be -TenantId.
     #>
-    param([Parameter(Mandatory)][string]$Resource, [Parameter(Mandatory)][string]$TenantId, [int]$TimeoutSeconds = 300)
+    param([Parameter(Mandatory)][string]$Resource, [Parameter(Mandatory)][string]$TenantId, [int]$TimeoutSeconds = 300,
+        # CONFIG-IO-1 (2.1.89): a NAMED scope of -Resource instead of '.default' - the web app's own API scope
+        # (api://<client id>/user_impersonation, which the install pre-authorises for this public client); '' = '.default'
+        [ValidatePattern('^$|^[A-Za-z0-9_.-]{1,100}$')][string]$Scope = '')
     $aud = $Resource.TrimEnd('/')
     if (-not $script:EpsTokens) { $script:EpsTokens = @{} }
-    $c = $script:EpsTokens["$aud|$TenantId"]
+    $ck = if ($Scope) { "$aud/$Scope" } else { $aud }
+    $c = $script:EpsTokens["$ck|$TenantId"]
     if ($c -and $c.Expires -gt [datetime]::UtcNow.AddMinutes(2)) { return $c.Token }
-    if ((Test-EpsCloudShell) -and $env:MSI_ENDPOINT) {
+    if ((Test-EpsCloudShell) -and $env:MSI_ENDPOINT -and -not $Scope) {
         $r = Invoke-RestMethod -Uri "$($env:MSI_ENDPOINT)?resource=$([uri]::EscapeDataString($aud))" -Headers @{ Metadata = 'true' } -TimeoutSec 30
         return (Save-EpsToken $aud $TenantId $r.access_token $r.expires_on)
     }
     $tokenUrl = "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token"
-    $scope = "$aud/.default offline_access openid profile"
+    $scope = if ($Scope) { "$aud/$Scope offline_access openid profile" } else { "$aud/.default offline_access openid profile" }
+    $aud = $ck   # the cache key below (Save-EpsToken) names the scope too
     if ($script:EpsRefresh -and $script:EpsRefresh.Tenant -eq $TenantId) {
         try {
             $r = Invoke-RestMethod -Method POST -Uri $tokenUrl -ContentType 'application/x-www-form-urlencoded' -Body @{
@@ -198,14 +203,16 @@ function Connect-EpsSetupSignIn {
       The ONE sign-in line of the installer and every setup script (INSTALL-HANDOFF check 2, owner decision e05da3df): a
       handed-over sign-in that passes Resolve-EpsHandoff is used; one for ANOTHER tenant stops the script (throws - nothing
       from it is used); any other refused one is said in plain words and the person signs in in the browser instead
-      (framework §8.13 "falls back to the product's own browser sign-in"). Returns who is signed in.
+      (framework §8.13 "falls back to the product's own browser sign-in") - only when someone can answer it: a run that is not
+      interactive (no user session, redirected input - Test-EpsNonInteractive, PIM's rule) STOPS with the reason, refused or
+      no handoff at all. Returns who is signed in.
     #>
     param([Parameter(Mandatory)][string]$TenantId, [string]$SupportAppId = '')
     $h = Resolve-EpsHandoff -TenantId $TenantId -SupportAppId $SupportAppId
     if ($h.Use) { return $h.Person }
     if ($h.TenantMismatch) { throw "Refused: $($h.Reason) - nothing from that sign-in is used" }
     if ($h.Reason) {
-        # gate 9: a run nobody can answer (no console, a job, CI, -NonInteractive) never waits on a browser sign-in - it STOPS
+        # gate 9: a run nobody can answer (no user session, redirected input: a job, a runner) never waits on a browser sign-in - it STOPS
         # with the reason (a hang with no output is worse than a plain refusal)
         if (Test-EpsNonInteractive) { throw "Refused: the handed-over sign-in is refused ($($h.Reason)) and this run cannot open a browser sign-in (not interactive) - nothing was changed" }
         Write-Host "The handed-over sign-in is refused: $($h.Reason). Sign in in the browser instead." -ForegroundColor Yellow
@@ -215,6 +222,31 @@ function Connect-EpsSetupSignIn {
     Connect-EpsSignedIn -TenantId $TenantId
 }
 
+function Get-EpsSupportDeployReportLine {
+    <#
+      DEPLOY-REPORT-1 (b) (Invardia 2026-12-05): when the install ran through an Invardia Support session on the operator's
+      machine - $global:InvardiaSupportState for THIS tenant, the session the sign-in hand-over (Resolve-EpsHandoff) already
+      reads - the exact command that writes the deploy report and hands it to Invardia; '' otherwise (a customer's own run
+      prints nothing). The installer holds no publisher identity, no secret and sends nothing itself.
+    #>
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][ValidateSet('succeeded', 'stopped')][string]$Result,
+        [Nullable[datetime]]$StartedUtc = $null, [Nullable[datetime]]$EndedUtc = $null, [string]$ResourceGroup = '', [string]$Why = '')
+    $isa = $global:InvardiaSupportState
+    if (-not ($isa -is [hashtable]) -or -not "$TenantId".Trim() -or "$($isa.TenantId)".Trim().ToLowerInvariant() -ne "$TenantId".Trim().ToLowerInvariant()) { return '' }
+    $handle = "$($isa.Environment)".Trim()
+    if ($handle -notmatch '^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$') { return '' }
+    $q = { param($s) "'" + ("$s" -replace '[\r\n]+', ' ' -replace "'", "''") + "'" }
+    $cmd = [System.Collections.Generic.List[string]]::new()
+    $cmd.Add("pwsh -NoProfile -File internal\tools\New-EpsDeployReport.ps1 -Environment $handle -Result $Result")
+    # PowerShell hands a [Nullable[datetime]] parameter in as a plain DateTime (no .Value) - cast, never .Value
+    if ($StartedUtc) { $cmd.Add("-Started $(& $q ([datetime]$StartedUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))") }
+    if ($EndedUtc) { $cmd.Add("-Ended $(& $q ([datetime]$EndedUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))") }
+    if ($ResourceGroup -match '^[A-Za-z0-9._()-]{1,80}$') { $cmd.Add("-ResourceGroup $ResourceGroup") }
+    if ($Result -eq 'stopped' -and "$Why".Trim()) { $w = "$Why".Trim(); if ($w.Length -gt 200) { $w = $w.Substring(0, 199) + '~' }; $cmd.Add("-Why $(& $q $w)") }
+    if ($isa.Production) { $cmd.Add('-Production') }
+    $cmd.Add('-Send')
+    "Invardia Support session - hand the deploy report to Invardia now (DEPLOY-REPORT-1): $($cmd -join ' ')"
+}
 function Test-EpsNonInteractive {
     <# Can nobody answer a browser sign-in here? Exactly PIM's rule (review J S6, PIM-ArmSetup.ps1): no user session
        ([Environment]::UserInteractive false) or its input redirected (a job, a runner). The test seam: $script:EpsNonInteractiveOverride. #>

@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Deploys (or updates) Entra Policy Suite's EXTERNAL alarm in your Azure: an Azure Monitor rule set that keeps working
@@ -24,6 +25,13 @@
     ./Deploy-EpsAzureMonitorAlerts.ps1 -TenantId <tenant> -SubscriptionId <sub> -Email soc@contoso.com -Sms '+45 12345678' -InputFile .\eps-alarm-inputs.json -WhatIf
 .LINK
     https://invardia.com/docs/eps/scripts/Deploy-EpsAzureMonitorAlerts
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: Contributor (Monitoring Contributor is enough for the rules and the action group) (the Entra Policy Suite resource group).
+      - Rights of the person running it: Security Administrator or Global Administrator (the tenant).
+      - Rights of the person running it: an Admin or SuperAdmin of the web app (the Entra Policy Suite web app).
+      - Hosts it calls: login.microsoftonline.com, management.azure.com.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -36,7 +44,7 @@ param(
     [Parameter(Mandatory)][string]$InputFile
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Deploy-EpsAzureMonitorAlerts when EPS is public there (DOC-LINKS)
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Deploy-EpsAzureMonitorAlerts'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-AzureMonitor') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false

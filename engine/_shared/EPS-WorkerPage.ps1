@@ -139,18 +139,39 @@ function Get-EpsOnboardFixCommands {
       (as the Hybrid worker page's), never "-?". What the web app cannot know (the sender mailbox, the recipients when
       not set) stays a <placeholder>. @{ <step key> = @{ script; command; who } }
     #>
-    param([string]$TenantId = '', [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [string]$ResourceGroup = $env:EPS_RESOURCE_GROUP, [string]$Recipients = '')
+    # 2.1.90 UX-B (owner 2026-12-05 "... or cmdlets on how t fix"): also -Sender (Mail.Sender, filled in when set) and
+    # -ConnectionString (the hybrid worker's three commands, as the Hybrid worker page builds them); new keys: graph (one
+    # Graph permission - the page puts the row's permission in place of <permission>), exchange (Grant-EpsEnginePermissions
+    # -Exchange covers the Exchange right: Exchange.ManageAsApp + the role), aus (AdministrativeUnit.ReadWrite.All), hybrid
+    param([string]$TenantId = '', [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [string]$ResourceGroup = $env:EPS_RESOURCE_GROUP, [string]$Recipients = '', [string]$Sender = '', [string]$ConnectionString = '')
     $base = 'https://invardia.com/support/eps'
     $line = { param($script, $args0) "Invoke-WebRequest $base/$script.ps1 -OutFile .\$script.ps1; .\$script.ps1 $args0" }
     $t = if ($TenantId) { $TenantId } else { '<tenant id>' }; $s = if ($SubscriptionId) { $SubscriptionId } else { '<subscription id>' }
     $rg = if ($ResourceGroup) { " -ResourceGroup $ResourceGroup" } else { '' }
     if ($Recipients -match '^\s*\[') { $Recipients = try { @($Recipients | ConvertFrom-Json) -join ',' } catch { '' } }
-    $rc = if ($Recipients) { "'$($Recipients.Replace("'", "''"))'" } else { "'<alerts@contoso.com>'" }
+    # 2.1.91 (review Y of 2.1.90): -Recipients is [string[]] and each entry must be ONE address - one quoted item per
+    # address ('a@x','b@y'), never one string "a@x,b@y" (Initialize-EpsMailSender refused that as not a mail address)
+    # 2.1.91 (review Z1 of 2.1.91): a value goes into a command a Global Administrator copies and runs - ONLY a plain address
+    # (ASCII letters, digits, . _ % + - and one @) is written in; anything else (a quote of ANY kind - PowerShell also reads
+    # the typographic quotes U+2018-U+201B as single quotes - spaces, $, parentheses) is left out and the placeholder stands
+    $plain = '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$'
+    $rcList = @("$Recipients" -split '[,;\s]+' | Where-Object { $_ -cmatch $plain })
+    $rc = if ($rcList.Count) { (@($rcList | ForEach-Object { "'$_'" })) -join ',' } else { "'<alerts@contoso.com>'" }
+    $sd = if ("$Sender".Trim() -cmatch $plain) { "'$("$Sender".Trim())'" } else { "'<eps-alerts@contoso.com>'" }
+    $grantWho = 'a Global Administrator (or Privileged Role Administrator)'
     [ordered]@{
-        rights = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = 'a Global Administrator (or Privileged Role Administrator)'
+        rights = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = $grantWho
             command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg" }
+        graph = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = $grantWho
+            command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg -GraphPermission <permission>" }
+        exchange = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = $grantWho
+            command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg -Exchange" }
+        aus = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = $grantWho
+            command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg -GraphPermission AdministrativeUnit.ReadWrite.All" }
         mail = [ordered]@{ script = 'Initialize-EpsMailSender'; who = 'an Exchange administrator'
-            command = & $line 'Initialize-EpsMailSender' "-TenantId $t -SubscriptionId $s -Sender '<eps-alerts@contoso.com>' -Recipients $rc$rg" }
+            command = & $line 'Initialize-EpsMailSender' "-TenantId $t -SubscriptionId $s -Sender $sd -Recipients $rc$rg" }
+        hybrid = [ordered]@{ script = 'Install-EpsHybridWorker'; who = 'an AD admin, then a server admin on the worker, then anyone allowed to start a job in the install''s resource group'
+            steps = @(Get-EpsWorkerSetup -ConnectionString $ConnectionString -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup) }
     }
 }
 
@@ -162,6 +183,9 @@ function Get-EpsWorkerSetup {
     #>
     param([string]$ConnectionString = '', [string]$TenantId = '', [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [string]$ResourceGroup = $env:EPS_RESOURCE_GROUP, [string]$Environment = '')
     $sqlServer = if ($ConnectionString -match '(?i)Server\s*=\s*(tcp:)?(?<s>[a-z0-9-]+\.database\.windows\.net)') { $Matches.s } else { '<name>.database.windows.net' }
+    # DB-NAME-1 (2.1.92): a new install's database is sqldb-eps - the worker command names it; 'eps' (every older install)
+    # is the worker script's default and stays out of the command
+    $dbArg = if ($ConnectionString -match '(?i)(^|;)\s*(Database|Initial Catalog)\s*=\s*(?<d>[A-Za-z0-9_-]{1,128})\s*(;|$)' -and $Matches.d -ne 'eps') { " -Database $($Matches.d)" } else { '' }
     $base = 'https://invardia.com/support/eps'
     # download the one self-contained file, then run it (a file keeps its #Requires lines - Install needs an elevated shell)
     $line = { param($script, $args0) "Invoke-WebRequest $base/$script.ps1 -OutFile .\$script.ps1; .\$script.ps1 $args0" }
@@ -174,7 +198,7 @@ function Get-EpsWorkerSetup {
         [ordered]@{ step = 2; script = 'Install-EpsHybridWorker'; where = 'On the worker: a domain-joined Windows server (an Azure VM or an Azure Arc-enabled server), elevated'
             what = 'Copies the worker, locks its folder down, writes worker.json (the database and the worker''s name - no secret) and registers the scheduled task ''EntraPolicySuite Hybrid Worker'' (every 5 minutes, as the gMSA). -WhatIf shows every step.'
             needs = 'PowerShell 7; the machine''s managed identity (a VM: Identity on; Arc: built in); the gMSA from step 1.'
-            command = & $line 'Install-EpsHybridWorker' "-GmsaName '<DOMAIN>\gmsa-eps`$' -SqlServer $sqlServer$(if ($Environment) { " -Environment $Environment" })" }
+            command = & $line 'Install-EpsHybridWorker' "-GmsaName '<DOMAIN>\gmsa-eps`$' -SqlServer $sqlServer$dbArg$(if ($Environment) { " -Environment $Environment" })" }
         [ordered]@{ step = 3; script = 'Grant-EpsHybridWorkerAccess'; where = 'Anyone allowed to start a job in the install''s resource group (a browser sign-in)'
             what = 'Gives the worker machine''s managed identity access to the database, in the worker role only (the work packages, its heartbeat, the AD group snapshots).'
             needs = 'The client id of the worker machine''s managed identity (a VM: Identity in the portal; Arc: the server''s enterprise application).'

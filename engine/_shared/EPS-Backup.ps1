@@ -756,6 +756,10 @@ function Invoke-EpsTagRunUndo {
             OldValue = $now; NewValue = $back; Reason = 'Undo'; Persona = $r.Persona; RuleIds = @("$($r.RuleIds)" -split ',' | Where-Object { $_ }); Status = 'Planned'
             OnPremisesSecurityIdentifier = $o.onPremisesSecurityIdentifier; OnPremisesUserPrincipalName = $o.onPremisesUserPrincipalName })
     }
+    # review S/P (2.1.90): the LONG reads (the objects above, Exchange's recipients here) happen BEFORE the undo's run row exists -
+    # a run is judged by its progress only once it is written, so a long read never makes a healthy undo look quiet
+    $mbx = $null; $mbxErr = ''
+    if ($ot -eq 'User' -and $TenantId -and @($changes | Where-Object { $_.Directory -ne 'AD' }).Count) { try { $mbx = Get-EpsExchangeRecipients -TenantId $TenantId } catch { $mbxErr = "$($_.Exception.Message)" } }
     $newRun = [guid]::NewGuid(); $job = $run.Job
     Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $newRun; j = $job; a = $(if ($Approve) { $Actor } else { $null }); u = $RunId; s = (@{ undoOf = "$RunId"; by = $Actor; reason = $Reason } | ConvertTo-Json -Compress) } `
         -Query "INSERT INTO eps.Run (RunId, Job, Mode, Scope, ApprovedBy, UndoOfRunId) VALUES (@id, @j, 'Undo', @s, @a, @u)" | Out-Null
@@ -778,7 +782,7 @@ function Invoke-EpsTagRunUndo {
     } elseif ($changes.Count) {
         $ctx = @{}
         # review Q SF2: every step of a long undo moves its progress (each line is progress) - the tick never sees a healthy undo quiet
-        if ($ot -eq 'User' -and $TenantId -and @($changes | Where-Object { $_.Directory -ne 'AD' }).Count) { & $log 'Info' 'reading the Exchange recipients (a mail-enabled user Graph refuses is written in Exchange)'; try { $ctx.Mailboxes = Get-EpsExchangeRecipients -TenantId $TenantId; & $log 'Info' "Exchange recipients read ($(@($ctx.Mailboxes).Count))" } catch { & $log 'Warning' "Exchange recipients not read ($($_.Exception.Message)) - a mail-enabled user Graph refuses fails" } }
+        if ($ot -eq 'User' -and $TenantId -and @($changes | Where-Object { $_.Directory -ne 'AD' }).Count) { if ($mbxErr) { & $log 'Warning' "Exchange recipients not read ($mbxErr) - a mail-enabled user Graph refuses fails" } else { $ctx.Mailboxes = $mbx; & $log 'Info' "Exchange recipients read before the run ($(@($mbx).Count))" } }
         [void](Write-EpsTagChanges -ConnectionString $ConnectionString -RunId $newRun -Changes @($changes))   # Planned, BEFORE the tenant is changed
         # review Q SF2: written in batches of $script:EpsUndoProgressBatch, a progress line after each (the same writes, the same
         # per-change outcome - Invoke-EpsApplyChanges marks each change it is given)

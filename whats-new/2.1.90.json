@@ -1,0 +1,42 @@
+{
+  "version": "2.1.90",
+  "date": "2026-12-05",
+  "type": "feature",
+  "summary": "Clearer screens: what is wrong and how to fix it.",
+  "new": [
+    {
+      "title": "What is wrong, and how to fix it",
+      "text": "A red count opens Needs your attention: each problem in one line, with Open the run, Run again and Mark as seen. The counts refresh every minute and clear when the job's next real run succeeds."
+    },
+    {
+      "title": "How to fix, on every setup check",
+      "text": "Get started shows for every check a button that creates it, the exact command with your values and who must run it, or a link to where it is set. Each step's heading names what is missing; ready is green."
+    },
+    {
+      "title": "Jobs, tag values and plain words",
+      "text": "Jobs are grouped by area, with Run now and why a job failed. Tag types show their values with Add value; a value already right is marked correct in Entra. Plain words: no error codes or setting keys."
+    },
+    {
+      "title": "Database auditing",
+      "text": "Turns on with the next update (2.1.91): the database then records every sign-in and every change to rights and structure in your Log Analytics workspace, kept 90 days."
+    },
+    {
+      "title": "New Community licence",
+      "text": "The Community edition is now licensed under the PolyForm Shield License 1.0.0. The Pro terms ship only in the Pro package."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Exchange read on large tenants",
+      "text": "Reading Exchange recipients failed on the second page, so the identity report failed and tagging rules that need mailbox data decided nobody. Fixed; such a run now shows as needing attention instead of green."
+    },
+    {
+      "title": "Support sessions limited to 8 hours",
+      "text": "An Invardia support session gets database admin rights for at most 8 hours from when it was first opened, also when it is renewed. A new session starts a new window."
+    },
+    {
+      "title": "Runs that never started",
+      "text": "A job run that Azure scheduled but never started is stopped and closed by the update job and shown in its log."
+    }
+  ]
+}

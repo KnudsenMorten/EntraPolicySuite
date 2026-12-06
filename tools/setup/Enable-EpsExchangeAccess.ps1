@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Gives the Entra Policy Suite engine the Exchange rights: Exchange.ManageAsApp and the Exchange Recipient Administrator role. Nothing else.
@@ -9,6 +10,12 @@
     ./Enable-EpsExchangeAccess.ps1 -TenantId <tenant> -SubscriptionId <sub> -WhatIf
 .LINK
     https://invardia.com/docs/eps/scripts/Enable-EpsExchangeAccess
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: Privileged Role Administrator (or Global Administrator) (the tenant).
+      - Rights of the person running it: Reader (the Entra Policy Suite resource group).
+      - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -17,5 +24,6 @@ param(
     [string]$ResourceGroup = ''
 )
 $ErrorActionPreference = 'Stop'
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Enable-EpsExchangeAccess'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 & (Join-Path $PSScriptRoot 'Grant-EpsEnginePermissions.ps1') -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Exchange -WhatIf:$WhatIfPreference
 exit $LASTEXITCODE

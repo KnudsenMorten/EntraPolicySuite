@@ -260,13 +260,43 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
         @{ Method = 'GET'; Pattern = '^/api/attention$'; Summary = 'What waits for a person or did not complete: the red counts of the menu.'; Public = $true
            Role = 'Reader'; Handler = { param($c, $m)
             New-EpsWebResponse -Body (Get-EpsAttentionCounts -ConnectionString $c.Ctx.ConnectionString) } }
-        @{ Method = 'GET'; Pattern = '^/api/runs$'; Summary = 'The job runs, newest first, one page at a time.'; Body = 'job, status: filters; page, pageSize (at most 500)'; Public = $true
+        @{ Method = 'GET'; Pattern = '^/api/runs$'; Summary = 'The job runs, newest first, one page at a time.'; Body = 'job, status: filters; background: 0 = leave out the background checks (the jobs that run every few minutes by themselves) unless a job is picked; page, pageSize (at most 500)'; Public = $true
            Role = 'Reader'; Handler = { param($c, $m)
             $pg = Get-EpsWebPaging $c.Query
-            $w = 'WHERE (@j = '''' OR Job = @j) AND (@s = '''' OR Status = @s)'
+            # 2.1.90 UX-A: background=0 leaves out the background checks (the Runs page's default) - a job picked is shown
+            $bgOff = "$($c.Query.background)" -eq '0'
+            $w = "WHERE (@j = '' OR Job = @j) AND (@s = '' OR Status = @s)$(if ($bgOff) { " AND (@j <> '' OR Job NOT IN ($((@($script:EpsBackgroundJobs) | ForEach-Object { "N'$_'" }) -join ', ')))" })"
             $p = @{ j = "$($c.Query.job)"; s = "$($c.Query.status)"; k = $pg.Skip; n = $pg.Size }
             New-EpsWebResponse -Body @{ total = Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Scalar -Parameters $p -Query "SELECT COUNT(*) FROM eps.Run $w"
-                rows = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Parameters $p -Query "SELECT RunId, Job, Mode, Status, StartedAtUtc, EndedAtUtc, Objects, Planned, Overwrites, Applied, Failed, Skipped, HeldReason, ApprovedBy FROM eps.Run $w ORDER BY StartedAtUtc DESC OFFSET @k ROWS FETCH NEXT @n ROWS ONLY")) } } }
+                rows = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Parameters $p -Query "SELECT RunId, Job, Mode, Status, StartedAtUtc, EndedAtUtc, Objects, Planned, Overwrites, Applied, Failed, Skipped, HeldReason, ApprovedBy, AckedBy, AckedAtUtc FROM eps.Run $w ORDER BY StartedAtUtc DESC OFFSET @k ROWS FETCH NEXT @n ROWS ONLY")) } } }
+        # 2.1.90 UX-A (owner 2026-12-05 "here it is red, but what is the problem" / "i as admin need ... info about what is
+        # missing"): the runs behind the red Runs count, each with its first error line - the SAME rule as the count
+        @{ Method = 'GET'; Pattern = '^/api/runs/attention$'; Summary = 'The runs that need attention (the red Runs count): each job''s last real run that failed, was held or could not read a source, and runs stuck over 3 hours - with the first error line.'; Public = $true
+           Role = 'Reader'; Handler = { param($c, $m)
+            $rows = @(Get-EpsAttentionRuns -ConnectionString $c.Ctx.ConnectionString)
+            New-EpsWebResponse -Body @{ total = $rows.Count; rows = $rows } } }
+        # 2.1.90 UX-A "Mark as seen": the red of ONE run goes away (the job's next run that fails is red again). eps.Run is
+        # the engine's (the web identity only reads it): applied by the engine from the admin's signed request, audited
+        @{ Method = 'POST'; Pattern = '^/api/runs/(?<id>[0-9a-fA-F-]{36})/ack$'; Summary = 'Mark a failed, held or stuck run as seen: it no longer counts as needing attention (a later run that fails counts again).'; Body = 'reason'; Public = $false
+           Role = 'Admin'; Apply = 'Engine'; Action = 'run.ack'; NeedsReason = $true; Handler = { param($c, $m)
+            $p = @{ id = [guid]$m.id }
+            $run = @(Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Parameters $p -Query 'SELECT RunId, Job, Status, AckedBy, AckedAtUtc, EndedAtUtc FROM eps.Run WHERE RunId = @id')[0]
+            $t = "Run|$($m.id)"
+            if (-not $run) { return New-EpsWebResponse -Status 404 -Body @{ error = 'no such run' } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = 'no such run' } }
+            $t = "Run|$($m.id) ($($run.Job))"
+            # a Succeeded run counts only when it could not read a source (Get-EpsSourceGapFilter); otherwise nothing to see
+            if ("$($run.Status)" -eq 'Succeeded' -and -not [int](Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Scalar -Parameters $p -Query "SELECT COUNT(*) FROM eps.Run r WHERE r.RunId = @id AND $(Get-EpsSourceGapFilter -Alias 'r')")) {
+                return New-EpsWebResponse -Status 409 -Body @{ error = 'this run completed - there is nothing to mark as seen' } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = 'run Succeeded' } }
+            # 2.1.90 review V N1: a run still RUNNING is marked only when it is stuck (over 3 hours, the attention rule) - else
+            # the mark would silence the failure it ends with later; any other status (Cancelled, ...) has nothing to see
+            if ("$($run.Status)" -eq 'Running' -and -not [int](Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Scalar -Parameters $p -Query "SELECT COUNT(*) FROM eps.Run WHERE RunId = @id AND Status = N'Running' AND StartedAtUtc < DATEADD(HOUR, -3, SYSUTCDATETIME())")) {
+                return New-EpsWebResponse -Status 409 -Body @{ error = 'this run is still running - it can be marked as seen once it has failed, or when it runs for more than 3 hours' } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = 'run still running' } }
+            if ("$($run.Status)" -notin 'Failed', 'PartlyFailed', 'Held', 'Running', 'Succeeded') {
+                return New-EpsWebResponse -Status 409 -Body @{ error = "this run ended $("$($run.Status)".ToLowerInvariant()) - there is nothing to mark as seen" } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = "run $($run.Status)" } }
+            # 2.1.91 review Z1: a mark given BEFORE the run ended (it was stuck) does not count once it has ended - it can be marked again
+            if ($run.AckedAtUtc -is [datetime] -and -not ($run.EndedAtUtc -is [datetime] -and $run.AckedAtUtc -lt $run.EndedAtUtc)) { return New-EpsWebResponse -Body @{ ok = $true; text = "Already marked as seen by $($run.AckedBy)." } -Audit @{ Target = $t; Outcome = 'ok'; OutcomeText = 'already seen' } }
+            [void](Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -NonQuery -Parameters @{ id = [guid]$m.id; by = "$($c.Caller.identity)" } -Query 'UPDATE eps.Run SET AckedBy = @by, AckedAtUtc = SYSUTCDATETIME() WHERE RunId = @id AND (AckedAtUtc IS NULL OR (EndedAtUtc IS NOT NULL AND AckedAtUtc < EndedAtUtc))')
+            New-EpsWebResponse -Body @{ ok = $true; text = 'Marked as seen - it no longer counts as needing attention. The next run that fails counts again.' } -Audit @{ Target = $t; Before = @{ status = "$($run.Status)" }; After = @{ ackedBy = "$($c.Caller.identity)" } } } }
         @{ Method = 'GET'; Pattern = '^/api/runs/(?<id>[0-9a-fA-F-]{36})$'; Summary = 'One run: its counts, its log and its tag changes by status.'; Public = $true
            Role = 'Reader'; Handler = { param($c, $m)
             $p = @{ id = [guid]$m.id }
@@ -329,7 +359,16 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
         @{ Method = 'GET'; Pattern = '^/api/jobs$'; Summary = 'The jobs with their schedule, on / off and last run, and the latest 200 job requests.'; Public = $true
            Role = 'Reader'; Handler = { param($c, $m)
             $impl = @{}; foreach ($d in Get-EpsDefaultJobSchedule) { $impl[$d.Job] = [bool]$d.Implemented }
-            $rows = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Query 'SELECT s.Job, s.Schedule, s.Enabled, s.LastStartedUtc, s.LastStartResult, r.Status AS LastStatus, r.StartedAtUtc AS LastRunUtc FROM eps.JobSchedule s OUTER APPLY (SELECT TOP (1) Status, StartedAtUtc FROM eps.Run WHERE Job = s.Job ORDER BY StartedAtUtc DESC) r WHERE s.Job <> N''UpdateNowForce'' ORDER BY s.Job'))   # (UPDATE-NOW-FORCE-1 round 5: the forced order's state row is no job)
+            # 2.1.90 UX-A (owner 2026-12-05 "here it is red, but what is the problem"): the last status is the last REAL run's
+            # (Get-EpsRealRunFilter - the rule of the red count), with its run id, held reason, first error line and whether
+            # someone marked it seen; LastAnyRunUtc = the newest run of any kind (a Preview, a test run)
+            $rows = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Query "SELECT s.Job, s.Schedule, s.Enabled, s.LastStartedUtc, s.LastStartResult, r.Status AS LastStatus, r.StartedAtUtc AS LastRunUtc, r.RunId AS LastRunId, r.Mode AS LastMode, r.HeldReason AS LastHeldReason, r.AckedAtUtc AS LastAckedAtUtc, e.Message AS LastError, CASE WHEN r.Status = N'Succeeded' AND $(Get-EpsSourceGapFilter -Alias 'r') THEN r.SummaryJson END AS LastSummaryGap, z.StartedAtUtc AS LastAnyRunUtc FROM eps.JobSchedule s OUTER APPLY (SELECT TOP (1) x.RunId, x.Job, x.Mode, x.Status, x.StartedAtUtc, x.HeldReason, x.AckedAtUtc, x.SummaryJson FROM eps.Run x WHERE x.Job = s.Job AND $(Get-EpsRealRunFilter -Alias 'x') ORDER BY x.StartedAtUtc DESC) r OUTER APPLY (SELECT TOP (1) l.Message FROM eps.RunLog l WHERE l.RunId = r.RunId AND l.Level = N'Error' AND r.Status IN (N'Failed', N'PartlyFailed', N'Held') ORDER BY l.AtUtc, l.Seq) e OUTER APPLY (SELECT TOP (1) y.StartedAtUtc FROM eps.Run y WHERE y.Job = s.Job ORDER BY y.StartedAtUtc DESC) z WHERE s.Job <> N'UpdateNowForce' ORDER BY s.Job"))   # (UPDATE-NOW-FORCE-1 round 5: the forced order's state row is no job)
+            foreach ($r in $rows) {
+                # the sources the last run could not read (the whole summary is not sent - it can be large)
+                $gap = if ($r.LastSummaryGap -is [string]) { ConvertTo-EpsSourceGap -SummaryJson $r.LastSummaryGap }
+                $r.PSObject.Properties.Remove('LastSummaryGap'); $r | Add-Member -NotePropertyName LastUnread -NotePropertyValue $gap
+                if ($r.LastError -is [string] -and $r.LastError.Length -gt 400) { $r.LastError = "$($r.LastError)".Substring(0, 400) + '...' }
+            }
             # ADMIN-WALK: the next start per job (an off or manual job has none), in the install's time zone
             $tzn = "$(Get-EpsSetting -ConnectionString $c.Ctx.ConnectionString -Name 'Platform.TimeZone' -Default 'UTC')"; $now0 = [datetime]::UtcNow
             $tzo = try { [TimeZoneInfo]::FindSystemTimeZoneById($tzn) } catch { $tzn = 'UTC'; [TimeZoneInfo]::Utc }
@@ -375,8 +414,12 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
                 $scope = $sc.Scope
             }
             $rq = New-EpsSignedJobRequest -Ctx $c -Job $def.Job -Mode $mode -Scope $scope
-            $on = if ($scope) { if ($scope.Kind -eq 'Objects') { " on $($scope.Values.Count) named object(s)" } else { " on $($scope.Property) like $($scope.Pattern)" } } else { ' on everyone' }
-            New-EpsWebResponse -Status 202 -Body @{ requestId = $rq; text = "Requested: the scheduler starts $($def.Job) ($mode$on) within 5 minutes." } -Audit @{ Target = "Job|$($def.Job)"; After = @{ requestId = $rq; mode = $mode; scope = $scope }; WhatIf = ($mode -eq 'Preview') } } }
+            # 2.1.90 UX-C (owner 2026-12-05 "messages is not customer fiendly"): the job's name, who, when and what it does - no
+            # internal job name, no "the scheduler" as the subject
+            $jobWords = Get-EpsJobDisplayName -Job $def.Job
+            $who = if ($sot) { if ($scope) { " on the chosen $(if ($sot -eq 'User') { 'people' } else { 'devices' })" } else { ' on everyone' } } else { '' }
+            $what = if ($mode -eq 'Preview') { ' (preview, nothing written)' } elseif ($sot) { ' (writes tags)' } else { '' }
+            New-EpsWebResponse -Status 202 -Body @{ requestId = $rq; text = "$jobWords will run$who within 5 minutes$what." } -Audit @{ Target = "Job|$($def.Job)"; After = @{ requestId = $rq; mode = $mode; scope = $scope }; WhatIf = ($mode -eq 'Preview') } } }
         # a job's schedule and on / off (DESIGN §4 "every schedule is a setting the customer can change in the GUI";
         # owner 2026-10-31 TAG-TRIGGER: "i must be able to configure this in the patform for both users + device tagging")
         @{ Method = 'PUT'; Pattern = '^/api/jobs/(?<job>[A-Za-z]{2,40})/schedule$'; Summary = 'Change the schedule of a job and switch it on or off.'; Body = 'schedule: daily 01:00, weekly sun 19:00, every 3h, every 15m or manual; enabled: true / false'; Public = $true
@@ -408,12 +451,15 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
             # "Matched" (RULES-UX, owner 2026-10-31 "love it"): the objects each rule decided in the last run on everyone
             $last = @(Invoke-EpsSql -ConnectionString $c.Ctx.ConnectionString -Parameters @{ j = $job } -Query "SELECT TOP 1 RunId, Mode, StartedAtUtc, SummaryJson FROM eps.Run WHERE Job = @j AND Scope IS NULL AND Status IN ('Succeeded', 'PartlyFailed', 'Held') AND SummaryJson LIKE '%`"Matched`"%' ORDER BY StartedAtUtc DESC")[0]
             $matched = if ($last) { try { ($last.SummaryJson | ConvertFrom-Json).Matched } catch { $null } }
+            # 2.1.90 UX-A (owner 2026-12-05 "the 0 matched seems wrong"): the sources that run could not read - the rules that
+            # need them decided nobody, so their Matched counts are too low (the page says so)
+            $mGap = if ($last) { ConvertTo-EpsSourceGap -SummaryJson "$($last.SummaryJson)" }
             $rows = foreach ($k in $cards) {
                 $o = [ordered]@{}; foreach ($n in $k.Keys) { $o[$n] = $k[$n] }; $o.UpdatedAtUtc = ConvertTo-EpsWebTime $k.UpdatedAtUtc
                 $o.Matched = if ($matched) { [int]($matched."$($k.RuleId)") } else { $null }
                 $o.Hints = @(if ($byRule -and $byRule["$($k.RuleId)"]) { $byRule["$($k.RuleId)"] | ForEach-Object { [ordered]@{ code = $_.Code; text = $_.Text } } }); $o }
             New-EpsWebResponse -Body @{ objectType = $ot; rows = @($rows); ruleSet = 'default'; queueOn = (Test-EpsCommitQueueOn -ConnectionString $c.Ctx.ConnectionString)
-                matchedRun =$(if ($matched) { [ordered]@{ runId = "$($last.RunId)"; mode = $last.Mode; startedAtUtc = (ConvertTo-EpsWebTime $last.StartedAtUtc) } })
+                matchedRun =$(if ($matched) { [ordered]@{ runId = "$($last.RunId)"; mode = $last.Mode; startedAtUtc = (ConvertTo-EpsWebTime $last.StartedAtUtc); unread = $mGap } })
                 tagTypes = @(foreach ($t in @($x.TagTypes.Values | Where-Object ObjectType -eq $ot | Sort-Object Name)) { [ordered]@{ name = $t.Name; enabled = [bool]$t.Enabled; valueMode = $t.ValueMode; attribute = $t.Attribute
                     values = @($x.Values["${ot}:$($t.Name)"] | Where-Object { $_ } | ForEach-Object { [ordered]@{ value = $_.Value; isPattern = [bool]$_.IsPattern; description = $_.Description } }) } })
                 conditionTypes = @(foreach ($d in @($x.Catalog.Values | Where-Object ObjectType -eq $ot | Sort-Object Id)) { [ordered]@{ id = $d.Id; description = $d.Description; kind = $d.Kind; operator = $d.Operator; shipped = [bool]$d.Shipped; modifiesValue = [bool]$d.ModifiesValue } })
@@ -444,7 +490,7 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
             $how = if ("$($c.Body.how)") { "$($c.Body.how)" } else { 'Test' }
             if ($how -notin 'Test', 'Apply') { return & $no 400 'how: Test (nothing is written) or Apply (to this scope only)' }
             # PREVIEW-WHEN-OFF (2.1.88): a Test writes nothing and runs while the feature is off; Apply to the scope needs it on
-            if ($how -eq 'Apply' -and "$(Get-EpsSetting -ConnectionString $cs -Name "$job.Enabled" -Default 'false')" -ne 'true') { return & $no 400 "$job is switched off (Settings)" }
+            if ($how -eq 'Apply' -and "$(Get-EpsSetting -ConnectionString $cs -Name "$job.Enabled" -Default 'false')" -ne 'true') { return & $no 400 (Get-EpsSwitchedOffText -Key "$job.Enabled") }   # 2.1.90 UX-C: plain words
             if ($how -eq 'Apply' -and -not "$($c.Body.reason)".Trim()) { return & $no 400 'Apply to this scope writes tags: give a reason' }
             # ADMIN-WALK: "Test these staged changes" - the commit queue's waiting rule changes, in memory; a TEST only (tags are
             # never written from rules that are not committed)
@@ -548,7 +594,7 @@ WHERE q.Job = N'Config' AND q.NoticeSentAtUtc IS NULL AND q.Status IN (N'Done', 
             if (-not $r -or -not $r.IsTest) { return & $no 404 'no such test run' }
             if (-not "$($c.Body.reason)".Trim()) { return & $no 400 'Go live writes tags on everyone: give a reason' }
             $ot = if ($r.Job -eq 'UserTagging') { 'User' } else { 'Device' }
-            if ("$(Get-EpsSetting -ConnectionString $cs -Name "$($r.Job).Enabled" -Default 'false')" -ne 'true') { return & $no 400 "$($r.Job) is switched off (Settings)" }
+            if ("$(Get-EpsSetting -ConnectionString $cs -Name "$($r.Job).Enabled" -Default 'false')" -ne 'true') { return & $no 400 (Get-EpsSwitchedOffText -Key "$($r.Job).Enabled") }   # 2.1.90 UX-C: plain words
             if ($r.Status -notin 'Succeeded', 'PartlyFailed') { return & $no 409 "the test run is $($r.Status) - only a finished test run goes live" }
             if (@($r.Scope.TagTypes | Where-Object { $_ }).Count) { return & $no 409 'the test covered only some tag types - test all tag types before you go live' }
             $cur = Get-EpsTagRuleSetHash -ConnectionString $cs -ObjectType $ot
@@ -1297,7 +1343,11 @@ FROM eps.PendingChange p WHERE p.Status = 'Applied' AND p.CommitId IS NOT NULL G
                 breakGlass = @(ConvertTo-EpsWebValue (Get-EpsBreakGlassAccounts -ConnectionString $cs))
                 method = "$(Get-EpsSetting -ConnectionString $cs -Name 'CA.GroupTargetingMethod' -Default '')"; methods = @((Get-EpsCaTemplateCatalog).groupTargetingMethods)
                 # ADMIN-WALK-2 N6: the "Fix it" commands, runnable, with this install's values (never "-?")
-                fixCommands = (Get-EpsOnboardFixCommands -TenantId "$($c.Ctx.AuthConfig.TenantId)" -Recipients "$(Get-EpsSetting -ConnectionString $cs -Name 'Mail.Recipients' -Default '')") } } }
+                # 2.1.90 UX-B (owner 2026-12-05 "... or cmdlets on how t fix"): with the sender when set and the hybrid worker's commands
+                fixCommands = (Get-EpsOnboardFixCommands -TenantId "$($c.Ctx.AuthConfig.TenantId)" -Recipients "$(Get-EpsSetting -ConnectionString $cs -Name 'Mail.Recipients' -Default '')" -Sender "$(Get-EpsSetting -ConnectionString $cs -Name 'Mail.Sender' -Default '')" -ConnectionString $cs)
+                # 2.1.90 UX-B: the policies the break-glass exclusion check names, with their id - each a link to its policy page
+                # (the same rows as the check's, from the last read; reads only)
+                breakGlassPolicies = @(ConvertTo-EpsWebValue (Invoke-EpsSql -ConnectionString $cs -Query "SELECT TOP (50) PolicyId, DisplayName FROM eps.CaPolicy WHERE JSON_VALUE(ReviewJson, '$.breakGlass.ok') = 'false' AND ISNULL(JSON_VALUE(ReviewJson, '$.breakGlass.enforced'), 'true') <> 'false' ORDER BY DisplayName")) } } }
         @{ Method = 'POST'; Pattern = '^/api/onboarding/check$'; Summary = 'Check every onboarding step against the tenant now (reads only).'; Body = 'reason'; Public = $false
            Role = 'Admin'; Apply = 'Engine'; Action = 'onboarding.check'; NeedsReason = $true; Handler = { param($c, $m)
             if (-not (Get-Command Invoke-EpsOnboardingCheck -ErrorAction SilentlyContinue)) { return New-EpsWebError 500 'only the engine checks the tenant' }
@@ -1332,6 +1382,34 @@ FROM eps.PendingChange p WHERE p.Status = 'Applied' AND p.CommitId IS NOT NULL G
            Role = 'SuperAdmin'; Apply = 'Engine'; Action = 'onboarding.trusted'; NeedsReason = $true; Handler = { param($c, $m) Invoke-EpsOnboardRoute -Context $c -Action 'trusted' } }
         @{ Method = 'POST'; Pattern = '^/api/onboarding/breakglass$'; Summary = 'Create the break-glass accounts of the list that are not in the tenant, as v1 does (the password is never shown or kept).'; Body = 'names: user principal names (empty = every missing one); reason'; Public = $false
            Role = 'SuperAdmin'; Apply = 'Engine'; Action = 'onboarding.breakglass'; NeedsReason = $true; Handler = { param($c, $m) Invoke-EpsOnboardRoute -Context $c -Action 'breakglass' } }
+        # WIZARD-1 (framework §12.4, 2.1.89): Get Started as ONE page of 17 steps - each step's settings (saved through PUT
+        # /api/settings/{key}, the Settings page's own route) and whether it is done, computed from the data (EPS-Wizard.ps1)
+        @{ Method = 'GET'; Pattern = '^/api/getstarted$'; Summary = 'Get Started: the steps, which are done (computed from the data), the open required steps and the support state.'; Public = $false
+           Role = 'Reader'; Handler = { param($c, $m) New-EpsWebResponse -Body (Get-EpsWizardState -ConnectionString $c.Ctx.ConnectionString) } }
+        # PEOPLE-SEARCH-1 (framework §12.4d, 2.1.89): the pickers search Entra Policy Suite's OWN store (SQL only - the web
+        # app makes no Graph call); a typed name it does not hold is ONE validated lookup row the engine answers. No store
+        # yet = 503 directory-unavailable, never an empty "nobody found".
+        @{ Method = 'GET'; Pattern = '^/api/directory/find$'; Summary = 'Find users, groups, devices, applications or verified domains in Entra Policy Suite''s own directory list.'; Body = 'kind: user, group, device, application or domain (comma separated); q: part of the name; mail: 1 = only entries with a mail address'; Public = $false
+           Role = 'Reader'; Handler = { param($c, $m)
+            $kinds = @("$($c.Query.kind)" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+            if (-not $kinds.Count -or @($kinds | Where-Object { $_ -notin 'user', 'group', 'device', 'application', 'domain' }).Count) { return New-EpsWebError 400 'kind: user, group, device, application or domain' }
+            if ("$($c.Query.q)".Length -gt 100) { return New-EpsWebError 400 'q: at most 100 characters' }
+            $f = Find-EpsDirectoryObjects -ConnectionString $c.Ctx.ConnectionString -Kind $kinds -Text "$($c.Query.q)" -MailOnly:("$($c.Query.mail)" -eq '1')
+            if (-not $f.Available) { return New-EpsWebResponse -Status 503 -Body @{ error = 'directory-unavailable'; text = 'The directory list is not filled yet: the engine fills it at its next daily collect, and an Admin can look a name up now.' } }
+            New-EpsWebResponse -Body @{ rows = @($f.Rows); lookup = $f.Lookup } } }
+        @{ Method = 'POST'; Pattern = '^/api/directory/lookup$'; Summary = 'Ask the engine to look one typed name up in the tenant (reads only); the answer lands in the directory list in about a minute.'; Body = 'kind: user, group, device, application or domain; q: the name, its start, a user principal name or an id'; Public = $false
+           Role = 'Admin'; Action = 'directory.lookup'; Handler = { param($c, $m)
+            $k = "$($c.Body.kind)"; $t = "Directory|$k"
+            $r = Add-EpsDirectoryLookup -ConnectionString $c.Ctx.ConnectionString -Kind $k -Text "$($c.Body.q)" -RequestedBy $c.Caller.identity
+            if ($r.Result -eq 'refused') { return New-EpsWebResponse -Status 400 -Body @{ error = "$($r.Text)" } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = "$($r.Text)" } }
+            if ($r.Result -eq 'rate') { return New-EpsWebResponse -Status 429 -Body @{ error = "$($r.Text)" } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = "$($r.Text)" } }
+            if ($r.Result -eq 'queued') { [void](Send-EpsWake) }   # FAST-START: the engine answers within about a minute (else at its 5-minute check)
+            New-EpsWebResponse -Body @{ ok = $true; result = $r.Result; lookupId = $r.LookupId; text = "$($r.Text)" } -Audit @{ Target = $t; After = @{ kind = $k; result = $r.Result; lookupId = $r.LookupId } } } }
+        # WIZARD-1 "every field with a known set of values is a searchable list": the known lists that are not directory objects
+        @{ Method = 'GET'; Pattern = '^/api/pick$'; Summary = 'A list a setting is picked from: the tag values, or the identity report''s tag columns.'; Body = 'list: tagValue or reportColumn'; Public = $false
+           Role = 'Reader'; Handler = { param($c, $m)
+            $l = "$($c.Query.list)"; if ($l -notin 'tagValue', 'reportColumn') { return New-EpsWebError 400 'list: tagValue or reportColumn' }
+            New-EpsWebResponse -Body @{ rows = @(Get-EpsPickList -ConnectionString $c.Ctx.ConnectionString -List $l) } } }
         # CA-GROUPS (owner 2026-11-05: "make sure to also include the underlying groups that must be provisioned and managed";
         # "Yes, Group.ReadWrite.All"; V1-PARITY): the groups the policies use, as v1 makes them. The page and the preview read
         # SQL only; every change is a SuperAdmin's request, applied by the engine (EPS-GroupWrite.ps1), read back, journaled
@@ -1589,7 +1667,7 @@ FROM eps.PendingChange p WHERE p.Status = 'Applied' AND p.CommitId IS NOT NULL G
             # V1-PARITY P12: an SMTP relay (Mail.Mode = smtp) is a set-up mail too - its server must be set; the From is
             # Mail.Sender in both modes (ONE-SENDER-1 A)
             $smtpOk = $cfg.Mode -eq 'smtp' -and $cfg.SmtpServer -and $cfg.Sender
-            if (-not $smtpOk -and ($cfg.Mode -ne 'sharedMailbox' -or -not $cfg.Sender)) { return New-EpsWebResponse -Status 400 -Body @{ error = 'alert mail is not set up (Mail.Mode / Mail.Sender) - run Initialize-EpsMailSender.ps1 (with -SmtpRelay for an SMTP relay)' } -Audit @{ Target = 'Mail'; Outcome = 'refused'; OutcomeText = 'mail not set up' } }
+            if (-not $smtpOk -and ($cfg.Mode -ne 'sharedMailbox' -or -not $cfg.Sender)) { return New-EpsWebResponse -Status 400 -Body @{ error = 'alert mail is not set up yet - a SuperAdmin runs Initialize-EpsMailSender.ps1 (add -SmtpRelay for an SMTP relay), then Settings > Alert mail shows the sender' } -Audit @{ Target = 'Mail'; Outcome = 'refused'; OutcomeText = 'mail not set up' } }
             $from = $cfg.Sender
             $rq = New-EpsSignedJobRequest -Ctx $c -Job 'TamperMonitor' -Mode 'Preview' -Scope @{ testMail = $true }
             New-EpsWebResponse -Status 202 -Body @{ requestId = $rq; text = "Requested: the engine sends a test mail from $from to $(@($cfg.Recipients) -join ', ') within 5 minutes (Jobs > Requests shows the result)." } -Audit @{ Target = "Mail|$from"; After = @{ requestId = $rq; recipients = @($cfg.Recipients) } } } }
@@ -1619,10 +1697,11 @@ FROM eps.PendingChange p WHERE p.Status = 'Applied' AND p.CommitId IS NOT NULL G
             # four-eyes (PIM's PendingSecondApprover): 'all' = nobody commits a change they staged themselves
             if ("$(Get-EpsSetting -ConnectionString $cs -Name 'CommitQueue.SecondApprover' -Default 'off')" -eq 'all') {
                 $own = @($pend | Where-Object { [string]::Equals([string]$_.StagedBy, [string]$c.Caller.identity, [StringComparison]::OrdinalIgnoreCase) })
-                if ($own.Count) { return New-EpsWebResponse -Status 403 -Body @{ error = "a second approver is required (CommitQueue.SecondApprover): another admin must commit your own change(s) #$(@($own.Id) -join ', #')" } -Audit @{ Target = 'PendingChange'; Outcome = 'refused'; OutcomeText = 'second approver required'; Guard = $true } }
+                if ($own.Count) { return New-EpsWebResponse -Status 403 -Body @{ error = "a second approver is required (Settings > Commit queue): another admin must commit your own change(s) #$(@($own.Id) -join ', #')" } -Audit @{ Target = 'PendingChange'; Outcome = 'refused'; OutcomeText = 'second approver required'; Guard = $true } }
             }
             $r = Invoke-EpsCommitQueue -Commit $c -Ids $ids -Reason "$($c.Body.reason)"
-            $txt = "Committed $($r.Applied) change(s)$(if ($r.Failed) { ", $($r.Failed) FAILED (see the queue)" }). $(@($r.Runs | ForEach-Object text) -join ' ')"
+            # 2.1.90 (owner 2026-12-05 "messages is not customer fiendly"): plain words, no route or internal job names
+            $txt = "$(if ($r.Applied -eq 1) { '1 change committed' } else { "$($r.Applied) changes committed" })$(if ($r.Failed) { "; $($r.Failed) could not be committed - see the Commit queue" }). $(@($r.Runs | ForEach-Object text) -join ' ')".Trim()
             New-EpsWebResponse -Status $(if ($r.Applied) { 200 } else { 409 }) -Body @{ ok = [bool]$r.Applied; commitId = "$($r.CommitId)"; items = $r.Items; runs = $r.Runs; text = $txt; error = $(if (-not $r.Applied) { $txt }) } `
                 -Audit @{ Target = "Commit|$($r.CommitId)"; After = @{ ids = $ids; applied = $r.Applied; failed = $r.Failed; runs = $r.Runs }; Outcome = $(if ($r.Failed -and -not $r.Applied) { 'error' } else { 'ok' }); OutcomeText = $txt } } }
         @{ Method = 'POST'; Pattern = '^/api/queue/discard$'; Summary = 'Discard staged changes. Nothing is written.'; Body = 'ids: the staged changes'; Public = $true
@@ -1816,7 +1895,7 @@ function Get-EpsApiReference {
     param([ValidateSet('Full', 'Public')][string]$Audience = 'Full', [string]$Role, [string]$Version)
     $areas = [ordered]@{ overview = 'Overview'; attention = 'Overview'; rules = 'Rules'; tagging = 'Test runs'; identity = 'Identity report'; queue = 'Commit queue'; tagtypes = 'Tag types and conditions'; conditions = 'Tag types and conditions'
         jobs = 'Jobs'; requests = 'Jobs'; scopes = 'Jobs'; mail = 'Jobs'; 'security-image-releases' = 'Jobs'; runs = 'Runs and changes'; changes = 'Runs and changes'; ca = 'CA Policy Analyzer'; capolicies = 'Conditional Access'; catemplates = 'Conditional Access'; groups = 'Conditional Access'; directory = 'Conditional Access'; tamper = 'Tamper'
-        worker = 'Hybrid worker'; 'optional-components' = 'Optional components'; settings = 'Settings'; onboarding = 'Get started'; breakglass = 'Get started'; v1import = 'Get started'; access = 'Access'; audit = 'Audit'; backups = 'Backups and undo'; commits = 'Backups and undo'; config = 'Settings'; license = 'License'; me = 'App'; version = 'App'; whatsnew = 'App'; reference = 'App'; pro = 'Pro features' }
+        worker = 'Hybrid worker'; 'optional-components' = 'Optional components'; settings = 'Settings'; pick = 'Settings'; onboarding = 'Get started'; getstarted = 'Get started'; breakglass = 'Get started'; v1import = 'Get started'; access = 'Access'; audit = 'Audit'; backups = 'Backups and undo'; commits = 'Backups and undo'; config = 'Settings'; license = 'License'; me = 'App'; version = 'App'; whatsnew = 'App'; reference = 'App'; pro = 'Pro features' }
     $errorText = [ordered]@{ '400' = 'the input is refused (the answer says why)'; '401' = 'not signed in'; '403' = 'not allowed'; '404' = 'not found'
         '409' = 'a conflict: it changed meanwhile, or it is not in a state that allows this - reload'; '413' = 'too large - narrow the filter or the file'; '500' = 'internal error (the answer carries a correlation id)' }
     $rows = foreach ($r in Get-EpsWebRoutes) {
@@ -1986,10 +2065,104 @@ function Get-EpsCaPolicyActivity {
     $out
 }
 
+# 2.1.90 UX-A (owner 2026-12-05 "here it is red, but what is the problem" / "if a job has cleared, then it must clear the
+# red"): ONE definition of "a job needs attention", used by the red count (Get-EpsAttentionCounts) AND the list behind it
+# (GET /api/runs/attention), so the two can never disagree.
+#   - a job is judged by its LATEST run on everyone (Scope IS NULL) that is real (Mode Apply / Undo): a Preview someone
+#     tried, or a test run on a few people, never hides a failed real run and never makes a job red
+#   - the jobs that only ever run as Preview (they write nothing: the identity report, the sign-in methods, the CA options,
+#     the analyzer, the update check) and the tamper monitor (a quick Preview check every 15 minutes, a full one now and
+#     then) are judged by their latest run whatever its mode; the analyzer (a run per monitor / policy list) and the
+#     update check (an image-only run carries a scope) whatever its scope
+#   - a tagging job that is SET to Preview (<Job>.Mode is not Apply) runs Preview on its schedule: those runs are its real ones
+#   - counted: that run Failed / PartlyFailed / Held, or it Succeeded but a SOURCE was not read (owner 2026-12-05 "the 0
+#     matched seems wrong": Exchange could not be read, the rules that need it decided nobody and left the tags as they
+#     were - the run said Succeeded and nothing on screen said so). That is the tag run's own SummaryJson: UnknownTags > 0
+#     with the code eps-src-0101 (a source not read, TRUST-1 point 3), the source named by its Unavailable key. The run's
+#     status is NOT changed. And nobody marked it seen (eps.Run.AckedAtUtc, per run: the next run that fails is red
+#     again); plus any run still Running after 3 hours (stuck)
+$script:EpsAttentionAnyModeJobs = @('TamperMonitor', 'SignInMethods', 'IdentityReport', 'CaOptions', 'CAPolicyAnalyzer', 'Update')
+$script:EpsAttentionAnyScopeJobs = @('CAPolicyAnalyzer', 'Update')
+# the background checks the Runs page hides by default (GET /api/runs?background=0) - the same list as app.js BACKGROUND_JOBS
+$script:EpsBackgroundJobs = @('Tick', 'Config', 'SupportAccess', 'SignInMethods', 'TamperMonitor', 'Wake')
+function Get-EpsRealRunFilter {
+    # PURE. The SQL condition "this run judges its job" (the rule above) on the eps.Run alias -Alias - the Jobs page's last
+    # status and the attention list use the SAME text
+    param([string]$Alias = 'r')
+    $list = { param($a) (@($a) | ForEach-Object { "N'$_'" }) -join ', ' }
+    "($Alias.Scope IS NULL OR $Alias.Job IN ($(& $list $script:EpsAttentionAnyScopeJobs))) AND ($Alias.Mode IN (N'Apply', N'Undo') OR $Alias.Job IN ($(& $list $script:EpsAttentionAnyModeJobs)) OR ($Alias.Job IN (N'UserTagging', N'DeviceTagging') AND ISNULL((SELECT TOP (1) CONVERT(NVARCHAR(20), st0.Value) FROM eps.Setting st0 WHERE st0.Name = $Alias.Job + N'.Mode'), N'Preview') <> N'Apply'))"
+}
+function Get-EpsSourceGapFilter {
+    # PURE. The SQL condition "this tagging run could not read a source" on the eps.Run alias -Alias: its SummaryJson carries
+    # the code eps-src-0101 and UnknownTags > 0 (the JSON is read only when it IS JSON - a Tick's summary is a list)
+    param([string]$Alias = 'r')
+    "($Alias.Job IN (N'UserTagging', N'DeviceTagging') AND $Alias.SummaryJson LIKE N'%eps-src-0101%' AND CASE WHEN ISJSON($Alias.SummaryJson) = 1 THEN TRY_CONVERT(INT, JSON_VALUE($Alias.SummaryJson, N'`$.UnknownTags')) END > 0)"
+}
+function ConvertTo-EpsSourceGap {
+    <# PURE. A tag run's SummaryJson -> @{ UnknownTags; Sources = the sources not read, in words ("Exchange recipients") }, or
+       $null when every source was read. The words are the Unavailable keys without "were not read ..." (a condition that
+       failed, or an unknown condition type, is not a source); without such a key the stable ids of Sources. #>
+    param([AllowNull()][AllowEmptyString()][string]$SummaryJson)
+    if (-not "$SummaryJson".Trim()) { return $null }
+    $j = try { $SummaryJson | ConvertFrom-Json } catch { $null }
+    if ($j -isnot [pscustomobject] -or [int]"0$($j.UnknownTags)" -le 0 -or @($j.Codes) -notcontains 'eps-src-0101') { return $null }
+    $names = @(if ($j.Unavailable) { foreach ($k in @($j.Unavailable.PSObject.Properties.Name)) {
+        if ("$k" -like 'the condition * failed' -or "$k" -like 'unknown condition type *') { continue }
+        ("$k" -replace '\s+(were|was)\s+not\s+read.*$', '' -replace '\s+not\s+read.*$', '').Trim() } })
+    if (-not $names.Count) { $names = @(@($j.Sources) | Where-Object { $_ } | ForEach-Object { "$_" }) }
+    [ordered]@{ UnknownTags = [int]$j.UnknownTags; Sources = @($names | Where-Object { $_ } | Select-Object -Unique) }
+}
+function Get-EpsAttentionRunSql {
+    # PURE. The rows that need attention: RunId, Job, Mode, Status, StartedAtUtc, EndedAtUtc, HeldReason, SummaryJson (only
+    # for an 'unread' row), Kind (failed | unread = a source not read | stuck), FirstError (the run's first Error log line;
+    # for an 'unread' row its first "... not read ..." warning), Schedule, ScheduleEnabled. No ORDER BY: the count wraps it.
+    @'
+SELECT a.RunId, a.Job, a.Mode, a.Status, a.StartedAtUtc, a.EndedAtUtc, a.HeldReason, a.Kind,
+       CASE WHEN a.Kind = N'unread' THEN a.SummaryJson END AS SummaryJson, COALESCE(e.Message, w.Message) AS FirstError, sc.Schedule, sc.Enabled AS ScheduleEnabled
+FROM (
+    SELECT j.RunId, j.Job, j.Mode, j.Status, j.StartedAtUtc, j.EndedAtUtc, j.HeldReason, j.SummaryJson,
+           CASE WHEN j.Status IN (N'Failed', N'PartlyFailed', N'Held') THEN N'failed' ELSE N'unread' END AS Kind
+    FROM (
+        SELECT r.RunId, r.Job, r.Mode, r.Status, r.StartedAtUtc, r.EndedAtUtc, r.HeldReason, r.SummaryJson, r.AckedAtUtc,
+               ROW_NUMBER() OVER (PARTITION BY r.Job ORDER BY r.StartedAtUtc DESC, r.RunId DESC) AS rn
+        FROM eps.Run r
+        WHERE #REAL#
+    ) j
+    WHERE j.rn = 1 AND (j.AckedAtUtc IS NULL OR (j.EndedAtUtc IS NOT NULL AND j.AckedAtUtc < j.EndedAtUtc))   -- 2.1.91 (review X of 2.1.90): a mark given while it ran (stuck) does not hide how it ENDED
+      AND (j.Status IN (N'Failed', N'PartlyFailed', N'Held') OR (j.Status = N'Succeeded' AND #GAP#))
+    UNION ALL
+    SELECT x.RunId, x.Job, x.Mode, x.Status, x.StartedAtUtc, x.EndedAtUtc, x.HeldReason, NULL, N'stuck'
+    FROM eps.Run x
+    WHERE x.Status = N'Running' AND x.StartedAtUtc < DATEADD(HOUR, -3, SYSUTCDATETIME()) AND x.AckedAtUtc IS NULL
+) a
+OUTER APPLY (SELECT TOP (1) l.Message FROM eps.RunLog l WHERE l.RunId = a.RunId AND l.Level = N'Error' ORDER BY l.AtUtc, l.Seq) e
+OUTER APPLY (SELECT TOP (1) l.Message FROM eps.RunLog l WHERE a.Kind = N'unread' AND l.RunId = a.RunId AND l.Level = N'Warning' AND l.Message LIKE N'% not read%' ORDER BY l.AtUtc, l.Seq) w
+LEFT JOIN eps.JobSchedule sc ON sc.Job = a.Job
+'@.Replace('#REAL#', (Get-EpsRealRunFilter -Alias 'r')).Replace('#GAP#', (Get-EpsSourceGapFilter -Alias 'j'))
+}
+
+function Get-EpsAttentionRuns {
+    # 2.1.90 UX-A: the runs that need attention as the page shows them (GET /api/runs/attention), newest first. Unread = the
+    # sources a tag run could not read and the tags it left as they were ({ UnknownTags; Sources }); ManualOnly = nothing
+    # starts it by itself (schedule 'manual', switched off, or no schedule row) - only Run now
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $s = { param($v) if ($null -eq $v -or $v -is [DBNull]) { $null } else { "$v" } }
+    $cut = { param($v, $n) $t = & $s $v; if ($t -and $t.Length -gt $n) { $t.Substring(0, $n) + '...' } else { $t } }
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "$(Get-EpsAttentionRunSql) ORDER BY a.StartedAtUtc DESC")) {
+        $gap = if ("$($r.Kind)" -eq 'unread') { ConvertTo-EpsSourceGap -SummaryJson (& $s $r.SummaryJson) }
+        $sch = & $s $r.Schedule
+        [ordered]@{ RunId = "$($r.RunId)"; Job = "$($r.Job)"; Mode = "$($r.Mode)"; Status = "$($r.Status)"; Kind = "$($r.Kind)"
+            StartedAtUtc = (ConvertTo-EpsWebTime $r.StartedAtUtc); EndedAtUtc = (ConvertTo-EpsWebTime $r.EndedAtUtc)
+            HeldReason = (& $cut $r.HeldReason 600); FirstError = (& $cut $r.FirstError 400); Unread = $gap
+            Schedule = $sch; ManualOnly = (-not $sch -or $sch -eq 'manual' -or ($r.ScheduleEnabled -is [bool] -and -not $r.ScheduleEnabled)) }
+    }
+}
+
 function Get-EpsAttentionCounts {
     <# framework §12.5 PENDING-1: the red counts, each with the page it opens. Only what needs a person or failed:
          queue  - staged changes waiting for a commit, and committed ones that FAILED in the last 7 days (not discarded)
-         runs   - each job whose LAST run Failed / PartlyFailed / Held, plus runs still 'Running' after 3 hours (stuck)
+         runs   - the runs that need attention (Get-EpsAttentionRunSql, 2.1.90 UX-A): each job's last REAL run on everyone
+                  that Failed / PartlyFailed / Held or could not read a source, not marked seen; plus runs stuck > 3 h
          tamper - open tamper events
          worker - a hybrid worker that has not reported within HybridWorker.StaleMinutes, plus AD writes that failed (7 days)
        A run in progress within its normal time is not counted. Never throws: a count it cannot read is 0. #>
@@ -1998,7 +2171,7 @@ function Get-EpsAttentionCounts {
     $stale = 15; try { $stale = [int](Get-EpsSetting -ConnectionString $ConnectionString -Name 'HybridWorker.StaleMinutes' -Default '15') } catch { }
     [ordered]@{
         queue  = (& $q "SELECT COUNT(*) FROM eps.PendingChange WHERE Status = 'Pending'") + (& $q "SELECT COUNT(*) FROM eps.PendingChange WHERE Status = 'Failed' AND CommittedAtUtc >= DATEADD(DAY, -7, SYSUTCDATETIME())")
-        runs   = (& $q "SELECT COUNT(*) FROM eps.Run r WHERE r.Status IN ('Failed', 'PartlyFailed', 'Held') AND r.StartedAtUtc = (SELECT MAX(x.StartedAtUtc) FROM eps.Run x WHERE x.Job = r.Job)") + (& $q "SELECT COUNT(*) FROM eps.Run WHERE Status = 'Running' AND StartedAtUtc < DATEADD(HOUR, -3, SYSUTCDATETIME())")
+        runs   = & $q "SELECT COUNT(*) FROM ($(Get-EpsAttentionRunSql)) n"   # 2.1.90 UX-A: the same rule as the list (GET /api/runs/attention)
         tamper = & $q "SELECT COUNT(*) FROM eps.TamperEvent WHERE Status = 'Open'"
         worker = (& $q "SELECT COUNT(*) FROM eps.WorkerHeartbeat WHERE LastSeenUtc < DATEADD(MINUTE, -$([Math]::Max(1, $stale)), SYSUTCDATETIME())") + (& $q "SELECT COUNT(*) FROM eps.WorkPackage WHERE Kind = 'AdSetAttribute' AND Status = 'Failed' AND DoneAtUtc >= DATEADD(DAY, -7, SYSUTCDATETIME())")
     }
@@ -2032,10 +2205,11 @@ function Invoke-EpsCommitQueue {
         $job = "${ot}Tagging"
         $mode = [string](Get-EpsSetting -ConnectionString $cs -Name "$job.Mode" -Default 'Preview'); if ($mode -notin 'Preview', 'Apply') { $mode = 'Preview' }
         # PREVIEW-WHEN-OFF (2.1.88): a Preview writes nothing and is requested while the feature is off; an Apply is not
-        if ($mode -eq 'Apply' -and "$(Get-EpsSetting -ConnectionString $cs -Name "$job.Enabled" -Default 'false')" -ne 'true') { $runs.Add([ordered]@{ job = $job; requested = $false; text = "$job is switched off (Settings): no Apply run requested." }); continue }
+        $jobWords = if ($ot -eq 'User') { 'User tagging' } else { 'Device tagging' }   # 2.1.90: the name people see on the Runs page
+        if ($mode -eq 'Apply' -and "$(Get-EpsSetting -ConnectionString $cs -Name "$job.Enabled" -Default 'false')" -ne 'true') { $runs.Add([ordered]@{ job = $job; requested = $false; text = "$jobWords is switched off in Settings, so no tags are written now." }); continue }
         $c2 = @{ Ctx = $Commit.Ctx; Caller = $Commit.Caller; Correlation = $Commit.Correlation; Body = [pscustomobject]@{ reason = "commit $commitId`: $Reason" } }
         $rq = New-EpsSignedJobRequest -Ctx $c2 -Job $job -Mode $mode
-        $runs.Add([ordered]@{ job = $job; requested = $true; mode = $mode; requestId = $rq; text = "$job $mode on everyone requested: the scheduler starts it within 5 minutes." })
+        $runs.Add([ordered]@{ job = $job; requested = $true; mode = $mode; requestId = $rq; text = $(if ($mode -eq 'Apply') { "$jobWords runs on everyone within 5 minutes and writes the changed tags." } else { "A $($jobWords.ToLowerInvariant()) preview runs on everyone within 5 minutes (nothing is written)." }) })
     }
     @{ CommitId = $commitId; Items = @($done); Runs = @($runs); Applied = @($done | Where-Object applied).Count; Failed = @($done | Where-Object { -not $_.applied }).Count }
 }

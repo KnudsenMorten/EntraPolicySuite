@@ -918,7 +918,7 @@ function Get-EpsCaRequestOffRefusal {
     # or a Graph call (the tick lets an analyzer Preview request through: it may not read the request's scope).
     param([Parameter(Mandatory)][hashtable]$Request, [bool]$FeatureOn)
     if ($FeatureOn -or [bool]$Request.ListOnly) { return $null }
-    'the feature is switched off (CAPolicyAnalyzer.Enabled)'
+    Get-EpsSwitchedOffText -Key 'CAPolicyAnalyzer.Enabled'   # 2.1.90 UX-C: plain words, no setting key
 }
 
 function Invoke-EpsCaPolicyAnalyzer {

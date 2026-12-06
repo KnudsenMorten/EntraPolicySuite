@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Gives the hybrid worker's MANAGED IDENTITY access to the Entra Policy Suite database (or takes it away with -Remove).
@@ -27,6 +28,14 @@
     .\Grant-EpsHybridWorkerAccess.ps1 -TenantId <tenant> -SubscriptionId <sub> -WorkerClientId <client id> -WhatIf
 .LINK
     https://invardia.com/docs/eps/scripts/Grant-EpsHybridWorkerAccess
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows Server, PowerShell 7 in Program Files); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: Contributor (or any role that may start a Container Apps job) (the install's resource group).
+      - Rights of the person running it: the SQL server's Entra admin - only for an install made before 2.0.59 (the Entra Policy Suite database).
+      - Rights of the person running it: write access to the SQL server's firewall rules (e.g. SQL Server Contributor) (the Entra Policy Suite SQL server).
+      - Rights of the person running it: write access to the private DNS zone's network links (e.g. Private DNS Zone Contributor), and the right to join the linked network (e.g. Network Contributor on it) (the private DNS zone (the install's, or the central one given with -PrivateSqlDnsZoneId) and the network being linked).
+      - Hosts it calls: login.microsoftonline.com, <server>.database.windows.net, management.azure.com.
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -46,7 +55,7 @@ param(
     [switch]$Remove
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Grant-EpsHybridWorkerAccess when EPS is public there (DOC-LINKS)
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Grant-EpsHybridWorkerAccess'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-InstallNetwork') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false

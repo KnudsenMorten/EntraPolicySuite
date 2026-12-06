@@ -2,15 +2,11 @@
   "version": "2.1.89",
   "date": "2026-12-05",
   "type": "feature",
-  "summary": "Tighter support access, safer updates, database auditing and a signed licence check.",
+  "summary": "Tighter support access, safer updates and a signed licence check.",
   "new": [
     {
       "title": "Web app on demand or 24x7",
       "text": "The web app runs on demand by default. A new setting keeps it running around the clock."
-    },
-    {
-      "title": "Database auditing",
-      "text": "Database auditing is on and goes to the installation's own Log Analytics workspace, so every change shows who made it."
     },
     {
       "title": "Hourly status report",

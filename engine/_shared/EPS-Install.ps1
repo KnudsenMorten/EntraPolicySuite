@@ -358,7 +358,34 @@ function Resolve-EpsInstallNames {
         $std = [bool](Invoke-EpsArm -Path "$jp/caj-eps-engine" -ApiVersion '2025-01-01' -AllowNotFound) -and (-not $oldTick -or "$($oldTick.properties.configuration.triggerType)" -eq 'Manual')
     }
     $tok = if ($legacy) { '' } else { "$((Find-EpsInstallToken -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup).Token)" }
-    Get-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Private:$Private -Legacy:$legacy -StandardJobs:$std -Token $tok
+    # DB-NAME-1 (framework RESOURCE-NAMING-1, owner 2026-11-30): a NEW install's database is sqldb-eps; an EXISTING install
+    # keeps its database 'eps' (an install made before 2.0.55 always; a tokened one when its SQL server holds 'eps')
+    $db = Get-EpsInstallDatabaseName -Legacy:$legacy -HasOldDatabase {
+        if (-not $tok) { return $false }
+        [bool](Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.Sql/servers/sql-eps-$tok/databases/$($script:EpsLegacyDatabase)" -ApiVersion '2021-11-01' -AllowNotFound)
+    }
+    Get-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Private:$Private -Legacy:$legacy -StandardJobs:$std -Token $tok -Database $db
+}
+
+# UPLINK-ENROL (2.1.92): the update job's secret that carries an enrollment key to its first run (removed by that run)
+$script:EpsEnrollmentSecretName = 'eps-enrollment-key'
+
+# DB-NAME-1: the database name of an install made before 2.1.92 (kept) and of a new install
+$script:EpsLegacyDatabase = 'eps'
+$script:EpsNewDatabase = 'sqldb-eps'
+
+function Get-EpsInstallDatabaseName {
+    <#
+      PURE (the probe is passed in). DB-NAME-1 (framework RESOURCE-NAMING-1, owner 2026-11-30 "sqldb-<product>"): the SQL
+      database of THIS install. An install made before 2.0.55 (-Legacy) keeps 'eps' without a read; an install whose SQL
+      server already holds the database 'eps' (-HasOldDatabase { } -> $true) keeps it (existing installs keep their Azure
+      names); anything else - a new install, or a half-done one whose database was never made - gets 'sqldb-eps'. A failed
+      probe throws (never a guess that would create a second, empty database next to the customer's data).
+    #>
+    param([switch]$Legacy, [scriptblock]$HasOldDatabase)
+    if ($Legacy) { return $script:EpsLegacyDatabase }
+    if ($HasOldDatabase -and [bool](& $HasOldDatabase)) { return $script:EpsLegacyDatabase }
+    $script:EpsNewDatabase
 }
 
 function Resolve-EpsResourceGroup {
@@ -390,7 +417,9 @@ function Get-EpsInstallNames {
           # NAMING-PROGRAMME-1: an older install whose two jobs were moved to the standard names keeps its other names (-Legacy)
           [switch]$StandardJobs,
           # GLOBAL-NAME-TOKEN-1: the token in use (6 or 12 hex of THIS install id); '' = a new install's 12 hex
-          [AllowEmptyString()][string]$Token = '')
+          [AllowEmptyString()][string]$Token = '',
+          # DB-NAME-1: the database Resolve-EpsInstallNames found ('' = 'eps' for -Legacy, 'sqldb-eps' for a new install)
+          [ValidatePattern('^$|^[A-Za-z0-9_-]{1,128}$')][string]$Database = '')
     if ($Legacy) { $s = Get-EpsLegacySuffix -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup; $iid = '' }
     else {
         if (-not "$TenantId".Trim()) { throw 'Get-EpsInstallNames: -TenantId is needed for the names of a new install (or -Legacy for one made before 2.0.55)' }
@@ -412,7 +441,7 @@ function Get-EpsInstallNames {
         # id-eps-tick is removed by the step 'retiretick' only after verify proved the tick runs as the engine
         TickIdentity = 'id-eps-engine'; LegacyTickIdentity = $(if ($Legacy) { 'id-eps-tick' } else { '' })
         Logs = 'log-eps'; Registry = "acreps$s"; Image = 'eps-engine'
-        SqlServer = "sql-eps-$s"; Database = 'eps'
+        SqlServer = "sql-eps-$s"; Database = $(if ($Database) { $Database } elseif ($Legacy) { $script:EpsLegacyDatabase } else { $script:EpsNewDatabase })
         Environment = $(if ($Private) { 'cae-eps-vnet' } else { 'cae-eps' }); PublicEnvironment = 'cae-eps'; Storage = "steps$s"
         # framework §5.5 THE AGREED LIST: the scheduler job is caj-eps-engine, the update job caj-eps-updater (an install made
         # before 2.0.55 keeps caj-eps-tick / caj-eps-update - Azure cannot rename a job)
@@ -477,7 +506,18 @@ $script:EpsSqlStartSku = @{ name = 'Standard'; tier = 'Standard'; capacity = 20 
 function Get-EpsSqlTargetSize {
     # PURE. framework §0 SIZING, raise-only: no database / Basic / S0 -> S1 (Standard); anything else is kept as it is (a
     # size the customer or support set wins, its size limit too). A raised database gets at least 250 GB, never less than it had.
-    param($Current)
+    # SIZING-1 b (2.1.92): -Pin = the database's invardia-sql-tier-pin; ANY non-empty pin keeps the tier - never raised to S1 -
+    # except the shared floor (TENANT-SIZING-1 point 4): a pinned Basic goes to S0, and the size limit to at least 250 GB
+    param($Current, [AllowEmptyString()][AllowNull()][string]$Pin = '')
+    if ($Current -and "$Pin".Trim()) {
+        $cur0 = [int64]0; [void][int64]::TryParse("$($Current.properties.maxSizeBytes)", [ref]$cur0)
+        $obj0 = "$($Current.properties.currentServiceObjectiveName)"; if (-not $obj0) { $obj0 = "$($Current.sku.name)" }
+        $sk0 = $Current.sku
+        $basic = $obj0 -eq 'Basic' -or "$($sk0.tier)" -eq 'Basic'
+        # a sku that cannot be read is never written over (the PUT then carries no sku)
+        $s0 = if ($basic) { @{ name = 'Standard'; tier = 'Standard'; capacity = 10 } } elseif (-not "$($sk0.name)") { $null } else { $s = @{ name = "$($sk0.name)" }; if ("$($sk0.tier)") { $s.tier = "$($sk0.tier)" }; if ("$($sk0.capacity)") { $s.capacity = [int]$sk0.capacity }; if ("$($sk0.family)") { $s.family = "$($sk0.family)" }; $s }
+        return @{ Sku = $s0; MaxSizeBytes = [math]::Max($cur0, $script:EpsSqlStartMaxBytes); Raised = $basic; Pinned = $true }
+    }
     $sku = $Current.sku
     # ARM reports a DTU database as sku { name 'Standard', tier, capacity } (S0 = Standard / 10), never 'S0' - found live
     # at internal 2026-11-04 (2.0.57 read S0 as "another size" and kept it). The size is the service objective the
@@ -663,6 +703,13 @@ function Get-EpsJobBodies {
         if ($job -eq 'Update' -and "$($Ctx.ConnectInvardia)" -eq 'yes') { $extra += @{ name = 'EPS_CONNECT_INVARDIA'; value = 'yes' } }
         # IMAGE-PRUNE CONTRACT point 1: the update job keeps the switch Invardia set (read from the job before the re-run)
         if ($job -eq 'Update' -and "$($Ctx.ImagePruneSwitch)") { $extra += @{ name = 'EPS_Updater_ImagePrune'; value = "$($Ctx.ImagePruneSwitch)" } }
+        # UPLINK-ENROL (framework §8.6, 2.1.92): -EnrollmentKey reaches the update job's first run ONLY as a job SECRET (env
+        # secretRef - a plain env value is readable by anyone with read on the job); that run claims, stores the install key
+        # and removes the secret (Invoke-EpsEnrollmentFromJobSecret). Never in a plan line or a log.
+        if ($job -eq 'Update' -and "$($Ctx.EnrollmentKey)" -match '^ek-[A-Za-z0-9_-]{43}$') {
+            $config.secrets = @(@{ name = $script:EpsEnrollmentSecretName; value = "$($Ctx.EnrollmentKey)" })
+            $extra += @{ name = 'EPS_ENROLLMENT_KEY'; secretRef = $script:EpsEnrollmentSecretName }
+        }
         $ids = @{ $miId = @{} }
         # UPDATER-1 phase 2: the update job ALSO carries id-eps-updater (Contributor) for the apply; its SQL, its queue and
         # the install key stay the engine identity's (EPS_ManagedIdentityClientId)
@@ -1014,13 +1061,22 @@ function Invoke-EpsInstallStepCore {
             $dbPath = "$srv/databases/$($n.Database)"
             $oldDb = Invoke-EpsArm -Path $dbPath -ApiVersion $script:EpsApi.sql -AllowNotFound
             $Ctx.NewDatabase = -not $oldDb   # a new database has every feature off (the exchange step needs no SQL read then)
-            $size = Get-EpsSqlTargetSize -Current $oldDb
-            [void](Invoke-EpsArm -Method PUT -Path $dbPath -ApiVersion $script:EpsApi.sql -Body @{ location = $(if ($oldDb) { $oldDb.location } else { $sqlLoc }); tags = $tags; sku = $size.Sku; properties = @{ maxSizeBytes = $size.MaxSizeBytes } })
+            # SIZING-1 b (2.1.92): the database's own tags are KEPT (a re-run removed a customer's invardia-sql-tier-pin with the
+            # rest), the install's set again; a pinned tier is never raised (Get-EpsSqlTargetSize -Pin, the shared floor only)
+            $dbTags = [ordered]@{}
+            $odt = if ($oldDb) { $oldDb.tags } else { $null }
+            if ($odt) { foreach ($p in @(if ($odt -is [System.Collections.IDictionary]) { $odt.Keys } else { $odt.PSObject.Properties.Name })) { $dbTags["$p"] = "$(if ($odt -is [System.Collections.IDictionary]) { $odt[$p] } else { $odt.$p })" } }
+            foreach ($k in @($tags.Keys)) { $dbTags["$k"] = "$($tags[$k])" }
+            $size = Get-EpsSqlTargetSize -Current $oldDb -Pin "$($dbTags[$script:EpsSqlTierPinTag])"
+            if ($size.Pinned) { Write-Host "  note     $($n.Database): $($script:EpsSqlTierPinTag) = $($dbTags[$script:EpsSqlTierPinTag]) - its tier is kept$(if ($size.Raised) { ' (Basic raised to the floor S0)' })" -ForegroundColor Yellow }
+            $dbBody = @{ location = $(if ($oldDb) { $oldDb.location } else { $sqlLoc }); tags = $dbTags; properties = @{ maxSizeBytes = $size.MaxSizeBytes } }
+            if ($size.Sku) { $dbBody.sku = $size.Sku }
+            [void](Invoke-EpsArm -Method PUT -Path $dbPath -ApiVersion $script:EpsApi.sql -Body $dbBody)
             # SQL-AUDIT (2.1.89, framework SECURITY-BASELINE-1): the server's auditing to the install's own workspace, the 10 groups,
-            # a FULL audit - nothing left out, no predicate (Invoke-EpsSqlAuditConverge, read back). It never stops the install: said.
+            # 2.1.90 THE ONE FILTER (only the engine's and the web app's batch / RPC completed events left out), the audit table kept 90 days (Invoke-EpsSqlAuditConverge, read back). It never stops the install: said.
             try { & $loadMi } catch { }
             $lawA = try { Invoke-EpsArm -Path "$rg/providers/Microsoft.OperationalInsights/workspaces/$($n.Logs)" -ApiVersion $script:EpsApi.law -AllowNotFound } catch { $null }
-            $au = Invoke-EpsSqlAuditConverge -SubscriptionId $Ctx.SubscriptionId -ResourceGroup $n.ResourceGroup -ServerName $n.SqlServer -TenantId $Ctx.TenantId -WorkspaceId "$($lawA.id)" -ExcludeClientIds @("$($Ctx.Identities.EngineIdentity.ClientId)", "$($Ctx.Identities.WebIdentity.ClientId)" | Where-Object { $_ }) -PollSeconds ($Ctx.PollSeconds ?? 10)
+            $au = Invoke-EpsSqlAuditConverge -SubscriptionId $Ctx.SubscriptionId -ResourceGroup $n.ResourceGroup -ServerName $n.SqlServer -TenantId $Ctx.TenantId -WorkspaceId "$($lawA.id)" -ExcludeClientIds @("$($Ctx.Identities.EngineIdentity.ClientId)", "$($Ctx.Identities.WebIdentity.ClientId)" | Where-Object { $_ }) -KeepClientIds @("$($Ctx.Identities.UpdaterIdentity.ClientId)", "$($Ctx.Identities.DbInitIdentity.ClientId)" | Where-Object { $_ }) -PollSeconds ($Ctx.PollSeconds ?? 10)
             return @{ Note = ($au.Lines -join '; ') }
         }
         'sqladmins' {
@@ -1397,6 +1453,22 @@ function Confirm-EpsInstall {
     $w = Wait-EpsAcaJobExecution -Ctx $Ctx -Job $n.TickJob -Execution $s.Execution -TimeoutSeconds $TickWaitSeconds -PollSeconds $PollSeconds
     if ($w.Status -eq 'TimedOut') { throw "the tick ($($s.Execution)) did not end within $TickWaitSeconds s - see its log in $($n.Logs)" }
     @{ Tick = $w.Status; Execution = $s.Execution; Seconds = $w.Seconds }
+}
+
+function ConvertTo-EpsInstallStepEvent {
+    <#
+      PURE. UPLINK-FIX (framework §8.5: guided-install step failures reach Invardia; 2.1.92, PIM's New-PimInstallEvent shape):
+      one install step event (Invoke-EpsInstall -OnStep: Step, State, Message) -> the reporter event
+      @{ installId; step = @{ id; title }; state = started | ok | warning | failed | skipped | waiting | completed; message }.
+      A plan line (-WhatIf) = $null (nothing is reported for a plan). The message is cut at 400 characters.
+      -StepId / -Title / -State / -Message build one directly (the install's own end: 'install' completed | failed | waiting).
+    #>
+    param($Event, [string]$InstallId = '', [string]$StepId = '', [string]$Title = '', [string]$State = '', [AllowEmptyString()][string]$Message = '')
+    if ($Event) { $StepId = "$($Event.Step.Id)"; $Title = "$($Event.Step.Title)"; $State = "$($Event.State)"; $Message = "$($Event.Message)" }
+    $st = switch ($State) { 'running' { 'started' } 'plan' { $null } default { $State } }
+    if (-not $st -or $st -notin 'started', 'ok', 'warning', 'failed', 'skipped', 'waiting', 'completed' -or "$StepId" -notmatch '^[A-Za-z0-9._-]{1,60}$') { return $null }
+    $m = "$Message".Trim(); if ($m.Length -gt 400) { $m = $m.Substring(0, 400) + ' ...' }
+    [ordered]@{ installId = $InstallId; step = [ordered]@{ id = $StepId; title = $(if ("$Title".Trim()) { "$Title".Trim() } else { $StepId }) }; state = $st; message = $m }
 }
 
 function Invoke-EpsInstall {

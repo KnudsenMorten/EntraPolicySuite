@@ -1,0 +1,25 @@
+{
+  "script": "Export-EpsConfig.ps1",
+  "product": "eps",
+  "version": "2.1.89",
+  "title": "Export the Entra Policy Suite configuration to one file",
+  "purpose": "Writes the configuration - the tagging rules, tag types and values, condition types, saved scopes, the settings and the personas and monitors of the CA Policy Analyzer - to ONE versioned JSON file, all of it or the sections and items you pick. It is the same export as the web app's Export / Import page: you sign in as yourself and the web app makes the file with your SuperAdmin role. A secret is never in the file.",
+  "whenToRun": "Before a big change (a backup), to copy a test install's configuration to production, or to send support your configuration.",
+  "runAs": [
+    { "kind": "other", "name": "SuperAdmin in the Entra Policy Suite web app", "scope": "the Entra Policy Suite install", "why": "the export is a SuperAdmin action, as on the web app's Export / Import page" }
+  ],
+  "changes": [],
+  "parameters": [
+    { "name": "EpsUrl", "required": true, "default": null, "help": "the web address of your Entra Policy Suite web app" },
+    { "name": "TenantId", "required": true, "default": null, "help": "your Entra tenant" },
+    { "name": "Section", "required": false, "default": "all", "help": "only these sections: Rules, TagType, TagValue, ConditionType, Scope, Setting, Persona, Monitor" },
+    { "name": "Item", "required": false, "default": "all", "help": "only items whose key matches one of these wildcards (e.g. 'Mail.*')" },
+    { "name": "OutFile", "required": false, "default": "eps-configuration-<time>.json", "help": "the file to write (in the current folder by default)" },
+    { "name": "WebClientId", "required": false, "default": null, "help": "the application id of the web app's sign-in registration, only when the web app does not name it itself" }
+  ],
+  "readsOnly": [ "the Entra Policy Suite web app: who you are in it and the configuration export" ],
+  "network": [ "login.microsoftonline.com", "<your Entra Policy Suite web address>" ],
+  "whatIf": "Signs in, reads the configuration and shows how many items of each section the file would hold; no file is written.",
+  "undo": "Nothing to undo: it only writes the file you name (delete the file).",
+  "docUrl": "https://invardia.com/docs/eps/scripts/Export-EpsConfig"
+}

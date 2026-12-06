@@ -62,9 +62,33 @@ function Get-EpsSupportConsentFromInvardia {
     if ($b.support -and "$($b.support.state)".ToLowerInvariant() -eq 'open') {
         $mu = $b.support.maxUntil
         $u = if ($mu -is [datetime]) { if ($mu.Kind -eq 'Local') { $mu.ToUniversalTime() } else { [datetime]::SpecifyKind($mu, 'Utc') } } else { try { [datetime]::Parse("$mu", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { $null } }
-        if ($u) { $sess = @{ Until = [datetime]::SpecifyKind($u, 'Utc'); Ticket = "$($b.support.ticketNumber)"; OpenedBy = "$($b.support.openedBy)" } }
+        if ($u) {
+            # 2.1.90 (Invardia 1.0.1557, as ScheduleIT): the session's identity - sessionId (a lower-case GUID) and openedUtc (its
+            # FIRST start, never moved by a renewal); only while a session is open. Parsed defensively: a non-GUID id or an
+            # unreadable / future openedUtc = absent (the ticket|openedBy fallback keys the session then)
+            $sk = ConvertFrom-EpsSupportSessionKey -Consent $b.supportConsent -Support $b.support -NowUtc $NowUtc
+            $sess = @{ Until = [datetime]::SpecifyKind($u, 'Utc'); Ticket = "$($b.support.ticketNumber)"; OpenedBy = "$($b.support.openedBy)"; SessionId = $sk.SessionId; OpenedUtc = $sk.OpenedUtc }
+        }
     }
     @{ Ok = $true; Level = $level; AppId = $app; AppIdMissing = (-not $app); Session = $sess; Reason = "HTTP 200: $level" }
+}
+
+function ConvertFrom-EpsSupportSessionKey {
+    <# PURE. The open session's sessionId / openedUtc from the consent (supportConsent, else the support block): sessionId a GUID
+       (returned lower case), openedUtc a readable UTC time not in the future (5 min slack) - BOTH, else neither
+       (@{ SessionId = ''; OpenedUtc = $null }). #>
+    param($Consent, $Support, [datetime]$NowUtc = [datetime]::UtcNow)
+    $none = @{ SessionId = ''; OpenedUtc = $null }
+    $src = if ($Consent -and $Consent.PSObject.Properties['sessionId']) { $Consent } elseif ($Support -and $Support.PSObject.Properties['sessionId']) { $Support } else { $null }
+    if (-not $src) { return $none }
+    $id = "$($src.sessionId)".Trim()
+    if ($id -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { return $none }
+    $ov = if ($src.PSObject.Properties['openedUtc']) { $src.openedUtc } else { $null }
+    $o = if ($ov -is [datetime]) { if ($ov.Kind -eq 'Local') { $ov.ToUniversalTime() } else { [datetime]::SpecifyKind($ov, 'Utc') } }
+         elseif ("$ov".Trim()) { $pd = [datetime]::MinValue; if ([datetime]::TryParse("$ov", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$pd)) { [datetime]::SpecifyKind($pd, 'Utc') } else { $null } }
+         else { $null }
+    if (-not $o -or $o -gt [datetime]::SpecifyKind($NowUtc, 'Utc').AddMinutes(5)) { return $none }
+    @{ SessionId = $id.ToLowerInvariant(); OpenedUtc = $o }
 }
 
 function Get-EpsSupportAccessPlan {
@@ -80,7 +104,10 @@ function Get-EpsSupportAccessPlan {
     #>
     param([string]$Level, [string]$AppId, [AllowNull()]$SessionUntil, [Parameter(Mandatory)]$Current, [datetime]$NowUtc = [datetime]::UtcNow,
           # review J B2: the session's key (ticket|openedBy) - a session whose grant reached its 8-hour limit is not granted again
-          [string]$SessionKey = '|')
+          [string]$SessionKey = '|',
+          # 2.1.90: the session's identity from the consent - its cap is openedUtc + 8 h; a new sessionId = a new window. Absent =
+          # the ticket|openedBy fallback (-SessionKey, the first marker's AddedUtc)
+          [string]$SessionId = '', $OpenedUtc = $null)
     $u = $script:EpsSupportUser; $role = $script:EpsSupportRole
     $lines = [System.Collections.Generic.List[string]]::new(); $sql = [System.Collections.Generic.List[string]]::new()
     $open = [int]"0$($Current.OpenMarkers)"; $added = [int]"0$($Current.OpenAdded)"
@@ -97,9 +124,16 @@ function Get-EpsSupportAccessPlan {
     # review J B2 (SUPPORT-SQL-JIT-1 "hard max 8 h", as PIM / ScheduleIT): a grant ends at the latest 8 h after it was FIRST
     # added - a renewal within the 8 h extends the same marker, never past that; at the 8-h mark it is revoked cleanly (a plain
     # line, exit 0) and the SAME session is not granted again - Invardia support opens a new session if still needed
-    if ($want -eq 'admin') {
+    $capMsg = 'the 8-hour limit of this support grant is reached - Invardia support opens a new session if still needed'
+    $sCap = $null
+    if ($want -eq 'admin' -and "$SessionId" -and $OpenedUtc -is [datetime]) {
+        # 2.1.90 SESSION KEY: this session's 8 h run from its FIRST start (openedUtc) - a renewal never extends past it
+        $sCap = [datetime]::SpecifyKind($OpenedUtc, 'Utc').AddHours($script:EpsSupportMaxHours)
+        if ($sCap -le $NowUtc) { $want = 'read'; $adminUntil = $null; $lines.Add($capMsg) }
+        elseif ($adminUntil -gt $sCap) { $adminUntil = $sCap }
+    }
+    elseif ($want -eq 'admin') {
         $ja = $Current.JitAddedUtc
-        $capMsg = 'the 8-hour limit of this support grant is reached - Invardia support opens a new session if still needed'
         if ($ja -is [datetime] -and [datetime]::SpecifyKind($ja, 'Utc').AddHours($script:EpsSupportMaxHours) -le $NowUtc) { $want = 'read'; $adminUntil = $null; $lines.Add($capMsg) }
         elseif (-not [int]"0$($Current.OpenAdded)" -and "$($Current.CappedKey)" -and "$($Current.CappedKey)" -eq "$SessionKey") { $want = 'read'; $adminUntil = $null; $lines.Add($capMsg) }
         elseif ($ja -is [datetime] -and $adminUntil -gt [datetime]::SpecifyKind($ja, 'Utc').AddHours($script:EpsSupportMaxHours)) { $adminUntil = [datetime]::SpecifyKind($ja, 'Utc').AddHours($script:EpsSupportMaxHours) }
@@ -134,7 +168,7 @@ function Get-EpsSupportAccessPlan {
     if (-not $cur.Exists) { $sql.Add("CREATE USER [$u] WITH SID = $sid, TYPE = E;"); $lines.Add("$u created for the Support app $AppId") }
     if (-not $cur.InRead) { $sql.Add("ALTER ROLE [$role] ADD MEMBER [$u];"); $lines.Add("$u can read (role $role)") }
     if ($want -eq 'admin') { $lines.Add("$u is db_owner until $($adminUntil.ToString('u')) (an open support session, level $Level; marked, ends by itself)") }
-    @{ Want = $want; Sql = @($sql); Lines = @($lines); AdminUntil = $adminUntil; Grant = ($want -eq 'admin'); Close = $close }
+    @{ Want = $want; Sql = @($sql); Lines = @($lines); AdminUntil = $adminUntil; Grant = ($want -eq 'admin'); Close = $close; SessionCap = $(if ($want -eq 'admin') { $sCap } else { $null }) }
 }
 
 function ConvertTo-EpsSupportJitText {
@@ -157,6 +191,9 @@ function Get-EpsSupportJitGrantSql {
       Scoped read F S2: ONE lock order with eps.SupportJitSweep - the open marker is locked through the filtered index
       UX_SupportJitMarker_Open first (both statements), so the two never deadlock; and the 8 h run from the FIRST marker of this
       session (its ticket|openedBy, within the last 16 h) - a grant that lost a race and is written again never restarts the clock.
+      2.1.90 SESSION KEY: @session (the consent's sessionId) and @cap (its openedUtc + 8 h) - when given, the cap is @cap for the
+      open marker AND a new one (a NEW sessionId = a new window: the open marker takes the new id), stored on the marker
+      (SessionId); without them the ticket|openedBy fallback above.
     #>
     $u = $script:EpsSupportUser
     @"
@@ -167,11 +204,16 @@ DECLARE @sid VARBINARY(85) = (SELECT sid FROM sys.database_principals WHERE name
 IF ABS(DATEDIFF(SECOND, @now, SYSUTCDATETIME())) > 300 SET @now = SYSUTCDATETIME();
 IF @sid IS NULL THROW 51201, N'the Support app''s database user is not there - no admin is given', 1;
 IF @until IS NULL OR @until <= @now OR @until > DATEADD(HOUR, $($script:EpsSupportMaxHours), @now) THROW 51202, N'the end of the admin grant must lie in the future and at most $($script:EpsSupportMaxHours) h ahead', 1;
+-- 2.1.90: a session cap only WITH its id, never more than 8 h ahead (openedUtc is never in the future)
+IF @cap IS NOT NULL AND (@session IS NULL OR @cap > DATEADD(HOUR, $($script:EpsSupportMaxHours), @now)) SET @cap = NULL;
+IF @cap IS NOT NULL AND @until > @cap SET @until = @cap;
+IF @until <= @now THROW 51203, N'the 8-hour limit of this support session is reached - Invardia support opens a new session if still needed', 1;
 BEGIN TRANSACTION;
 DECLARE @first DATETIME2(0);
 IF EXISTS (SELECT 1 FROM eps.SupportJitMarker WITH (UPDLOCK, HOLDLOCK, INDEX(UX_SupportJitMarker_Open)) WHERE UserSid = @sid AND RoleName = N'db_owner' AND RevokedUtc IS NULL)
 BEGIN
-    UPDATE eps.SupportJitMarker SET ExpiresUtc = CASE WHEN @until > DATEADD(HOUR, $($script:EpsSupportMaxHours), AddedUtc) THEN DATEADD(HOUR, $($script:EpsSupportMaxHours), AddedUtc) ELSE @until END, SessionLevel = ISNULL(@level, SessionLevel)
+    UPDATE eps.SupportJitMarker SET ExpiresUtc = CASE WHEN @cap IS NOT NULL THEN @until WHEN @until > DATEADD(HOUR, $($script:EpsSupportMaxHours), AddedUtc) THEN DATEADD(HOUR, $($script:EpsSupportMaxHours), AddedUtc) ELSE @until END,
+           SessionLevel = ISNULL(@level, SessionLevel), SessionId = ISNULL(@session, SessionId)
      WHERE UserSid = @sid AND RoleName = N'db_owner' AND RevokedUtc IS NULL;
     SELECT @pre = PreExisting FROM eps.SupportJitMarker WHERE UserSid = @sid AND RoleName = N'db_owner' AND RevokedUtc IS NULL;
     IF @pre = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$u'), 0) = 0 BEGIN ALTER ROLE [db_owner] ADD MEMBER [$u]; SET @added = 1; END
@@ -180,12 +222,12 @@ ELSE
 BEGIN
     SET @pre = CASE WHEN @adopt = 1 THEN 0 WHEN ISNULL(IS_ROLEMEMBER(N'db_owner', N'$u'), 0) = 1 THEN 1 ELSE 0 END;
     -- scoped read F S2: the 8 h of THIS session run from its FIRST marker (same ticket|openedBy, added within the last 16 h)
-    SET @first = (SELECT MIN(AddedUtc) FROM eps.SupportJitMarker WHERE UserSid = @sid AND RoleName = N'db_owner' AND PreExisting = 0 AND @adopt = 0
+    SET @first = (SELECT MIN(AddedUtc) FROM eps.SupportJitMarker WHERE UserSid = @sid AND RoleName = N'db_owner' AND PreExisting = 0 AND @adopt = 0 AND @cap IS NULL
                    AND ISNULL(Ticket, N'') = ISNULL(LEFT(@ticket, 40), N'') AND ISNULL(OpenedBy, N'') = ISNULL(LEFT(@by, 120), N'') AND AddedUtc >= DATEADD(HOUR, -2 * $($script:EpsSupportMaxHours), @now));
     IF @first IS NOT NULL AND @until > DATEADD(HOUR, $($script:EpsSupportMaxHours), @first) SET @until = DATEADD(HOUR, $($script:EpsSupportMaxHours), @first);
     IF @until <= @now BEGIN ROLLBACK TRANSACTION; THROW 51203, N'the 8-hour limit of this support session is reached - Invardia support opens a new session if still needed', 1; END
-    INSERT INTO eps.SupportJitMarker (GrantId, UserSid, RoleName, AddedUtc, ExpiresUtc, PreExisting, Reason, Ticket, OpenedBy, SessionLevel)
-    VALUES (@grant, @sid, N'db_owner', @now, @until, @pre, N'support session (caj-eps-support)', LEFT(@ticket, 40), LEFT(@by, 120), @level);
+    INSERT INTO eps.SupportJitMarker (GrantId, UserSid, RoleName, AddedUtc, ExpiresUtc, PreExisting, Reason, Ticket, OpenedBy, SessionLevel, SessionId)
+    VALUES (@grant, @sid, N'db_owner', @now, @until, @pre, N'support session (caj-eps-support)', LEFT(@ticket, 40), LEFT(@by, 120), @level, @session);
     IF @pre = 0 AND ISNULL(IS_ROLEMEMBER(N'db_owner', N'$u'), 0) = 0 BEGIN ALTER ROLE [db_owner] ADD MEMBER [$u]; SET @added = 1; END
 END
 COMMIT TRANSACTION;
@@ -332,10 +374,10 @@ function Invoke-EpsSupportAccess {
         $stored = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Level, AppId, SessionUntil, AdminNow FROM eps.SupportAccess WHERE Id = 1')[0]
         if ($null -eq $Key) { $k = Get-EpsUplinkKey; $Key = "$($k.Key)" }
         $c = Get-EpsSupportConsentFromInvardia -Key "$Key" -Http $Http -NowUtc $NowUtc
-        $ticket = ''; $by = ''
+        $ticket = ''; $by = ''; $sessId = ''; $sessOpened = $null
         # SUPPORT-ACCESS-1: an answer without an appId keeps the Support app already recorded for this install (never '' = no user)
         if ($c.Ok -and -not $c.AppId -and $stored -and "$($stored.AppId)" -match '^[0-9a-fA-F-]{36}$') { $c.AppId = "$($stored.AppId)".ToLowerInvariant(); & $Log "the consent names no Support app id - the one recorded for this install ($($c.AppId)) is kept" }
-        if ($c.Ok) { $level = $c.Level; $app = $c.AppId; $until = if ($c.Session) { $c.Session.Until } else { $null }; if ($c.Session) { $ticket = ConvertTo-EpsSupportJitText $c.Session.Ticket 40; $by = ConvertTo-EpsSupportJitText $c.Session.OpenedBy 120 }; & $Log "consent from Invardia: $level$(if ($app) { " (Support app $app)" })$(if ($until) { "; an open session until $($until.ToString('u'))" })" }
+        if ($c.Ok) { $level = $c.Level; $app = $c.AppId; $until = if ($c.Session) { $c.Session.Until } else { $null }; if ($c.Session) { $ticket = ConvertTo-EpsSupportJitText $c.Session.Ticket 40; $by = ConvertTo-EpsSupportJitText $c.Session.OpenedBy 120; $sessId = "$($c.Session.SessionId)"; $sessOpened = $c.Session.OpenedUtc }; & $Log "consent from Invardia: $level$(if ($app) { " (Support app $app)" })$(if ($until) { "; an open session until $($until.ToString('u'))" })" }
         elseif ($stored) { $level = "$($stored.Level)"; $app = "$($stored.AppId)"; $until = if ($stored.SessionUntil -is [datetime]) { [datetime]::SpecifyKind($stored.SessionUntil, 'Utc') } else { $null }; & $Log "Invardia not read ($($c.Reason)): the last level ($level) keeps applying" }
         else { $level = 'none'; $app = ''; $until = $null; & $Log "Invardia not read ($($c.Reason)) and no level was ever stored: none" }
         $cur = & $readCur
@@ -343,11 +385,11 @@ function Invoke-EpsSupportAccess {
         # the one-time adoption (2.1.88 and older gave db_owner without a marker)
         $ad = Test-EpsSupportJitAdopt -Current $cur -Stored $stored -NowUtc $NowUtc
         if ($ad.Adopt) {
-            [void](Invoke-EpsSql -ConnectionString $ConnectionString -Query (Get-EpsSupportJitGrantSql) -Parameters @{ until = $ad.Until; grant = [guid]::NewGuid(); ticket = $null; by = 'adopted at the update to 2.1.89'; adopt = 1; at = $NowUtc; level = $(if ($level -in 'troubleshoot', 'setup') { $level } else { 'setup' }) })
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -Query (Get-EpsSupportJitGrantSql) -Parameters @{ until = $ad.Until; grant = [guid]::NewGuid(); ticket = $null; by = 'adopted at the update to 2.1.89'; adopt = 1; session = $null; cap = $null; at = $NowUtc; level = $(if ($level -in 'troubleshoot', 'setup') { $level } else { 'setup' }) })
             $jit.Add("the db_owner this job gave before 2.1.89 is now marked as a grant (ends $($ad.Until.ToString('u')))")
             $cur = & $readCur
         }
-        $p = Get-EpsSupportAccessPlan -Level $level -AppId $app -SessionUntil $until -Current $cur -NowUtc $NowUtc -SessionKey "$(ConvertTo-EpsSupportJitText $ticket 40)|$(ConvertTo-EpsSupportJitText $by 120)"
+        $p = Get-EpsSupportAccessPlan -Level $level -AppId $app -SessionUntil $until -Current $cur -NowUtc $NowUtc -SessionId $sessId -OpenedUtc $sessOpened -SessionKey "$(ConvertTo-EpsSupportJitText $ticket 40)|$(ConvertTo-EpsSupportJitText $by 120)"
         $revoked = 0; $failedRevoke = 0; $revokeErr = ''
         $kill = {
             $k0 = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query (Get-EpsSupportSessionKillSql))[0]
@@ -368,8 +410,8 @@ function Invoke-EpsSupportAccess {
         if ($p.Grant) {
             # scoped read F S2: the grant itself refuses a session past its 8 h (counted from its FIRST marker) - a plain line, exit 0
             # (review Q nit: the signed procedure's 51214 "the end must lie in the future" at the cap is the same cap)
-            $isCap = { param($e) "$e" -match '8-hour limit of this support session is reached|the end must lie in the future' }
-            $ownGrant = { try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query (Get-EpsSupportJitGrantSql) -Parameters @{ until = $p.AdminUntil; grant = [guid]::NewGuid(); ticket = $(if ($ticket) { $ticket } else { $null }); by = $(if ($by) { $by } else { $null }); adopt = 0; at = $NowUtc; level = $level })[0] }
+            $isCap = { param($e) "$e" -match '8-hour limit of this support session is reached|must lie in the future' }   # 51203 / 51214 / review S: 51202 at the cap
+            $ownGrant = { try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query (Get-EpsSupportJitGrantSql) -Parameters @{ until = $p.AdminUntil; grant = [guid]::NewGuid(); ticket = $(if ($ticket) { $ticket } else { $null }); by = $(if ($by) { $by } else { $null }); adopt = 0; session = $(if ($sessId -and $p.SessionCap) { $sessId } else { $null }); cap = $(if ($sessId -and $p.SessionCap) { $p.SessionCap } else { $null }); at = $NowUtc; level = $level })[0] }
                           catch { if (& $isCap $_.Exception.Message) { & $capRefused } else { throw } } }
             if (Test-EpsSupportSignedGrantOn) {
                 # (e) the procedure (no principal parameter; it reads the Support app and the session end from eps.SupportAccess)
@@ -377,12 +419,12 @@ function Invoke-EpsSupportAccess {
                 [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ l = $level; a = $app } -Query 'UPDATE eps.SupportAccess SET Level = @l, AppId = @a WHERE Id = 1')
                 # scoped read F N1: the session's labels go to the marker as the job's own grant writes them (the cap keys on them);
                 # review Q nit: the plan's time (@AtUtc, within 300 s) is the procedure's clock for the 8-h check
-                $g = try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'EXEC eps.SupportJitGrant @UntilUtc = @until, @Ticket = @ticket, @OpenedBy = @by, @AtUtc = @at' -Parameters @{ until = $p.AdminUntil; ticket = $(if ($ticket) { ConvertTo-EpsSupportJitText $ticket 40 } else { $null }); by = $(if ($by) { ConvertTo-EpsSupportJitText $by 120 } else { $null }); at = $NowUtc })[0] }
+                $g = try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'EXEC eps.SupportJitGrant @UntilUtc = @until, @Ticket = @ticket, @OpenedBy = @by, @AtUtc = @at, @SessionId = @session, @OpenedUtc = @opened' -Parameters @{ until = $p.AdminUntil; session = $(if ($sessId -and $p.SessionCap) { $sessId } else { $null }); opened = $(if ($sessId -and $p.SessionCap) { $sessOpened } else { $null }); ticket = $(if ($ticket) { ConvertTo-EpsSupportJitText $ticket 40 } else { $null }); by = $(if ($by) { ConvertTo-EpsSupportJitText $by 120 } else { $null }); at = $NowUtc })[0] }
                      catch {
                          $em = "$($_.Exception.Message)"
                          if (& $isCap $em) { & $capRefused }
                          # review Q nit: a v1 procedure still deployed (it takes only @UntilUtc) = the job's own grant, with a warning - never exit 1
-                         elseif ($em -match 'too many arguments|is not a parameter for procedure') { $jit.Add('WARNING: the signed grant procedure on this database is an older version (v1) - the job''s own grant was used; run the one-time support-session step again'); & $ownGrant }
+                         elseif ($em -match 'too many arguments|is not a parameter for procedure') { $jit.Add('WARNING: the signed grant procedure on this database is an older version (v1 / v2) - the job''s own grant was used; run the one-time support-session step again'); & $ownGrant }
                          else { throw }
                      }
             } else { $g = & $ownGrant }
@@ -430,6 +472,8 @@ WHEN NOT MATCHED THEN INSERT (Id, Level, AppId, SessionUntil, Applied, ReadUser,
             [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'support.access.change' -Actor 'caj-eps-support (consent from Invardia)' -ActorSource 'job' -Target "DatabaseUser|$($script:EpsSupportUser)" `
                 -Reason "framework SUPPORT ACCESS / SECAUDIT-1a 4c: level $level$(if ($c.Ok) { '' } else { ' (the last stored level)' })" -Outcome $(if ($ok) { 'ok' } else { 'error' }) -Before @{ exists = $cur.Exists; read = $cur.InRead; owner = $cur.InOwner; openGrants = $cur.OpenMarkers } -After @{ exists = $after.Exists; read = $after.InRead; owner = $after.InOwner; openGrants = $after.OpenMarkers; revoked = $revoked })
         }
+        # gate gate2190a: a WARNING is always its own line - the applied summary is cut at 400 characters and must never swallow it
+        foreach ($w in @($jit | Where-Object { "$_" -like 'WARNING*' })) { & $Log $w }
         & $Log "applied: $applied; read back $(if ($ok) { 'ok' } else { 'NOT as wanted' })"
         return $(if ($ok) { 0 } else { 1 })
     } catch { & $Log "failed: $($_.Exception.Message)"; return 1 }

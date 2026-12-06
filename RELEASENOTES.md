@@ -2,10 +2,39 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.92 - Get Started as a step-by-step guide, Settings one area at a time
+- New: Get Started is a guide of steps, first in the menu with the number of required steps still open. Each step has its own fields, Previous / Save & next, and Import v1 inside its step. Each check names what is missing, worst first, with how to fix it.
+- New: the Overview names the next setup step to finish and links to it.
+- New: Settings shows one area at a time, with quick links, a search across all areas, and after each save the value read back from the database.
+- New: Tag types and rules follow the v1 structure - users and devices apart, one row per rule, the extension attribute shown clearly, values and fallbacks under More info. Pickers for people and groups search a list the engine keeps.
+- New: every setting has "Read more on invardia.com", and every script command has "What does this script do?".
+- New: a daily mail lists required setup steps not done yet; on an existing install, steps new in this version join that mail 14 days after the update.
+- New: the identity report also follows the owners of groups managed with PIM for Groups, with no limit on the number of groups.
+- New: the install parameter is now -UpdateRing (-Ring still works); the install registers the Azure resource providers it needs and waits until they are ready; a new install's database is named sqldb-eps (existing installs keep theirs).
+- Fix: a security update that only changes the container images is installed within 15 minutes also when the jobs or the update job are switched off.
+- Fix: the update job never installs a new major version by itself; it waits until that version is planned.
+- Fix: when Invardia answers an update check with "busy", the check waits for the next scheduled check instead of falling back to the install's own ring.
+- Fix: running the install again keeps the sizes you pinned and the database's own tags.
+- Fix: the "New" badge on What's new has the brand colour in the light theme too.
+## 2.1.91 - Database auditing turns on without waiting for the next update
+- Fix: database auditing is now checked and put right on every run of the update job, not only when a new version is installed - so it turns on at the first update check on this version. (2.1.89 could not turn it on, and 2.1.90 only did so while installing the next version.)
+- Fix: the "How to fix" command for alert mail lists each recipient separately and takes only plain mail addresses, so the copied command works with more than one recipient.
+- Fix: a stuck run that someone marked as seen shows as needing attention again if it then ends with an error, and that error can then be marked as seen too.
+## 2.1.90 - Clearer screens: what is wrong and how to fix it
+- New: everything red now says what it is and how to fix it. A red count opens "Needs your attention" with each problem in one line, Open the run, Run again and Mark as seen; the counts refresh every minute and clear when the job's next real run succeeds. A test run or a run on a few people never hides or raises a red.
+- New: Get started has a "How to fix" column on every check - a button that creates it, the exact command with your values filled in and who must run it, or a link to where it is set. The heading of each step names what is missing and what is to check, and ready is green.
+- New: the Jobs page is grouped by area (Tagging, Conditional Access, Identity reporting, Platform), Run now is next to each job's name, and a failed job shows why. A failed run opens with "What went wrong".
+- New: tag values are shown on each tag type, with Add value; a rule editor picks up newly committed values at once. A rule's matched list marks a user whose value was already right with "correct in Entra".
+- New: plain words across the app - no error codes, setting keys or internal names; long page texts are cut to two sentences with Read more.
+- Fix: reading Exchange recipients failed on the second page when Exchange kept the field list in its next-page link, so the identity report failed and tagging rules that need mailbox data decided nobody (tags were left as they were). Such a run now also shows as needing attention instead of green.
+- Fix: an Exchange error is now shown as text in the run log, not as a list of numbers.
+- New: Database auditing turns on with the next update (2.1.91): the database then records every sign-in and every change to rights, structure and the audit itself in your own Log Analytics workspace, audit records are kept 90 days, and only the product's own routine database traffic is left out - every person and every other identity stays fully audited.
+- Fix: an Invardia support session gets database admin rights for at most 8 hours from when it was first opened, also when it is renewed. A new support session starts a new 8-hour window.
+- Fix: a job run that Azure scheduled but never started is now stopped and closed by the update job and shown in its log, so it no longer holds the next update.
+- New: the Community edition is now licensed under the PolyForm Shield License 1.0.0. The Pro terms ship only in the Pro package.
 ## 2.1.89 - Tighter support access, safer updates and a signed licence check
 - Security: Invardia support gets database admin rights only while a support session is open (also for troubleshooting), and when the session ends only what it added is removed and its open connections are ended. Expired access is removed every few minutes and on every update.
 - Security: the installer and the setup scripts accept an application sign-in only from your own Invardia support application.
-- Security: database auditing is switched on and sent to the installation's own Log Analytics workspace, so every change can be traced to who made it.
 - Security: the licence check reads the product name only from the signed part of the licence.
 - Fix: updates wait and ask again when Invardia is busy, and a blocked update now says which run blocks it and raises an alert instead of waiting for ever.
 - Fix: a run that stopped making progress is closed and stopped. Every job keeps its full time limit, so long runs in large tenants are never cut off.

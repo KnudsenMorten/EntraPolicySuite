@@ -1,4 +1,5 @@
 #Requires -Version 7.2
+
 <#
 .SYNOPSIS
     Lets an application call the Entra Policy Suite API for applications - the Invardia Support app on a support ticket
@@ -23,6 +24,12 @@
     ./Set-EpsApiAuth.ps1 -TenantId <tenant> -SubscriptionId <sub> -SupportApp -Remove
 .LINK
     https://invardia.com/docs/eps/scripts/Set-EpsApiAuth
+.NOTES
+    Requirements (HOST-2):
+      - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
+      - Rights of the person running it: Application Administrator (or Cloud Application Administrator) (the tenant).
+      - Rights of the person running it: Reader (the Entra Policy Suite resource group).
+      - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com.
 #>
 [CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'Support')]
 param(
@@ -34,7 +41,7 @@ param(
     [switch]$Remove
 )
 $ErrorActionPreference = 'Stop'
-Write-Host 'Documentation: https://github.com/KnudsenMorten/EntraPolicySuite#readme'   # invardia.com/docs/eps/scripts/Set-EpsApiAuth when EPS is public there (DOC-LINKS)
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Set-EpsApiAuth'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-InstallWeb') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 # CLOSED (owner 2026-11-16): the API for applications is switched off in this release - nothing is set up or changed
