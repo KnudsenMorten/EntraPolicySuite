@@ -1,5 +1,17 @@
 # What's new in Entra Policy Suite
 
+## 2.1.134 · 2026-12-14 · Security
+
+Security update: the Microsoft base image is updated, and the image update on each install is more reliable. No feature changes.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Updated base image and image update** - Microsoft's base image is updated to its newest version. The image update that applies such patches on each install now handles a healthy web app correctly and retries short platform faults.
+
 ## 2.1.133 · 2026-12-14 · Feature update
 
 Switch many policies to EPS groups at once, see the users in scope on every switch, and read the impacted count in its own column.

@@ -2,7 +2,7 @@
   "schema": "invardia.image-map/1",
   "product": "entrapolicysuite",
   "job": { "name": "caj-eps-image-patch", "identity": "id-eps-updater" },
-  "tool": { "version": "0.2.18" },
+  "tool": { "version": "0.2.19" },
   "archive": { "name": "EntraPolicySuite-{version}.zip" },
   "components": [
     { "component": "eps", "kind": "mixed", "dockerfile": "tools/eps-engine/Dockerfile", "context": ".",

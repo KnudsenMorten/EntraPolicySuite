@@ -644,7 +644,9 @@
               "Microsoft.App/managedEnvironments/read - the jobs' environment and its Log Analytics workspace (the never-started check, ACA-STUCK-RUN-1)",
               "Microsoft.OperationalInsights/workspaces/query/read - read the jobs' system log for a run Running 10+ min (did its container ever start? ACA-STUCK-RUN-1; read only)",
               "Microsoft.OperationalInsights/workspaces/tables/write - keep the SQL audit table 90 days (raised only, never lowered; owner 2026-12-05 \"90 days for every product\")",
-              "Microsoft.Authorization/roleAssignments/read - read the web identity's rights (the built-in sign-in check; never writes one)"
+              "Microsoft.Authorization/roleAssignments/read - read the web identity's rights (the built-in sign-in check; never writes one)",
+              "Microsoft.App/jobs/executions/read - the image update job (caj-eps-image-patch) reads its own job's executions (shared image-update 0.2.19; read only)",
+              "Microsoft.ContainerRegistry/registries/runs/listLogSasUrl/action - the image update job reads the log of a failed base-image rebuild on the install's registry (shared image-update 0.2.19; read only)"
             ],
             "notNeeded": "Everything else Contributor allows on the group: creating or deleting resources of any other type (databases, storage accounts, networks, identities, the environment, the registry itself), reading any data or secret value, and Key Vault data. Contributor allows no role assignment write, and the updater needs none."
           }

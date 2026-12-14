@@ -1,0 +1,13 @@
+{
+  "version": "2.1.134",
+  "date": "2026-12-14",
+  "type": "security",
+  "summary": "Security update: the Microsoft base image is updated, and the image update on each install is more reliable. No feature changes.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Updated base image and image update",
+      "text": "Microsoft's base image is updated to its newest version. The image update that applies such patches on each install now handles a healthy web app correctly and retries short platform faults."
+    }
+  ]
+}

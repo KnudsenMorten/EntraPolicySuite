@@ -2,6 +2,10 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.134 - Security update: the Microsoft base image and the image update
+- In short: Security update: Microsoft's base image is updated to its newest version, and the image update that applies such patches on each install now handles a healthy web app correctly and retries short platform faults. No feature changes.
+- Behind the scenes: no new Entra or Azure permission, no setting and no database change. Your installation updates by itself.
+
 ## 2.1.133 - Switch many policies to EPS groups at once, users in scope on every switch, an Impacted column
 - In short: on Conditional Access > Policies you can switch several selected policies to EPS groups, or back to Entra dynamic groups, in one go; every switch preview now shows the users in scope before and after; a new Impacted column shows the analysis count; a Use EPS groups / Use Entra dynamic groups switch now waits when the people in scope would change; in Get Started and on Conditional Access > Groups you pick the groups to create with check boxes, and Create the missing groups no longer stops at groups it did not know.
 - New: select several policies on Conditional Access > Policies and choose **Use EPS groups ...** or **Use Entra dynamic groups ...** on the selection bar. You see one preview for all of them, with the same checks as the switch of one policy. A policy that cannot switch yet is left out, with the reason and how to release it; the others go ahead after one confirm. Each policy is then sent as its own request, recorded in the audit log and read back, and each result is shown. A SuperAdmin who manages the Conditional Access package sends it.

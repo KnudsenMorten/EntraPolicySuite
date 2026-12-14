@@ -20,7 +20,8 @@
     built from a GET, which would wipe its secrets. The rollback anchors <repo>:iuprev-<resource> and the prune are ACR RUNS (a one-line build; an
     acr purge task) - never a registry data-plane delete or importImage.
 
-    Every run (one at a time; a process hard stop ends a hung one) does the NEXT step, recorded first, so a crash resumes:
+    Every run (ONE AT A TIME - 0.2.19: a run that finds an EARLIER execution of its own job still running exits "waiting" and
+    writes nothing; a process hard stop ends a hung one) does the NEXT step, recorded first, so a crash resumes:
       0. SELF        the map pins another tool version: a WARNING (heartbeat) until Invardia's signed tool release exists.
       1. RESUME      phase building (poll the recorded ACR runs), swapping, proving or rollingback is finished first.
       2. BASE SET    signed for product + channel + stage, verified with the key BAKED INTO this tool. LOUD (non-zero exit +
@@ -43,18 +44,30 @@
                      read back with the image.
       7. PROVE       PER IMAGE GROUP: its jobs - an execution started after the swap completed a step, no failure, within
                      proofMaxMinutes (25, cap 120); its web components - Single revision mode, the new revision at 100 %,
-                     the old one not serving, plus the product's health check.
+                     the old one not serving, plus the product's health check (0.2.19: the REAL status code - a .NET
+                     HttpClient with redirects off, 15 s; a 302 to a sign-in is a 302, never 0; no answer = the reason).
       8. ROLLBACK    AUTOMATIC on the first failed step after a swap: every resource of the sequence back on its anchor.
+                     0.2.19: the FIRST failure reason is stored and kept by the run that finishes the rollback. A
+                     TEMPORARY platform failure (an ACR build Error / Timeout or one that could not start, 429 / 5xx,
+                     network / DNS / TLS / timeout, a health check with NO answer) counts a try: three, then the set is
+                     tried again after 1 h; at 6 per (set, code) (two cycles) the pair is FAILED for good with the first
+                     reason. Permanent at once: an ACR build that ended Failed, a wrong status code, a 3xx to a host the
+                     map does not allow (healthyRedirectHosts, default the Microsoft sign-in + the app's own) or to an
+                     error page, a job failing its own check. Staff clear one pair with -ResetFailed <seq>:<code>
+                     (audited: a log line + invardia-iu-reset). NEW RIGHTS: Microsoft.App/jobs/executions/read on its
+                     OWN job; Microsoft.ContainerRegistry/registries/runs/listLogSasUrl/action (a Failed build's log).
       9. DONE        IMAGE-PRUNE (the ONE pruner of the registry), the step hook, the state.
     Exit 0 = done / nothing new / waiting; 2 = Invardia refused the sign-in; 3 = the set refused or the install not listed;
     4 = rolled back, dropped or will retry; 124 = the hard stop; 1 = unexpected failure.
     -Library: define the functions only (the tests replace the $script:Iu* seams; no network in tests).
+    -ResetFailed '<seq>:<code>' (0.2.19, STAFF ONLY): clears ONE (set, code) pair marked failed for good so the next run plans it
+    again - a manual execution of the job with this argument; audited (a log line + the tag invardia-iu-reset); nothing else.
 #>
 [CmdletBinding()]
-param([switch]$Library)
+param([switch]$Library, [string]$ResetFailed = '')
 $ErrorActionPreference = 'Stop'
 
-$script:IuVersion = '0.2.18'            # products pin one version (map tool.version); keep in step with ./VERSION
+$script:IuVersion = '0.2.19'           # products pin one version (map tool.version); keep in step with ./VERSION
 $script:IuApi = '2025-01-01'              # Container Apps reads AND writes (ACA-WRITE-API-1)
 $script:IuAcrTasksApi = '2019-06-01-preview'
 $script:IuAcrApi = '2023-07-01'
@@ -111,7 +124,14 @@ $script:IuTag = @{
     Seq = 'invardia-iu-seq'; Phase = 'invardia-iu-phase'; At = 'invardia-iu-at'; Proof = 'invardia-iu-proof'; Failed = 'invardia-iu-failed'
     Tries = 'invardia-iu-tries'; Tool = 'invardia-iu-tool'; Os = 'invardia-iu-os'; Error = 'invardia-iu-error'; Run = 'invardia-iu-run-'
     Result = 'invardia-iu-result'; Warning = 'invardia-iu-warning'; PlanTries = 'invardia-iu-plantries'; Open = 'invardia-iu-open'; OsDone = 'invardia-iu-osdone'; OsDone2 = 'invardia-iu-osdone2'; OsDone3 = 'invardia-iu-osdone3'; NlAt = 'invardia-iu-nlat'; Missing = 'invardia-iu-missing'
+    RbWhy = 'invardia-iu-rbwhy'; Reset = 'invardia-iu-reset'                                # 0.2.19: the first rollback reason; the staff reset audit
+    Temp = 'invardia-iu-temp'; TempWhy = 'invardia-iu-tempwhy'                              # 0.2.19: temporary failures per (set, code) + the first reason
 }
+$script:IuTempCap = 6                      # 0.2.19: at most 2 cycles of 3 temporary failures per (set, code), then failed for good
+$script:IuDefaultRedirectHosts = @('login.microsoftonline.com')   # 0.2.19: a healthy 3xx goes here or to the app's own host
+$script:IuHealthTimeoutSec = 15            # the health check's own limit (0.2.19)
+$script:IuHealthSeen = @{}                 # the last health reason logged per app (a line only when it changes)
+$script:IuOverlapGraceMinutes = 2          # own execution name unknown: another run started this long before now = an earlier run
 $script:IuCfg = $null
 $script:IuMistagged = [System.Collections.Generic.List[object]]::new()   # Get-IuComponents: resources tagged for another entry
 $script:IuMissing = [System.Collections.Generic.List[string]]::new()     # Get-IuComponents: names the map lists that do not exist (yet)
@@ -127,7 +147,7 @@ function ConvertFrom-IuImageMap {
     <# PURE. The product's image map (JSON) -> the map, or THROWS. Closed schema; no commands; resources named, never searched. #>
     param([Parameter(Mandatory)][string]$Json)
     $m = $Json | ConvertFrom-Json -AsHashtable
-    $top = 'schema', 'product', 'job', 'tool', 'archive', 'components', 'proofJob', 'proofJobMayStart', 'proofMaxMinutes', 'updaterComponent', 'runLimits', 'pruneUntagged', 'pruneLocked', 'legacyTags'
+    $top = 'schema', 'product', 'job', 'tool', 'archive', 'components', 'proofJob', 'proofJobMayStart', 'proofMaxMinutes', 'updaterComponent', 'runLimits', 'pruneUntagged', 'pruneLocked', 'legacyTags', 'healthyRedirectHosts'
     $extra = @($m.Keys | Where-Object { $_ -notin $top }); if ($extra.Count) { throw "image map: unknown field(s) $($extra -join ', ')" }
     if ("$($m.schema)" -ne $script:IuMapSchema) { throw "image map: schema '$($m.schema)' is not $($script:IuMapSchema)" }
     if ("$($m.product)" -notmatch '^[a-z0-9-]{2,40}$') { throw 'image map: product missing or malformed' }
@@ -168,6 +188,12 @@ function ConvertFrom-IuImageMap {
             if ($k -notin 'replicaTimeout', 'replicaRetryLimit') { throw "image map: runLimits.$k unknown (replicaTimeout, replicaRetryLimit)" }
             $n = 0; if (-not [int]::TryParse("$($m.runLimits[$k])", [ref]$n) -or $n -lt 0) { throw "image map: runLimits.$k must be a whole number" }
         }
+    }
+    # 0.2.19: the hosts a healthy 3xx of a health check may point at (besides the app's own); none = the Microsoft sign-in host (IuDefaultRedirectHosts)
+    if ($m.ContainsKey('healthyRedirectHosts')) {
+        $hs = @($m.healthyRedirectHosts)
+        if (-not $hs.Count -or $hs.Count -gt 10) { throw 'image map: healthyRedirectHosts must list 1 to 10 host names' }
+        foreach ($x in $hs) { if ("$x" -notmatch '^(?=.{1,253}\z)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}\z') { throw "image map: healthyRedirectHosts '$x' is not a host name" } }
     }
     if ($m.ContainsKey('pruneUntagged') -and $m.pruneUntagged -isnot [bool]) { throw 'image map: pruneUntagged must be true or false' }
     if ($m.ContainsKey('pruneLocked') -and $m.pruneLocked -isnot [bool]) { throw 'image map: pruneLocked must be true or false' }
@@ -730,6 +756,99 @@ function Get-IuMissingMark {
 }
 function Get-IuGroupHash([string]$Key) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Key))).Substring(0, 6).ToLowerInvariant() }
 
+function Get-IuTries {
+    <# PURE. The temporary-failure tries of set -Seq so far (invardia-iu-tries "<seq>:<n>"; the 0.2.10 form "<n>" counts for the
+       CURRENT set; another set's value or a malformed / huge one = 0). Never throws. #>
+    param([hashtable]$Tags = @{}, [long]$Seq)
+    $tv = "$($Tags[$script:IuTag.Tries])"; $ts = 0L; $tn = 0
+    if ($tv -match '^(\d{1,18}):(\d{1,9})\z') { if ([long]::TryParse($Matches[1], [ref]$ts) -and $ts -eq $Seq) { [void][int]::TryParse($Matches[2], [ref]$tn); return $tn } }
+    elseif ($tv -match '^(\d{1,9})\z') { [void][int]::TryParse($Matches[1], [ref]$tn); return $tn }
+    0
+}
+
+function Get-IuTempCounts {
+    <# PURE (0.2.19). The temporary failures of set -Seq per code version so far (invardia-iu-temp "<seq>|<code>=<n>,...";
+       "<seq>|*=<n>" = the value did not fit, n counts for every code). Another set's value or a malformed one = none. #>
+    param([hashtable]$Tags = @{}, [long]$Seq)
+    $h = [ordered]@{}
+    if ("$($Tags[$script:IuTag.Temp])" -match '^(\d{1,18})\|(.*)\z' -and [long]$Matches[1] -eq $Seq) {
+        foreach ($p in ($Matches[2] -split ',')) { if ($p -match '^([^,|=\s]{1,64})=(\d{1,4})\z') { $h[$Matches[1]] = [int]$Matches[2] } }
+    }
+    $h
+}
+function Get-IuTempCount { param($Counts, [string]$Code) [math]::Max([int]$Counts[$Code], [int]$Counts['*']) }
+function Format-IuTempCounts {
+    <# PURE (0.2.19). -> the invardia-iu-temp value ($null = none); past 250 characters ONE "<seq>|*=<highest>" (never dropped). #>
+    param($Counts, [long]$Seq)
+    $keys = @($Counts.Keys); if (-not $keys.Count) { return $null }
+    $v = "$Seq|" + (@($keys | ForEach-Object { "$_=$($Counts[$_])" }) -join ',')
+    if ($v.Length -le 250) { return $v }
+    "$Seq|*=$((@($keys | ForEach-Object { [int]$Counts[$_] }) | Measure-Object -Maximum).Maximum)"
+}
+
+function New-IuTransientTry {
+    <# PURE over its inputs (0.2.19). ONE more TEMPORARY failure on set -Seq for the code versions -Codes (an ACR build Error /
+       Timeout, a build that could not start, a platform failure during the swap / proof): the tags to write.
+       Tries 1 and 2 = "<seq>:<n>" (the next run tries again). The THIRD = the planning step's own rule: invardia-iu-plantries
+       "<seq>:3:<time>" (the runs within 1 h are FAILED with the error kept, the first run after 1 h tries the set again).
+       THE TOTAL CAP (review A F1/F2, B 1): every temporary failure also counts per (set, code) in invardia-iu-temp; at
+       $script:IuTempCap (6 = two cycles of 3, builds included) that pair is marked FAILED for good with the FIRST reason kept
+       (invardia-iu-tempwhy) - a staff -ResetFailed or a newer set; never an endless build or swap / rollback loop.
+       -> @{ Tags (Error included); GaveUp; Capped; N; First } #>
+    param([hashtable]$Tags = @{}, [Parameter(Mandatory)][long]$Seq, [AllowEmptyCollection()][string[]]$Codes = @(), [Parameter(Mandatory)][string]$What,
+        [AllowEmptyString()][string]$Why = '', [AllowEmptyString()][string]$Failed = '', [Parameter(Mandatory)][datetime]$NowUtc)
+    $codes = @($Codes | Where-Object { "$_" } | Select-Object -Unique); if (-not $codes.Count) { $codes = @('*') }
+    $counts = Get-IuTempCounts -Tags $Tags -Seq $Seq
+    foreach ($cd in $codes) { $counts[$cd] = (Get-IuTempCount $counts $cd) + 1 }
+    $kept = "$($Tags[$script:IuTag.TempWhy])"
+    $first = if ($kept -match '^(\d{1,18})\|(.+)\z' -and [long]$Matches[1] -eq $Seq) { $Matches[2] } else { ConvertTo-IuReasonText "$What$(if ($Why) { ": $Why" })" }
+    $t = @{ $script:IuTag.Temp = (Format-IuTempCounts $counts $Seq); $script:IuTag.TempWhy = "$Seq|$first" }
+    $hit = @($codes | Where-Object { (Get-IuTempCount $counts $_) -ge $script:IuTempCap })
+    $n = (Get-IuTries -Tags $Tags -Seq $Seq) + 1
+    if ($hit.Count) {
+        $t[$script:IuTag.Tries] = $null; $t[$script:IuTag.PlanTries] = $null
+        $t[$script:IuTag.Failed] = Join-IuFailed -Existing $Failed -Add @($hit | ForEach-Object { "$($Seq):$_" }) -Seq $Seq
+        $t[$script:IuTag.Error] = ConvertTo-IuReasonText -Text $first -Suffix " (failed for good: $($script:IuTempCap) temporary failures on this base set - a staff reset or a newer set)"
+        return [pscustomobject]@{ GaveUp = $false; Capped = $true; N = $n; First = $first; Tags = $t }
+    }
+    if ($n -ge 3) {
+        $t[$script:IuTag.Tries] = $null; $t[$script:IuTag.PlanTries] = "$($Seq):$($n):$($NowUtc.ToString('o'))"
+        $t[$script:IuTag.Error] = ConvertTo-IuReasonText -Text "$What$(if ($Why) { ": $Why" })" -Suffix " (temporary: try $n of 3 - tried again 1 h after the last)"
+        return [pscustomobject]@{ GaveUp = $true; Capped = $false; N = $n; First = $first; Tags = $t }
+    }
+    $t[$script:IuTag.Tries] = "$($Seq):$n"
+    $t[$script:IuTag.Error] = ConvertTo-IuReasonText -Text "$What$(if ($Why) { ": $Why" })" -Suffix " (temporary: try $n of 3 - tried again)"
+    [pscustomobject]@{ GaveUp = $false; Capped = $false; N = $n; First = $first; Tags = $t }
+}
+
+function Test-IuTransientError {
+    <# PURE (0.2.19). Is -Exception (or one it wraps) a TEMPORARY platform failure? ARM / a registry answered 429 or 5xx, the
+       network or DNS failed, a call timed out, or the thrower marked it Transient. A check's own verdict (a thrown string, a
+       wrong status code, a job that failed its step) and anything marked Permanent is NOT. -> bool #>
+    param($Exception)
+    for ($e = $Exception; $e; $e = $e.InnerException) {
+        if ($e.Data -and $e.Data['Permanent']) { return $false }
+        if ($e.Data -and $e.Data['Transient']) { return $true }
+        $s = 0; if ($e.Data -and $e.Data['Status'] -and [int]::TryParse("$($e.Data['Status'])", [ref]$s) -and ($s -eq 429 -or $s -ge 500)) { return $true }
+        if ($e -is [System.Net.Http.HttpRequestException] -or $e -is [System.Net.Sockets.SocketException] -or $e -is [System.TimeoutException] -or
+            $e -is [System.OperationCanceledException] -or $e -is [System.IO.IOException] -or $e -is [System.Security.Authentication.AuthenticationException]) { return $true }
+    }
+    $false
+}
+
+function ConvertTo-IuReasonText {
+    <# PURE (0.2.19). A failure reason as a tag / heartbeat text: no digest (a tag never carries one), Format-IuHbText. -Suffix
+       ALWAYS survives the 200-character cap (review B 4): the reason is cut, never the suffix. #>
+    param([AllowEmptyString()][string]$Text, [AllowEmptyString()][string]$Suffix = '')
+    $clean = { param($x) Format-IuHbText ("$x" -replace 'sha256:[0-9A-Fa-f]*', 'a digest') }
+    if (-not $Suffix) { return (& $clean $Text) }
+    $sx = & $clean $Suffix; if ($Suffix.StartsWith(' ')) { $sx = " $sx" }
+    $room = 200 - $sx.Length
+    $tx = & $clean $Text
+    if ($tx.Length -gt $room) { $tx = $tx.Substring(0, [math]::Max(0, $room - 1)) + '~' }
+    "$tx$sx"
+}
+
 # =====================================================================================================================
 #  the archive (zip-of-zips; the map says where)
 # =====================================================================================================================
@@ -940,6 +1059,63 @@ function Get-IuBuildRun {
     $o = $all[0]
     [pscustomobject]@{ Status = "$($p.status)"; Digest = "$($o.digest)"; Repo = "$($o.repository)"
         Outputs = @($all | ForEach-Object { [pscustomobject]@{ Repo = "$($_.repository)"; Tag = "$($_.tag)"; Digest = "$($_.digest)"; Login = "$($_.registry)".ToLowerInvariant() } }) }
+}
+
+function Test-IuPullError {
+    <# PURE (round 3, F4). Does an ACR run's LOG show that pulling a base image failed on the registry / network side (429 /
+       toomanyrequests, a 5xx, a timeout, a reset, DNS)? Then a "Failed" build is TEMPORARY. Only when the log also names a
+       pull / manifest / registry step - a compile error, a failing RUN step or "pull access denied" / "not found" (a wrong
+       image) stay PERMANENT. An empty / unread log = no (permanent, as before). #>
+    param([AllowEmptyString()][string]$Log)
+    if (-not "$Log".Trim()) { return $false }
+    $pull = '(?i)(pull|pulling|manifest|registry|mcr\.microsoft\.com|\bFROM\b|resolve source metadata)'
+    $platform = '(?i)(toomanyrequests|too many requests|\b429\b|\b50[0234]\b|internal server error|bad gateway|service unavailable|gateway time-?out|tls handshake timeout|i/o timeout|context deadline exceeded|connection reset by peer|connection refused|no such host|temporary failure in name resolution|unexpected eof|net/http: request canceled)'
+    $all = @("$Log" -split "`r?`n")
+    # round 4 (hardening): ONLY the failing step's lines - from the last "Step n/m :" header on - or, in a log without step
+    # headers, only the FROM / pull lines; never a line anywhere in the whole log
+    $last = -1; for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i] -match '^\s*Step \d+/\d+ :') { $last = $i } }
+    $cand = if ($last -ge 0) { @($all[$last..($all.Count - 1)]) } else { @($all | Where-Object { $_ -match '(?i)\bFROM\b|\bpull(ing|ed)?\b|resolve source metadata' }) }
+    [bool]@($cand | Where-Object { $_ -match $platform -and $_ -match $pull }).Count
+}
+
+function Get-IuBuildLog {
+    <# The log of ONE ACR run (round 3, F4): listLogSasUrl (ARM POST) -> a read-only SAS link to the log blob, then ONE anonymous
+       GET of it - only an https link on *.blob.core.windows.net, no token, no key ever sent there. STREAMED (Read-IuTail): only the last 256 KB are ever held.
+       Any failure -> '' (the build is then judged as before). Right: Microsoft.ContainerRegistry/registries/runs/listLogSasUrl/action. #>
+    param([Parameter(Mandatory)][string]$RunId)
+    try {
+        if ($RunId -cnotmatch '^[A-Za-z0-9-]{1,64}\z') { return '' }
+        $r = Invoke-IuArmCall POST "https://management.azure.com$(Get-IuRegistryId)/runs/$RunId/listLogSasUrl?api-version=$($script:IuAcrTasksApi)" $null
+        $link = "$($r.logLink)"
+        if ($link -cnotmatch '^https://[a-z0-9]{3,24}\.blob\.core\.windows\.net/') { return '' }
+        $t = "$(& $script:IuBuildLogHttp $link)"
+        if ($t.Length -gt 262144) { $t = $t.Substring($t.Length - 262144) }
+        $t
+    } catch { '' }
+}
+
+function Read-IuTail {
+    <# ONE anonymous GET of -Url (no header, no token, redirects off) STREAMED: only the LAST -MaxBytes are ever held (a
+       sliding window; round 4 - the log is never loaded whole) -> that text (UTF-8), '' on any failure / non-2xx. At most
+       -MaxRead bytes are read at all, then the read stops. Never throws. #>
+    param([Parameter(Mandatory)][string]$Url, [int]$MaxBytes = 262144, [long]$MaxRead = 512MB, [int]$TimeoutSec = 60)
+    $h = [System.Net.Http.SocketsHttpHandler]::new(); $h.AllowAutoRedirect = $false; $h.UseCookies = $false
+    $cl = [System.Net.Http.HttpClient]::new($h, $true); $cl.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+    $rs = $null; $s = $null
+    try {
+        $rs = $cl.GetAsync($Url, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        if (-not $rs.IsSuccessStatusCode) { return '' }
+        $s = $rs.Content.ReadAsStreamAsync().GetAwaiter().GetResult()
+        $win = [byte[]]::new($MaxBytes); $len = 0; $buf = [byte[]]::new(65536); $read = 0L
+        while (($n = $s.Read($buf, 0, $buf.Length)) -gt 0) {
+            $read += $n; if ($read -gt $MaxRead) { break }
+            if ($n -ge $MaxBytes) { [Array]::Copy($buf, $n - $MaxBytes, $win, 0, $MaxBytes); $len = $MaxBytes; continue }
+            $over = $len + $n - $MaxBytes
+            if ($over -gt 0) { [Array]::Copy($win, $over, $win, 0, $len - $over); $len -= $over }
+            [Array]::Copy($buf, 0, $win, $len, $n); $len += $n
+        }
+        [Text.Encoding]::UTF8.GetString($win, 0, $len)
+    } catch { '' } finally { if ($s) { $s.Dispose() }; if ($rs) { $rs.Dispose() }; $cl.Dispose() }
 }
 
 function Get-IuAnchorImages {
@@ -1379,9 +1555,19 @@ function Get-IuSequenceImages {
 
 function Invoke-IuRollback {
     <# AUTOMATIC ROLLBACK of the WHOLE sequence: every resource on one of its new images back on its anchor, each on its own,
-       each read back. Redeployed meanwhile = left. Not all back = THROW (phase stays rollingback; the next run finishes it). #>
-    param([Parameter(Mandatory)][long]$Seq, [Parameter(Mandatory)][string]$Why)
-    Write-IuState @{ $script:IuTag.Phase = 'rollingback' }
+       each read back. Redeployed meanwhile = left. Not all back = THROW (phase stays rollingback; the next run finishes it).
+       0.2.19: the FIRST reason is stored with the phase (invardia-iu-rbwhy "<T|P>:<reason>") - a run that FINISHES a rollback an
+       earlier run left reuses it (and its class), never its own "finishing a rollback ...". -Transient (a temporary platform
+       failure): no (set, code) pair is marked failed - a try is counted (New-IuTransientTry) and the set stays OPEN. #>
+    param([Parameter(Mandatory)][long]$Seq, [Parameter(Mandatory)][string]$Why, [switch]$Transient)
+    $st0 = Read-IuState
+    $kept = "$($st0.Tags[$script:IuTag.RbWhy])"
+    if ($st0.Phase -eq 'rollingback' -and $kept -match '^([TP]):(.+)\z') {
+        $Transient = ($Matches[1] -eq 'T'); $Why = $Matches[2]
+        Write-IuLine "finishing the rollback an earlier run left (its reason: $Why)"
+    } else {
+        Write-IuState @{ $script:IuTag.Phase = 'rollingback'; $script:IuTag.RbWhy = "$(if ($Transient) { 'T' } else { 'P' }):$(ConvertTo-IuReasonText $Why)" }
+    }
     $st = Read-IuState
     # every recorded build is accounted for: a run read that fails THROWS (the phase stays rollingback, the next run retries) -
     # a group never silently drops out. A build that is not usable (no digest, another registry) was never swapped onto
@@ -1402,10 +1588,19 @@ function Invoke-IuRollback {
     }
     Write-IuLine "ROLLBACK ($Why): $(if ($out.Count) { $out -join '; ' } else { 'nothing was on the new image' })"
     if ($bad) { throw "rollback incomplete ($bad resource(s)) - the next run tries again" }
-    $failed = Join-IuFailed -Existing "$($st.Failed)" -Add @($st.Runs | ForEach-Object { "$($Seq):$($_.Code)" }) -Seq $Seq
-    $s = Clear-IuRunState $st; $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Result] = 'rolled-back'; $s[$script:IuTag.Failed] = $failed; $s[$script:IuTag.Proof] = $null
-    # the heartbeat says it (0.2.10): the set stays failed for these codes until a new set comes
-    $s[$script:IuTag.Error] = Format-IuHbText "rolled back to the previous image - $Why"
+    $s = Clear-IuRunState $st; $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Result] = 'rolled-back'; $s[$script:IuTag.Proof] = $null; $s[$script:IuTag.RbWhy] = $null
+    if ($Transient) {
+        # TEMPORARY (0.2.19): the set stays OPEN and is planned again (three tries, then after 1 h) - until the total cap per
+        # (set, code), which marks the pair failed with the FIRST reason kept
+        $t = New-IuTransientTry -Tags $st.Tags -Seq $Seq -Codes @($st.Runs | ForEach-Object { "$($_.Code)" }) -What 'rolled back to the previous image' -Why $Why -Failed "$($st.Failed)" -NowUtc (& $script:IuNow)
+        foreach ($k in $t.Tags.Keys) { $s[$k] = $t.Tags[$k] }
+        if (-not $t.Capped) { $s[$script:IuTag.Open] = "$Seq" }
+        Write-IuLine $(if ($t.Capped) { "a temporary failure again: $($script:IuTempCap) on this base set - the pair is FAILED for good (first reason: $($t.First))" } else { "a temporary failure (try $($t.N)): no (set, code) pair is marked failed - $(if ($t.GaveUp) { 'the set is tried again 1 h after the last' } else { 'the next run plans the set again' })" })
+    } else {
+        $s[$script:IuTag.Failed] = Join-IuFailed -Existing "$($st.Failed)" -Add @($st.Runs | ForEach-Object { "$($Seq):$($_.Code)" }) -Seq $Seq
+        # the heartbeat says it (0.2.10): the set stays failed for these codes until a new set comes (or a staff -ResetFailed)
+        $s[$script:IuTag.Error] = ConvertTo-IuReasonText "rolled back to the previous image - $Why"
+    }
     Write-IuState $s
     Invoke-IuStepHook 'rolledback' $Why
 }
@@ -1461,7 +1656,8 @@ function Invoke-IuSwapAll {
             Write-IuLine "$($c.Name) swapped to the new Microsoft image (read back); running executions keep their image"
         }
     } catch {
-        Invoke-IuRollback -Seq $State.Seq -Why "the swap failed: $((("$($_.Exception.Message)") -split "`n")[0])"
+        # 0.2.19: a platform failure (429 / 5xx, network, DNS, a timeout) is TEMPORARY - never a pair failed for good
+        Invoke-IuRollback -Seq $State.Seq -Why "the swap failed: $((("$($_.Exception.Message)") -split "`n")[0])" -Transient:(Test-IuTransientError $_.Exception)
         return 'rolled-back'
     }
     Invoke-IuStepHook 'swapped' ''
@@ -1473,24 +1669,46 @@ function Step-IuBuilds {
     param([Parameter(Mandatory)]$State)
     $deadline = (& $script:IuNow).AddMinutes($script:IuCfg.BuildWaitMinutes)
     while ($true) {
-        $st = @(foreach ($r in $State.Runs) { (Get-IuBuildRun $r.RunId).Status })
+        $runs = @(foreach ($r in $State.Runs) { [pscustomobject]@{ Run = $r; Status = "$((Get-IuBuildRun $r.RunId).Status)" } })
+        $st = @($runs.Status)
         if (@($st | Where-Object { $_ -notin $script:IuBuildDone }).Count -eq 0) { break }
         if ((& $script:IuNow) -ge $deadline) { Write-IuLine 'the image build is still running - the next run reads it again'; return 'running' }
         & $script:IuSleep 30
     }
-    if (@($st | Where-Object { $_ -ne 'Succeeded' }).Count) {
-        # the build tries count PER SET ("<seq>:<n>", 0.2.11): a NEW set never inherits an older set's failed tries
-        # (the 0.2.10 form "<n>" carried no set: it counts for the CURRENT set - never reset to 0 on upgrade)
-        $tv = "$($State.Tags[$script:IuTag.Tries])"; $tries = 0
-        $ts = 0L; $tn = 0
-        if ($tv -match '^(\d{1,18}):(\d{1,9})\z') { if ([long]::TryParse($Matches[1], [ref]$ts) -and $ts -eq [long]$State.Seq) { [void][int]::TryParse($Matches[2], [ref]$tn); $tries = $tn } } elseif ($tv -match '^(\d{1,9})\z') { [void][int]::TryParse($Matches[1], [ref]$tn); $tries = $tn }
-        $tries++
-        $s = Clear-IuRunState $State; $s[$script:IuTag.Phase] = ''; $s[$script:IuTag.Tries] = "$($State.Seq):$tries"
-        if ($tries -ge 3) { $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Result] = 'failed'; $s[$script:IuTag.Tries] = $null; $s[$script:IuTag.Error] = 'the image build failed 3 times on this base set - not tried again until a new set'; $s[$script:IuTag.Failed] = (Join-IuFailed -Existing "$($State.Failed)" -Add @($State.Runs | ForEach-Object { "$($State.Seq):$($_.Code)" }) -Seq $State.Seq) }
-        else { $s[$script:IuTag.Seq] = "$($State.Seq - 1)" }
+    $bad = @($runs | Where-Object { $_.Status -ne 'Succeeded' })
+    if ($bad.Count) {
+        $seq = [long]$State.Seq
+        $s = Clear-IuRunState $State
+        # 0.2.19 (review B 1): an ACR run that ended FAILED (or was cancelled) = the build itself failed - PERMANENT for its code;
+        # only Error / Timeout (the platform, an image pull) is TEMPORARY. Either way, nothing is swapped.
+        # round 3 (F4): a "Failed" run whose LOG shows a base-image pull error (429 / 5xx / the registry, the network) is
+        # TEMPORARY; any other Failed run (or an unreadable log) stays permanent
+        foreach ($b in @($bad | Where-Object { $_.Status -eq 'Failed' })) {
+            $log = try { "$(& $script:IuBuildLog $b.Run.RunId)" } catch { '' }
+            if (Test-IuPullError $log) { $b | Add-Member -NotePropertyName PullError -NotePropertyValue $true -Force; Write-IuLine "the build of $($b.Run.Component) ended Failed on a base-image pull error (its log) - a temporary failure" }
+        }
+        $perm = @($bad | Where-Object { $_.Status -notin 'Error', 'Timeout' -and -not ($_.PSObject.Properties['PullError'] -and $_.PullError) })
+        if ($perm.Count) {
+            $why = "the image build of $(@($perm.Run.Component | Select-Object -Unique) -join ', ') ended $($perm[0].Status)"
+            $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Seq] = "$seq"; $s[$script:IuTag.Open] = "$seq"; $s[$script:IuTag.Result] = 'failed'; $s[$script:IuTag.Tries] = $null
+            $s[$script:IuTag.Failed] = Join-IuFailed -Existing "$($State.Failed)" -Add @($perm | ForEach-Object { "$($seq):$($_.Run.Code)" }) -Seq $seq
+            $s[$script:IuTag.Error] = ConvertTo-IuReasonText -Text $why -Suffix ' - not tried again on this base set (a staff reset or a newer set)'
+            Write-IuState $s
+            Write-IuLine "$why - nothing swapped; that (set, code) is FAILED for good"
+            return 'gaveup'
+        }
+        # TEMPORARY: the tries count PER SET ("<seq>:<n>", 0.2.11; the 0.2.10 form "<n>" counts for the CURRENT set) - the third
+        # waits 1 h (the planning step's rule), the total cap per (set, code) ends it for good
+        $t = New-IuTransientTry -Tags $State.Tags -Seq $seq -Codes @($bad | ForEach-Object { "$($_.Run.Code)" }) -What "the image build ended $($bad[0].Status)" -Failed "$($State.Failed)" -NowUtc (& $script:IuNow)
+        foreach ($k in $t.Tags.Keys) { $s[$k] = $t.Tags[$k] }
+        if ($t.Capped -or $t.GaveUp) {
+            # review B 3: a give-up keeps Seq at the set with phase done (as 0.2.18); the set stays OPEN so it is planned again
+            # after the hour (a capped pair is reported by the failed-before check)
+            $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Seq] = "$seq"; $s[$script:IuTag.Open] = "$seq"; $s[$script:IuTag.Result] = 'failed'
+        } else { $s[$script:IuTag.Phase] = ''; $s[$script:IuTag.Seq] = "$($seq - 1)" }
         Write-IuState $s
-        Write-IuLine "the image build ended $(@($st | Where-Object { $_ -ne 'Succeeded' })[0]) - nothing swapped ($(if ($tries -ge 3) { 'third try: this base set is not tried again on that code' } else { 'the next run builds again' }))"
-        return $(if ($tries -ge 3) { 'gaveup' } else { 'failed' })
+        Write-IuLine "the image build ended $($bad[0].Status) - nothing swapped ($(if ($t.Capped) { "a temporary failure $($script:IuTempCap) times on this base set: FAILED for good" } elseif ($t.GaveUp) { 'third try: a temporary failure - this base set is tried again 1 h after the last' } else { 'the next run builds again' }))"
+        return $(if ($t.Capped -or $t.GaveUp) { 'gaveup' } else { 'failed' })
     }
     Invoke-IuStepHook 'built' ''
     'done'
@@ -1618,8 +1836,105 @@ function Test-IuHealthy {
     if ("$($res.properties.runningStatus)" -match '(?i)degraded|failed') { return [pscustomobject]@{ Ok = $false; Why = "$($C.Name) $($res.properties.runningStatus)" } }
     if (-not $Entry -or -not $Entry.health) { return [pscustomobject]@{ Ok = $true; Why = '' } }
     $ok = @(@($Entry.health.ok) | ForEach-Object { [int]$_ }); if (-not $ok.Count) { $ok = @(200) }
-    $code = [int](& $script:IuHealth ("https://{0}{1}" -f $res.properties.configuration.ingress.fqdn, $Entry.health.path))
-    [pscustomobject]@{ Ok = ($code -in $ok); Why = "$($C.Name) health HTTP $code" }
+    # 0.2.19: the seam answers @{ Code; Why; NoAnswer } (Invoke-IuHealthProbe) - a bare number is read as the code
+    $p = & $script:IuHealth ("https://{0}{1}" -f $res.properties.configuration.ingress.fqdn, $Entry.health.path)
+    $hasCode = $p -and $p -isnot [ValueType] -and $p -isnot [string] -and $p.PSObject.Properties['Code']
+    $code = if ($hasCode) { [int]$p.Code } else { [int]$p }
+    # review A F4: only the probe's own "no answer" (network, DNS, timeout, TLS) is temporary - a bare 0 or any other failure is not
+    $noAnswer = $hasCode -and $p.PSObject.Properties['NoAnswer'] -and [bool]$p.NoAnswer
+    $why = if ($code -gt 0) { "$($C.Name) health HTTP $code" } elseif ($noAnswer) { "$($C.Name) health: no answer ($("$($p.Why)"))" } else { "$($C.Name) health: failed ($(if ($hasCode -and "$($p.Why)") { "$($p.Why)" } else { 'no status code' }))" }
+    $good = $code -in $ok
+    # review A F3: a 3xx is healthy ONLY toward an allowed host (the map's healthyRedirectHosts, else the Microsoft sign-in host;
+    # and the app's own) and never to an error page - a redirect to /Error or a foreign host is NOT healthy
+    if ($good -and $code -ge 300 -and $code -le 399) {
+        $allowed = @(@(if ($script:IuCfg.Map.healthyRedirectHosts) { @($script:IuCfg.Map.healthyRedirectHosts) } else { $script:IuDefaultRedirectHosts }) + @("$($res.properties.configuration.ingress.fqdn)") | Where-Object { "$_" })
+        $loc = if ($hasCode -and $p.PSObject.Properties['Location']) { "$($p.Location)" } else { '' }
+        $bad = Get-IuRedirectProblem -Location $loc -AppHost "$($res.properties.configuration.ingress.fqdn)" -Allowed $allowed
+        if ($bad) { $good = $false; $why = "$($C.Name) health HTTP $code $bad" }
+    }
+    # the reason is LOGGED on a failure - once per app while it stays the same (the proof polls every minute)
+    if (-not $good -and "$($script:IuHealthSeen[$C.Name])" -ne $why) { Write-IuLine "health check: $why (healthy: $($ok -join ', '))" }
+    $script:IuHealthSeen[$C.Name] = $(if ($good) { '' } else { $why })
+    [pscustomobject]@{ Ok = $good; Why = $why; Code = $code; Transient = ((-not $good) -and $noAnswer) }
+}
+
+function Get-IuRedirectProblem {
+    <# PURE (0.2.19, review A F3). Why a health check's 3xx is NOT healthy ('' = it is): no Location; a Location that cannot be
+       read; an absolute one to a host not in -Allowed (exact, case-insensitive) or not https (http only to the app's own host);
+       any one - relative included - to an error page (a path segment error / errors / exception / oops / unavailable). The
+       text names the host and path only (never a query). #>
+    param([AllowEmptyString()][string]$Location, [AllowEmptyString()][string]$AppHost, [AllowEmptyCollection()][string[]]$Allowed = @())
+    # round 4: a backslash or ANY control character (a tab included) anywhere = cannot be read, BEFORE the join - browsers
+    # read "\\evil.com/x", "/\evil.com", "\/evil.com" and "/<TAB>/evil.com" as another host
+    if ("$Location" -match '[\\\x00-\x1f\x7f]') { return 'to a Location that cannot be read (a backslash or a control character)' }
+    $loc = "$Location".Trim()
+    if (-not $loc) { return 'with no Location' }
+    # RESOLVED against https://<app host>/ FIRST (round 3, review F1): on Linux a bare "/.auth/login/aad" parses as an ABSOLUTE
+    # file:/// URI, so a relative Location is never judged on its own - "/x" and "x" = the app's own host, "//host/x" = that
+    # host over https, "<scheme>:..." = absolute as written
+    $u = $null; $base = $null
+    if (-not [uri]::TryCreate("https://$AppHost/", [UriKind]::Absolute, [ref]$base)) { return 'to a Location that cannot be read (the app has no host)' }
+    # (the text is joined to the base by hand, then parsed as ABSOLUTE - never [uri] guessing "relative or absolute", whose
+    # answer differs between Windows and Linux)
+    $abs = if ($loc.StartsWith('//')) { "https:$loc" } elseif ($loc -match '^[A-Za-z][A-Za-z0-9+.-]*:') { $loc } elseif ($loc.StartsWith('/')) { "https://$($base.Authority)$loc" } else { "https://$($base.Authority)/$loc" }
+    $okParse = [uri]::TryCreate($abs, [UriKind]::Absolute, [ref]$u)
+    if (-not $okParse -or -not $u -or -not $u.IsAbsoluteUri) { return 'to a Location that cannot be read' }
+    $hostName = "$($u.Host)".ToLowerInvariant(); $path = $u.AbsolutePath
+    $ok = @(@($Allowed) + @("$AppHost") | Where-Object { "$_" } | ForEach-Object { "$_".ToLowerInvariant() })
+    if ($u.Scheme -notin 'https', 'http' -or ($u.Scheme -eq 'http' -and $hostName -ne "$AppHost".ToLowerInvariant())) { return "to $($u.Scheme)://$hostName (not https)" }
+    if (-not $hostName -or $ok -notcontains $hostName) { return "to another host ($hostName) - not an allowed sign-in host" }
+    if ($path -match '(?i)(^|/)(error|errors|exception|oops|unavailable)(/|\.|$)') { return "to an error page ($hostName$($path.Substring(0, [math]::Min(60, $path.Length))))" }
+    ''
+}
+
+function Get-IuProbeFailure {
+    <# PURE (0.2.19). A health GET that threw, from the exception chain -> @{ Why; NoAnswer }. NO ANSWER (temporary) = ONLY
+       network, DNS, timeout and TLS (review A F4): a socket error, a timeout, a TLS failure, the connection closed / reset (an
+       I/O error), an HTTP error of the name / connection / TLS kind. Anything else (an invalid answer, a bug) is NOT. #>
+    param($Exception, [int]$TimeoutSec = $script:IuHealthTimeoutSec)
+    $na = { param($w) [pscustomobject]@{ Why = $w; NoAnswer = $true } }
+    $msg = ''; $type = ''
+    for ($e = $Exception; $e; $e = $e.InnerException) {
+        if ($e -is [System.Net.Sockets.SocketException]) {
+            switch ("$($e.SocketErrorCode)") {
+                { $_ -in 'HostNotFound', 'NoData', 'TryAgain' } { return (& $na 'DNS: the host name did not resolve') }
+                'ConnectionRefused' { return (& $na 'the connection was refused') }
+                'TimedOut' { return (& $na "no answer within $TimeoutSec s (timeout)") }
+                default { return (& $na "network: $($e.SocketErrorCode)") }
+            }
+        }
+        if ($e -is [System.OperationCanceledException] -or $e -is [System.TimeoutException]) { return (& $na "no answer within $TimeoutSec s (timeout)") }
+        if ($e -is [System.Security.Authentication.AuthenticationException]) { return (& $na 'the TLS handshake failed') }
+        if ($e -is [System.Net.Http.HttpRequestException] -and "$($e.HttpRequestError)" -in 'NameResolutionError', 'ConnectionError', 'SecureConnectionError', 'ResponseEnded', 'ProxyTunnelError') {
+            return (& $na $(if ("$($e.HttpRequestError)" -eq 'NameResolutionError') { 'DNS: the host name did not resolve' } else { "network: $($e.HttpRequestError)" })) }
+        if ($e -is [System.IO.IOException]) { return (& $na "network: the connection closed ($((("$($e.Message)") -split "`n")[0]))") }
+        if ("$($e.Message)") { $msg = (("$($e.Message)") -split "`n")[0]; $type = $e.GetType().Name }
+    }
+    [pscustomobject]@{ Why = "the check failed ($type`: $msg)"; NoAnswer = $false }
+}
+
+function Invoke-IuHealthProbe {
+    <# THE HEALTH CHECK (0.2.19): ONE GET of -Url that NEVER follows a redirect and NEVER throws -> @{ Code; Why; NoAnswer; Location }.
+       Code = the REAL HTTP status (a 302 to the sign-in is 302); Code 0 = NO answer (NoAnswer, Why: DNS, refused, timeout, TLS,
+       network) - or a URL that cannot be asked (NoAnswer false). A .NET HttpClient (AllowAutoRedirect off, -TimeoutSec), never a
+       PowerShell web cmdlet: under $ErrorActionPreference = 'Stop', Invoke-WebRequest -MaximumRedirection 0 turned the 302 into
+       an error and the check into 0 (0.2.18, EPS internal 2026-12-14: a healthy app "health HTTP 0", rolled back). #>
+    param([Parameter(Mandatory)][string]$Url, [int]$TimeoutSec = $script:IuHealthTimeoutSec)
+    $u = $null
+    if (-not [uri]::TryCreate($Url, [UriKind]::Absolute, [ref]$u) -or $u.Scheme -notin 'https', 'http' -or -not $u.Host) { return [pscustomobject]@{ Code = 0; Why = 'the health URL is malformed'; NoAnswer = $false } }
+    $h = [System.Net.Http.SocketsHttpHandler]::new()
+    $h.AllowAutoRedirect = $false; $h.UseCookies = $false; $h.ConnectTimeout = [TimeSpan]::FromSeconds($TimeoutSec)
+    $cl = [System.Net.Http.HttpClient]::new($h, $true)
+    $cl.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+    try {
+        $rq = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Get, $u)
+        $rs = $cl.SendAsync($rq, [System.Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        try { $code = [int]$rs.StatusCode; $loc = if ($rs.Headers.Location) { $rs.Headers.Location.OriginalString } else { '' } } finally { $rs.Dispose() }
+        [pscustomobject]@{ Code = $code; Why = "HTTP $code"; NoAnswer = $false; Location = $loc }
+    } catch {
+        $f = Get-IuProbeFailure -Exception $_.Exception -TimeoutSec $TimeoutSec
+        [pscustomobject]@{ Code = 0; Why = $f.Why; NoAnswer = $f.NoAnswer; Location = '' }
+    } finally { $cl.Dispose() }
 }
 
 function Test-IuRevisionProof {
@@ -1638,12 +1953,13 @@ function Test-IuRevisionProof {
 function Get-IuGroupProof {
     <# PURE over its inputs. THE PROOF OF ONE IMAGE GROUP: its jobs (an execution started after the swap completed a step with
        no failure - Get-IuProofVerdict) AND its web components (revision + health) - each group needs its own green. #>
-    param([hashtable]$Executions = @{}, [hashtable]$NewImages = @{}, [string[]]$StepDone = @(), [datetime]$SwappedUtc, [datetime]$NowUtc, [int]$MaxMinutes = 25, [bool]$HasJobs, [bool]$AppsOk = $true, [string]$AppsWhy = '')
+    param([hashtable]$Executions = @{}, [hashtable]$NewImages = @{}, [string[]]$StepDone = @(), [datetime]$SwappedUtc, [datetime]$NowUtc, [int]$MaxMinutes = 25, [bool]$HasJobs, [bool]$AppsOk = $true, [string]$AppsWhy = '', [bool]$AppsTransient = $false)
     $j = if ($HasJobs) { Get-IuProofVerdict -Executions $Executions -NewImages $NewImages -StepDone $StepDone -SwappedUtc $SwappedUtc -NowUtc $NowUtc -MaxMinutes $MaxMinutes } else { [pscustomobject]@{ State = 'green'; Why = 'no job' } }
-    if ($j.State -eq 'red') { return $j }
-    if ($j.State -eq 'green' -and $AppsOk) { return [pscustomobject]@{ State = 'green'; Why = $j.Why } }
-    if (($NowUtc - $SwappedUtc).TotalMinutes -ge $MaxMinutes) { return [pscustomobject]@{ State = 'red'; Why = $(if (-not $AppsOk) { "after $MaxMinutes min: $AppsWhy" } else { $j.Why }) } }
-    [pscustomobject]@{ State = 'wait'; Why = '' }
+    if ($j.State -eq 'red') { return [pscustomobject]@{ State = 'red'; Why = $j.Why; Transient = $false } }
+    if ($j.State -eq 'green' -and $AppsOk) { return [pscustomobject]@{ State = 'green'; Why = $j.Why; Transient = $false } }
+    # 0.2.19: red ONLY because a web component's health check got NO answer (its jobs green) = a TEMPORARY failure
+    if (($NowUtc - $SwappedUtc).TotalMinutes -ge $MaxMinutes) { return [pscustomobject]@{ State = 'red'; Why = $(if (-not $AppsOk) { "after $MaxMinutes min: $AppsWhy" } else { $j.Why }); Transient = ((-not $AppsOk) -and $AppsTransient -and $j.State -eq 'green') } }
+    [pscustomobject]@{ State = 'wait'; Why = ''; Transient = $false }
 }
 
 function Step-IuProof {
@@ -1676,14 +1992,15 @@ function Step-IuProof {
                     $ft = ConvertTo-IuTags (Get-IuResource 'jobs' $m.Name)
                     foreach ($e in $ex[$m.Name]) { if (& $script:IuStepDone ([pscustomobject]@{ Name = $m.Name; Tags = $ft }) $e) { $steps.Add("$($e.name)") } }
                 }
-                $appsOk = $true; $why = ''
+                $appsOk = $true; $why = ''; $appsTransient = $true
                 foreach ($a in @($g.Group | Where-Object Kind -eq 'containerApps')) {
                     $rv = Test-IuRevisionProof -C $a -Image $img
                     $h = if ($rv.Ok) { Test-IuHealthy -C $a -Entry @(@($map.components) | Where-Object { "$($_.component)" -eq $a.Component })[0] } else { $rv }
-                    if (-not $h.Ok) { $appsOk = $false; $why = $h.Why }
+                    # (0.2.19) the apps' failure is temporary only when EVERY failing app got no answer at all
+                    if (-not $h.Ok) { $appsOk = $false; $why = $h.Why; $appsTransient = $appsTransient -and $h.PSObject.Properties['Transient'] -and [bool]$h.Transient }
                 }
-                $v = Get-IuGroupProof -Executions $ex -NewImages $newImg -StepDone @($steps) -SwappedUtc $State.At -NowUtc $now -MaxMinutes $max -HasJobs ([bool]$newImg.Count) -AppsOk $appsOk -AppsWhy $why
-                if ($v.State -eq 'red') { throw "$($g.Group[0].Component): $($v.Why)" }
+                $v = Get-IuGroupProof -Executions $ex -NewImages $newImg -StepDone @($steps) -SwappedUtc $State.At -NowUtc $now -MaxMinutes $max -HasJobs ([bool]$newImg.Count) -AppsOk $appsOk -AppsWhy $why -AppsTransient ([bool]$appsTransient)
+                if ($v.State -eq 'red') { $e = [Exception]::new("$($g.Group[0].Component): $($v.Why)"); if ($v.Transient) { $e.Data['Transient'] = $true }; throw $e }
                 $states += $v.State
             }
             if (@($states | Where-Object { $_ -ne 'green' }).Count -eq 0) { Write-IuLine "proven: every image group ($($groups.Count)) completed a step on its new image"; break }
@@ -1691,7 +2008,9 @@ function Step-IuProof {
             & $script:IuSleep 60
         }
     } catch {
-        Invoke-IuRollback -Seq $State.Seq -Why "the proof failed: $((("$($_.Exception.Message)") -split "`n")[0])"
+        # 0.2.19: a health check with NO answer, or a platform read failure (429 / 5xx, network, DNS) = TEMPORARY; a wrong status
+        # code or a job failing its own check stays permanent
+        Invoke-IuRollback -Seq $State.Seq -Why "the proof failed: $((("$($_.Exception.Message)") -split "`n")[0])" -Transient:(Test-IuTransientError $_.Exception)
         return [pscustomobject]@{ Exit = 4; Result = 'rolled-back' }
     }
     Invoke-IuStepHook 'proven' ''
@@ -1699,6 +2018,14 @@ function Step-IuProof {
     Invoke-IuPrune -Repos @($mine | ForEach-Object { (ConvertFrom-IuImageRef $_.Image).Repo })
     $os = @($State.Runs | ForEach-Object { $n = 0; [void][int]::TryParse("$($_.Os)", [ref]$n); $n } | Measure-Object -Maximum).Maximum
     $s = Clear-IuRunState $State; $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Proof] = $null; $s[$script:IuTag.Tries] = $null
+    # round 3 (F6): proven = ONLY the proven groups' codes start their temporary count again (another code's count is kept;
+    # the shared overflow count "*" is kept - it cannot be split)
+    $tc = Get-IuTempCounts -Tags $State.Tags -Seq ([long]$State.Seq)
+    if ($tc.Count) {
+        foreach ($cd in @($State.Runs | Where-Object Kind -eq 'build' | ForEach-Object { "$($_.Code)" } | Select-Object -Unique)) { $tc.Remove($cd) }
+        $s[$script:IuTag.Temp] = Format-IuTempCounts $tc ([long]$State.Seq)
+        if (-not $tc.Count) { $s[$script:IuTag.TempWhy] = $null }
+    }
     if ($os -gt 0) {
         # the OS refresh is recorded PER GROUP, only for the groups ACTUALLY refreshed (their run carries the os value) - a
         # skipped group (e.g. a newer running base) is never counted (0.2.10). 0.2.11: THIS run's groups first, then the
@@ -1731,9 +2058,92 @@ function Step-IuProof {
     [pscustomobject]@{ Exit = 0; Result = 'applied' }
 }
 
+function Get-IuEarlierRun {
+    <# ONE RUN AT A TIME (0.2.19): the schedule starts the job every 15 min and a proof (up to proofMaxMinutes, 120 at most) or a
+       build wait can outlast that. The run reads its OWN job's executions: an EARLIER one still Running / Processing -> its name
+       (this run must exit "waiting" and write nothing), else ''. Earlier = started before this execution (its name from
+       CONTAINER_APP_JOB_EXECUTION_NAME, the seam $script:IuSelfExecution; the same start: the lower name). This execution not
+       listed yet = every other running one is earlier. Its name unknown = another running one that started at least
+       $script:IuOverlapGraceMinutes before now. One running longer than the hard stop + 10 min is not counted (the process
+       ended itself; Azure may still show it). FAIL SAFE (review A F6): a running one WITHOUT a start time counts as earlier.
+       A read that fails - 403 (the job's identity needs Microsoft.App/jobs/executions/read on its OWN job, review B 2) or an
+       EMPTY list while this very run is running - THROWS (the caller records it, never a silent retry). #>
+    $c = $script:IuCfg; $now = & $script:IuNow
+    $mine = "$(& $script:IuSelfExecution)".Trim()
+    $all = @(Get-IuExecutions $c.SelfJob)
+    # an EMPTY list (round 3, F7): the first sighting is never a verdict - read again once after 30 s; empty TWICE in a row =
+    # THROWS marked Empty (the caller says it); a list on the second read = go on with it
+    if (-not $all.Count) {
+        Write-IuLine "the list of its own executions came back empty - read again in 30 s"
+        & $script:IuSleep 30
+        $all = @(Get-IuExecutions $c.SelfJob)
+        if (-not $all.Count) { $e = [Exception]::new('the list of its own executions came back EMPTY twice in a row although this run is one of them'); $e.Data['Empty'] = $true; throw $e }
+    }
+    $me = if ($mine) { @($all | Where-Object { "$($_.name)" -eq $mine })[0] } else { $null }
+    $myStart = if ($me) { ConvertTo-IuUtc $me.properties.startTime } else { $null }
+    $stale = $c.HardStopMinutes + 10
+    $other = @($all | Where-Object { "$($_.properties.status)" -in 'Running', 'Processing' -and "$($_.name)" -ne $mine } | ForEach-Object {
+            $s = ConvertTo-IuUtc $_.properties.startTime
+            if (-not $s -or ($now - $s).TotalMinutes -lt $stale) { [pscustomobject]@{ Name = "$($_.name)"; Start = $s } } })
+    $earlier = @($other | Where-Object {
+            if (-not $_.Start) { $true }
+            elseif (-not $mine) { ($now - $_.Start).TotalMinutes -ge $script:IuOverlapGraceMinutes }
+            elseif (-not $myStart) { $true }
+            else { $_.Start -lt $myStart -or ($_.Start -eq $myStart -and [string]::CompareOrdinal($_.Name, $mine) -lt 0) } })
+    if ($earlier.Count) { "$($earlier[0].Name)" } else { '' }
+}
+
+function Test-IuOwnJob {
+    <# The job runs as the product's OWN job (the map's job.name) - never a new one. THROWS otherwise. #>
+    $c = $script:IuCfg
+    if ($c.SelfJob -ne "$($c.Map.job.name)") { throw "this job must run as the product's job '$($c.Map.job.name)', not '$($c.SelfJob)'" }
+}
+
+function Invoke-IuResetFailed {
+    <# STAFF RESET (0.2.19) of ONE (set, code) pair marked failed for good ("<seq>:<code>" - the code exactly as the tool wrote
+       it, any version text without , | = or a space; or "<seq>:*" when the list carries the overflow marker): the pair leaves
+       invardia-iu-failed, and ONLY that pair's own state is cleared (review A F5): its temporary count, and that SET's tries /
+       1 h pause - another set's are kept; the heartbeat error is left (the next run clears or replaces it). The set is OPENED
+       so the next run plans it again. Audited: a log line + invardia-iu-reset "<pair>|<time>|<execution>". Refused (THROWS,
+       nothing written) while an earlier run is still running, when the job is not the product's own, or a run is mid-step. A
+       pair that is not marked = a line, nothing written. #>
+    param([Parameter(Mandatory)][string]$Pair)
+    if ($Pair -notmatch '^(\d{1,18}):(\*|[^,|=\s]{1,64})\z') { throw "-ResetFailed takes ONE '<sequence>:<code version>' pair (e.g. 49:2.1.133), or '<sequence>:*'" }
+    $seq = [long]$Matches[1]; $code = $Matches[2]
+    $busy = Get-IuEarlierRun
+    if ($busy) { throw "an earlier run ($busy) is still running - nothing reset; run the reset again when it ends" }
+    Test-IuOwnJob
+    $st = Read-IuState
+    if ($st.Phase -notin '', 'done') { throw "a run is mid-step (phase $($st.Phase)) - nothing reset; run the reset again when it is done" }
+    $list = @("$($st.Failed)" -split ',' | Where-Object { $_ })
+    $who = "$(& $script:IuSelfExecution)".Trim(); if (-not $who) { $who = 'unknown execution' }
+    if ($list -notcontains $Pair) {
+        $hint = if ($list -contains "$($seq):*") { " - this set carries '$($seq):*' (every code counted failed): reset '$($seq):*'" } else { '' }
+        Write-IuLine "STAFF RESET by $($who): $Pair is not marked failed (marked: '$($st.Failed)')$hint - nothing changed"
+        return [pscustomobject]@{ Exit = 0; Result = 'nothing-reset' }
+    }
+    $left = @($list | Where-Object { $_ -ne $Pair })
+    $s = @{ $script:IuTag.Failed = $(if ($left.Count) { $left -join ',' } else { $null })
+        $script:IuTag.Reset = "$Pair|$((& $script:IuNow).ToString('o'))|$who" }
+    # only THIS set's tries and 1 h pause (another set's are kept)
+    if ("$($st.Tags[$script:IuTag.Tries])" -match '^(\d{1,18}):' -and [long]$Matches[1] -eq $seq) { $s[$script:IuTag.Tries] = $null }
+    if ("$($st.Tags[$script:IuTag.PlanTries])" -match '^(\d{1,18}):' -and [long]$Matches[1] -eq $seq) { $s[$script:IuTag.PlanTries] = $null }
+    # only THIS pair's temporary count ('*' = every code of the set)
+    $counts = Get-IuTempCounts -Tags $st.Tags -Seq $seq
+    if ($counts.Count) {
+        if ($code -eq '*') { $counts.Clear() } else { $counts.Remove($code); $counts.Remove('*') }   # (round 3, F5) the shared overflow count of the set too
+        $s[$script:IuTag.Temp] = Format-IuTempCounts $counts $seq
+        if (-not $counts.Count) { $s[$script:IuTag.TempWhy] = $null }
+    }
+    if ($seq -eq $st.Seq) { $s[$script:IuTag.Open] = "$seq" }
+    Write-IuState $s
+    Write-IuLine "STAFF RESET by $($who): the failed pair $Pair is cleared (still marked: '$($left -join ',')') - the next run plans base set $seq again"
+    [pscustomobject]@{ Exit = 0; Result = 'reset' }
+}
+
 function Invoke-IuRun {
     <# ONE execution, its outcome recorded on the job (invardia-iu-result) for the product's heartbeat - a failure always
-       counts. -> @{ Exit; Result } #>
+       counts. -> @{ Exit; Result }. A run that found an earlier one still running (NoWrite) records nothing at all. #>
     try { $r = Invoke-IuRunCore }
     catch {
         try { Write-IuState @{ $script:IuTag.Result = 'failed' } } catch { }
@@ -1744,6 +2154,7 @@ function Invoke-IuRun {
         foreach ($f in @($script:IuVendorFiles)) { try { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } catch { } }
         $script:IuVendorFiles.Clear()
     }
+    if ($r.PSObject.Properties['NoWrite'] -and $r.NoWrite) { return $r }
     $hb = if ($r.Result -in $script:IuHbResults) { $r.Result } else { 'failed' }
     try { Write-IuState @{ $script:IuTag.Result = $hb } } catch { Write-IuLine "the outcome could not be recorded on the job ($((("$($_.Exception.Message)") -split "`n")[0]))" }
     $r
@@ -1751,8 +2162,25 @@ function Invoke-IuRun {
 
 function Invoke-IuRunCore {
     $c = $script:IuCfg
+    # ONE AT A TIME (0.2.19), FIRST (review A F7: nothing is written while another run is going - not even a failed name check):
+    # an earlier execution still running = this one exits "waiting" and writes NOTHING (no tag, no hook). Its executions cannot
+    # be read (no executions/read right on its own job, an empty list) = FAILED and SAID (review B 2): the heartbeat shows it.
+    $busy = try { Get-IuEarlierRun } catch {
+        $ex = $_.Exception
+        $m = "the image update cannot read its own executions ($((("$($ex.Message)") -split "`n")[0]))"
+        $need = ' - its identity needs Microsoft.App/jobs/executions/read on its own job'
+        # round 3 (F2): ONLY a 403 (the right is missing) or an empty list seen twice in a row is WRITTEN - any other failure
+        # (429 / 5xx / network, a 404 ...) is logged only: another run may be going, and its tags are never rewritten
+        $said = ([int]$ex.Data['Status'] -eq 403) -or [bool]$ex.Data['Empty']
+        if (-not $said) { Write-IuLine "$m - nothing done, nothing written; the next run reads again"; return [pscustomobject]@{ Exit = 4; Result = 'retry'; NoWrite = $true } }
+        Write-IuLine "FAILED: $m$need - nothing done"
+        # the needed right always survives the 200-character cap (the reason is cut, never the hint)
+        try { Write-IuState @{ $script:IuTag.Error = (ConvertTo-IuReasonText -Text $m -Suffix $need) } } catch { }
+        return [pscustomobject]@{ Exit = 3; Result = 'failed' }
+    }
+    if ($busy) { Write-IuLine "an earlier run ($busy) is still running - this run waits for the next schedule (nothing written)"; return [pscustomobject]@{ Exit = 0; Result = 'waiting'; NoWrite = $true } }
     # identity / name: the product's own (never a new one)
-    if ($c.SelfJob -ne "$($c.Map.job.name)") { throw "this job must run as the product's job '$($c.Map.job.name)', not '$($c.SelfJob)'" }
+    Test-IuOwnJob
     $st = Read-IuState
     Set-IuStepContext -Sequence $st.Seq
     Invoke-IuStepHook 'started' "phase '$($st.Phase)'"
@@ -1928,7 +2356,20 @@ function Invoke-IuRunCore {
         $req = [pscustomobject]@{ Repo = $g.Repo; Tag = "$($g.Code)-iu$seq"; Context = $ctx; DockerfilePath = $rel; ArchiveDockerfile = "$($g.Entry.dockerfile)"; Dockerfile = $g.Dockerfile
             ArchivePath = $g.ArchivePath; Inner = "$($c.Map.archive.inner)"; Root = "$($c.Map.archive.root)"; Version = $g.Code; NoCache = ($g.OsRefresh -or $g.FinalMoved -or $g.Fresh); Component = $g.Component; VendorPath = "$($g.VendorPath)"; VendorSha256 = "$($g.VendorSha256)"; VendorSize = [long]$g.VendorSize; Revision = '' }
         $fp = Get-IuGroupFingerprint $g.Resources
-        $retry = { param($what, $e) Write-IuLine "will retry: the $what of $($g.Component) could not start ($((("$($e.Exception.Message)") -split "`n")[0])) - nothing swapped"; $s[$script:IuTag.Phase] = ''; $s[$script:IuTag.Seq] = "$($seq - 1)"; Write-IuState $s; [pscustomobject]@{ Exit = 4; Result = 'retry' } }
+        # a build / anchor that could not START is TEMPORARY (0.2.19): it counts a try and toward the total cap per (set, code)
+        $retry = { param($what, $e)
+            $m = (("$($e.Exception.Message)") -split "`n")[0]
+            $t = New-IuTransientTry -Tags $st.Tags -Seq $seq -Codes @("$($g.Code)") -What "the $what of $($g.Component) could not start" -Why $m -Failed "$($st.Failed)" -NowUtc (& $script:IuNow)
+            foreach ($k in $t.Tags.Keys) { $s[$k] = $t.Tags[$k] }
+            if ($t.Capped -or $t.GaveUp) {
+                foreach ($k in @($s.Keys | Where-Object { $_.StartsWith($script:IuTag.Run) })) { $s[$k] = $null }
+                $s[$script:IuTag.Phase] = 'done'; $s[$script:IuTag.Seq] = "$seq"; $s[$script:IuTag.Open] = "$seq"
+                Write-IuLine "FAILED: the $what of $($g.Component) could not start ($m) - $(if ($t.Capped) { "$($script:IuTempCap) temporary failures on this base set: FAILED for good" } else { 'third try: tried again 1 h after the last' }) - nothing swapped"
+                Write-IuState $s
+                return [pscustomobject]@{ Exit = 3; Result = 'failed' }
+            }
+            Write-IuLine "will retry: the $what of $($g.Component) could not start ($m) - nothing swapped (try $($t.N) of 3)"
+            $s[$script:IuTag.Phase] = ''; $s[$script:IuTag.Seq] = "$($seq - 1)"; Write-IuState $s; [pscustomobject]@{ Exit = 4; Result = 'retry' } }
         # THE ROLLBACK ANCHORS FIRST, by ACR RUNS (never importImage): one run per image the group runs now, tagging it
         # <repo>:iuprev-<resource> for every resource that runs it - recorded BEFORE the build, polled with it, and the swap
         # needs each resource's anchor DIGEST (read from the run, never the tag)
@@ -2192,7 +2633,13 @@ $script:IuBuildStart = { param($Req) Invoke-IuAcrBuildStart -Req $Req }
 $script:IuAnchorStart = { param($Req) Invoke-IuAcrAnchorStart -Req $Req }
 $script:IuPurgeStart = { param($Req) Invoke-IuAcrTaskRun -Yaml (New-IuPurgeYaml $Req) }
 $script:IuStepDone = { param($JobRow, $Execution) (Get-IuTagValue -Tags $JobRow.Tags -Key 'proofStep' -NewName $script:IuTag.ProofStep) -eq "$($Execution.name)" }
-$script:IuHealth = { param($Url) try { [int](Invoke-WebRequest -Uri $Url -TimeoutSec 15 -SkipHttpErrorCheck -MaximumRedirection 0).StatusCode } catch { 0 } }
+# the health check (0.2.19): the REAL status code, never a redirect followed, never a throw (Invoke-IuHealthProbe)
+$script:IuHealth = { param($Url) Invoke-IuHealthProbe -Url $Url }
+# this execution's own name (Container Apps sets it in every job execution) - one run at a time (Get-IuEarlierRun)
+$script:IuSelfExecution = { "$env:CONTAINER_APP_JOB_EXECUTION_NAME" }
+# an ACR run's log (round 3, F4): the run id -> its text ('' = not read); the blob GET is anonymous (the SAS link only)
+$script:IuBuildLog = { param($RunId) Get-IuBuildLog -RunId $RunId }
+$script:IuBuildLogHttp = { param($Url) Read-IuTail -Url $Url -MaxBytes 262144 }   # streamed: only the last 256 KB are held (round 4)
 # anonymous mcr, one GET (a seam): the URL -> the answer's RAW BYTES (a failed read THROWS; redirects followed - anonymous,
 # and .NET never follows https -> http; at most $script:IuHttpMaxBytes buffered, more = a failed read)
 $script:IuMcrHttp = {
@@ -2451,22 +2898,38 @@ function Write-IuFailedBestEffort {
     try { if ($script:IuCfg -and $script:IuIdsChecked) { Write-IuState @{ $script:IuTag.Result = 'failed'; $script:IuTag.Error = (Format-IuHbText $Why) } } } catch { }
 }
 
+$script:IuInit = { Initialize-IuConfig }   # the environment read (a test seam)
+function Invoke-IuEntry {
+    <# THE SCRIPT'S ENTRY (0.2.19: a function, so the tests run it) -> the exit code. -ResetFailed (STAFF): a manual execution
+       runs ONLY the reset - a refusal writes nothing (never result = failed for a staff typo). Otherwise one run, under the
+       process hard stop. #>
+    param([AllowEmptyString()][string]$ResetFailed = '')
+    if ($ResetFailed) {
+        try {
+            & $script:IuInit
+            Write-IuLine "Invardia shared image update $($script:IuVersion): STAFF RESET of '$ResetFailed' asked"
+            return [int](Invoke-IuResetFailed -Pair $ResetFailed).Exit
+        } catch { Write-IuLine "STAFF RESET REFUSED: $((("$($_.Exception.Message)") -split "`n")[0])"; return 1 }
+    }
+    try {
+        & $script:IuInit
+        $fp = $null
+        try { $fp = New-IuFailPatch -Why 'the run hit the hard stop'; $fp.Token = Get-IuMiToken 'https://management.azure.com/' } catch { $fp = $null }
+        $script:IuStop = Start-IuHardStop -Minutes $script:IuCfg.HardStopMinutes -FailPatch $fp
+        Write-IuLine "Invardia shared image update $($script:IuVersion) ($($script:IuCfg.Channel), $($script:IuCfg.Stage))"
+        $r = Invoke-IuRun
+        Write-IuLine "result: $($r.Result)"
+        return [int]$r.Exit
+    } catch {
+        $m = (("$($_.Exception.Message)") -split "`n")[0]
+        Write-IuLine "FAILED: $m"
+        Write-IuFailedBestEffort -Why $m
+        return 1
+    }
+}
+
 if ($Library) { return }
 # A-L6 (0.2.6): Set-StrictMode -Version 3.0 is NOT used - the suite run under it failed 108 of 128 (optional map / set fields
 # such as archive are read as absent properties by design), so strict mode would break a live run. Revisit with explicit
 # property checks first.
-try {
-    Initialize-IuConfig
-    $fp = $null
-    try { $fp = New-IuFailPatch -Why 'the run hit the hard stop'; $fp.Token = Get-IuMiToken 'https://management.azure.com/' } catch { $fp = $null }
-    $script:IuStop = Start-IuHardStop -Minutes $script:IuCfg.HardStopMinutes -FailPatch $fp
-    Write-IuLine "Invardia shared image update $($script:IuVersion) ($($script:IuCfg.Channel), $($script:IuCfg.Stage))"
-    $r = Invoke-IuRun
-    Write-IuLine "result: $($r.Result)"
-    exit $r.Exit
-} catch {
-    $m = (("$($_.Exception.Message)") -split "`n")[0]
-    Write-IuLine "FAILED: $m"
-    Write-IuFailedBestEffort -Why $m
-    exit 1
-}
+exit ([int]@(Invoke-IuEntry -ResetFailed $ResetFailed)[-1])

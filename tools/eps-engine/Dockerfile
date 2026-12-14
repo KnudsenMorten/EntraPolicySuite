@@ -26,7 +26,7 @@
 # tests/Test-EpsContainerImage.ps1 checks every one of these rules.
 
 # ---- stage 1: the pinned SQL driver assembly (no PS module) ----
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS sqldriver
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:90e7fd8e883c907d946b623372587fbca8c4f89e10823881f38409610c907fde AS sqldriver
 WORKDIR /drv
 RUN dotnet new classlib -n shim -o shim \
  && cd shim \
@@ -37,7 +37,7 @@ RUN dotnet new classlib -n shim -o shim \
 # ---- stage 1b (2.1.42, framework c5704c10): MICROSOFT's token library, pinned - the web app and the engine verify a
 # person's token with Microsoft.IdentityModel.JsonWebTokens (no hand-written JWT code). Its own folder (never mixed with
 # the SQL driver's copies); every file's SHA-256 is checked here, so a different build of the package fails the image.
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS idm
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:90e7fd8e883c907d946b623372587fbca8c4f89e10823881f38409610c907fde AS idm
 WORKDIR /idm
 RUN dotnet new classlib -n shim -o shim \
  && cd shim \
@@ -51,7 +51,7 @@ RUN dotnet new classlib -n shim -o shim \
  && mkdir -p /idm/keep \
  && cp Microsoft.IdentityModel.JsonWebTokens.dll Microsoft.IdentityModel.Tokens.dll Microsoft.IdentityModel.Logging.dll Microsoft.IdentityModel.Abstractions.dll /idm/keep/
 # ---- stage 2: the solution tree, pruned to what runs in a container ----
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS src
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:90e7fd8e883c907d946b623372587fbca8c4f89e10823881f38409610c907fde AS src
 # 2.1.123 (SHARED-IMAGE-JOB-MERGE-1): TWO build contexts build this file - the repo root (the install and the update job:
 # SOLUTIONS/EntraPolicySuite in it) and the release archive itself (Invardia's shared image-update job: the solution's files at
 # its root). Both end as the same tree in /src/EntraPolicySuite; this build stage never ships (the runtime copies the pruned tree).
@@ -82,7 +82,7 @@ RUN rm -rf tests internal output docs CLAUDE.md \
  && test -f engine/_shared/vendor/support-query/SupportQuery.ps1 && test -f engine/_shared/vendor/support-query/VERSION && test -f engine/_shared/vendor/support-query/support-signing-keys.json && test -f engine/_shared/vendor/support-query/SHA256SUMS.txt && test -f engine/support-query/eps-support-query-pack.json && test -f sql/eps-supportread.sql
 
 # ---- stage 3: runtime ----
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:90e7fd8e883c907d946b623372587fbca8c4f89e10823881f38409610c907fde
 
 # IMAGE-PATCH-1: the OS security updates at build (the base tag has not moved since it was pinned, its packages have).
 # Upgrade only - no package is added; the package lists are removed so no apt state ships in the layer.

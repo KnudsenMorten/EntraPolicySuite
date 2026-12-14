@@ -1,5 +1,5 @@
 # EntraPolicySuite -- Invardia's SHARED image-update job at each install (framework SHARED-METHOD-1 pick 1 "image-job",
-# IMAGE-NO-VERSION-1, SEC-LANE-1; Invardia docs/REQUIREMENTS.md SHARED-IMAGE-JOB-MERGE-1, tool 0.2.18). EPS supplies DATA only:
+# IMAGE-NO-VERSION-1, SEC-LANE-1; Invardia docs/REQUIREMENTS.md SHARED-IMAGE-JOB-MERGE-1, tool 0.2.19). EPS supplies DATA only:
 # its image map, the job's body, the tags the job reads, and the heartbeat merge. The job's logic is Invardia's, vendored byte
 # for byte in vendor/image-update (SHA256SUMS.txt, tests/Test-EpsImageUpdate.ps1) - never edited here.
 #   - the job caj-eps-image-patch runs every 15 min AS THE UPDATER IDENTITY id-eps-updater (IU_CLIENT_ID; Contributor on the
