@@ -1,0 +1,21 @@
+{
+  "version": "2.1.105",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "The identity report no longer fails when the Exchange right is missing, and Get Started asks for a write right only when something writes.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Identity report without the Exchange right",
+      "text": "When Exchange refuses the engine (its Exchange right is missing), the identity report no longer fails. The run is marked partial, the last complete report stays, and the log names the right and the command that grants it."
+    },
+    {
+      "title": "Write rights only when something writes",
+      "text": "Tagging in Preview writes nothing, so Get Started no longer lists the tagging write rights as missing. They are needed when you choose Apply, and the setting then asks for the grant first."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "A job started without work now says so as a warning. The Install new versions text says exactly what the off setting still reads. A value that can never be stored is removed and recorded as refused."
+    }
+  ]
+}

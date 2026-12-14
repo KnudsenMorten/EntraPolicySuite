@@ -22,6 +22,7 @@
     "set" / "not set", and every string is scanned (Remove-EpsSystemDocSecret) before it is returned.
     Which identity's rights cover which read: $script:EpsSystemDocReads (one row per read, the right it needs).
 #>
+. (Join-Path $PSScriptRoot 'EPS-ArmList.ps1')   # 2.1.125: Get-EpsArmList - every page of an ARM list
 
 $script:EpsSystemDocTitle = 'System Documentation'
 $script:EpsSystemDocSchema = 1
@@ -129,7 +130,8 @@ function Get-EpsSystemDocFlows {
         @{ From = 'Updater job'; To = 'invardia.com'; Protocol = 'HTTPS'; Direction = 'out'; Auth = 'the install''s key; the release is signature-checked'; Data = 'the update manifest and the signed release'; On = $true }
         @{ From = 'Engine jobs'; To = 'invardia.com'; Protocol = 'HTTPS'; Direction = 'out'; Auth = 'the install''s key'; Data = 'the licence pull'; On = $true }
         @{ From = 'Hybrid worker (server)'; To = 'SQL database'; Protocol = 'TDS (TLS, 1433)'; Direction = 'in'; Auth = 'the server''s managed identity (id-eps-worker)'; Data = 'AD tag work and AD group snapshots'; On = [bool]($Facts.WorkerOn) }
-        @{ From = 'Invardia Support app'; To = 'Storage queue eps-supportread'; Protocol = 'HTTPS'; Direction = 'in'; Auth = 'the Support app (with the customer''s support consent)'; Data = 'a named read request; answers are counts'; On = [bool]($Facts.SupportOn) }
+        @{ From = 'Invardia Support app'; To = 'Storage queue eps-support-query'; Protocol = 'HTTPS'; Direction = 'in'; Auth = 'the Support app (with the customer''s support consent)'; Data = 'a signed request for one named support query (no secret)'; On = [bool]($Facts.SupportOn) }
+        @{ From = 'Support query job'; To = 'invardia.com'; Protocol = 'HTTPS'; Direction = 'out'; Auth = 'managed identity id-eps-support-read'; Data = 'the answer to that one query (metadata only, capped) or its refusal code - with the support ticket'; On = [bool]($Facts.SupportOn) }
     )
     @($flows | ForEach-Object { $_.On = [bool]$_.On; $_ })
 }
@@ -344,7 +346,8 @@ function Read-EpsSystemDocFacts {
     try {
         $settings = @{}; foreach ($r in & $sel 'SELECT Name, Value FROM eps.Setting') { $settings["$($r.Name)"] = $(if ($r.Value -is [DBNull]) { '' } else { "$($r.Value)" }) }
         $facts.Settings = $settings
-        $facts.ExchangeOn = "$($settings['UserTagging.Enabled'])$($settings['IdentityReport.Enabled'])" -match '(?i)true'
+        # 2.1.103 DEFAULTS-ON-1: a switch never set is ON (its default) - only a stored 'false' is off
+        $facts.ExchangeOn = @('UserTagging.Enabled', 'IdentityReport.Enabled' | Where-Object { "$($settings[$_])" -notmatch '^(?i)false$' }).Count -gt 0
         $facts.UplinkOff = "$($settings['Uplink.Enabled'])" -match '^(?i)false$'
     } catch { $unread.Add(@{ Part = 'features'; Reason = (& $why $_) }) }
     $env = & $one "SELECT Value FROM eps.UplinkState WHERE Name = N'environment'"
@@ -375,7 +378,7 @@ function Read-EpsSystemDocFacts {
         try {
             $sub = Invoke-EpsArm -Method GET -Path "subscriptions/$SubscriptionId" -ApiVersion '2022-12-01'; $sum.SubscriptionName = "$($sub.displayName)"
             $g = Invoke-EpsArm -Method GET -Path $rg -ApiVersion '2021-04-01'; $sum.Region = "$($g.location)"
-            $res = @((Invoke-EpsArm -Method GET -Path "$rg/resources" -ApiVersion '2021-04-01').value)
+            $res = @(@(Get-EpsArmList -Path "$rg/resources" -ApiVersion '2021-04-01'))
             $facts.Resources = @(foreach ($r in $res) {
                 $pub = $null; $ing = ''; $ipr = ''
                 if ("$($r.type)" -match '(?i)^Microsoft\.(Sql/servers|KeyVault/vaults|Storage/storageAccounts|ContainerRegistry/registries|App/containerApps)$') {
@@ -401,8 +404,8 @@ function Read-EpsSystemDocFacts {
         if ($facts.ContainsKey('Identities')) {
             $held = [System.Collections.Generic.List[object]]::new()
             try {
-                $defs = @{}; foreach ($d in @((Invoke-EpsArm -Method GET -Path "$rg/providers/Microsoft.Authorization/roleDefinitions" -ApiVersion '2022-04-01').value)) { $defs[("$($d.id)" -split '/')[-1]] = "$($d.properties.roleName)" }
-                foreach ($a in @((Invoke-EpsArm -Method GET -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion '2022-04-01').value)) {
+                $defs = @{}; foreach ($d in @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Authorization/roleDefinitions" -ApiVersion '2022-04-01'))) { $defs[("$($d.id)" -split '/')[-1]] = "$($d.properties.roleName)" }
+                foreach ($a in @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion '2022-04-01'))) {
                     $who = $principals["$($a.properties.principalId)"]; if (-not $who) { continue }   # never a foreign identity
                     $scope = "$($a.properties.scope)" -replace '^/subscriptions/[^/]+/resourceGroups/[^/]+', '<rg>' -replace '/providers/[^/]+/[^/]+/', '/'
                     $held.Add(@{ Identity = $who; Kind = 'azure'; Right = $defs[("$($a.properties.roleDefinitionId)" -split '/')[-1]]; Scope = $scope })
@@ -445,4 +448,42 @@ function Get-EpsSystemDocumentation {
     $r = Read-EpsSystemDocFacts -ConnectionString $ConnectionString -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId $TenantId -SupportAppObjectId $SupportAppObjectId
     $d = New-EpsSystemDocument -Facts $r.Facts -Declared $declared
     @{ Document = $d.Document; Json = ($d.Document | ConvertTo-Json -Depth 12); Html = (ConvertTo-EpsSystemDocHtml -Document $d.Document); Health = $d.Health; Unread = $r.Unread }
+}
+
+# ---- 2.1.104 ENV-REPORT-1 (owner 2026-10-09 / name 2026-11-25): where the document is made and kept ------------------
+# The web identity holds no ARM / Graph right (SECURITY-BASELINE-1: its own data only), so it never reads the environment.
+# The UPDATE job (id-eps-updater: Contributor on <rg> - the reads of $script:EpsSystemDocReads) makes the document after
+# its update check, at most once per $script:EpsSystemDocEveryHours (or at once when none is kept), and stores it in
+# eps.SystemDoc (the newest $script:EpsSystemDocKeep kept). The web app only SELECTs the newest row (GET /api/systemdoc).
+$script:EpsSystemDocEveryHours = 20
+$script:EpsSystemDocKeep = 5
+
+function Test-EpsSystemDocDue {
+    <# PURE. Is a new document due? -LastReadUtc = the newest kept one's read time ($null = none kept). #>
+    param($LastReadUtc, [datetime]$NowUtc = [datetime]::UtcNow, [int]$EveryHours = $script:EpsSystemDocEveryHours)
+    if ($null -eq $LastReadUtc -or $LastReadUtc -is [DBNull]) { return $true }
+    (($NowUtc - [datetime]$LastReadUtc).TotalHours -ge $EveryHours)
+}
+
+function Save-EpsSystemDocSnapshot {
+    <#
+      The update job's step (job-entry.ps1, after the update check): makes the System Documentation (GET / SELECT only) when
+      it is due and stores it. NEVER throws and never fails the update run: @{ Saved; Reason; Unread }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [string]$ResourceGroup = $env:EPS_RESOURCE_GROUP,
+          [string]$TenantId = $env:EPS_TENANT_ID, [string]$Version = '', [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Force)
+    try {
+        $last = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT MAX(ReadAtUtc) FROM eps.SystemDoc'
+        if (-not $Force -and -not (Test-EpsSystemDocDue -LastReadUtc $last -NowUtc $NowUtc)) { return @{ Saved = $false; Reason = "not due (the last one was read $(([datetime]$last).ToString('u')))" } }
+        # (the Invardia Support app is named by its OBJECT id only when the caller knows it; the kept consent holds its app id)
+        $d = Get-EpsSystemDocumentation -ConnectionString $ConnectionString -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -TenantId $TenantId
+        $unread = @($d.Unread | ForEach-Object { [ordered]@{ part = "$($_.Part)"; reason = "$($_.Reason)" } })
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Timeout 300 -Parameters @{ v = $(if ($Version) { $Version } else { $null }); j = $d.Json; h = $d.Html; u = (ConvertTo-Json -InputObject @($unread) -Depth 4 -Compress); k = $script:EpsSystemDocKeep } -Query @'
+SET XACT_ABORT ON; BEGIN TRAN;
+INSERT INTO eps.SystemDoc (ProductVersion, DocJson, Html, UnreadJson) VALUES (@v, @j, @h, @u);
+DELETE FROM eps.SystemDoc WHERE Id NOT IN (SELECT TOP (@k) Id FROM eps.SystemDoc ORDER BY Id DESC);
+COMMIT;
+'@)
+        @{ Saved = $true; Reason = "made ($(@($unread).Count) part(s) not readable by the update job: left out)"; Unread = @($unread) }
+    } catch { @{ Saved = $false; Reason = "could not be made: $((("$($_.Exception.Message)") -split "`n")[0])" } }
 }

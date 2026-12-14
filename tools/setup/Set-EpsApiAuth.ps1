@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Lets an application call the Entra Policy Suite API for applications - the Invardia Support app on a support ticket
@@ -40,6 +38,8 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'App')][guid]$AppId,
     [switch]$Remove
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Set-EpsApiAuth'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)

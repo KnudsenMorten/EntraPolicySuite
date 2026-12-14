@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Shows what a v1 Entra Policy Suite install's rules and settings become in Entra Policy Suite 2.1. Writes nothing.
@@ -23,8 +21,8 @@
 .PARAMETER Apply
     Print how to import: the files to upload on the web app's Import v1 page. Nothing is written.
 .PARAMETER V1Order
-    Pwsh7Sorted (the default): v1 runs on PowerShell 7, whose Group-Object hands the rule groups back sorted - the rules get
-    that order. InputOrder: v1 runs on Windows PowerShell 5.1 - the rules keep the CSV order.
+    InputOrder (the default): the rules keep the CSV order, top to bottom - the first match wins, as v1 does. Pwsh7Sorted:
+    only when your v1 ran on PowerShell 7 and you want its sorted order (Group-Object hands the rule groups back sorted there).
 .PARAMETER V1Culture
     The v1 server's culture (e.g. da-DK) - PowerShell 7 sorts in it. Empty (the default): the invariant culture.
 .PARAMETER ConnectionString
@@ -49,11 +47,13 @@ param(
     [string]$UserTaggingScript,
     [string]$OutFile,
     [switch]$Apply,
-    [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'Pwsh7Sorted',
+    [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'InputOrder',
     [string]$V1Culture = '',
     [string]$ConnectionString,
     [switch]$Quiet
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 $docUrl = 'https://invardia.com/docs/eps/scripts/Import-EpsV1Data'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 if (-not $Quiet) { Write-Host "Documentation: $docUrl" }
@@ -108,7 +108,7 @@ if (-not $Quiet) {
     Write-Host '  1. Open Entra Policy Suite > Overview > Import v1.'
     Write-Host '  2. Choose these files:'
     foreach ($u in $up) { Write-Host "       $u" }
-    Write-Host '  3. Read the files, look at the plan (what is added and what changes), and approve. Entra Policy Suite writes it within 5 minutes.'
+    Write-Host '  3. Read the files, look at the plan (what is added and what changes), and approve. Entra Policy Suite writes it, usually within a minute.'
     if ($ConnectionString) { Write-Host '  (-ConnectionString is no longer used: nothing connects to the database.)' -ForegroundColor DarkGray }
 }
 [pscustomobject]@{ Written = $false; Upload = @($up); Page = 'Overview > Import v1' }

@@ -29,6 +29,16 @@ function Assert-EpsAdWriter {
     $me.Name
 }
 
+function New-EpsAdSearcher {
+    # 2.1.96 (review C H1, internal's worker hung 6 days): EVERY AD search has time limits - the client gives up after 2
+    # minutes, the DC stops the search after 2 minutes and a page after 1 minute (a search that never answers no longer
+    # holds the cycle). The same helper is in EPS-AdDelegation.ps1 (loaded alone by Initialize-EpsHybridWorkerAd.ps1).
+    param([Parameter(Mandatory)]$Root)
+    $ds = [System.DirectoryServices.DirectorySearcher]::new($Root)
+    $ds.ClientTimeout = [TimeSpan]::FromMinutes(2); $ds.ServerTimeLimit = [TimeSpan]::FromMinutes(2); $ds.ServerPageTimeLimit = [TimeSpan]::FromMinutes(1)
+    $ds
+}
+
 function New-EpsAdDirectory {
     param([string]$Server)   # a DC; empty = the domain's locator picks one
     if (-not $IsWindows) { throw 'the AD layer runs on the Windows hybrid worker only' }
@@ -54,14 +64,14 @@ function New-EpsAdDirectory {
         $nc = [string]$rootDse.Properties['defaultNamingContext'].Value
         $dns = (@($nc -split ',' | Where-Object { $_ -match '^DC=' } | ForEach-Object { $_.Substring(3) }) -join '.')
         $read = $false
-        try { $ds = [System.DirectoryServices.DirectorySearcher]::new($this.SearchRoot()); $ds.Filter = '(&(objectCategory=person)(objectClass=user))'; $ds.SizeLimit = 1; [void]$ds.PropertiesToLoad.Add('objectSid'); $read = [bool]$ds.FindOne() } catch { $read = $false }
+        try { $ds = New-EpsAdSearcher -Root ($this.SearchRoot()); $ds.Filter = '(&(objectCategory=person)(objectClass=user))'; $ds.SizeLimit = 1; [void]$ds.PropertiesToLoad.Add('objectSid'); $read = [bool]$ds.FindOne() } catch { $read = $false }
         [pscustomobject]@{ Domain = $dns; Server = [string]$rootDse.Properties['dnsHostName'].Value; NamingContext = $nc; CanReadUsers = $read }
     }
     $ad | Add-Member ScriptMethod HasAttribute {
         param([string]$Attribute)
         if (-not $this.Schema.ContainsKey($Attribute)) {
             $rootDse = [System.DirectoryServices.DirectoryEntry]::new("$($this.Root)RootDSE")
-            $ds = [System.DirectoryServices.DirectorySearcher]::new([System.DirectoryServices.DirectoryEntry]::new("$($this.Root)$([string]$rootDse.Properties['schemaNamingContext'][0])"))
+            $ds = New-EpsAdSearcher -Root ([System.DirectoryServices.DirectoryEntry]::new("$($this.Root)$([string]$rootDse.Properties['schemaNamingContext'][0])"))
             $ds.Filter = "(lDAPDisplayName=$(ConvertTo-EpsLdapFilterValue $Attribute))"
             $this.Schema[$Attribute] = [bool]$ds.FindOne()
         }
@@ -77,7 +87,7 @@ function New-EpsAdDirectory {
             } catch { }
         }
         if ($Upn) {
-            $ds = [System.DirectoryServices.DirectorySearcher]::new($this.SearchRoot())
+            $ds = New-EpsAdSearcher -Root ($this.SearchRoot())
             $ds.Filter = "(&(objectCategory=person)(objectClass=user)(userPrincipalName=$(ConvertTo-EpsLdapFilterValue $Upn)))"
             $r = $ds.FindOne()
             if ($r) { return $r.GetDirectoryEntry() }
@@ -99,7 +109,7 @@ function New-EpsAdDirectory {
     $ad | Add-Member ScriptMethod GetGroupUserMembers {
         param([string]$Name)
         $base = $this.SearchRoot()
-        $ds = [System.DirectoryServices.DirectorySearcher]::new($base)
+        $ds = New-EpsAdSearcher -Root ($base)
         $n = ConvertTo-EpsLdapFilterValue $Name
         $ds.Filter = "(&(objectCategory=group)(|(name=$n)(sAMAccountName=$n)))"
         [void]$ds.PropertiesToLoad.Add('distinguishedName')
@@ -110,7 +120,7 @@ function New-EpsAdDirectory {
         if ($hits.Count -gt 1) { throw "refused: $($hits.Count) AD groups are named '$Name' - the rule's group is ambiguous" }
         $dn = $hits[0]
         # LDAP_MATCHING_RULE_IN_CHAIN: every user member, through nested groups (v1's Get-ADGroupMember -Recursive)
-        $ms = [System.DirectoryServices.DirectorySearcher]::new($base)
+        $ms = New-EpsAdSearcher -Root ($base)
         $ms.Filter = "(&(objectCategory=person)(objectClass=user)(memberOf:1.2.840.113556.1.4.1941:=$(ConvertTo-EpsLdapFilterValue $dn)))"
         $ms.PageSize = 1000
         [void]$ms.PropertiesToLoad.Add('userPrincipalName')
@@ -122,7 +132,7 @@ function New-EpsAdDirectory {
     $ad | Add-Member ScriptMethod GetAllUsers {
         # every user, read once (the identity report's AD columns; v1 queried the same DC once per DC - B5): paged, only
         # the attributes the report reads. READ ONLY.
-        $ds = [System.DirectoryServices.DirectorySearcher]::new($this.SearchRoot())
+        $ds = New-EpsAdSearcher -Root ($this.SearchRoot())
         $ds.Filter = '(&(objectCategory=person)(objectClass=user))'; $ds.PageSize = 1000
         foreach ($a in 'objectSid', 'sAMAccountName', 'userPrincipalName', 'userAccountControl', 'lockoutTime', 'lastLogonTimestamp', 'accountExpires', 'whenCreated', 'description') { [void]$ds.PropertiesToLoad.Add($a) }
         $out = [System.Collections.Generic.List[object]]::new()

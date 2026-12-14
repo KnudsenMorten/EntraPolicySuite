@@ -1,0 +1,30 @@
+{
+  "version": "2.1.120",
+  "date": "2026-12-11",
+  "type": "feature",
+  "summary": "Drain the hybrid worker before patching its server, and see the impacted users in the CA Policy Analyzer mail.",
+  "new": [
+    {
+      "title": "Drain the hybrid worker",
+      "text": "Before you patch the worker server, drain it: it takes no new work and lets running jobs finish. The page then says drained, safe to patch. Undrain resumes it."
+    },
+    {
+      "title": "Impacted users in the mail",
+      "text": "The CA Policy Analyzer mail names the impacted users when there are fewer than 50, and links straight to the full list when there are more."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "One word for a hold",
+      "text": "A run held by a safety limit is shown as Held everywhere."
+    },
+    {
+      "title": "Notifications save at once",
+      "text": "Save on Notifications applies without a second confirmation, and only a SuperAdmin can change a SuperAdmin's notifications."
+    },
+    {
+      "title": "Safer update queue",
+      "text": "The update job runs only its known start messages and reads its own queue with its own identity."
+    }
+  ]
+}

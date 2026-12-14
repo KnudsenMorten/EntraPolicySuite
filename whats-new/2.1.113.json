@@ -1,0 +1,21 @@
+{
+  "version": "2.1.113",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "A private install behind TLS inspection can trust your own root certificates, kept outside the image and watched for expiry.",
+  "new": [
+    {
+      "title": "Your own root certificates",
+      "text": "For a private install whose firewall inspects TLS, Invardia sets up your own root certificates with you. They stay in place on every update."
+    },
+    {
+      "title": "Certificates on Settings",
+      "text": "Settings shows whether your own root certificates are on, with each subject, thumbprint and expiry date."
+    },
+    {
+      "title": "Expiry warnings",
+      "text": "Home and the alert mails warn 30, 14 and 7 days before a certificate expires, and when it has expired. One mail per step."
+    }
+  ],
+  "fixes": []
+}

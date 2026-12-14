@@ -1,0 +1,29 @@
+{
+  "version": "2.1.128",
+  "date": "2026-12-13",
+  "type": "fix-only",
+  "summary": "Use EPS groups on a Conditional Access policy runs its break-glass check again, and blocked changes say why.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Use EPS groups checks break-glass accounts",
+      "text": "Use EPS groups on a Conditional Access policy no longer stops on \"break-glass account could not be resolved\": the engine stores each account's id. While one cannot be found, removals from exclusion groups wait."
+    },
+    {
+      "title": "A blocked change shows its button",
+      "text": "A blocked change now shows its confirm button greyed out, with the reason beside it."
+    },
+    {
+      "title": "Check the tenant and Strict stand out",
+      "text": "Get Started: Check the tenant stands out while a step is open. The header's Strict note is now a short chip you can read; hover it for the details."
+    },
+    {
+      "title": "Monitor findings take less room",
+      "text": "Conditional Access: the monitor findings take one line when none is open."
+    },
+    {
+      "title": "Clearer identity report notes",
+      "text": "The identity report's notes, cards and column headings say what to do next: license or switch on the source, or grant the missing right named in the report."
+    }
+  ]
+}

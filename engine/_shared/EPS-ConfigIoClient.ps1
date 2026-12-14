@@ -122,6 +122,9 @@ function Invoke-EpsWebApi {
     if (-not $script:EpsWebApiConn) { throw 'not connected - Connect-EpsWebApi first' }
     $tok = Get-EpsInteractiveToken -Resource $script:EpsWebApiConn.Resource -TenantId $script:EpsWebApiConn.TenantId -Scope $script:EpsWebApiScope
     $h = @{ Authorization = "Bearer $tok"; Accept = 'application/json' }
+    # 2.1.115 SIGNED-EVIDENCE-1: a change carries the person's ID token from the same sign-in - the proof the engine verifies
+    # 2.1.116 (SECURITY-BASELINE-1 v3, one ID token per request): a FRESH one for every change (-Fresh: never one sent before)
+    if ($Method -ne 'GET') { $idt = Get-EpsInteractiveIdToken -Resource $script:EpsWebApiConn.Resource -TenantId $script:EpsWebApiConn.TenantId -Scope $script:EpsWebApiScope -Fresh; if ($idt) { $h['X-EPS-ID-TOKEN'] = $idt } }
     $a = @{ Uri = "$($script:EpsWebApiConn.Base)$Path"; Method = $Method; Headers = $h; SkipHttpErrorCheck = $true; MaximumRedirection = 0; TimeoutSec = 120; ErrorAction = 'Stop' }
     if ($Method -ne 'GET') { $h['X-EPS-Request'] = '1'; $a.ContentType = 'application/json; charset=utf-8'; $a.Body = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $(if ($null -ne $Body) { $Body } else { @{} }) -Depth 30 -Compress)) }
     $r = Invoke-WebRequest @a

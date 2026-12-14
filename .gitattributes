@@ -6,3 +6,9 @@ internal/tools/whatsnew/whats-new.schema.json -text
 internal/tools/whatsnew/ConvertTo-WhatsNewMarkdown.ps1 -text
 tools/eps-web/www/whatsnew/whats-new.js -text
 tools/eps-web/www/whatsnew/whats-new.css -text
+# CUSTOMER-TRUST-LAYER-1 (2.1.111): Invardia's shared helper, byte for byte (its SHA256SUMS.txt is checked by Test-EpsCustomerTrust)
+engine/_shared/vendor/customer-trust/* -text
+# UPDATE-VERIFY-TEMPLATE-1 (2.1.122): Invardia's shared update verifier (framework/templates/update-verify/), byte for byte (its SHA-256 is pinned by Test-EpsUpdater)
+engine/_shared/InvardiaUpdate.verify.ps1 -text
+# SHARED-METHOD-1 pick 1 (image-job, 0.2.16): Invardia's shared image-update job, byte for byte (SHA256SUMS.txt, checked by Test-EpsImageUpdate) - also set here, so no autocrlf checkout ever converts it
+engine/_shared/vendor/image-update/** -text

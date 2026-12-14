@@ -1,0 +1,34 @@
+{
+  "version": "2.1.130",
+  "date": "2026-12-13",
+  "type": "feature",
+  "summary": "Invardia sees whether the web app idles as it should, and tagging keeps working when the break-glass check cannot run.",
+  "new": [
+    {
+      "title": "Web app idle time reported",
+      "text": "The hourly status report now says where the choice between 24x7 and on demand came from, and in how many of the last 24 hours the web app was idle, so a web app that never sleeps is noticed."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Tagging goes on when break-glass check fails",
+      "text": "When the break-glass accounts cannot be checked, a tagging run no longer stops. Only the changes that give or take away a break-glass tag wait; every other tag change is written."
+    },
+    {
+      "title": "Shorter break-glass hold messages",
+      "text": "Messages about a break-glass account that cannot be found in Entra are shorter and say what to do: press Check the tenant in Get Started > Break-glass accounts."
+    },
+    {
+      "title": "Identity report notes are shorter",
+      "text": "The identity report says in one short line when Exchange Online or Intune is not licensed, which findings are held, and how to read the source again."
+    },
+    {
+      "title": "AD break-glass accounts found by their SID",
+      "text": "An AD break-glass account is also recognized by its security identifier, so its synced user stays protected under another name."
+    },
+    {
+      "title": "Clearer reasons when an action is refused",
+      "text": "Make the EPS groups and verify says see the reason above when the reason is already shown, and a refused tamper restore says to correct a synced account's tag in AD."
+    }
+  ]
+}

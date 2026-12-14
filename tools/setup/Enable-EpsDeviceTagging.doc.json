@@ -4,7 +4,7 @@
   "version": "2.0.0",
   "title": "Let Entra Policy Suite write to devices",
   "purpose": "Gives the engine identity only what device tagging needs: Device.ReadWrite.All. Nothing else is granted. The grant is read back.",
-  "whenToRun": "When you turn on device tagging, and Administration > Optional components shows the right as missing.",
+  "whenToRun": "When you turn on device tagging, and Administration > Settings > Optional components shows the right as missing.",
   "runAs": [
     {
       "kind": "entraRole",

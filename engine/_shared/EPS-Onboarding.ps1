@@ -23,7 +23,7 @@ $script:EpsOnboardingSteps = @(
     [ordered]@{ key = 'aus';       title = 'Administrative units';                what = 'The administrative units the Conditional Access groups belong in - a SuperAdmin creates them here.' }
     [ordered]@{ key = 'locations'; title = 'Named locations';                     what = 'Denied countries, your trusted locations (your office / NAT IPs - a SuperAdmin adds them here) and the service tags.' }
     [ordered]@{ key = 'tags';      title = 'Tag attributes and rules';            what = 'Which extension attribute holds which tag, the rules, and the AD Connect sync account left out - an Admin sets them on the Tag types, Tagging rules and Settings pages.' }
-    [ordered]@{ key = 'mail';      title = 'Mail and alerts';                     what = 'The mailbox the alerts are sent from - a shared mailbox an Exchange admin creates with Initialize-EpsMailSender.ps1 - and who receives them.' }
+    [ordered]@{ key = 'mail';      title = 'Mail and alerts';                     what = 'The mailbox the alerts are sent from - a shared mailbox the install creates (or an Exchange admin with Initialize-EpsMailSender.ps1) - and who receives them.' }
     [ordered]@{ key = 'hybrid';    title = 'Hybrid AD';                           what = 'The worker that writes the tags of AD-synced users - an AD admin and a server admin install it with the three commands on the Hybrid worker page.' }
     [ordered]@{ key = 'reports';   title = 'Reports';                             what = 'The identity report''s AD OU patterns - an Admin sets them in Settings > Identity report.' }
     [ordered]@{ key = 'templates'; title = 'Templates that need an input';        what = 'Templates that ship without a value only you can give - you give it when you adopt a policy of the template.' }
@@ -42,6 +42,114 @@ function Invoke-EpsOnboardingGraph {
     param([Parameter(Mandatory)][string]$Path, [switch]$All, [switch]$Eventual)
     try { @{ Ok = $true; Value = $(if ($All) { @(Invoke-EpsGraph -Path $Path -All -Eventual:$Eventual) } else { Invoke-EpsGraph -Path $Path -Eventual:$Eventual }) } }
     catch { $m = "$($_.Exception.Message)"; @{ Ok = $false; Denied = [bool]($m -match '(?i)-> 403|Authorization_RequestDenied|Insufficient privileges'); Error = (($m -split '->')[-1]).Trim() } }
+}
+
+# 2.1.114 (owner 2026-12-09 on "Check the tenant": "why is the chk so slow" / "you can make scale out to many parallel
+# thread"): the group reads go in Graph $batch calls of 20 GETs (one call where the check sent 20). 1 = one GET per path
+# (the path the check had before; the tests compare both).
+$script:EpsOnboardingBatchSize = 20
+$script:EpsOnboardingEmptyText = 'empty (0 members) - fine unless you expect members'
+# coordinator 2026-12-09 (the owner's "scale out to many parallel thread"): up to 6 $batch calls are SENT AT ONCE from one
+# thread (.NET HttpClient SendAsync + Task.WaitAll - no runspace, so the token, the watchdog and the test hooks stay on this
+# thread). The parallel send is used only with the product's own HTTP (EPS-Graph $script:EpsHttpStock); a stubbed or
+# overridden $script:EpsHttp (a test, a live check) is sent one by one through Invoke-EpsGraph - the same answers.
+# $script:EpsOnboardingWaveSend: a test hook, param($Bodies) -> one @{ Status; Headers; Body } per body, in order.
+$script:EpsOnboardingWave = 6
+$script:EpsOnboardingWaveSend = $null
+$script:EpsOnboardingHttpClient = $null
+function Send-EpsGraphBatchWave {
+    <# Up to -Wave $batch POSTs at once from ONE thread: HttpClient.SendAsync for each, then Task.WaitAll. One answer per body,
+       in order: @{ Status; Headers (Retry-After in seconds); Body (text) }; a request with no HTTP answer = Status 0. #>
+    param([string[]]$Bodies = @(), [Parameter(Mandatory)][string]$Token, [string]$Root = $script:EpsGraphRoot)
+    if (-not $script:EpsOnboardingHttpClient) { $script:EpsOnboardingHttpClient = [System.Net.Http.HttpClient]::new(); $script:EpsOnboardingHttpClient.Timeout = [TimeSpan]::FromSeconds(120) }
+    $c = $script:EpsOnboardingHttpClient
+    $tasks = [System.Collections.Generic.List[System.Threading.Tasks.Task[System.Net.Http.HttpResponseMessage]]]::new()
+    foreach ($b in @($Bodies)) {
+        $m = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "$($Root.TrimEnd('/'))/v1.0/`$batch")
+        [void]$m.Headers.TryAddWithoutValidation('Authorization', "Bearer $Token")
+        $m.Content = [System.Net.Http.StringContent]::new([string]$b, [Text.Encoding]::UTF8, 'application/json')
+        $tasks.Add($c.SendAsync($m))
+    }
+    if ($tasks.Count) { try { [System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($tasks.ToArray())) } catch { } }
+    @(foreach ($t in $tasks) {
+        if ($t.Status -eq [System.Threading.Tasks.TaskStatus]::RanToCompletion) {
+            $r = $t.Result; $h = @{}
+            $ra = $r.Headers.RetryAfter
+            # PowerShell unwraps a Nullable: .Delta IS the TimeSpan (a '.Value' on it is $null)
+            if ($ra -and $null -ne $ra.Delta) { $h['Retry-After'] = "$([int][Math]::Ceiling(([TimeSpan]$ra.Delta).TotalSeconds))" }
+            elseif ($ra -and $null -ne $ra.Date) { $h['Retry-After'] = "$([Math]::Max(1, [int][Math]::Ceiling((([DateTimeOffset]$ra.Date) - [DateTimeOffset]::UtcNow).TotalSeconds)))" }
+            @{ Status = [int]$r.StatusCode; Headers = $h; Body = $r.Content.ReadAsStringAsync().GetAwaiter().GetResult() }
+            $r.Dispose()
+        } else { @{ Status = 0; Headers = @{}; Body = "$(if ($t.Exception) { $t.Exception.GetBaseException().Message } else { 'no answer' })" } }
+    })
+}
+
+function Invoke-EpsOnboardingGraphBatch {
+    <#
+      Many GETs for the check: one result per path, in the paths' order, the SAME shape as Invoke-EpsOnboardingGraph
+      (@{ Ok; Value; Denied; Error }) - the same answer either way. GETs only (Test-EpsGraphPostRepeatable: a $batch of GETs
+      may be sent again). 20 GETs per $batch call, up to $script:EpsOnboardingWave calls sent at once (a wave). -All: a
+      collection's items; one with a next page is read again on its own, every page. A request the batch answers 429 / 503 /
+      504 - or a whole batch call answered so - is sent again in a later wave after the longest Retry-After (at most
+      -MaxRetry rounds, then on its own, which retries too); a batch call that fails as a whole, or leaves a request
+      unanswered, falls back to one GET per path.
+    #>
+    param([string[]]$Paths = @(), [switch]$All, [switch]$Eventual, [int]$MaxRetry = 6)
+    $P = @($Paths); $res = [object[]]::new($P.Count); $bs = [Math]::Max(1, [Math]::Min(20, [int]$script:EpsOnboardingBatchSize))
+    $one = { param($k) Invoke-EpsOnboardingGraph -Path $P[$k] -All:$All -Eventual:$Eventual }
+    if ($bs -eq 1) { for ($k = 0; $k -lt $P.Count; $k++) { $res[$k] = & $one $k }; return $res }
+    $queue = [System.Collections.Generic.Queue[object]]::new()
+    for ($i = 0; $i -lt $P.Count; $i += $bs) { $idx = [System.Collections.Generic.List[int]]::new(); foreach ($k in $i..([Math]::Min($i + $bs - 1, $P.Count - 1))) { $idx.Add($k) }; $queue.Enqueue(@{ Idx = $idx; Round = 0 }) }
+    $wave = [Math]::Max(1, [int]$script:EpsOnboardingWave)
+    $parallel = $script:EpsOnboardingWaveSend -or ($script:EpsHttpStock -and [object]::ReferenceEquals($script:EpsHttp, $script:EpsHttpStock))
+    while ($queue.Count) {
+        $chunks = @(for ($w = 0; $w -lt $wave -and $queue.Count; $w++) { $queue.Dequeue() })
+        $bodies = @(foreach ($ch in $chunks) {
+            $reqs = @(foreach ($k in $ch.Idx) { $rq = [ordered]@{ id = "$k"; method = 'GET'; url = '/' + ("$($P[$k])" -replace '^/?v1\.0/', '') }; if ($Eventual) { $rq.headers = @{ ConsistencyLevel = 'eventual' } }; $rq })
+            ConvertTo-Json -InputObject @{ requests = $reqs } -Depth 10 -Compress })
+        # the answers of this wave: the parsed batch body, or 'retry' (the whole call throttled) with its wait, or $null (failed)
+        $answers = if ($parallel) {
+            $raw = if ($script:EpsOnboardingWaveSend) { @(& $script:EpsOnboardingWaveSend $bodies) } else { @(Send-EpsGraphBatchWave -Bodies $bodies -Token (Get-EpsToken -Resource 'https://graph.microsoft.com')) }
+            $raw = @($raw)   # an if-statement unrolls a one-item array to the item: @() makes it a list again
+            @(for ($j = 0; $j -lt $chunks.Count; $j++) {
+                $a = $raw[$j]
+                if ($a -and [int]$a.Status -in 429, 503, 504) { $x = 0; [void][int]::TryParse("$(@($a.Headers['Retry-After'])[0])", [ref]$x); @{ Retry = $true; Wait = $x } }
+                elseif ($a -and [int]$a.Status -eq 200) { @{ Body = $(try { $a.Body | ConvertFrom-Json -Depth 20 } catch { $null }) } }
+                else { @{ Body = $null } } })
+        } else {
+            @(foreach ($b in $bodies) { @{ Body = $(try { Invoke-EpsGraph -Method POST -Path 'v1.0/$batch' -Body $b } catch { $null }) } })
+        }
+        $answers = @($answers)   # a wave of ONE call: the if-statement gave the item itself, never index a hashtable
+        if ($script:EpsWatchOn) { [EpsRunWatchdog]::Step() }   # STALL-1: a wave read is progress
+        $ra = 0; $again = $false
+        for ($j = 0; $j -lt $chunks.Count; $j++) {
+            $ch = $chunks[$j]; $an = $answers[$j]; $idx = $ch.Idx
+            $still = [System.Collections.Generic.List[int]]::new()
+            if ($an.Retry) { foreach ($k in $idx) { $still.Add($k) }; if ($an.Wait -gt $ra) { $ra = $an.Wait } }
+            elseif (-not $an.Body) { foreach ($k in $idx) { $res[$k] = & $one $k }; continue }
+            else {
+                $seen = @{}
+                foreach ($r in @($an.Body.responses)) {
+                    $k = 0; if (-not [int]::TryParse("$($r.id)", [ref]$k) -or -not $idx.Contains($k)) { continue }
+                    $seen[$k] = $true; $st = [int]"$($r.status)"
+                    if ($st -in 429, 503, 504) { $still.Add($k); $x = 0; if ([int]::TryParse("$(@($r.headers.'Retry-After')[0])", [ref]$x) -and $x -gt $ra) { $ra = $x }; continue }
+                    if ($st -ge 400) {
+                        $m = "Graph GET /v1.0/$($P[$k] -replace '^/?v1\.0/', '' -replace '\?.*$', '') -> ${st}: $($r.body.error.message)"
+                        $res[$k] = @{ Ok = $false; Denied = [bool]($m -match '(?i)-> 403|Authorization_RequestDenied|Insufficient privileges'); Error = (($m -split '->')[-1]).Trim() }; continue
+                    }
+                    if (-not $All) { $res[$k] = @{ Ok = $true; Value = $r.body }; continue }
+                    if ($r.body.'@odata.nextLink') { $res[$k] = & $one $k; continue }   # more pages: read on its own, every page
+                    $res[$k] = @{ Ok = $true; Value = @(@($r.body.value) | Where-Object { $null -ne $_ }) }
+                }
+                foreach ($k in $idx) { if (-not $seen.ContainsKey($k)) { $res[$k] = & $one $k } }
+            }
+            if (-not $still.Count) { continue }
+            if ($ch.Round + 1 -gt $MaxRetry) { foreach ($k in $still) { $res[$k] = & $one $k }; continue }
+            $queue.Enqueue(@{ Idx = $still; Round = $ch.Round + 1 }); $again = $true
+        }
+        if ($again) { Start-Sleep -Seconds ([Math]::Min(60, $(if ($ra -gt 0) { $ra } else { 2 }))) }
+    }
+    $res
 }
 
 function Get-EpsEngineObjectId {
@@ -80,15 +188,18 @@ function Get-EpsEngineRightsState {
 # Exchange Recipient Administrator role) only where a feature that uses Exchange is on: user tagging (a tag on a mailbox
 # object is written through Exchange when Graph cannot), the identity report (mailbox types), or a rule with a mailbox
 # condition (Mailbox_*). Mail does NOT use them (alerts go through Graph Mail.Send). One row, read as is.
+# 2.1.104 (review leftover (a) of 2.1.103): a tagging switch never set follows the engine's READ-TIME default
+# (Get-EpsInstallAwareDefault, EPS-Scheduler.ps1): a stored <Kind>Tagging.Mode = 'Apply' without an Enabled row = OFF; only
+# where nobody chose Apply is the never-set switch ON (its catalog default). A stored row always means its value; '' = not set.
 $script:EpsExchangeNeedSql = @'
-SELECT (SELECT MAX(Value) FROM eps.Setting WHERE Name = 'UserTagging.Enabled') AS UserTagging,
-       (SELECT MAX(Value) FROM eps.Setting WHERE Name = 'IdentityReport.Enabled') AS IdentityReport,
+SELECT ISNULL(NULLIF((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'UserTagging.Enabled'), N''), CASE WHEN EXISTS (SELECT 1 FROM eps.Setting WHERE Name = 'UserTagging.Mode' AND Value = N'Apply') THEN N'false' ELSE N'true' END) AS UserTagging,
+       ISNULL((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'IdentityReport.Enabled'), N'true') AS IdentityReport,
        (SELECT COUNT(*) FROM eps.UserTagRuleCondition WHERE ConditionType LIKE 'Mailbox[_]%') AS MailboxConditions
 '@
 
 function Get-EpsExchangeNeed {
     <# PURE. The row of $script:EpsExchangeNeedSql -> @{ Known; Needed; Why }. No row (not readable) = not Known: nothing is
-       granted or removed on a guess. A job's switch is off unless 'true' is stored (the tick's default for these jobs). #>
+       granted or removed on a guess. 2.1.103 DEFAULTS-ON-1: a switch never set is ON (the catalog's and the tick's default) - the SQL above says so with ISNULL(..., 'true'). #>
     param($Row)
     if ($null -eq $Row) { return @{ Known = $false; Needed = $false; Why = 'the settings could not be read' } }
     $g = { param($n) if ($Row -is [System.Collections.IDictionary]) { $Row[$n] } else { $p = $Row.PSObject.Properties[$n]; if ($p) { $p.Value } } }
@@ -103,28 +214,185 @@ function Get-EpsExchangeNeed {
 # SEC-02-GRAPH (owner e48f195e, 2026-11-07, 2.0.99): the engine's Graph WRITE rights only while a feature that writes is
 # on - User.ReadWrite.All for user tagging and the tamper monitor's restore, Device.ReadWrite.All for device tagging
 # (reading is User.Read.All / Device.Read.All, always granted). One row, read as is.
+# 2.1.105 (Invardia alignment 1c04e9f8 / 56f63db3 / a2a4f579, a customer install flagged both write rights "missing" with tagging in
+# Preview): a feature WRITES only when tagging is Enabled AND its Mode is 'Apply' (the same test as WRITE-RIGHT-BEFORE-SAVE-1's
+# map below), and the tamper monitor only when its automatic restore is on (TamperMonitor.AutoRestore: a stored value, else the
+# engine's read-time default - 'false' at an install that existed before 2.1.103 (a run before the cutoff), else the catalog's
+# 'true'; Get-EpsInstallAwareDefault). A Mode never set = 'Preview' (the catalog default; owner DEFAULTS-ON-1 "new inst always
+# starts in preview, newer apply").
 $script:EpsGraphWriteNeedSql = @'
-SELECT (SELECT MAX(Value) FROM eps.Setting WHERE Name = 'UserTagging.Enabled') AS UserTagging,
-       (SELECT MAX(Value) FROM eps.Setting WHERE Name = 'TamperMonitor.Enabled') AS TamperMonitor,
-       (SELECT MAX(Value) FROM eps.Setting WHERE Name = 'DeviceTagging.Enabled') AS DeviceTagging,
+SELECT ISNULL(NULLIF((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'UserTagging.Enabled'), N''), CASE WHEN EXISTS (SELECT 1 FROM eps.Setting WHERE Name = 'UserTagging.Mode' AND Value = N'Apply') THEN N'false' ELSE N'true' END) AS UserTagging,
+       ISNULL(NULLIF((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'UserTagging.Mode'), N''), N'Preview') AS UserTaggingMode,
+       ISNULL((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'TamperMonitor.Enabled'), N'true') AS TamperMonitor,
+       ISNULL(NULLIF((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'TamperMonitor.AutoRestore'), N''), CASE WHEN EXISTS (SELECT 1 FROM eps.Run WHERE StartedAtUtc < CAST('2026-12-08T00:00:00' AS DATETIME2)) THEN N'false' ELSE N'true' END) AS TamperAutoRestore,
+       ISNULL(NULLIF((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'DeviceTagging.Enabled'), N''), CASE WHEN EXISTS (SELECT 1 FROM eps.Setting WHERE Name = 'DeviceTagging.Mode' AND Value = N'Apply') THEN N'false' ELSE N'true' END) AS DeviceTagging,
+       ISNULL(NULLIF((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'DeviceTagging.Mode'), N''), N'Preview') AS DeviceTaggingMode,
        (SELECT MAX(Value) FROM eps.Setting WHERE Name = 'ProStale.DisableEnabled') AS ProStaleDisable
 '@
 
 function Get-EpsGraphWriteNeed {
     <# PURE. The row of $script:EpsGraphWriteNeedSql -> @{ Known; Roles = @{ <role> = @{ Needed; Why } } }. No row = not
-       Known: nothing is granted or removed on a guess. A switch is on only when 'true' is stored. #>
+       Known: nothing is granted or removed on a guess. A switch is on when 'true' is stored or (2.1.103 DEFAULTS-ON-1, the three job switches) when nothing is stored: the SQL's ISNULL gives their default. #>
     param($Row)
     if ($null -eq $Row) { return @{ Known = $false; Roles = @{}; Why = 'the settings could not be read' } }
     $g = { param($n) if ($Row -is [System.Collections.IDictionary]) { $Row[$n] } else { $p = $Row.PSObject.Properties[$n]; if ($p) { $p.Value } } }
     $on = { param($n) "$(& $g $n)".Trim() -eq 'true' }
-    $u = @(); if (& $on 'UserTagging') { $u += 'user tagging is on' }; if (& $on 'TamperMonitor') { $u += 'the tamper monitor is on (it restores tags)' }
+    # 2.1.105: a tagging switch writes only in Apply mode (a Mode not given = Preview, the default); the tamper monitor only
+    # with its automatic restore on (not given = on: a caller that passes no AutoRestore keeps the earlier meaning)
+    $apply = { param($n) "$(& $g $n)".Trim() -eq 'Apply' }
+    $restore = { $v = "$(& $g 'TamperAutoRestore')".Trim(); -not $v -or $v -eq 'true' }
+    $u = @(); if ((& $on 'UserTagging') -and (& $apply 'UserTaggingMode')) { $u += 'user tagging is on in Apply mode' }; if ((& $on 'TamperMonitor') -and (& $restore)) { $u += 'the tamper monitor restores tags automatically (TamperMonitor.AutoRestore)' }
     # Pro's stale identity clean-up disables (and enables again) an account a SuperAdmin approved (the one place that does it is EPS-ProStaleWrite) -
     # only while its disable action is switched on (Invardia ruling 2026-11-07: the feature switch, never "a licence")
     if (& $on 'ProStaleDisable') { $u += 'the stale identity clean-up may disable accounts (ProStale.DisableEnabled)' }
-    $d = @(); if (& $on 'DeviceTagging') { $d += 'device tagging is on' }
+    $d = @(); if ((& $on 'DeviceTagging') -and (& $apply 'DeviceTaggingMode')) { $d += 'device tagging is on in Apply mode' }
     @{ Known = $true; Why = ''
-       Roles = [ordered]@{ 'User.ReadWrite.All' = @{ Needed = [bool]$u.Count; Why = $(if ($u.Count) { $u -join ', ' } else { 'none of user tagging, the tamper monitor or the stale identity clean-up''s disable action is on' }) }
-                           'Device.ReadWrite.All' = @{ Needed = [bool]$d.Count; Why = $(if ($d.Count) { $d -join ', ' } else { 'device tagging is off' }) } } }
+       Roles = [ordered]@{ 'User.ReadWrite.All' = @{ Needed = [bool]$u.Count; Why = $(if ($u.Count) { $u -join ', ' } else { 'no user tagging in Apply mode, no automatic restore, no stale identity disable' }) }
+                           'Device.ReadWrite.All' = @{ Needed = [bool]$d.Count; Why = $(if ($d.Count) { $d -join ', ' } else { 'device tagging is not in Apply mode' }) } } }
+}
+
+# ---- WRITE-RIGHT-BEFORE-SAVE-1 (2.1.104; Invardia, SAVE-APPLIES-NOW-1: "the Apply / automatic restore setting itself checks the
+# write right BEFORE saving and shows the grant step there (one click to the grant), so an admin never saves a switch that cannot
+# work"). The settings whose ON value writes in the tenant, and the Graph write permission that write needs (the engine holds it:
+# engineGraphWriteRoles). Saving the ON value is refused while the permission is known NOT held - by the GUI before it asks for
+# the reason (GET /api/settings/<key>/write-right), at the click (the PUT's Precheck, from the last tenant check) and again in the
+# engine (the PUT's handler, from the engine's own rights read now). Saving any other value is never checked. No new right: the
+# engine reads its own rights with Application.Read.All (Get-EpsEngineRightsState), the web app reads eps.OnboardingCheck.
+$script:EpsSettingWriteRights = [ordered]@{
+    'UserTagging.Mode'          = @{ On = 'Apply'; Right = 'User.ReadWrite.All';   What = 'user tagging in Apply mode writes the users'' tag attributes' }
+    'DeviceTagging.Mode'        = @{ On = 'Apply'; Right = 'Device.ReadWrite.All'; What = 'device tagging in Apply mode writes the devices'' tag attributes' }
+    'TamperMonitor.AutoRestore' = @{ On = 'true';  Right = 'User.ReadWrite.All';   What = 'the automatic restore writes the tag attributes back' }
+    'ProStale.DisableEnabled'   = @{ On = 'true';  Right = 'User.ReadWrite.All';   What = 'the stale identity clean-up disables (and enables again) the accounts a SuperAdmin approved' }
+}
+
+function Get-EpsSettingWriteRightInfo {
+    # PURE. The write-right hint of one setting for the Settings page: @{ on; right } ($null = its values write nothing)
+    param([string]$Key)
+    if (-not "$Key" -or -not $script:EpsSettingWriteRights.Contains("$Key")) { return $null }
+    $w = $script:EpsSettingWriteRights["$Key"]
+    [ordered]@{ on = $w.On; right = $w.Right }
+}
+
+function Get-EpsSettingWriteRight {
+    # PURE. Saving -Key = -Value switches on something that writes in the tenant -> @{ Right; What }; anything else -> $null
+    param([string]$Key, [AllowNull()][AllowEmptyString()][string]$Value)
+    if (-not "$Key" -or -not $script:EpsSettingWriteRights.Contains("$Key")) { return $null }
+    $w = $script:EpsSettingWriteRights["$Key"]
+    if ("$Value".Trim() -ne $w.On) { return $null }
+    @{ Right = $w.Right; What = $w.What }
+}
+
+function Resolve-EpsWriteRightHeld {
+    <# PURE. Is the Graph permission -Right held by the engine? -Live (Get-EpsEngineRightsState, read now) when it was read, else
+       -CheckRows (eps.OnboardingCheck rows Step 'rights', Item 'graph:<right>' - the last tenant check). -> @{ State = ok | missing |
+       unknown; Source = live | check | none; CheckedAtUtc }. Never a guess: not read anywhere = unknown. #>
+    param([Parameter(Mandatory)][string]$Right, $Live = $null, [object[]]$CheckRows = @())
+    if ($Live -and $Live.Ok -and $Live.Granted -and $Live.Granted.Contains($Right)) { return @{ State = $(if ($Live.Granted[$Right]) { 'ok' } else { 'missing' }); Source = 'live'; CheckedAtUtc = $null } }
+    $row = @($CheckRows | Where-Object { $_ -and "$($_.Step)" -eq 'rights' -and "$($_.Item)" -eq "graph:$Right" })[0]
+    if ($row -and "$($row.State)" -in 'ok', 'missing') { return @{ State = "$($row.State)"; Source = 'check'; CheckedAtUtc = $(if ($row.CheckedAtUtc -is [datetime]) { $row.CheckedAtUtc }) } }
+    # 2.1.105: a write right not held and not needed now is an 'info' row ("not held - not needed now ...") on Get Started -
+    # for the save of its ON value it is NOT held
+    if ($row -and "$($row.State)" -eq 'info' -and "$($row.Detail)" -like 'not held*') { return @{ State = 'missing'; Source = 'check'; CheckedAtUtc = $(if ($row.CheckedAtUtc -is [datetime]) { $row.CheckedAtUtc }) } }
+    @{ State = 'unknown'; Source = 'none'; CheckedAtUtc = $null }
+}
+
+function Get-EpsWriteRightRefusalText {
+    # PURE. The one reason the GUI, the click and the engine all give for a refused save
+    param([Parameter(Mandatory)][string]$Label, [Parameter(Mandatory)][string]$Value, [Parameter(Mandatory)][string]$Right, [string]$What, [string]$Source)
+    $from = if ($Source -eq 'live') { 'read now' } else { 'as the last check on Get Started found' }
+    "Not saved: $Label = $Value needs the Microsoft Graph permission $Right$(if ($What) { " ($What)" }), and Entra Policy Suite does not hold it ($from). Grant it first - a Global Administrator runs Grant-EpsEnginePermissions -GraphPermission $Right (Get Started > Tenant and rights) - then check the rights again on Get Started and save."
+}
+
+function Get-EpsSettingWriteRightCheck {
+    <#
+      WRITE-RIGHT-BEFORE-SAVE-1: may -Key be saved as -Value? -> @{ needed; key; value; right; what; state (n/a | ok | missing |
+      unknown); source; checkedAtUtc; refused; reason; grant (@{ script; command; who } when refused); link }. -Live: the engine
+      reads its own rights now (the PUT's handler); without it the last tenant check is read (the GUI's route, the Precheck).
+      Refused ONLY when the permission is known not held; unknown (never checked, not readable) is not refused - the job that
+      needs it reports a refusal itself. Never throws.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Key, [AllowNull()][AllowEmptyString()][string]$Value, [switch]$Live, [string]$TenantId = '')
+    $w = Get-EpsSettingWriteRight -Key $Key -Value $Value
+    $o = [ordered]@{ needed = [bool]$w; key = $Key; value = "$Value"; right = ''; what = ''; state = 'n/a'; source = 'none'; checkedAtUtc = $null; refused = $false; reason = ''; grant = $null; link = '#start/rights' }
+    if (-not $w) { return $o }
+    $o.right = $w.Right; $o.what = $w.What
+    $lv = $null
+    if ($Live -and (Get-Command Get-EpsEngineRightsState -ErrorAction SilentlyContinue)) { try { $lv = Get-EpsEngineRightsState } catch { $lv = $null } }
+    $rows = @(); try { $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = "graph:$($w.Right)" } -Query "SELECT Step, Item, State, Detail, CheckedAtUtc FROM eps.OnboardingCheck WHERE Step = 'rights' AND Item = @i") } catch { $rows = @() }
+    $h = Resolve-EpsWriteRightHeld -Right $w.Right -Live $lv -CheckRows $rows
+    $o.state = $h.State; $o.source = $h.Source; $o.checkedAtUtc = $h.CheckedAtUtc
+    if ($h.State -ne 'missing') { return $o }
+    $e = if (Get-Command Get-EpsSettingEntry -ErrorAction SilentlyContinue) { Get-EpsSettingEntry $Key }
+    $o.refused = $true
+    $o.reason = Get-EpsWriteRightRefusalText -Label $(if ($e -and $e.label) { "$($e.label)" } else { $Key }) -Value "$Value" -Right $w.Right -What $w.What -Source $h.Source
+    $fc = if (Get-Command Get-EpsOnboardFixCommands -ErrorAction SilentlyContinue) { try { (Get-EpsOnboardFixCommands -TenantId $TenantId).graph } catch { $null } }
+    $o.grant = if ($fc -and "$($fc.command)") { [ordered]@{ script = "$($fc.script)"; command = ("$($fc.command)" -replace '<permission>', $w.Right); who = "$($fc.who)" } }
+               else { [ordered]@{ script = 'Grant-EpsEnginePermissions'; command = "Grant-EpsEnginePermissions -GraphPermission $($w.Right)"; who = 'a Global Administrator (or Privileged Role Administrator)' } }
+    $o
+}
+
+function ConvertTo-EpsIdentityNamesStep {
+    <# PURE. 2.1.103 NAMING: the live rights fact's names block ({ roles: [{ role; found yes | no | unknown }]; old: [{ name;
+       rights }] }) -> the 'identity-names' setup step. #>
+    # 2.1.105 (a customer install unknown after its 2.1.103 update): -LiveRightsRead = the update job's live-rights fact exists - then
+    # a missing names block means the last read was made by an EARLIER version's update run (the update run that installs a
+    # version still runs the version before it; the names block came with 2.1.103), said as such, never a guessed ok
+    param($Names, [string]$CheckedAt, [switch]$LiveRightsRead)
+    $step = [ordered]@{ key = 'identity-names'; title = 'Every role runs as its standard identity id-eps-<role>; no earlier identity holds rights'; state = 'unknown'; since = '2.1.103'; how = 'updater'; checkedAt = $CheckedAt
+        detail = $(if ($LiveRightsRead -and -not $Names) { "not read yet: the last identity read ($CheckedAt) was made by the update run of an earlier version; the next update run on this version reads the names" } else { 'not read yet: the next update run reads the identities' }) }
+    $roles = @(if ($Names) { @($Names.roles) | Where-Object { $_ -and "$($_.role)" -match '^[a-z]{2,20}$' } })
+    if (-not $roles.Count) { return $step }
+    $no = @($roles | Where-Object { "$($_.found)" -eq 'no' } | ForEach-Object { "id-eps-$($_.role)" })
+    # 2.1.120 (af12e3e3): 'dormant' = an approved identity Invardia's grant step has not created yet - not a naming gap
+    $unk = @($roles | Where-Object { "$($_.found)" -notin 'yes', 'no', 'dormant' } | ForEach-Object { "id-eps-$($_.role)" })
+    $held = @(@($Names.old) | Where-Object { $_ -and [int]"0$($_.rights)" -gt 0 } | ForEach-Object { "$($_.name) ($($_.rights) right(s))" })
+    if ($no.Count -or $held.Count) {
+        $step.state = 'missing'; $step.how = 'support-app'
+        $step.detail = (@(if ($no.Count) { "not found: $($no -join ', ')" }) + @(if ($held.Count) { "clean-up pending - an earlier identity still holds rights: $($held -join ', ')" })) -join ' | '
+    } elseif ($unk.Count) { $step.detail = "not read: $($unk -join ', ')" }
+    elseif ($Names.oldRead -eq $false) { $step.detail = 'every role runs as id-eps-<role>; not read: whether the earlier identity id-eps-tick still holds rights (the update run says why)' }
+    else { $step.state = 'ok'; $step.detail = "every role runs as id-eps-<role> ($(@($roles | ForEach-Object { $_.role }) -join ', ')); no earlier identity holds rights" }
+    $step
+}
+
+function ConvertTo-EpsUpdateQueueReaderStep {
+    <# PURE (2.1.120, owner decision d9d532f5; reviewer D M). eps.UplinkState 'update.queueRead' ({ state, reader, readUtc,
+       line }) -> the setup step 'update-queue-reader': ok = the update job reads and counts its own queue as id-eps-updater
+       (the engine's Processor + Reader there may go); n/a = "waiting for Invardia's grant" (the updater does not hold its two
+       rights there yet - the engine still reads, updates keep working); missing = neither identity can read the queue
+       (Invardia support grants the updater's two); unknown = not read yet / the read failed. #>
+    param([AllowNull()][object]$Fact = $null, [string]$CheckedAt = '')
+    $step = [ordered]@{ key = 'update-queue-reader'; title = 'The update job reads its own queue as its own identity (id-eps-updater)'; state = 'unknown'; since = '2.1.120'; how = 'updater'; checkedAt = $CheckedAt
+        detail = 'not read yet: the next update run reads it' }
+    if (-not $Fact -or -not "$($Fact.state)".Trim()) { return $step }
+    if ($Fact.readUtc -is [datetime]) { $step.checkedAt = ([datetime]$Fact.readUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } elseif ("$($Fact.readUtc)" -match '^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)') { $step.checkedAt = "$($Matches[1])Z" }
+    switch ("$($Fact.state)".Trim().ToLowerInvariant()) {
+        'converged' { $step.state = 'ok'; $step.detail = 'the update job reads and counts its queue eps-update as id-eps-updater - the engine''s Message Processor + Reader there are no longer used' }
+        'waiting'   { $step.state = 'n/a'; $step.how = 'support-app'; $step.detail = "waiting for Invardia's grant: id-eps-updater does not hold Message Processor + Reader on eps-update yet - the engine identity reads the queue until then" }
+        'none'      { $step.state = 'missing'; $step.how = 'support-app'; $step.detail = 'neither id-eps-updater nor the engine identity holds the read rights on eps-update - Invardia support grants id-eps-updater Message Processor + Reader there' }
+        default     { $step.detail = "not read: $(if ("$($Fact.line)".Trim()) { "$($Fact.line)" } else { 'the update run could not read it' })" }
+    }
+    $step
+}
+
+function ConvertTo-EpsSupportQueryIdentityStep {
+    <# PURE (2.1.122, PRIVATE-SUPPORT-READ-1 v3 point 13). eps.UplinkState 'supportquery.identity' ({ state, status, objectId,
+       replaced, reason, atUtc }) -> the setup step 'support-query-identity': ok = registered with Invardia (200); n/a = not sent
+       yet (no install key / install id / object id); missing = Invardia refused it (401 / 403 / 404 / 422) - the reason in plain
+       text; unknown = Invardia could not be reached. Never a stop of anything: the next update run sends it again. #>
+    param([AllowNull()][object]$Fact = $null, [string]$CheckedAt = '')
+    $step = [ordered]@{ key = 'support-query-identity'; title = 'The support query identity (id-eps-support-read) is registered with Invardia'; state = 'unknown'; since = '2.1.122'; how = 'updater'; checkedAt = $CheckedAt
+        detail = 'not sent yet: the next update run registers it' }
+    if (-not $Fact -or -not "$($Fact.state)".Trim()) { return $step }
+    if ($Fact.atUtc -is [datetime]) { $step.checkedAt = ([datetime]$Fact.atUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } elseif ("$($Fact.atUtc)" -match '^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)') { $step.checkedAt = "$($Matches[1])Z" }
+    $why = "$($Fact.reason)".Trim()
+    switch ("$($Fact.state)".Trim().ToLowerInvariant()) {
+        'registered' { $step.state = 'ok'; $step.detail = "registered with Invardia (object id $("$($Fact.objectId)".Trim()))$(if ($Fact.replaced) { ' - replaced the earlier one of this install' })" }
+        'skipped'    { $step.state = 'n/a'; $step.detail = $(if ($why) { $why } else { 'not sent yet' }) }
+        'refused'    { $step.state = 'missing'; $step.how = 'support-app'; $step.detail = $(if ($why) { $why } else { "Invardia refused the registration (HTTP $([int]"0$($Fact.status)"))" }) }
+        default      { $step.detail = $(if ($why) { $why } else { 'Invardia could not be reached - the next update run tries again' }) }
+    }
+    $step
 }
 
 function Get-EpsSetupSteps {
@@ -139,7 +407,18 @@ function Get-EpsSetupSteps {
     # -GraphWriteNeed: Get-EpsGraphWriteNeed (SEC-02-GRAPH, 2.0.99) - not given = the write rights reported as needed
     # -LiveRights (2.1.76, RIGHTS-1.8): eps.UplinkState setup.rights as the update job last read it ($null = not read yet)
     param($Rights, [string]$MailMode, [datetime]$NowUtc = [datetime]::UtcNow, $ExchangeNeed = $null, [AllowNull()][object]$DbJob = $null, [AllowNull()][object]$UpdateRun = $null, $GraphWriteNeed = $null, $AdDelegation = $null, [AllowNull()][object]$KeyVault = $null,
-          [AllowNull()][object]$LiveRights = $null)
+          [AllowNull()][object]$LiveRights = $null, [AllowNull()][object]$JobsConverge = $null,
+          # 2.1.119 (PRIVATE-SUPPORT-READ-1 v2, Invardia ruling RIGHTS-1 pt 4): eps.UplinkState 'supportquery.proven' - the time the
+          # database setup job recorded that the support query proved itself ('' / $null = not proven: no step)
+          [AllowNull()][string]$SupportQueryProven = $null,
+          # 2.1.120 (owner decision d9d532f5; reviewer D M): eps.UplinkState 'update.queueRead' as the update job last wrote it
+          # ({ state, reader, readUtc, line }) -> the step update-queue-reader; $null = not written yet (unknown)
+          [AllowNull()][object]$UpdateQueueRead = $null,
+          # 2.1.122 (PRIVATE-SUPPORT-READ-1 v3 point 13): eps.UplinkState 'supportquery.identity' as the update job last wrote it
+          # ({ state, status, objectId, replaced, reason, atUtc }) -> the step support-query-identity; $null = no step
+          [AllowNull()][object]$SupportQueryIdentity = $null)
+    # -JobsConverge (2.1.99 JOBS-GRANT-REPORT-1): eps.UplinkState health.jobs-converge as the update job last wrote it
+    # ({ state, waiting[], queues[], needsGrant[], atUtc }); $null = not written yet -> no jobs-grant step
     $d = Get-EpsOnboardingDefaults
     $at = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     $out = [System.Collections.Generic.List[object]]::new()
@@ -174,7 +453,7 @@ function Get-EpsSetupSteps {
         $exDetail = "needed ($($ExchangeNeed.Why)): grant it with Grant-EpsEnginePermissions -Exchange"
     }
     $out.Add([ordered]@{ key = 'exchange-recipient-admin'; title = 'Engine holds the Exchange Recipient Administrator role'; state = $ex; since = '2.0.0'; how = 'customer'; checkedAt = $at; detail = $exDetail })
-    $out.Add([ordered]@{ key = 'mail-sender'; title = 'An alert mail sender is set up'; state = $(if (-not $MailMode) { 'unknown' } elseif ($MailMode -eq 'none') { 'missing' } else { 'ok' }); since = '2.0.0'; how = 'customer'; checkedAt = $at; detail = 'set up once by an Exchange admin (the mail sender setup script), then Settings > Mail' })
+    $out.Add([ordered]@{ key = 'mail-sender'; title = 'An alert mail sender is set up'; state = $(if (-not $MailMode) { 'unknown' } elseif ($MailMode -eq 'none') { 'missing' } else { 'ok' }); since = '2.0.0'; how = 'customer'; checkedAt = $at; detail = 'set up by the install (2.1.110), or once by an Exchange admin (the mail sender setup script), then Settings > Mail' })
     # IDENTITY-MOVE-1 rule 13: no row without a worker that writes AD; "missing" names the exact step and clears by itself
     if ($AdDelegation) { $out.Add([ordered]@{ key = 'ad-delegation'; title = 'The hybrid worker may write the tag attributes in AD (read back by the worker)'; state = "$($AdDelegation.State)"; since = '2.0.117'; how = 'customer'; checkedAt = $at; detail = "$($AdDelegation.Detail)" }) }
     # SEC-08: no person needs database admin rights - the setup job did the database as its own identity
@@ -202,17 +481,75 @@ function Get-EpsSetupSteps {
     # Invardia's own live-rights checks (its alignment skips those keys) - first written as 'rights-<role>' / 'rights'
     $lrAt = if ($LiveRights -and "$($LiveRights.checkedUtc)" -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') { "$($LiveRights.checkedUtc)" } elseif ($LiveRights -and $LiveRights.checkedUtc -is [datetime]) { ([datetime]$LiveRights.checkedUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { $at }
     $lrIds = @(if ($LiveRights) { @($LiveRights.identities) | Where-Object { $_ -and "$($_.role)" -match '^[a-z]{2,20}$' } })
+    # 2.1.103 NAMING (framework §12.11c, the identity move point 7 + Invardia 2026-11-07 (b)): 'identity-names' - ok only when
+    # every role runs as id-eps-<role> AND no identity of an earlier version (id-eps-tick) holds a right any more; one still
+    # holding rights = missing ("clean-up pending", the Support app removes them); not read = unknown
+    $out.Add((ConvertTo-EpsIdentityNamesStep -Names $(if ($LiveRights) { $LiveRights.names }) -CheckedAt $lrAt -LiveRightsRead:([bool]$lrIds.Count)))
     if (-not $lrIds.Count) {
         $out.Add([ordered]@{ key = 'live-rights'; title = 'Every identity holds the rights on its approved list (read by the update job)'; state = 'unknown'; since = '2.1.76'; how = 'updater'; checkedAt = $at; detail = 'not read yet: the next update run reads every identity''s rights' })
     }
     foreach ($li in $lrIds) {
-        $st = if ("$($li.state)" -in 'ok', 'missing', 'unknown') { "$($li.state)" } else { 'unknown' }
+        # 2.1.120 (Invardia task af12e3e3): n/a = an approved identity Invardia's grant step creates / grants later and that holds
+        # none of its rights yet - "approved, waiting for Invardia's grant step"; judged normally as soon as it holds any
+        $st = if ("$($li.state)" -in 'ok', 'missing', 'unknown', 'n/a') { "$($li.state)" } else { 'unknown' }
+        # (2.1.120 reviewer C Low: a SECURITY finding is never shown as n/a - such an identity falls through to the normal step)
+        if ($st -eq 'n/a' -and @(@($li.security) | Where-Object { "$_".Trim() }).Count) { $st = 'missing' }
+        if ($st -eq 'n/a') {
+            $naDetail = "approved, waiting for Invardia's grant step"
+            if (@(@($li.extra) | Where-Object { "$_".Trim() }).Count) { $naDetail = "$naDetail | also holds (reported only, nothing removed): $(@($li.extra) -join '; ')" }
+            $out.Add([ordered]@{ key = "live-rights-$($li.role)"; title = "The $($li.role) identity holds the rights on its approved list (read by the update job)"; state = 'n/a'; since = '2.1.76'; how = 'support-app'; checkedAt = $lrAt; detail = $naDetail })
+            continue
+        }
         $parts = @()
+        # 2.1.103 SECURITY-BASELINE-1 pt 4: a Never right held by an internet-facing identity is a SECURITY finding - first in
+        # the detail (the step text is cut at 200), the step not ok and Invardia's to act on (the Support app removes it)
+        # (an identity the read gives no security list has NONE - @($null).Count is 1, so the empty entries are dropped first)
+        $sec = @(@($li.security) | Where-Object { "$_".Trim() })
+        if ($sec.Count) { $st = 'missing'; $parts += "SECURITY finding, Invardia support removes it: $($sec -join '; ')" }
         if (@($li.missing).Count) { $parts += "missing (Invardia support grants it): $(@($li.missing) -join '; ')" }
         if (@($li.extra).Count) { $parts += "also holds (reported only, nothing removed): $(@($li.extra) -join '; ')" }
         if (@($li.unread).Count) { $parts += "not read here: $(@($li.unread) -join '; ')" }
+        # 2.1.120 (Invardia, with owner decision d9d532f5): the engine's two rights on eps-update are KEPT until the update job
+        # reads its own queue - info, never an extra-right gap (the daily rights check must not push their early removal)
+        $kp = @(@($li.kept) | Where-Object { "$_".Trim() })
+        if ($kp.Count) { $parts += "kept until the updater reads the queue (update-queue step ok): $($kp -join '; ')" }
+        # 2.1.106 (Invardia ruling 2026-12-08): a feature right whose feature is off / writes nothing - never missing (last: the
+        # step text is cut at 200 characters, the findings above come first)
+        $nn = @(@($li.notNeeded) | Where-Object { "$_".Trim() })
+        $lrDetail = if ($parts.Count) { $parts -join ' | ' } elseif ($st -eq 'ok') { 'exactly the Azure and Graph rights on its list' } else { 'not read' }
+        if ($nn.Count) { $lrDetail = "$lrDetail | not needed (feature off): $($nn -join '; ')" }
         $out.Add([ordered]@{ key = "live-rights-$($li.role)"; title = "The $($li.role) identity holds the rights on its approved list (read by the update job)"; state = $st; since = '2.1.76'; how = $(if ($st -eq 'missing') { 'support-app' } else { 'updater' }); checkedAt = $lrAt
-            detail = $(if ($parts.Count) { $parts -join ' | ' } elseif ($st -eq 'ok') { 'exactly the Azure and Graph rights on its list' } else { 'not read' }) })
+            detail = $lrDetail })
+    }
+    # 2.1.120 (owner decision d9d532f5; reviewer D M): who reads and counts the update job's own queue - Invardia's per-install
+    # signal (task 23ce95c6) before it removes the engine's two rights there
+    $out.Add((ConvertTo-EpsUpdateQueueReaderStep -Fact $UpdateQueueRead -CheckedAt $at))
+    # 2.1.99 JOBS-GRANT-REPORT-1 (2.1.97 reached three customer installs without their new work jobs; the update said
+    # "nothing-to-do"): the work jobs of this version are all there - MISSING while one waits for its one-time queue grant
+    # (Invardia support grants it through the Support app, or Grant-EpsEnginePermissions.ps1 -JobQueues), naming the queues
+    if ($JobsConverge -and "$($JobsConverge.state)".Trim()) {
+        $js0 = "$($JobsConverge.state)".Trim().ToLowerInvariant()
+        $jq = @(@($JobsConverge.queues) | Where-Object { "$_".Trim() } | Select-Object -Unique)
+        $jn = @(@(@($JobsConverge.waiting) + @($JobsConverge.needsGrant)) | Where-Object { "$_".Trim() } | Select-Object -Unique)
+        $jAt = if ($JobsConverge.atUtc -is [datetime]) { ([datetime]$JobsConverge.atUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } elseif ("$($JobsConverge.atUtc)" -match '^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)') { "$($Matches[1])Z" } else { $at }
+        $jSt = if ($js0 -in 'ok', 'converged') { 'ok' } elseif ($js0 -in 'needsgrant', 'refused', 'error') { 'missing' } else { 'unknown' }
+        $out.Add([ordered]@{ key = 'jobs-grant'; title = 'Every work job of this version is there (its queue holds its one-time rights)'; state = $jSt; since = '2.1.99'; how = $(if ($jSt -eq 'missing' -and $js0 -ne 'error') { 'support-app' } else { 'updater' }); checkedAt = $jAt
+            detail = $(switch ($jSt) {
+                'ok' { 'every work job of this version is there, read back by the update job' }
+                'missing' { if ($js0 -eq 'error') { "$(if ($jn.Count) { $jn -join ', ' } else { 'a work job' }) missing and could not be made - the next update run tries again" }
+                            else { "waiting for the one-time queue grant: queue(s) $(if ($jq.Count) { $jq -join ', ' } else { 'of the new jobs' })$(if ($jn.Count) { " (jobs $($jn -join ', '))" }) - Invardia support grants it" } }
+                default { "not read: the update job said '$js0'" } }) })
+    }
+    # 2.1.119 (Invardia ruling, RIGHTS-1 pt 4: identities and rights are REPORTED, never removed): once the support query proved
+    # itself, SUP-02's managed identity id-eps-support is no longer used - said as information only (state n/a, the shared
+    # list's neutral state: never missing, never a finding, an error or a warning). Nothing deletes the identity or its role
+    # assignments; a person may remove them. Before the proof: no such step.
+    # 2.1.122 (PRIVATE-SUPPORT-READ-1 v3 point 13): the support query identity's registration with Invardia, as the update job
+    # last recorded it (eps.UplinkState 'supportquery.identity'); not recorded yet = no step
+    if ($SupportQueryIdentity -and "$($SupportQueryIdentity.state)".Trim()) { $out.Add((ConvertTo-EpsSupportQueryIdentityStep -Fact $SupportQueryIdentity -CheckedAt $at)) }
+    if ("$SupportQueryProven".Trim()) {
+        $out.Add([ordered]@{ key = 'retired-identity-support'; title = 'Identities this install no longer uses (information - nothing is removed automatically)'; state = 'n/a'; since = '2.1.119'; how = 'customer'; checkedAt = $at
+            detail = 'info: id-eps-support (the earlier support read job''s identity) is no longer used - can be removed, with its role assignments, by a person with Owner on the resource group' })
     }
     foreach ($s in $out) { if ($s.detail.Length -gt 200) { $s.detail = $s.detail.Substring(0, 200) } }
     @($out)
@@ -235,19 +572,23 @@ function Invoke-EpsOnboardingCheck {
     $lookupGroups = {
         param([string[]]$Names)
         $want = @($Names | Where-Object { $_ -and -not $groupInfo.ContainsKey($_) } | Select-Object -Unique)
-        for ($i = 0; $i -lt $want.Count; $i += 15) {
-            $chunk = @($want[$i..([Math]::Min($i + 14, $want.Count - 1))])
-            $r = Invoke-EpsOnboardingGraph -Path "v1.0/groups?`$filter=displayName in ($((@($chunk) | ForEach-Object { "'$($_.Replace("'", "''"))'" }) -join ','))&`$select=id,displayName,membershipRule,groupTypes" -All
-            foreach ($n in $chunk) {
+        # 2.1.114: the name reads (15 names each) and the member counts go in $batch calls of 20 (Invoke-EpsOnboardingGraphBatch)
+        $chunks = @(for ($i = 0; $i -lt $want.Count; $i += 15) { , @($want[$i..([Math]::Min($i + 14, $want.Count - 1))]) })
+        $rs = @(Invoke-EpsOnboardingGraphBatch -All -Paths @(foreach ($chunk in $chunks) { "v1.0/groups?`$filter=displayName in ($((@($chunk) | ForEach-Object { "'$($_.Replace("'", "''"))'" }) -join ','))&`$select=id,displayName,membershipRule,membershipRuleProcessingState,groupTypes" }))
+        for ($c0 = 0; $c0 -lt $chunks.Count; $c0++) {
+            $r = $rs[$c0]
+            foreach ($n in $chunks[$c0]) {
                 if (-not $r.Ok) { $groupInfo[$n] = @{ Found = $null; Error = $r.Error }; continue }
                 $hit = @($r.Value | Where-Object { "$($_.displayName)" -ceq $n })
-                $groupInfo[$n] = if ($hit.Count -eq 1) { @{ Found = $true; Id = "$($hit[0].id)"; Rule = "$($hit[0].membershipRule)"; Dynamic = (@($hit[0].groupTypes) -contains 'DynamicMembership') } } elseif ($hit.Count -gt 1) { @{ Found = $false; Error = "$($hit.Count) groups have this name" } } else { @{ Found = $false } }
+                $groupInfo[$n] = if ($hit.Count -eq 1) { @{ Found = $true; Id = "$($hit[0].id)"; Rule = "$($hit[0].membershipRule)"; Dynamic = (@($hit[0].groupTypes) -contains 'DynamicMembership'); Paused = ("$($hit[0].membershipRuleProcessingState)" -eq 'Paused') } } elseif ($hit.Count -gt 1) { @{ Found = $false; Error = "$($hit.Count) groups have this name" } } else { @{ Found = $false } }
             }
         }
-        foreach ($n in $want) {
-            $gi = $groupInfo[$n]; if (-not $gi.Found) { continue }
-            $c = Invoke-EpsOnboardingGraph -Path "v1.0/groups/$($gi.Id)/members/`$count" -Eventual
-            $gi.Members = if ($c.Ok) { [int]"$($c.Value)" } else { $null }
+        # the member count as JSON (@odata.count; a $batch answers JSON) - no count in the answer = not read, never 0
+        $found = @($want | Where-Object { $groupInfo[$_].Found })
+        $cs0 = @(Invoke-EpsOnboardingGraphBatch -Eventual -Paths @(foreach ($n in $found) { "v1.0/groups/$($groupInfo[$n].Id)/members?`$count=true&`$top=1&`$select=id" }))
+        for ($c0 = 0; $c0 -lt $found.Count; $c0++) {
+            $c = $cs0[$c0]; $cv = if ($c.Ok -and $c.Value) { $c.Value.'@odata.count' }
+            $groupInfo[$found[$c0]].Members = if ($null -ne $cv -and "$cv" -match '^\d+$') { [int]"$cv" } else { $null }
         }
     }
 
@@ -255,8 +596,15 @@ function Invoke-EpsOnboardingCheck {
     $rights = Get-EpsEngineRightsState
     if (-not $rights.Ok) { & $add 'rights' 'graph' 'The engine''s Graph rights' 'unknown' $rights.Reason }
     else {
-        foreach ($r in @($rights.Granted.Keys)) { & $add 'rights' "graph:$r" "Graph permission $r" $(if ($rights.Granted[$r]) { 'ok' } else { 'missing' }) $(if ($rights.Granted[$r]) { "granted - for $($d.roleFor[$r])" } else { "NOT granted - $($d.roleFor[$r]) does not work. Run the install again (or the approver left it out with -ExcludeGraphRole)." }) }
-        & $add 'rights' 'exchange' $d.exchangeRole.name $(if ($null -eq $rights.Exchange) { 'unknown' } elseif ($rights.Exchange) { 'ok' } else { 'missing' }) $(if ($rights.Exchange) { "held - for $($d.exchangeRole.for)" } else { "not held - $($d.exchangeRole.for) cannot be read. Run the install again." })
+        # 2.1.105 (SEC-02-GRAPH, Invardia alignment 1c04e9f8): a WRITE right not held while no feature writes (tagging in Preview,
+        # no automatic restore) is not a gap - 'info', named, with the grant for the day Apply is chosen; never 'missing'
+        $gwnOb = if (Get-Command Get-EpsGraphWriteNeed -ErrorAction SilentlyContinue) { try { Get-EpsGraphWriteNeed -Row @(& $sql $script:EpsGraphWriteNeedSql)[0] } catch { $null } }
+        foreach ($r in @($rights.Granted.Keys)) {
+            $needR = if ($gwnOb -and $gwnOb.Known -and @($d.engineGraphWriteRoles) -contains $r) { $gwnOb.Roles[$r] }
+            if (-not $rights.Granted[$r] -and $needR -and -not $needR.Needed) { & $add 'rights' "graph:$r" "Graph permission $r" 'info' "not held - not needed now ($($needR.Why)); switching a feature that writes on asks for it first (Grant-EpsEnginePermissions -GraphPermission $r)"; continue }
+            & $add 'rights' "graph:$r" "Graph permission $r" $(if ($rights.Granted[$r]) { 'ok' } else { 'missing' }) $(if ($rights.Granted[$r]) { "granted - for $($d.roleFor[$r])" } else { "NOT granted - $($d.roleFor[$r]) does not work. Run the install again (or the approver left it out with -ExcludeGraphRole)." })
+        }
+        & $add 'rights' 'exchange' $d.exchangeRole.name $(if ($null -eq $rights.Exchange) { 'unknown' } elseif ($rights.Exchange) { 'ok' } else { 'missing' }) $(if ($rights.Exchange) { "held - for $($d.exchangeRole.for)" } else { "not held - $($d.exchangeRole.for) cannot be read. An update cannot grant it: an admin grants it with Grant-EpsEnginePermissions -Exchange (or runs the install again)." })
     }
     $sk = Invoke-EpsOnboardingGraph -Path 'v1.0/subscribedSkus?$select=skuPartNumber,servicePlans' -All
     if ($sk.Ok) {
@@ -267,25 +615,66 @@ function Invoke-EpsOnboardingCheck {
     } else { & $add 'rights' 'licences' 'Licences' 'unknown' $sk.Error }
 
     # 2 break-glass
-    $acc = @($ctx.Accounts)
+    $acc = @($ctx.Accounts); $domPw = @{}
     & $add 'breakglass' 'accounts' 'Break-glass accounts' $(if ($acc.Count -ge 2) { 'ok' } elseif ($acc.Count) { 'check' } else { 'missing' }) $(if ($acc.Count) { "$($acc.Count) configured ($(@($acc | ForEach-Object Upn) -join ', ')); at least two are advised" } else { 'none configured - every Conditional Access policy must exclude them. Add them here.' })
     foreach ($a in $acc) {
-        $u = Invoke-EpsOnboardingGraph -Path "v1.0/users/$([uri]::EscapeDataString($a.Upn))?`$select=id,accountEnabled,onPremisesSyncEnabled,passwordPolicies"
+        # 2.1.114 (owner 2026-12-09 "bug" / "same user"): a UPN is case-insensitive in Entra. The item key stays the stored
+        # lower-case UPN (the Create / preview flows key on it); the TITLE shows the account as Entra spells it, so the heading
+        # names the same account the break-glass list shows - never what looks like a second user
+        $u = Invoke-EpsOnboardingGraph -Path "v1.0/users/$([uri]::EscapeDataString($a.Upn))?`$select=id,userPrincipalName,accountEnabled,onPremisesSyncEnabled,passwordPolicies"
         if (-not $u.Ok) { & $add 'breakglass' "account:$($a.Upn)" $a.Upn $(if ($u.Error -match '404|not ?found|Request_ResourceNotFound') { 'missing' } else { 'unknown' }) $(if ($u.Error -match '404|not ?found|Request_ResourceNotFound') { 'not in the tenant' } else { $u.Error }); continue }
         $v = $u.Value; $why = [System.Collections.Generic.List[string]]::new()
         if (-not $v.accountEnabled) { $why.Add('disabled') }
         if ($v.onPremisesSyncEnabled -eq $true) { $why.Add('synced from AD (must be cloud-only)') }
-        if ("$($v.passwordPolicies)" -notmatch 'DisablePasswordExpiration') { $why.Add('the password expires') }
+        $pwNote = $null
+        if ("$($v.passwordPolicies)" -notmatch 'DisablePasswordExpiration') {
+            # 2.1.114 (owner 2026-12-09, internal: bga-0 "the password expires" while its domain never expires passwords): a cloud
+            # account without the flag follows its DOMAIN's password policy - read it (passwordValidityPeriodInDays 2147483647 =
+            # never). Never expires there = not a finding (said in the detail); it expires = said with the days; not readable =
+            # said plainly (no new right is asked for)
+            $dom = ("$($v.userPrincipalName)" -split '@', 2)[-1]
+            if (-not $domPw.ContainsKey($dom)) { $domPw[$dom] = Invoke-EpsOnboardingGraph -Path "v1.0/domains/$([uri]::EscapeDataString($dom))?`$select=id,passwordValidityPeriodInDays" }
+            $dr = $domPw[$dom]
+            $days = if ($dr.Ok -and $null -ne $dr.Value.passwordValidityPeriodInDays) { [long]"$($dr.Value.passwordValidityPeriodInDays)" } else { $null }
+            if ($null -ne $days -and $days -ge 2147483647) { $pwNote = "the password never expires (the domain $dom's policy; the account itself does not set it)" }
+            elseif ($null -ne $days) { $why.Add("the password expires every $days days (the domain $dom's policy) - set 'password never expires' on the account") }
+            # Invardia decision 2026-12-09 (no new right, no noise): not readable = ok with a note, never 'to check'
+            else { $pwNote = "password expiry follows your domain's policy - set 'password never expires' on break-glass accounts if your domain expires passwords" }
+        }
         $ga = Invoke-EpsOnboardingGraph -Path "v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$($v.id)' and roleDefinitionId eq '$($d.globalAdministratorTemplateId)'" -All
-        if ($ga.Ok -and -not @($ga.Value).Count) { $why.Add('not a Global Administrator') }
-        & $add 'breakglass' "account:$($a.Upn)" "$($a.Upn) ($($a.Method))" $(if ($why.Count) { 'check' } else { 'ok' }) $(if ($why.Count) { $why -join '; ' } else { 'enabled, cloud-only, password never expires, Global Administrator' })
+        if ($ga.Ok -and -not @($ga.Value).Count) {
+            # 2.1.114: Global Administrator through a role-assignable group counts (active); only ELIGIBLE (PIM) is said plainly -
+            # a break-glass account needs it active and permanent. Reads with RoleManagement.Read.Directory / GroupMember.Read.All
+            $viaGroup = $false
+            $mo = Invoke-EpsOnboardingGraph -Path "v1.0/users/$($v.id)/transitiveMemberOf/microsoft.graph.group?`$select=id,isAssignableToRole" -All
+            if ($mo.Ok) {
+                foreach ($g in @($mo.Value | Where-Object { $_.isAssignableToRole -eq $true })) {
+                    $gr = Invoke-EpsOnboardingGraph -Path "v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$($g.id)' and roleDefinitionId eq '$($d.globalAdministratorTemplateId)'" -All
+                    if ($gr.Ok -and @($gr.Value).Count) { $viaGroup = $true; break }
+                }
+            }
+            if (-not $viaGroup) {
+                $el = Invoke-EpsOnboardingGraph -Path "v1.0/roleManagement/directory/roleEligibilitySchedules?`$filter=principalId eq '$($v.id)' and roleDefinitionId eq '$($d.globalAdministratorTemplateId)'" -All
+                if ($el.Ok -and @($el.Value).Count) { $why.Add('Global Administrator only as eligible (PIM) - a break-glass account needs it active and permanent') }
+                else { $why.Add('not a Global Administrator') }
+            }
+        }
+        $shown = if ("$($v.userPrincipalName)" -and "$($v.userPrincipalName)" -ieq "$($a.Upn)") { "$($v.userPrincipalName)" } else { "$($a.Upn)" }
+        & $add 'breakglass' "account:$("$($a.Upn)".ToLowerInvariant())" "$shown ($($a.Method))" $(if ($why.Count) { 'check' } else { 'ok' }) $(if ($why.Count) { $why -join '; ' } elseif ($pwNote) { "enabled, cloud-only, Global Administrator; $pwNote" } else { 'enabled, cloud-only, password never expires, Global Administrator' })
     }
     $bgRole = $cat.breakGlassGroupRole
     $bgNames = @(Get-EpsCaRoleGroupNames -Role $bgRole -Ctx @{ Method = 'Dynamic_Using_Tags'; TargetGroups = $ctx.TargetGroups } -Catalog $cat)
     & $lookupGroups $bgNames
     foreach ($n in $bgNames) { $gi = $groupInfo[$n]; & $add 'breakglass' "group:$n" "Break-glass group $n" $(if ($gi.Found) { if ($gi.Members -ge 1) { 'ok' } else { 'check' } } elseif ($null -eq $gi.Found) { 'unknown' } else { 'missing' }) $(if ($gi.Found) { "in the tenant, $($gi.Members) member(s); every template excludes it" } elseif ($gi.Error) { $gi.Error } else { 'not in the tenant - every template excludes it' }) }
+    # BREAKGLASS-FIX-1 (owner 2026-12-07: "ca096-099 should not have bga exclusions - othe must"): CA095-CA099 are aimed at
+    # the break-glass accounts. A correctly built one is exempt (its review ok), so it is never missing; one whose review says LOCK-OUT stays listed (2.1.102 review A: never a false green - GUARD-1.6). One that DOES leave them out is
+    # its own finding (notexcluded), fixed by the same plan / confirm flow
     $bad = @(& $sql "SELECT DisplayName FROM eps.CaPolicy WHERE JSON_VALUE(ReviewJson, '$.breakGlass.ok') = 'false' AND ISNULL(JSON_VALUE(ReviewJson, '$.breakGlass.enforced'), 'true') <> 'false'" | ForEach-Object { "$($_.DisplayName)" })
-    & $add 'breakglass' 'excluded' 'Excluded from every Conditional Access policy' $(if ($bad.Count) { 'missing' } else { 'ok' }) $(if ($bad.Count) { "$($bad.Count) policy(ies) do not exclude them: $(@($bad | Select-Object -First 5) -join ', ')$(if ($bad.Count -gt 5) { ', ...' })" } else { 'every policy read excludes the break-glass group or accounts (or is the break-glass policy)' })
+    # 2.1.114 (owner 2026-12-09): the heading names the policy(ies) that do not exclude them (the title is what the heading shows)
+    $exTitle = if ($bad.Count) { "Break-glass accounts not excluded by $(@($bad | Select-Object -First 3) -join ', ')$(if ($bad.Count -gt 3) { " +$($bad.Count - 3) more" })" } else { 'Excluded from every Conditional Access policy' }
+    & $add 'breakglass' 'excluded' $exTitle $(if ($bad.Count) { 'missing' } else { 'ok' }) $(if ($bad.Count) { "$($bad.Count) policy(ies) do not exclude them: $(@($bad | Select-Object -First 5) -join ', ')$(if ($bad.Count -gt 5) { ', ...' })" } else { 'every policy read excludes the break-glass group or accounts (CA095-CA099 are aimed at them and do not in production)' })
+    $notX = @(& $sql "SELECT DisplayName FROM eps.CaPolicy WHERE JSON_VALUE(ReviewJson, '$.breakGlass.shouldNot') = 'true' AND NOT $(Get-EpsCaBreakGlassTargetSql)" | ForEach-Object { "$($_.DisplayName)" })
+    if ($notX.Count) { & $add 'breakglass' 'notexcluded' 'Not left out of CA095-CA099' 'check' "$($notX.Count) policy(ies) aimed at the break-glass accounts leave them out (they should not): $(@($notX | Select-Object -First 5) -join ', ')$(if ($notX.Count -gt 5) { ', ...' })" }
     # 2.1.90 UX-B (owner 2026-12-05): the FIDO2 key check is not built yet - info (comes in a later release), never an 'unknown' nobody can fix
     & $add 'breakglass' 'fido2' 'FIDO2 keys registered' 'info' 'Comes in a later release: the check that each break-glass account has its FIDO2 keys registered'
 
@@ -340,8 +729,12 @@ function Invoke-EpsOnboardingCheck {
         $miss = 0; $empty = 0
         foreach ($n in ($names | Select-Object -Unique)) {
             $gi = $groupInfo[$n]
-            $st = if ($null -eq $gi.Found) { 'unknown' } elseif (-not $gi.Found) { 'missing' } elseif ($gi.Members -eq 0) { 'check' } else { 'ok' }
-            $why = if ($null -eq $gi.Found) { $gi.Error } elseif (-not $gi.Found) { $(if ($gi.Error) { $gi.Error } else { 'not in the tenant (v1 created it)' }) } else { "$($gi.Members) member(s)$(if ($gi.Members -eq 0) { ' - v1 stopped on an empty target group' })" }
+            # 2.1.114 (owner 2026-12-09 "what is the problem"): an EXISTING group with no members is fine - EPS does not stop on
+            # an empty group (v1 did), and many template groups (test users, service accounts) are empty in a tenant. 'check'
+            # only for what an admin must act on: a paused dynamic rule, a rule that differs from the stored one
+            $st = if ($null -eq $gi.Found) { 'unknown' } elseif (-not $gi.Found) { 'missing' } else { 'ok' }
+            $why = if ($null -eq $gi.Found) { $gi.Error } elseif (-not $gi.Found) { $(if ($gi.Error) { $gi.Error } else { 'not in the tenant (v1 created it)' }) } elseif ($gi.Members -eq 0 -and $null -ne $gi.Members) { $script:EpsOnboardingEmptyText } else { "$($gi.Members) member(s)" }
+            if ($gi.Found -and $gi.Dynamic -and $gi.Paused) { $st = 'check'; $why += '; its dynamic rule is paused - nobody is added or removed: resume its processing in the Microsoft Entra admin center' }
             if ($gi.Found -and $gi.Dynamic -and $stored[$n] -and (($stored[$n] -replace '\s+', ' ').Trim() -ne ($gi.Rule -replace '\s+', ' ').Trim())) { $st = 'check'; $why += '; its rule differs from the one stored (v1''s)' }
             if ($st -eq 'missing') { $miss++ } elseif ($st -eq 'check') { $empty++ }
             & $add 'targets' "group:$n" $n $st $why
@@ -353,12 +746,17 @@ function Invoke-EpsOnboardingCheck {
     if (-not $tids.Count) { & $add 'pilots' 'none' 'Pilot and exclude groups' 'info' 'no adopted policy yet: adopt your policies on the Conditional Access page, then their groups are checked here' }
     elseif (-not $method) { & $add 'pilots' 'method' 'Pilot and exclude groups' 'unknown' 'set the group targeting method first' }
     else {
-        $want = [ordered]@{}
-        foreach ($id in $tids) { $t = $cat.ById[$id]; if (-not $t) { continue }; foreach ($n in @($t.groups.pilot[$method])) { $want[$n] = "pilot ($id)" }; if ($t.groups.exclude) { $want["$($t.groups.exclude)"] = "exclude ($id)" } }
+        $want = [ordered]@{}; $pilotOf = @{}
+        foreach ($id in $tids) { $t = $cat.ById[$id]; if (-not $t) { continue }; foreach ($n in @($t.groups.pilot[$method])) { $want[$n] = "pilot ($id)"; if (-not $pilotOf[$n]) { $pilotOf[$n] = @() }; $pilotOf[$n] += $id }; if ($t.groups.exclude) { $want["$($t.groups.exclude)"] = "exclude ($id)" } }
+        # 2.1.114: an empty pilot group is 'check' only while an adopted policy of its template is On (it then applies to
+        # nobody); otherwise empty is fine (owner 2026-12-09 "what is the problem")
+        $onTids = @(& $sql "SELECT DISTINCT a.TemplateId FROM eps.CaAdoption a JOIN eps.CaPolicy p ON p.PolicyId = a.PolicyId WHERE a.Status = 'Adopted' AND a.TemplateId IS NOT NULL AND p.State = 'enabled'" | ForEach-Object { "$($_.TemplateId)" })
         & $lookupGroups @($want.Keys)
         foreach ($n in $want.Keys) {
             $gi = $groupInfo[$n]
-            & $add 'pilots' "group:$n" $n $(if ($null -eq $gi.Found) { 'unknown' } elseif (-not $gi.Found) { 'missing' } elseif ($want[$n] -like 'pilot*' -and $gi.Members -eq 0) { 'check' } else { 'ok' }) $(if ($null -eq $gi.Found) { $gi.Error } elseif (-not $gi.Found) { "$($want[$n]) - not in the tenant (v1 created it)" } else { "$($want[$n]) - $($gi.Members) member(s)$(if ($want[$n] -like 'pilot*') { "; $($d.pilotGroupSizes)" })" })
+            $empty = $gi.Found -and $null -ne $gi.Members -and $gi.Members -eq 0
+            $onP = @(@($pilotOf[$n]) | Where-Object { $_ -and $onTids -contains $_ })
+            & $add 'pilots' "group:$n" $n $(if ($null -eq $gi.Found) { 'unknown' } elseif (-not $gi.Found) { 'missing' } elseif ($empty -and $onP.Count) { 'check' } else { 'ok' }) $(if ($null -eq $gi.Found) { $gi.Error } elseif (-not $gi.Found) { "$($want[$n]) - not in the tenant (v1 created it)" } elseif ($empty -and $onP.Count) { "$($want[$n]) - empty while the policy of $($onP -join ', ') is On: it applies to nobody yet - add the pilot users; $($d.pilotGroupSizes)" } else { "$($want[$n]) - $(if ($empty) { $script:EpsOnboardingEmptyText } else { "$($gi.Members) member(s)" })$(if ($want[$n] -like 'pilot*') { "; $($d.pilotGroupSizes)" })" })
         }
     }
 
@@ -458,7 +856,11 @@ function Get-EpsOptionalComponentView {
        State: on | off | not readable (the web app cannot see it). A right: ok | missing | unknown | not read (nothing here
        reads it: its own script reads it back). Missing = held by nobody while the component is on. Reads only; nothing is
        granted or removed from here (framework RIGHTS-1.7 points 3 and 5). #>
-    param([Parameter(Mandatory)]$Catalog, [hashtable]$Settings = @{}, [object[]]$CheckRows = @(), [int]$Workers = 0, [int]$MailboxConditions = 0)
+    param([Parameter(Mandatory)]$Catalog, [hashtable]$Settings = @{}, [object[]]$CheckRows = @(), [int]$Workers = 0, [int]$MailboxConditions = 0,
+          # 2.1.106: Get-EpsGraphWriteNeed's answer (the engine's write-need test); $null = not read (on = needed, as before)
+          $GraphWriteNeed = $null,
+          # 2.1.111 CUSTOMER-TRUST-LAYER-1: the layer as the update job last read it - $true on, $false off, $null not read
+          $TrustLayerOn = $null)
     # 2.1.80: 'operator' rows are what the PERSON running a setup script needs - never a right the component holds
     $allRights = @(@($Catalog.identities.rights) + @($Catalog.invardiaSupportApp.rights) + @($Catalog.onPremises.identities.rights) | Where-Object { "$($_.kind)" -ne 'operator' })
     $find = { param($step, $item) @($CheckRows | Where-Object { "$($_.Step)" -eq $step -and "$($_.Item)" -eq $item })[0] }
@@ -473,19 +875,52 @@ function Get-EpsOptionalComponentView {
         if ($row) { "$($row.State)" } else { 'not read' }
     }
     foreach ($component in @($Catalog.optionalComponents)) {
-        $switchedOn = @(@($component.switches) | Where-Object { $_ -and "$($Settings["$($_.setting)"])".Trim() -eq "$($_.on)" } | ForEach-Object { "$($_.setting)" })
+        # 2.1.103 DEFAULTS-ON-1: a switch never stored takes the catalog's default (several are ON by default now)
+        # 2.1.104 (review leftover (a)): ... except the read-time rule of Get-EpsInstallAwareDefault - a tagging switch never set
+        # with its Mode stored as 'Apply' is OFF
+        $valOf = { param($k) if ($Settings.ContainsKey($k) -and "$($Settings[$k])" -ne '') { "$($Settings[$k])" }
+                   elseif ($k -cmatch '^(User|Device)Tagging\.Enabled$' -and "$($Settings["$($Matches[1])Tagging.Mode"])".Trim() -eq 'Apply') { 'false' }
+                   elseif (Get-Command Get-EpsSettingEntry -ErrorAction SilentlyContinue) { $e0 = Get-EpsSettingEntry $k; if ($e0) { "$($e0.default)" } } }
+        $switchedOn = @(@($component.switches) | Where-Object { $_ -and "$(& $valOf "$($_.setting)")".Trim() -eq "$($_.on)" } | ForEach-Object { "$($_.setting)" })
         $state = if ("$($component.alsoOnWhen)" -eq 'notReadable') { 'not readable' }
+                 elseif ("$($component.alsoOnWhen)" -eq 'trustLayer') { if ($null -eq $TrustLayerOn) { 'not readable' } elseif ($TrustLayerOn) { 'on' } else { 'off' } }
                  elseif ($switchedOn.Count) { 'on' }
                  elseif ("$($component.alsoOnWhen)" -eq 'mailboxRules' -and $MailboxConditions -gt 0) { 'on' }
                  elseif ("$($component.alsoOnWhen)" -eq 'workerReports' -and $Workers -gt 0) { 'on' }
                  else { 'off' }
-        $rights = @(foreach ($entry in @($allRights | Where-Object { "$($_.featureKey)" -ceq "$($component.key)" })) {
+        $entries = @($allRights | Where-Object { "$($_.featureKey)" -ceq "$($component.key)" })
+        # 2.1.106 (Invardia ruling 2026-12-08: the rights inventory reports a feature WRITE right whose writes are off as "not
+        # needed (feature off)", never "missing"): a component's need follows the SAME test as the engine's Graph write rights
+        # (Get-EpsGraphWriteNeed over $script:EpsGraphWriteNeedSql, 2.1.105) - tagging Enabled AND Mode Apply, the tamper monitor
+        # only with its automatic restore, the stale clean-up's disable as is. 'state' stays what the switches say (the GUI
+        # shows a component in Preview as ON); the rights judgement reads 'rightsNeed': needed | not needed (feature off) |
+        # not needed while in Preview | not needed while nothing writes | unknown. -GraphWriteNeed not given / not Known = the
+        # earlier meaning (on = needed).
+        $wnRole = $null
+        if ($GraphWriteNeed -and $GraphWriteNeed.Known -and $GraphWriteNeed.Roles) {
+            foreach ($entry in $entries) { if ("$($entry.kind)" -eq 'graph' -and $null -ne $GraphWriteNeed.Roles["$($entry.right)"]) { $wnRole = $GraphWriteNeed.Roles["$($entry.right)"]; break } }
+        }
+        $rightsNeed = if ($state -eq 'not readable') { 'unknown' }
+                      elseif ($state -ne 'on') { 'not needed (feature off)' }
+                      elseif ($wnRole -and -not $wnRole.Needed) { if (@($switchedOn | Where-Object { $_ -cmatch '^(User|Device)Tagging\.Enabled$' }).Count) { 'not needed while in Preview' } else { 'not needed while nothing writes' } }
+                      else { 'needed' }
+        $rights = @(foreach ($entry in $entries) {
             $rightState = & $stateOf $entry
-            [ordered]@{ right = "$($entry.right)"; scope = "$($entry.scope)"; feature = "$($entry.feature)"; state = $rightState }
+            $note = $null
+            # not needed: a right not held reads as the reason, never 'missing'; one held reads 'info' - kept, nothing is removed
+            # (RIGHTS-1.7 point 5); a right this page cannot read stays 'not read'
+            if ($rightsNeed -like 'not needed*') {
+                if ($rightState -in 'missing', 'info') { $rightState = $rightsNeed }
+                elseif ($rightState -eq 'ok') { $rightState = 'info'; $note = "held, $rightsNeed - kept, nothing is removed" }
+            }
+            $r0 = [ordered]@{ right = "$($entry.right)"; scope = "$($entry.scope)"; feature = "$($entry.feature)"; state = $rightState }
+            if ($note) { $r0.note = $note }
+            $r0
         })
-        $missing = @(if ($state -eq 'on') { $rights | Where-Object { $_.state -eq 'missing' } | ForEach-Object { $_.right } })
+        $missing = @(if ($state -eq 'on' -and $rightsNeed -eq 'needed') { $rights | Where-Object { $_.state -eq 'missing' } | ForEach-Object { $_.right } })
         $command = if ($component.script) { "./$($component.script.name) -TenantId <tenant id> -SubscriptionId <subscription id>$(if ("$($component.script.arguments)".Trim()) { " $($component.script.arguments)" })" }
         [ordered]@{ key = "$($component.key)"; title = "$($component.title)"; what = "$($component.what)"; state = $state; switchedOnBy = $switchedOn
+                    rightsNeed = $rightsNeed; rightsWhy = $(if ($wnRole) { "$($wnRole.Why)" })
                     rights = $rights; missing = $missing; script = $(if ($component.script) { "$($component.script.name)" }); command = $command; how = "$($component.how)" }
     }
 }
@@ -498,7 +933,12 @@ function Get-EpsOptionalComponents {
     $checks = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Step, Item, State, Detail, CheckedAtUtc FROM eps.OnboardingCheck WHERE Step IN ('rights', 'mail')")
     $workers = [int]@(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT COUNT(*) AS n FROM eps.WorkerHeartbeat')[0].n
     $mailbox = [int]@(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT COUNT(*) AS n FROM eps.UserTagRuleCondition WHERE ConditionType LIKE 'Mailbox[_]%'")[0].n
-    @{ components = @(Get-EpsOptionalComponentView -Catalog $catalog -Settings $settings -CheckRows $checks -Workers $workers -MailboxConditions $mailbox)
+    # 2.1.111 CUSTOMER-TRUST-LAYER-1: on / off as the update job last stored it (never read = not readable)
+    $tlOn = try { $tlt = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = N'trust.layer'")"; if ($tlt -match '"enabled"\s*:\s*true') { $true } elseif ($tlt -match '"enabled"\s*:\s*false') { $false } else { $null } } catch { $null }
+    # 2.1.106: the write rights' need - the same SQL and test as the tenant check and the heartbeat (a failed read = $null: the
+    # earlier meaning, never a guessed "not needed")
+    $gwn = try { Get-EpsGraphWriteNeed -Row @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsGraphWriteNeedSql)[0] } catch { $null }
+    @{ components = @(Get-EpsOptionalComponentView -Catalog $catalog -Settings $settings -CheckRows $checks -Workers $workers -MailboxConditions $mailbox -TrustLayerOn $tlOn -GraphWriteNeed $gwn)
        checkedAtUtc = $(if ($checks.Count) { $checks[0].CheckedAtUtc }) }
 }
 
@@ -509,6 +949,9 @@ function Save-EpsBreakGlassAccount {
       check and the stage move's break-glass check use. EPS's own data: nothing in the tenant changes (creating the account
       itself is the break-glass step's create, DESIGN §5.1a). Turning one off keeps it in the list (Enabled = 0).
       Journaled. Returns @{ Result = ok | unchanged; Before; After }.
+      2.1.128 BG-ID-STORE-1: a new UPN is a new row (no stored id yet; the engine's next live read stores it). 2.1.131 BG-REUSE-1 (build (2)
+      review A MEDIUM) SUPERSEDES "switching the account on or off clears its stored id": the stored id is KEPT on the on / off switch
+      (as for a name / method / placement change) - a cleared id was re-filled silently on re-enable with whoever has the name now
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$UserPrincipalName, [string]$DisplayName, [string]$Method,
           [string]$Placement, [bool]$Enabled = $true, [Parameter(Mandatory)][string]$Actor)

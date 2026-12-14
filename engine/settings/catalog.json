@@ -10,6 +10,8 @@
     { "id": "CommitQueue", "label": "Commit queue" },
     { "id": "UserTagging", "label": "User tagging" },
     { "id": "DeviceTagging", "label": "Device tagging" },
+    { "id": "Guard", "label": "Guards" },
+    { "id": "Anomaly", "label": "Data quality" },
     { "id": "TamperMonitor", "label": "Tamper monitor" },
     { "id": "CAPolicyAnalyzer", "label": "CA Policy Analyzer" },
     { "id": "Mail", "label": "Alert mail" },
@@ -22,6 +24,11 @@
     { "id": "Update", "label": "Updates" },
     { "id": "Backup", "label": "Backups" },
     { "id": "CaOptions", "label": "Conditional Access options from Graph" },
+    { "id": "TargetingSync", "label": "EPS-assigned groups: read", "area": "EpsGroups", "areaLabel": "EPS-assigned groups", "section": "Read" },
+    { "id": "TargetingMembership", "label": "EPS-assigned groups: membership engine", "area": "EpsGroups", "areaLabel": "EPS-assigned groups", "section": "Membership engine" },
+    { "id": "TargetingSwitch", "label": "EPS-assigned groups: switch and Intune links", "area": "EpsGroups", "areaLabel": "EPS-assigned groups", "section": "Switch and Intune links" },
+    { "id": "TargetingReports", "label": "EPS-assigned groups: reports", "area": "EpsGroups", "areaLabel": "EPS-assigned groups", "section": "Reports" },
+    { "id": "Targeting", "label": "EPS-assigned groups: safety and packages", "area": "EpsGroups", "areaLabel": "EPS-assigned groups", "section": "Safety and packages" },
     { "id": "HybridWorker", "label": "Hybrid worker" },
     { "id": "ProPasskey", "label": "Pro: passkey rollout" },
     { "id": "ProStale", "label": "Pro: stale identities" },
@@ -79,18 +86,6 @@
       }
     },
     {
-      "key": "Platform.AskForNote", "group": "Platform", "label": "Ask for a note on every action", "type": "boolean", "default": "false", "role": "Admin",
-      "info": {
-        "what": "Whether the web app asks for a note (kept in the audit trail) before it sends an action. The action, who did it and when are always in the audit trail; the note is the only optional part.",
-        "enabled": "On: every action opens a small dialog with a note field before it is sent.",
-        "disabled": "Off (the default): an action that only reads (read the groups, check, test) is sent at once; an action that changes something asks only OK / Cancel, without a note field. Actions that show a plan or a before / after still show it.",
-        "risk": "None for safety: who did what and when is audited either way, and changes still ask for OK. Off only leaves the optional note out.",
-        "requires": "Admin.",
-        "recommended": "Off, unless your change process wants a note with every action.",
-        "docUrl": "https://invardia.com/docs/eps/settings/Platform.AskForNote/"
-      }
-    },
-    {
       "key": "Platform.WebAppAlwaysOn", "group": "Platform", "label": "Web app runs around the clock (24x7)", "type": "boolean", "default": "false", "role": "SuperAdmin",
       "info": {
         "what": "Whether the web app (the pages you are looking at) keeps one copy running all the time, or starts when someone opens it. The jobs (tagging, monitoring, reports, updates) never depend on it: they run on their own schedules either way.",
@@ -100,6 +95,18 @@
         "requires": "SuperAdmin. The update job applies it (its own identity changes the web app); the web app never changes itself.",
         "recommended": "Off (on demand), unless people use the pages all day and the first page's start time bothers them.",
         "docUrl": "https://invardia.com/docs/eps/settings/Platform.WebAppAlwaysOn/"
+      }
+    },
+    {
+      "key": "Platform.AutoRaiseSizes", "group": "Platform", "label": "Raise job sizes by themselves", "type": "boolean", "default": "false", "role": "SuperAdmin",
+      "info": {
+        "what": "Every night the update job measures the CPU and memory each job reserves and used at its peak in the last 7 days, and the database's tier and load. With this switch on it also raises a job's size: to this release's starting size when the job is below it, and one step up (+0.5 vCPU and +1 GiB, at most 4 vCPU and 8 GiB) when the job reached 95 % of its memory or stayed at its CPU for 3 hours or more. A raised job is marked with the tag invardia-sizing-override so the size stays. The database is never changed.",
+        "enabled": "On: the update job raises a job that needs it, reads the new size back and reports the raise to Invardia.",
+        "disabled": "Off (the default): the update job only measures and writes in its run what it would raise; nothing changes.",
+        "risk": "Cost only: a larger job reserves more CPU and memory while it runs, and Azure bills what is reserved. Nothing is ever lowered, and a job marked with invardia-sizing-override keeps its size. Reversible: remove the tag and set the size back through Invardia.",
+        "requires": "SuperAdmin. The update job applies it with its own identity (Contributor on this installation's resource group, a right it already holds).",
+        "recommended": "Off until Invardia has looked at the measured sizes with you.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Platform.AutoRaiseSizes/"
       }
     },
     {
@@ -144,14 +151,27 @@
         "docUrl": "https://invardia.com/docs/eps/settings/Security.SupportApp/"
       }
     },
+    {
+      "key": "Security.SecretWrite.Enabled", "group": "Security", "label": "Set secret values in the web app", "type": "boolean", "default": "false", "role": "SuperAdmin",
+      "editable": false, "setBy": "Invardia support, once this way of setting a secret is approved for your install",
+      "info": {
+        "what": "Lets a SuperAdmin type a secret value (the SMTP password, the Git access key of policy as code) in the web app instead of putting it in Key Vault by hand. The value is handed over sealed to the install's own update job, which writes it to the install's Key Vault; the web app never stores, shows or keeps it, and holds no Key Vault right.",
+        "enabled": "A 'Set value' button appears beside those settings. Each value set is in the audit trail (who, when, which secret - never the value).",
+        "disabled": "Off (the default): secrets are put in the install's Key Vault by hand, as today, and the setting names the secret.",
+        "risk": "Turning it on gives the update job's identity the right to write those secrets in the install's Key Vault. A value typed in the browser travels over the web app's encrypted connection.",
+        "requires": "SuperAdmin; the update job's Key Vault rights for this feature (granted only while it is on).",
+        "recommended": "Off until it is approved for your install.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Security.SecretWrite.Enabled/"
+      }
+    },
 
     {
-      "key": "UserTagging.Enabled", "group": "UserTagging", "label": "User tagging", "type": "boolean", "default": "false", "role": "Admin",
+      "key": "UserTagging.Enabled", "group": "UserTagging", "label": "User tagging", "type": "boolean", "default": "true", "role": "Admin",
       "confirm": [ { "when": "on", "title": "Start scheduled user tagging?", "body": "The user tagging job runs at its schedule (daily). With the mode on Apply it writes tags to users in Entra ID and, through the hybrid worker, in Active Directory." } ],
       "info": {
         "what": "Switches the user tagging feature on: the job that evaluates the user rules and gives every user their tags (persona, classification, authentication ...) in extension attributes.",
-        "enabled": "The scheduler starts the job at its schedule. What it does depends on 'User tagging mode': Preview computes the changes and writes none, Apply writes them (cloud users through Microsoft Graph, AD-synced users through the hybrid worker). Run now from the Jobs page works too.",
-        "disabled": "Off (the default): no scheduled run, and Run now requests for user tagging are refused. Tags already written stay as they are.",
+        "enabled": "On (the default): the scheduler starts the job at its schedule. What it does depends on 'User tagging mode': Preview computes the changes and writes none, Apply writes them (cloud users through Microsoft Graph, AD-synced users through the hybrid worker). Run now from the Jobs page works too.",
+        "disabled": "Off: no scheduled run, and Run now requests for user tagging are refused. Tags already written stay as they are.",
         "risk": "With the mode on Apply, the tags drive Conditional Access policies and groups, so a wrong rule changes who gets which policy. The mass-change guard holds a run that changes far more than the last one. Reversible: switch it off; tags written stay until a later run or a restore changes them.",
         "requires": "Admin. The engine identity's Graph rights to write user extension attributes (given by the install), and a hybrid worker for AD-synced users.",
         "recommended": "On, with the mode on Preview first. Move to Apply after a preview on everyone and an Apply on a test scope.",
@@ -198,15 +218,15 @@
       }
     },
     {
-      "key": "UserTagging.RunOnDirectoryChange", "group": "UserTagging", "label": "Also tag a user at once when it changes", "type": "boolean", "default": "false", "role": "Admin",
+      "key": "UserTagging.RunOnDirectoryChange", "group": "UserTagging", "label": "Also tag a user at once when it changes", "type": "boolean", "default": "true", "role": "Admin",
       "confirm": [ { "when": "on", "title": "Tag changed users within minutes?", "body": "Every 5 minutes the engine asks Entra which users changed in the properties the rules read, and tags only those, in the job's own mode. In a large or busy directory that is a run every few minutes." } ],
       "info": {
         "what": "Besides the schedule, tag a NEW or CHANGED user within about 5 minutes: only the users whose rule properties changed (a Graph delta of exactly those properties), not everyone.",
         "enabled": "From the next scheduler check, every 5 minutes: the changed users are tagged in the job's mode (Settings: User tagging mode); a check that finds no change records no run. The first check only notes where Entra is now.",
-        "disabled": "Off (the default - owner: directory changes must not trigger a run by default, there are millions): users are tagged by the schedule only; every scheduled run reads everyone, so new users are picked up there.",
+        "disabled": "Off: users are tagged by the daily full run only; it reads everyone, so new users are picked up there. On is the default (owner 2026-12-07): a new or changed user is tagged within minutes, and the daily full run still reads everyone.",
         "risk": "In a directory with many changes this is a run every 5 minutes. Group membership changes are not seen here (the schedule catches them). Reversible: switch it off.",
         "requires": "Admin. 'User tagging' switched on.",
-        "recommended": "Off, unless new users must be tagged within minutes.",
+        "recommended": "On (the default): new users are tagged within minutes; the daily full run catches everything else.",
         "docUrl": "https://invardia.com/docs/eps/settings/UserTagging.RunOnDirectoryChange/"
       }
     },
@@ -224,65 +244,125 @@
       }
     },
     {
-      "key": "UserTagging.Guard.MaxChanges", "group": "UserTagging", "label": "Guard: most new tag changes per run", "type": "int", "min": 0, "max": 10000000, "default": "500", "role": "Admin",
-      "confirm": [ { "when": "raise", "title": "Loosen the mass-change guard?", "body": "A run may then change more users than before without being held for an admin's approval." } ],
+      "key": "UserTagging.Guard.MaxChanges", "group": "UserTagging", "label": "Guard: most new tag changes per run", "type": "int", "min": 0, "max": 10000000, "default": "500", "role": "SuperAdmin",
+      "confirm": [ { "when": "raise", "title": "Raise the tag change limit?", "body": "A run may then change more users than before without a warning on the run." } ],
       "info": {
-        "what": "The mass-change guard: an Apply run is held (nothing written) when its planned tag changes grow by more than this number over the last applied run - or by more than 'most new tag changes (percent)' of the users in scope, whichever is larger.",
-        "enabled": "A higher number lets bigger runs through without approval.",
-        "disabled": "A lower number (down to 0) holds smaller jumps; with 0 the percent alone decides.",
-        "risk": "Set too high, a mistake in the rules (a cloned rule that matches everyone) reaches the whole tenant in one run. Set too low, normal runs are held and wait for approval. A held run is approved on its run page. Applies from the next run; reversible.",
-        "requires": "Admin.",
-        "recommended": "Keep the default 500 unless normal runs are held.",
+        "what": "The tag change limit for user tagging: a run whose new tag changes grow by more than this number over the last applied run - or by more than 'most new tag changes (percent)' of the users in scope, whichever is larger - gets a warning on its run page and writes its tags. A person's Apply or undo that changes more than this many users waits for a SuperAdmin (a SuperAdmin's own goes on), and an undo over the limit needs its Approve box ticked. Replacing or clearing a tag value a user already has is guarded by Mass tag overwrite (the overwrite limits).",
+        "enabled": "A higher number warns only on bigger jumps.",
+        "disabled": "A lower number (down to 0) warns on smaller jumps; with 0 the percent alone decides the warning, and every Apply or undo by a person who is not a SuperAdmin waits for one.",
+        "risk": "Set too high, a mistake in the rules that reaches many users shows no warning; set too low, normal runs show warnings. A scheduled run is never held by it. Applies from the next run; reversible.",
+        "requires": "SuperAdmin (only a SuperAdmin changes a guard limit).",
+        "recommended": "Keep the default 500 unless normal runs show warnings.",
         "docUrl": "https://invardia.com/docs/eps/settings/UserTagging.Guard.MaxChanges/"
       }
     },
     {
-      "key": "UserTagging.Guard.MaxChangesPercent", "group": "UserTagging", "label": "Guard: most new tag changes (percent of users)", "type": "number", "min": 0, "max": 100, "default": "5", "role": "Admin",
-      "confirm": [ { "when": "raise", "title": "Loosen the mass-change guard?", "body": "A run may then change a larger share of the users than before without being held." } ],
+      "key": "UserTagging.Guard.MaxChangesPercent", "group": "UserTagging", "label": "Guard: most new tag changes (percent of users)", "type": "number", "min": 0, "max": 100, "default": "5", "role": "SuperAdmin",
+      "confirm": [ { "when": "raise", "title": "Raise the tag change limit?", "body": "A run may then change a larger share of the users without a warning on the run." } ],
       "info": {
-        "what": "The guard's limit as a share of the users in scope, so a large tenant is not held for normal churn. The limit is the larger of this and 'most new tag changes per run'.",
-        "enabled": "A higher percent lets bigger runs through on a large tenant.",
+        "what": "The tag change limit as a share of the users in scope, so a large tenant gets no warning for normal churn. The limit is the larger of this and 'most new tag changes per run'. A tagging run over it gets a warning and writes its tags; an undo over it needs its Approve box ticked. (The SuperAdmin wait for a person's Apply or undo counts against the number, not this percent.)",
+        "enabled": "A higher percent warns only on bigger runs on a large tenant.",
         "disabled": "A lower percent (down to 0) leaves the fixed number alone to decide.",
-        "risk": "As for the number: too high lets a rule mistake through, too low holds normal runs. Applies from the next run; reversible.",
-        "requires": "Admin.",
+        "risk": "As for the number: too high, a rule mistake shows no warning; too low, normal runs show warnings. A tagging run is never held by it. Applies from the next run; reversible.",
+        "requires": "SuperAdmin (only a SuperAdmin changes a guard limit).",
         "recommended": "5 (the default).",
         "docUrl": "https://invardia.com/docs/eps/settings/UserTagging.Guard.MaxChangesPercent/"
       }
     },
     {
-      "key": "UserTagging.Guard.MaxOverwrites", "group": "UserTagging", "label": "Guard: most new overwrites per run", "type": "int", "min": 0, "max": 10000000, "default": "100", "role": "Admin",
-      "confirm": [ { "when": "raise", "title": "Loosen the overwrite guard?", "body": "A run may then replace more existing tag values than before without being held." } ],
+      "key": "UserTagging.Guard.MaxOverwrites", "group": "UserTagging", "label": "Guard: most new overwrites per run", "type": "int", "min": 0, "max": 10000000, "default": "100", "role": "SuperAdmin",
+      "confirm": [ { "when": "raise", "title": "Loosen Mass tag overwrite?", "body": "A run may then replace or clear more existing user tag values than before without waiting for a SuperAdmin." } ],
       "info": {
-        "what": "An overwrite replaces a tag value a user already has (filling an empty tag is not one). It is the riskier kind of change, so it has its own, tighter limit: the run is held when overwrites grow by more than this over the last applied run, or by more than the percent below, whichever is larger.",
-        "enabled": "A higher number lets more overwrites through without approval.",
-        "disabled": "A lower number holds smaller jumps.",
+        "what": "Mass tag overwrite: an overwrite replaces or clears a tag value a user already has (filling an empty tag is not one). It is the riskier kind of change, so it has its own, tighter limit. When overwrites grow by more than this over the last applied run, or by more than the percent below (whichever is larger): while Entra fills the groups from tags (EPS fills groups off, the default), the overwrites and clears wait until a SuperAdmin lets the run through once; first-time tags are written. While EPS fills the groups it warns only.",
+        "enabled": "A higher number lets more overwrites through without waiting.",
+        "disabled": "A lower number makes smaller jumps wait.",
         "risk": "Overwrites move users from one persona or classification to another, and with it their Conditional Access policies. Too high lets a rule mistake re-tag many users at once. Applies from the next run; reversible.",
-        "requires": "Admin.",
+        "requires": "SuperAdmin (only a SuperAdmin changes a guard limit).",
         "recommended": "100 (the default).",
         "docUrl": "https://invardia.com/docs/eps/settings/UserTagging.Guard.MaxOverwrites/"
       }
     },
     {
-      "key": "UserTagging.Guard.MaxOverwritesPercent", "group": "UserTagging", "label": "Guard: most new overwrites (percent of users)", "type": "number", "min": 0, "max": 100, "default": "1", "role": "Admin",
-      "confirm": [ { "when": "raise", "title": "Loosen the overwrite guard?", "body": "A run may then replace existing tag values on a larger share of the users without being held." } ],
+      "key": "UserTagging.Guard.MaxOverwritesPercent", "group": "UserTagging", "label": "Guard: most new overwrites (percent of users)", "type": "number", "min": 0, "max": 100, "default": "1", "role": "SuperAdmin",
+      "confirm": [ { "when": "raise", "title": "Loosen Mass tag overwrite?", "body": "A run may then replace or clear existing tag values on a larger share of the users without waiting for a SuperAdmin." } ],
       "info": {
-        "what": "The overwrite limit as a share of the users in scope. The limit is the larger of this and 'most new overwrites per run'.",
+        "what": "The Mass tag overwrite limit as a share of the users in scope. The limit is the larger of this and 'most new overwrites per run'.",
         "enabled": "A higher percent lets more overwrites through on a large tenant.",
         "disabled": "A lower percent leaves the fixed number alone to decide.",
         "risk": "As for the number. Applies from the next run; reversible.",
-        "requires": "Admin.",
+        "requires": "SuperAdmin (only a SuperAdmin changes a guard limit).",
         "recommended": "1 (the default).",
         "docUrl": "https://invardia.com/docs/eps/settings/UserTagging.Guard.MaxOverwritesPercent/"
       }
     },
+    {
+      "key": "Guard.Mail.Enabled", "group": "Guard", "label": "Mail when a guard holds a run", "type": "boolean", "default": "true", "role": "SuperAdmin",
+      "info": {
+        "what": "When a guard holds a run because it would change much more than usual, the alert recipients get one mail: what was protected, the numbers against the limit, what was held (nothing is lost) and what to do, with a link to the Guards view. One mail per guard per 24 hours; the next one says how many times it held since.",
+        "enabled": "On (the default): a held run is mailed at once.",
+        "disabled": "Off: no mail for a held run. The Guards view, the audit trail and the red count on the menu still show it.",
+        "risk": "Off, a held run can wait unnoticed and the tags it would set are not written until someone looks. Nothing changes in the directory. Reversible.",
+        "requires": "SuperAdmin. Alert mail set up (a sender and at least one alert recipient).",
+        "recommended": "On if you want this mail; the Guards view shows the same without it.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Guard.Mail.Enabled/"
+      }
+    },
+    {
+      "key": "Guard.Release.Enabled", "group": "Guard", "label": "Release a held run from the Guards view", "type": "boolean", "default": "true", "role": "SuperAdmin",
+      "info": {
+        "what": "Lets a SuperAdmin release ONE held tagging run from the Guards view, with a reason: the next run on everyone goes through only when it would make exactly the changes that were held. A run that would change anything else is held again. Every release is audited.",
+        "enabled": "On (the default): the Guards view shows Release on a held tagging run for SuperAdmins.",
+        "disabled": "Off: a held run is released by changing the rules or the guard limits.",
+        "risk": "A release writes the held changes on everyone in one run. It is limited to one run and to the exact changes that were held, needs a SuperAdmin and a reason, and is audited. Reversible: switch it off; an applied run can be undone on its run page.",
+        "requires": "SuperAdmin.",
+        "recommended": "On. Switch it off if nobody should release a held run from the Guards view.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Guard.Release.Enabled/"
+      }
+    },
+    {
+      "key": "Anomaly.Percent", "group": "Anomaly", "label": "Data quality: how far off counts as unusual (percent)", "type": "number", "min": 5, "max": 1000, "default": "50", "role": "Admin",
+      "info": {
+        "what": "After each job's run on everyone, its key numbers (objects read, changes planned, applied, failed) are compared with the median of its last three runs. A number further off than this percent of the median - and more than the minimum difference below - is shown on the Guards view and in the daily Data quality alert mail. It never holds a run.",
+        "enabled": "A higher percent reports only larger jumps.",
+        "disabled": "A lower percent reports smaller jumps too.",
+        "risk": "Too low gives warnings for normal churn; too high misses a real drop (a source that was not read). Nothing is held either way. Reversible.",
+        "requires": "Admin.",
+        "recommended": "50 (the default).",
+        "docUrl": "https://invardia.com/docs/eps/settings/Anomaly.Percent/"
+      }
+    },
+    {
+      "key": "Anomaly.Minimum", "group": "Anomaly", "label": "Data quality: smallest difference that counts", "type": "int", "min": 0, "max": 1000000, "default": "20", "role": "Admin",
+      "info": {
+        "what": "A number is reported as unusual only when it differs from the median of the last three runs by more than this many objects, so small numbers never raise a warning.",
+        "enabled": "A higher number ignores more small jumps.",
+        "disabled": "A lower number reports smaller jumps.",
+        "risk": "Nothing is held either way. Reversible.",
+        "requires": "Admin.",
+        "recommended": "20 (the default).",
+        "docUrl": "https://invardia.com/docs/eps/settings/Anomaly.Minimum/"
+      }
+    },
+    {
+      "key": "Anomaly.Mail.Enabled", "group": "Anomaly", "label": "Daily Data quality alert mail", "type": "boolean", "default": "true", "role": "Admin",
+      "info": {
+        "what": "At most one mail a day to the alert recipients, and only when a run's numbers are unusual: what is off, the expected range, the settings and rules changed before the run (the likely cause) and a link to the Guards view.",
+        "enabled": "On (the default): the mail goes when something is off.",
+        "disabled": "Off: no mail; the Guards view still shows the checks.",
+        "risk": "Off, a run that read much less than usual may go unnoticed. Nothing changes in the directory. Reversible.",
+        "requires": "Admin. Alert mail set up.",
+        "recommended": "On if you want this mail; the Guards view shows the same without it.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Anomaly.Mail.Enabled/"
+      }
+    },
 
     {
-      "key": "DeviceTagging.Enabled", "group": "DeviceTagging", "label": "Device tagging", "type": "boolean", "default": "false", "role": "Admin",
+      "key": "DeviceTagging.Enabled", "group": "DeviceTagging", "label": "Device tagging", "type": "boolean", "default": "true", "role": "Admin",
       "confirm": [ { "when": "on", "title": "Start scheduled device tagging?", "body": "The device tagging job runs at its schedule (daily). With the mode on Apply it writes tags to devices in Entra ID." } ],
       "info": {
         "what": "Switches the device tagging feature on: the job that evaluates the device rules and writes each device's tags to its extension attributes in Entra ID.",
-        "enabled": "The scheduler starts the job at its schedule; 'Device tagging mode' decides between Preview and Apply. Run now from the Jobs page works too.",
-        "disabled": "Off (the default): no scheduled run, and Run now requests for device tagging are refused. Tags already written stay.",
+        "enabled": "On (the default): the scheduler starts the job at its schedule; 'Device tagging mode' decides between Preview and Apply. Run now from the Jobs page works too.",
+        "disabled": "Off: no scheduled run, and Run now requests for device tagging are refused. Tags already written stay.",
         "risk": "Device tags can drive Conditional Access device filters, so a wrong rule changes which devices a policy covers. The mass-change guard holds unusually large runs. Reversible: switch it off; written tags stay.",
         "requires": "Admin. The engine identity's Graph right to write device extension attributes (given by the install).",
         "recommended": "On, with the mode on Preview first.",
@@ -303,15 +383,15 @@
       }
     },
     {
-      "key": "DeviceTagging.RunOnDirectoryChange", "group": "DeviceTagging", "label": "Also tag a device at once when it changes", "type": "boolean", "default": "false", "role": "Admin",
+      "key": "DeviceTagging.RunOnDirectoryChange", "group": "DeviceTagging", "label": "Also tag a device at once when it changes", "type": "boolean", "default": "true", "role": "Admin",
       "confirm": [ { "when": "on", "title": "Tag changed devices within minutes?", "body": "Every 5 minutes the engine asks Entra which devices changed in the properties the rules read, and tags only those, in the job's own mode." } ],
       "info": {
         "what": "Besides the schedule, tag a NEW or CHANGED device within about 5 minutes: only the devices whose rule properties changed (a Graph delta of exactly those properties), not every device.",
         "enabled": "From the next scheduler check, every 5 minutes: the changed devices are tagged in the job's mode (Settings: Device tagging mode); a check that finds no change records no run. The first check only notes where Entra is now.",
-        "disabled": "Off (the default): devices are tagged by the schedule only; every scheduled run reads every device, so new ones are picked up there.",
+        "disabled": "Off: devices are tagged by the daily full run only; it reads every device, so new ones are picked up there. On is the default (owner 2026-12-07): a new or changed device is tagged within minutes, and the daily full run still reads every device.",
         "risk": "In a directory with many device changes this is a run every 5 minutes. Reversible: switch it off.",
         "requires": "Admin. 'Device tagging' switched on.",
-        "recommended": "Off, unless new devices must be tagged within minutes.",
+        "recommended": "On (the default): new devices are tagged within minutes; the daily full run catches everything else.",
         "docUrl": "https://invardia.com/docs/eps/settings/DeviceTagging.RunOnDirectoryChange/"
       }
     },
@@ -329,65 +409,65 @@
       }
     },
     {
-      "key": "DeviceTagging.Guard.MaxChanges", "group": "DeviceTagging", "label": "Guard: most new tag changes per run", "type": "int", "min": 0, "max": 10000000, "default": "500", "role": "Admin",
-      "confirm": [ { "when": "raise", "title": "Loosen the mass-change guard?", "body": "A run may then change more devices than before without being held for approval." } ],
+      "key": "DeviceTagging.Guard.MaxChanges", "group": "DeviceTagging", "label": "Guard: most new tag changes per run", "type": "int", "min": 0, "max": 10000000, "default": "500", "role": "SuperAdmin",
+      "confirm": [ { "when": "raise", "title": "Raise the tag change limit?", "body": "A run may then change more devices than before without a warning on the run." } ],
       "info": {
-        "what": "The mass-change guard for device tagging: an Apply run is held when its planned changes grow by more than this over the last applied run, or by more than the percent below, whichever is larger.",
-        "enabled": "A higher number lets bigger runs through without approval.",
-        "disabled": "A lower number holds smaller jumps; with 0 the percent alone decides.",
-        "risk": "Too high lets a rule mistake reach every device in one run; too low holds normal runs. Applies from the next run; reversible.",
-        "requires": "Admin.",
+        "what": "The tag change limit for device tagging: a run whose new tag changes grow by more than this number over the last applied run - or by more than 'most new tag changes (percent)' of the devices in scope, whichever is larger - gets a warning on its run page and writes its tags. A person's Apply or undo that changes more than this many devices waits for a SuperAdmin (a SuperAdmin's own goes on), and an undo over the limit needs its Approve box ticked. Replacing or clearing a tag value a device already has is guarded by Mass tag overwrite (the overwrite limits).",
+        "enabled": "A higher number warns only on bigger jumps.",
+        "disabled": "A lower number (down to 0) warns on smaller jumps; with 0 the percent alone decides the warning, and every Apply or undo by a person who is not a SuperAdmin waits for one.",
+        "risk": "Set too high, a mistake in the rules that reaches many devices shows no warning; set too low, normal runs show warnings. A scheduled run is never held by it. Applies from the next run; reversible.",
+        "requires": "SuperAdmin (only a SuperAdmin changes a guard limit).",
         "recommended": "500 (the default).",
         "docUrl": "https://invardia.com/docs/eps/settings/DeviceTagging.Guard.MaxChanges/"
       }
     },
     {
-      "key": "DeviceTagging.Guard.MaxChangesPercent", "group": "DeviceTagging", "label": "Guard: most new tag changes (percent of devices)", "type": "number", "min": 0, "max": 100, "default": "5", "role": "Admin",
-      "confirm": [ { "when": "raise", "title": "Loosen the mass-change guard?", "body": "A run may then change a larger share of the devices without being held." } ],
+      "key": "DeviceTagging.Guard.MaxChangesPercent", "group": "DeviceTagging", "label": "Guard: most new tag changes (percent of devices)", "type": "number", "min": 0, "max": 100, "default": "5", "role": "SuperAdmin",
+      "confirm": [ { "when": "raise", "title": "Raise the tag change limit?", "body": "A run may then change a larger share of the devices without a warning on the run." } ],
       "info": {
-        "what": "The device guard's limit as a share of the devices in scope. The limit is the larger of this and the fixed number.",
-        "enabled": "A higher percent lets bigger runs through.",
-        "disabled": "A lower percent leaves the fixed number to decide.",
-        "risk": "As for the number. Applies from the next run; reversible.",
-        "requires": "Admin.",
+        "what": "The tag change limit as a share of the devices in scope, so a large tenant gets no warning for normal churn. The limit is the larger of this and 'most new tag changes per run'. A tagging run over it gets a warning and writes its tags; an undo over it needs its Approve box ticked. (The SuperAdmin wait for a person's Apply or undo counts against the number, not this percent.)",
+        "enabled": "A higher percent warns only on bigger runs on a large tenant.",
+        "disabled": "A lower percent (down to 0) leaves the fixed number alone to decide.",
+        "risk": "As for the number: too high, a rule mistake shows no warning; too low, normal runs show warnings. A tagging run is never held by it. Applies from the next run; reversible.",
+        "requires": "SuperAdmin (only a SuperAdmin changes a guard limit).",
         "recommended": "5 (the default).",
         "docUrl": "https://invardia.com/docs/eps/settings/DeviceTagging.Guard.MaxChangesPercent/"
       }
     },
     {
-      "key": "DeviceTagging.Guard.MaxOverwrites", "group": "DeviceTagging", "label": "Guard: most new overwrites per run", "type": "int", "min": 0, "max": 10000000, "default": "100", "role": "Admin",
-      "confirm": [ { "when": "raise", "title": "Loosen the overwrite guard?", "body": "A run may then replace more existing device tag values without being held." } ],
+      "key": "DeviceTagging.Guard.MaxOverwrites", "group": "DeviceTagging", "label": "Guard: most new overwrites per run", "type": "int", "min": 0, "max": 10000000, "default": "100", "role": "SuperAdmin",
+      "confirm": [ { "when": "raise", "title": "Loosen Mass tag overwrite?", "body": "A run may then replace or clear more existing device tag values than before without waiting for a SuperAdmin." } ],
       "info": {
-        "what": "The tighter limit for overwrites (replacing a tag value a device already has): the run is held when they grow by more than this over the last applied run, or by more than the percent below.",
-        "enabled": "A higher number lets more overwrites through.",
-        "disabled": "A lower number holds smaller jumps.",
+        "what": "Mass tag overwrite: an overwrite replaces or clears a tag value a device already has (filling an empty tag is not one). It is the riskier kind of change, so it has its own, tighter limit. When overwrites grow by more than this over the last applied run, or by more than the percent below (whichever is larger): while Entra fills the groups from tags (EPS fills groups off, the default), the overwrites and clears wait until a SuperAdmin lets the run through once; first-time tags are written. While EPS fills the groups it warns only.",
+        "enabled": "A higher number lets more overwrites through without waiting.",
+        "disabled": "A lower number makes smaller jumps wait.",
         "risk": "Overwrites move devices between policy filters. Applies from the next run; reversible.",
-        "requires": "Admin.",
+        "requires": "SuperAdmin (only a SuperAdmin changes a guard limit).",
         "recommended": "100 (the default).",
         "docUrl": "https://invardia.com/docs/eps/settings/DeviceTagging.Guard.MaxOverwrites/"
       }
     },
     {
-      "key": "DeviceTagging.Guard.MaxOverwritesPercent", "group": "DeviceTagging", "label": "Guard: most new overwrites (percent of devices)", "type": "number", "min": 0, "max": 100, "default": "1", "role": "Admin",
-      "confirm": [ { "when": "raise", "title": "Loosen the overwrite guard?", "body": "A run may then replace existing tag values on a larger share of the devices without being held." } ],
+      "key": "DeviceTagging.Guard.MaxOverwritesPercent", "group": "DeviceTagging", "label": "Guard: most new overwrites (percent of devices)", "type": "number", "min": 0, "max": 100, "default": "1", "role": "SuperAdmin",
+      "confirm": [ { "when": "raise", "title": "Loosen Mass tag overwrite?", "body": "A run may then replace or clear existing tag values on a larger share of the devices without waiting for a SuperAdmin." } ],
       "info": {
-        "what": "The device overwrite limit as a share of the devices in scope.",
-        "enabled": "A higher percent lets more overwrites through.",
-        "disabled": "A lower percent leaves the fixed number to decide.",
+        "what": "The Mass tag overwrite limit as a share of the devices in scope. The limit is the larger of this and 'most new overwrites per run'.",
+        "enabled": "A higher percent lets more overwrites through on a large tenant.",
+        "disabled": "A lower percent leaves the fixed number alone to decide.",
         "risk": "As for the number. Applies from the next run; reversible.",
-        "requires": "Admin.",
+        "requires": "SuperAdmin (only a SuperAdmin changes a guard limit).",
         "recommended": "1 (the default).",
         "docUrl": "https://invardia.com/docs/eps/settings/DeviceTagging.Guard.MaxOverwritesPercent/"
       }
     },
 
     {
-      "key": "TamperMonitor.Enabled", "group": "TamperMonitor", "label": "Tamper monitor", "type": "boolean", "default": "false", "role": "SuperAdmin",
+      "key": "TamperMonitor.Enabled", "group": "TamperMonitor", "label": "Tamper monitor", "type": "boolean", "default": "true", "role": "SuperAdmin",
       "confirm": [ { "when": "off", "title": "Stop watching the tags?", "body": "Changes to the watched tags that the engine did not make are no longer found or alerted, and restore requests are refused." } ],
       "info": {
         "what": "Watches every tag attribute the engine manages. Every 15 minutes it reads what changed (and once a day it compares everything); a change the engine did not make becomes a tamper event on the Tamper page, and an alert mail goes out.",
-        "enabled": "From the next scheduler check the monitor runs every 15 minutes. The first run records today's values as the baseline; later runs report every foreign change with who made it.",
-        "disabled": "Off (the default for a new install): nothing is watched, no event or alert is raised, and Restore requests from the Tamper page are refused.",
+        "enabled": "On (the default): from the next scheduler check the monitor runs every 15 minutes. The first run records today's values as the baseline; later runs report every foreign change with who made it.",
+        "disabled": "Off: nothing is watched, no event or alert is raised, and Restore requests from the Tamper page are refused.",
         "risk": "While it is off, someone can change a user's tag - and with it their Conditional Access policies - unnoticed. Reversible: switch it on; the next daily compare finds changes made while it was off.",
         "requires": "SuperAdmin. The engine identity's right to read the directory audit log (given by the install).",
         "recommended": "On.",
@@ -395,15 +475,15 @@
       }
     },
     {
-      "key": "TamperMonitor.AutoRestore", "group": "TamperMonitor", "label": "Restore foreign changes automatically", "type": "boolean", "default": "false", "role": "Admin",
+      "key": "TamperMonitor.AutoRestore", "group": "TamperMonitor", "label": "Restore foreign changes automatically", "type": "boolean", "default": "true", "role": "Admin",
       "confirm": [ { "when": "on", "title": "Restore every foreign change automatically?", "body": "The engine writes its own value back as soon as it has sent the alert - also when the change was legitimate. A known writer (an HR app) should be on the allow list first." } ],
       "info": {
         "what": "Whether the monitor puts the engine's value back by itself after every foreign change it finds, instead of waiting for an admin to choose Accept or Restore.",
-        "enabled": "Straight after the alert, in the same run, each open event is restored and the restore is in the audit trail as made by 'auto-restore'.",
-        "disabled": "Off (the default): events stay Open until an admin accepts or restores them on the Tamper page.",
+        "enabled": "On (the default): straight after the alert, in the same run, each open event is restored; the restore is in Tag changes and the event shows as Restored on Tamper Detection.",
+        "disabled": "Off: events stay Open until an admin accepts or restores them on the Tamper page.",
         "risk": "A legitimate writer that is not on the allow list gets its change undone every 15 minutes, and the value flips back and forth. Reversible: switch it off; values already restored stay.",
         "requires": "Admin. 'Tamper monitor' switched on.",
-        "recommended": "Off until the allow list holds every legitimate writer; then on for a strict tenant.",
+        "recommended": "On (the default), with every legitimate writer (an HR app) on the allow list; switch it off while such writers are not known yet.",
         "docUrl": "https://invardia.com/docs/eps/settings/TamperMonitor.AutoRestore/"
       }
     },
@@ -435,11 +515,11 @@
     },
 
     {
-      "key": "CAPolicyAnalyzer.Enabled", "group": "CAPolicyAnalyzer", "label": "CA Policy Analyzer", "type": "boolean", "default": "false", "role": "Admin",
+      "key": "CAPolicyAnalyzer.Enabled", "group": "CAPolicyAnalyzer", "label": "CA Policy Analyzer", "type": "boolean", "default": "true", "role": "Admin",
       "info": {
         "what": "Switches the CA Policy Analyzer on: it reads your Conditional Access policies and the sign-in logs and shows, per user, who a policy blocked or challenged and why - the check before you move a policy to pilot or production. It only READS: it never changes a policy.",
-        "enabled": "Analyse now works from the CA Policy Analyzer page, and the monitors you switch on run on their schedules, several side by side, each with its own policies and parameters. An alert mail goes out only when users are impacted.",
-        "disabled": "Off (the default): no analysis runs, Analyse now requests are refused, monitors do not start. Earlier analyses stay readable.",
+        "enabled": "On (the default): Analyse now works from the CA Policy Analyzer page, and the monitors you switch on run on their schedules, several side by side, each with its own policies and parameters. An alert mail goes out only when users are impacted.",
+        "disabled": "Off: no analysis runs, Analyse now requests are refused, monitors do not start. Earlier analyses stay readable.",
         "risk": "None in the tenant: the analyzer has no right and no code to change a Conditional Access policy. It reads sign-in logs (who signed in where), which the analysis pages show to every signed-in role. Reversible.",
         "requires": "Admin. The engine identity's read rights: Policy.Read.All, RoleManagement.Read.Directory, AuditLog.Read.All and GroupMember.Read.All; Entra ID P1 for the sign-in logs.",
         "recommended": "On, and analyse a policy in report-only before every stage change.",
@@ -497,6 +577,18 @@
       }
     },
     {
+      "key": "Mail.ThrottleStuckHours", "group": "Mail", "label": "Throttled job: alert after (hours)", "type": "int", "min": 1, "max": 168, "default": "6", "role": "Admin",
+      "info": {
+        "what": "Microsoft sometimes asks a job to slow down (throttling). That is normal: the run is shown amber as Throttled, it retries by itself, and nobody is mailed. Only when the same job has not completed for this many hours because of throttling does one alert say the job is stuck.",
+        "enabled": "From the next hourly check, a job throttled for longer than this raises one 'stuck' alert on the alert list and in the alert mails; the next completed run clears it.",
+        "disabled": "This setting cannot be off; the lowest value is 1 hour, the highest 168 (a week).",
+        "risk": "A high value means a job that cannot finish for a long time is told about later; a low value can mail about throttling that would have passed by itself. Reversible.",
+        "requires": "Admin.",
+        "recommended": "6 hours (the default).",
+        "docUrl": "https://invardia.com/docs/eps/settings/Mail.ThrottleStuckHours/"
+      }
+    },
+    {
       "key": "Mail.SmtpServer", "group": "Mail", "label": "SMTP server", "type": "text", "maxLength": 253, "pattern": "^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$", "default": "", "role": "SuperAdmin",
       "info": {
         "what": "The SMTP relay the engine sends through when Alert mail is smtp (v1: $global:SMTPserver), e.g. smtp.contoso.com.",
@@ -545,7 +637,7 @@
       }
     },
     {
-      "key": "Mail.SmtpCredentialSecret", "group": "Mail", "label": "SMTP password (Key Vault secret)", "type": "text", "maxLength": 300, "pattern": "^https://[A-Za-z0-9-]{3,24}\\.vault\\.azure\\.net/secrets/[A-Za-z0-9-]{1,127}(/[0-9a-f]{32})?/?$", "default": "", "role": "SuperAdmin",
+      "key": "Mail.SmtpCredentialSecret", "secretWrite": true, "group": "Mail", "label": "SMTP password (Key Vault secret)", "type": "text", "maxLength": 300, "pattern": "^https://[A-Za-z0-9-]{3,24}\\.vault\\.azure\\.net/secrets/[A-Za-z0-9-]{1,127}(/[0-9a-f]{32})?/?$", "default": "", "role": "SuperAdmin",
       "info": {
         "what": "Where the relay's password is kept: the address of a Key Vault secret (https://<vault>.vault.azure.net/secrets/<name>). The engine reads it at send time; the password itself is never stored, shown or logged by Entra Policy Suite.",
         "enabled": "The engine signs in to the relay as the SMTP user name with the secret's value.",
@@ -558,12 +650,12 @@
     },
 
     {
-      "key": "CA.Monitoring.Enabled", "group": "CA", "label": "Conditional Access monitor (adopted policies)", "type": "boolean", "default": "false", "role": "SuperAdmin",
+      "key": "CA.Monitoring.Enabled", "group": "CA", "label": "Conditional Access monitor (adopted policies)", "type": "boolean", "default": "true", "role": "SuperAdmin",
       "confirm": [ { "when": "off", "title": "Stop watching the adopted Conditional Access policies?", "body": "A change to an adopted policy, or a missing break-glass exclusion, is then no longer found or alerted. Nothing in the tenant changes either way." } ],
       "info": {
         "what": "Watches the Conditional Access policies you adopted on the Conditional Access page. Each time the engine reads the policy list (the CA Policy Analyzer's runs and monitors, or 'Read the policy list'), a policy that differs from the body recorded when you adopted it, a policy that is gone, or a policy that does not exclude the break-glass group or accounts becomes a finding on the page and one alert mail. It only shows and alerts: it never changes a policy.",
-        "enabled": "From the engine's next read of the policy list, every adopted policy is checked; new findings are mailed to the alert recipients once.",
-        "disabled": "Off (the default): adopted policies are not checked and nothing is alerted. The page still shows each policy's review.",
+        "enabled": "On (the default): from the engine's next read of the policy list, every adopted policy is checked; new findings are mailed to the alert recipients once.",
+        "disabled": "Off: adopted policies are not checked and nothing is alerted. The page still shows each policy's review.",
         "risk": "Read only: nothing in the tenant is ever changed, whatever the finding. While it is off, a change to an adopted policy or a removed break-glass exclusion goes unnoticed. Reversible.",
         "requires": "SuperAdmin. Alert mail set up (Mail.Mode) to be told by mail; the findings are on the page either way.",
         "recommended": "On, once the policies you manage are adopted.",
@@ -643,11 +735,11 @@
       }
     },
     {
-      "key": "IdentityReport.Enabled", "group": "IdentityReport", "label": "Identity report", "type": "boolean", "default": "false", "role": "Admin",
+      "key": "IdentityReport.Enabled", "group": "IdentityReport", "label": "Identity report", "type": "boolean", "default": "true", "role": "Admin",
       "info": {
         "what": "Switches the identity report on: a daily snapshot of every user and device - MFA, sign-in, licences, AD, devices - shown on the Identity page as gap views with filters and pivots. Read only: nothing in the tenant or AD is changed.",
-        "enabled": "Used from the next report run.",
-        "disabled": "Off (the default): the report does not run and the Identity page shows the last snapshot, if any.",
+        "enabled": "On (the default): used from the next report run.",
+        "disabled": "Off: the report does not run and the Identity page shows the last snapshot, if any.",
         "risk": "Read only. The engine reads users, the MFA registration report (AuditLog.Read.All), Intune devices (DeviceManagementManagedDevices.Read.All) and Exchange recipients; the hybrid worker reads AD users. Reversible.",
         "requires": "Admin.",
         "recommended": "On.",
@@ -655,11 +747,11 @@
       }
     },
     {
-      "key": "SignInMethods.Enabled", "group": "SignInMethods", "label": "Per-user sign-in methods", "type": "boolean", "default": "false", "role": "Admin",
+      "key": "SignInMethods.Enabled", "group": "SignInMethods", "label": "Per-user sign-in methods", "type": "boolean", "default": "true", "role": "Admin",
       "info": {
         "what": "Reads each user's sign-in methods one by one (every method, and the device behind Windows Hello for Business and Microsoft Authenticator) in the background, every 15 minutes, and keeps them per user. A user is read again only when the MFA registration report shows a change, or after the maximum age - so a large tenant is read once and then only what changes.",
-        "enabled": "From the next scheduler check the job runs every 15 minutes; admins are read first. The first full read of a large tenant takes several runs; until a user is read, the report says unknown, never 'no MFA'.",
-        "disabled": "Off (the default): the identity report uses the tenant-wide MFA registration report only.",
+        "enabled": "On (the default): from the next scheduler check the job runs every 15 minutes; admins are read first. The first full read of a large tenant takes several runs; until a user is read, the report says unknown, never 'no MFA'.",
+        "disabled": "Off: the identity report uses the tenant-wide MFA registration report only.",
         "risk": "Read only. The engine reads the users' authentication methods (UserAuthenticationMethod.Read.All). Microsoft throttles per-user reads; the job stops after its minutes and carries on next run. A phone number is kept masked. Reversible.",
         "requires": "Admin. The engine identity's right UserAuthenticationMethod.Read.All (given by the install).",
         "recommended": "On.",
@@ -837,7 +929,7 @@
       }
     },
     {
-      "key": "IdentityReport.AdOu.User", "group": "IdentityReport", "label": "AD validation: user OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
+      "key": "IdentityReport.AdOu.User", "pick": "adOu", "group": "IdentityReport", "label": "AD validation: user OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
       "info": {
         "what": "Which AD location is right for an AD-synced user (views 'AD users in the right / wrong OU' and the shared device user views). A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
         "enabled": "Used from the next report run.",
@@ -849,7 +941,7 @@
       }
     },
     {
-      "key": "IdentityReport.AdOu.ServiceAccount", "group": "IdentityReport", "label": "AD validation: service account OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
+      "key": "IdentityReport.AdOu.ServiceAccount", "pick": "adOu", "group": "IdentityReport", "label": "AD validation: service account OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
       "info": {
         "what": "Which AD location is right for an AD-synced service account. A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
         "enabled": "Used from the next report run.",
@@ -861,7 +953,7 @@
       }
     },
     {
-      "key": "IdentityReport.AdOu.SharedUser", "group": "IdentityReport", "label": "AD validation: shared user OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
+      "key": "IdentityReport.AdOu.SharedUser", "pick": "adOu", "group": "IdentityReport", "label": "AD validation: shared user OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
       "info": {
         "what": "Which AD location is right for a shared user (a column of the user list). A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
         "enabled": "Used from the next report run.",
@@ -873,7 +965,7 @@
       }
     },
     {
-      "key": "IdentityReport.AdOu.SharedMailbox", "group": "IdentityReport", "label": "AD validation: shared mailbox OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
+      "key": "IdentityReport.AdOu.SharedMailbox", "pick": "adOu", "group": "IdentityReport", "label": "AD validation: shared mailbox OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
       "info": {
         "what": "Which AD location is right for a shared mailbox account (a column of the user list). A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
         "enabled": "Used from the next report run.",
@@ -900,9 +992,9 @@
       "key": "Uplink.Enabled", "group": "Uplink", "label": "Invardia support link", "type": "boolean", "default": "true", "role": "SuperAdmin",
       "confirm": [ { "when": "off", "title": "Turn off the Invardia support link?", "body": "Invardia no longer sees that this install runs, which runs failed or the support state - it marks the install silent, and a failure is only found when you report it." } ],
       "info": {
-        "what": "Sends Entra Policy Suite's health and run results to Invardia support, so support can see problems and updates can roll out. Turning it off stops all reports to Invardia support. Every 4 hours the Invardia support link job tells Invardia that this install runs (a heartbeat with counts and the state of the jobs), and sends one record per finished run. Only with the per-install key Invardia issued, kept in the install's own Key Vault: without that key nothing is ever sent (nothing is ever sent anonymously). Numbers and states only - never a user, device, tag value or object name.",
+        "what": "Sends Entra Policy Suite's health and run results to Invardia support, so support can see problems and updates can roll out. Turning it off sends one last heartbeat that says the support link is off, then stops all reports to Invardia support. Every 4 hours the Invardia support link job tells Invardia that this install runs (a heartbeat with counts and the state of the jobs), and sends one record per finished run. Only with the per-install key Invardia issued, kept in the install's own Key Vault: without that key nothing is ever sent (nothing is ever sent anonymously). Numbers and states only - never a user, device, tag value or object name.",
         "enabled": "On (the default): with the key in the Key Vault, the next Invardia support link run sends the heartbeat and the runs since the last one. Without the key it sends nothing and the job says so.",
-        "disabled": "Off: the Invardia support link sends nothing. Invardia marks the install silent after about 5 hours.",
+        "disabled": "Off: the next Invardia support link run sends one last heartbeat saying it is off (counts and states only, as every heartbeat); after that it sends nothing while it stays off.",
         "risk": "Nothing changes in the directory. Off, Invardia cannot see failures or roll out updates from it. A report that cannot be delivered is retried next cycle; you are never mailed about it. Reversible: switch it on again.",
         "requires": "SuperAdmin. The per-install key from Invardia as the secret 'uplink-key' in the install's Key Vault, readable by the engine identity and the database setup job only (the install grants that when the secret exists). The update job writes it with its own identity and reads it with the engine identity, which it also carries.",
         "recommended": "On.",
@@ -922,11 +1014,95 @@
       }
     },
     {
+      "key": "Uplink.Guard.Enabled", "group": "Uplink", "label": "Send held runs to Invardia as guard records", "type": "boolean", "default": "true", "role": "SuperAdmin", "dependsOn": ["Uplink.Enabled"],
+      "info": {
+        "what": "Also sends Invardia one record per guard that holds a run (numbers only: the counts against the limit), once per 24 hours while it holds, and a short record when it no longer holds - so Invardia support can follow up. The heartbeat already says which guards hold something now.",
+        "enabled": "On (the default): guard records are sent from the next Invardia support link run once Invardia accepts them; until then they are tried once a day, without an error.",
+        "disabled": "Off: no guard record is sent; the heartbeat still lists the guards that hold something.",
+        "risk": "Nothing changes in the directory. Reversible.",
+        "requires": "SuperAdmin. The Invardia support link on (Uplink.Enabled) with the per-install key; Invardia taking the guard record.",
+        "recommended": "On.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Uplink.Guard.Enabled/"
+      }
+    },
+    {
+      "key": "Uplink.Setup.Enabled", "group": "Uplink", "label": "Send the setup state to Invardia", "type": "boolean", "default": "true", "role": "SuperAdmin", "dependsOn": ["Uplink.Enabled"],
+      "info": {
+        "what": "Also sends Invardia a setup report once a day and whenever it changes: which Get Started steps are done, the open setup findings by their id, the counts of expected, missing and extra rights, and the control list (updater, update ring, licence, mail sender, alert recipients, rights, last run, backup, break-glass list). Ids, states and counts only - never a name, address or object id.",
+        "enabled": "On (the default): from the next Invardia support link run the setup report is sent, so Invardia can see what is not finished and help before you call.",
+        "disabled": "Off: no setup report is sent. The hourly heartbeat still carries the one-time setup steps.",
+        "risk": "Nothing changes in the directory or the install. Reversible.",
+        "requires": "SuperAdmin. The Invardia support link on (Uplink.Enabled) with the per-install key; Invardia taking the setup report from Entra Policy Suite.",
+        "recommended": "On.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Uplink.Setup.Enabled/"
+      }
+    },
+    {
+      "key": "Uplink.Health.Enabled", "group": "Uplink", "label": "Send the data health verdict to Invardia", "type": "boolean", "default": "true", "role": "SuperAdmin", "dependsOn": ["Uplink.Enabled"],
+      "info": {
+        "what": "Also sends Invardia a daily data health verdict: for the users and devices the tagging runs read and the identity report, how many the newest complete run read against the one before it, and whether the drop is over its margin. Healthy turns Unhealthy after three anomalous days in a row and Healthy again after one good day. Counts and verdicts only.",
+        "enabled": "On (the default): the verdict is sent once a day and at once when it changes, once Invardia accepts it; until then it is tried once a day, without an error.",
+        "disabled": "Off: no health verdict is sent.",
+        "risk": "Nothing changes in the directory or the install. Reversible.",
+        "requires": "SuperAdmin. The Invardia support link on (Uplink.Enabled) with the per-install key; Invardia taking the health verdict from Entra Policy Suite.",
+        "recommended": "On.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Uplink.Health.Enabled/"
+      }
+    },
+    {
+      "key": "Uplink.LastRunByVersion.Enabled", "group": "Uplink", "label": "Send the last run of each version to Invardia", "type": "boolean", "default": "true", "role": "SuperAdmin", "dependsOn": ["Uplink.Enabled"],
+      "info": {
+        "what": "Also sends, with the hourly heartbeat, the newest finished identity report run of each version that ran in the last 24 hours (at most 5): when it started and ended, how long it took, its result and its version. After an update, Invardia sees that the previous version still ran. Times, results and versions only.",
+        "enabled": "On (the default): the list is sent with every heartbeat.",
+        "disabled": "Off: only the newest run is sent.",
+        "risk": "Nothing changes in the directory or the install. Reversible.",
+        "requires": "SuperAdmin. The Invardia support link on (Uplink.Enabled) with the per-install key.",
+        "recommended": "On, so Invardia can confirm each update ran.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Uplink.LastRunByVersion.Enabled/"
+      }
+    },
+    {
+      "key": "Uplink.SupportQuery.Enabled", "group": "Uplink", "label": "Send the support query job's state to Invardia", "type": "boolean", "default": "true", "role": "SuperAdmin", "dependsOn": ["Uplink.Enabled"],
+      "info": {
+        "what": "Sends, with the hourly heartbeat, the state of the support query job as the last update found it: in place, waiting for its one-time permission grant (with one line that says which permission is missing), or off when the support level is none. Invardia then knows which installations wait for that grant.",
+        "enabled": "On (the default): the state is sent with every heartbeat.",
+        "disabled": "Off: the state is kept in this installation; it is not sent.",
+        "risk": "Nothing changes in the directory or the install. Reversible.",
+        "requires": "SuperAdmin. The Invardia support link on (Uplink.Enabled) with the per-install key.",
+        "recommended": "On, so Invardia gives the one-time grant without being asked.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Uplink.SupportQuery.Enabled/"
+      }
+    },
+    {
+      "key": "Uplink.Health.MarginEntraPercent", "group": "Uplink", "label": "Health margin for users (percent)", "type": "number", "min": 0, "max": 100, "default": "1", "role": "Admin", "dependsOn": ["Uplink.Health.Enabled"],
+      "info": {
+        "what": "How far the number of users the newest complete user tagging run (and identity report) read may drop below the run before it before the day counts as anomalous. At least 5 users must be missing as well.",
+        "enabled": "The margin in percent; 1 is the framework default.",
+        "disabled": "0 counts any drop of 5 or more users as anomalous.",
+        "risk": "Only the health verdict changes. Reversible.",
+        "requires": "Admin. Send the data health verdict to Invardia on.",
+        "recommended": "1 (the default).",
+        "docUrl": "https://invardia.com/docs/eps/settings/Uplink.Health.MarginEntraPercent/"
+      }
+    },
+    {
+      "key": "Uplink.Health.MarginDevicesPercent", "group": "Uplink", "label": "Health margin for devices (percent)", "type": "number", "min": 0, "max": 100, "default": "2", "role": "Admin", "dependsOn": ["Uplink.Health.Enabled"],
+      "info": {
+        "what": "How far the number of devices the newest complete device tagging run read may drop below the run before it before the day counts as anomalous. At least 5 devices must be missing as well.",
+        "enabled": "The margin in percent; 2 is the framework default.",
+        "disabled": "0 counts any drop of 5 or more devices as anomalous.",
+        "risk": "Only the health verdict changes. Reversible.",
+        "requires": "Admin. Send the data health verdict to Invardia on.",
+        "recommended": "2 (the default).",
+        "docUrl": "https://invardia.com/docs/eps/settings/Uplink.Health.MarginDevicesPercent/"
+      }
+    },
+    {
       "key": "Update.Enabled", "group": "Update", "label": "Install new versions", "type": "boolean", "default": "true", "role": "SuperAdmin",
       "info": {
         "what": "Every 15 minutes the engine asks invardia.com whether a security update (a new base image on the version you run) is approved for your ring and installs it at once; other approved releases are installed at the nightly run. The answer is checked to be genuine and complete first. To install a release it waits until no job is working: it downloads the release and checks it against the signed size and SHA-256, builds the new image in your own container registry, updates the database with the database setup job, and moves the jobs and the web app to the new image. A job run that has stopped working is stopped so the update can go on; a run that still writes to its log is never stopped, except when Invardia support sends an urgent update. With the per-install key it also reports each stage to Invardia.",
         "enabled": "On (the default): the update job runs every night at 03:00 (Platform.TimeZone).",
-        "disabled": "Off: the update job does not run, so no new version is installed. Nothing else changes.",
+        "disabled": "Off: no new version is installed. The update job still runs every night and only reports, on its run, what it would install - for that it makes one anonymous read of the signed release channel on invardia.com (at most the version this install runs is sent with it) and changes nothing. Security updates of the version you run still install (they are not held by this switch).",
         "risk": "An update changes the images and the database of this install, never the directory. A stage that fails stops the update before the jobs move; the next update run tries again. Reversible.",
         "requires": "SuperAdmin. Outbound HTTPS to invardia.com from the jobs.",
         "recommended": "On.",
@@ -1180,13 +1356,25 @@
       "key": "Backup.Enabled", "group": "Backup", "label": "Back up every night", "type": "boolean", "default": "true", "role": "SuperAdmin",
       "confirm": [ { "when": "off", "title": "Stop the nightly backup?", "body": "No new backup is taken at night: a policy or a rule changed by mistake can then only be put back from an older backup, or from the backup taken just before a change made here." } ],
       "info": {
-        "what": "Every night the Backup job stores every Conditional Access policy (adopted or not), named location and authentication strength, and the tagging configuration (rules, tag types and values, condition types, saved scopes and the settings - never a secret). The newest 30 are kept. Administration > Backups / Undo lists them, downloads a backup as JSON files and puts things back.",
+        "what": "Every night the Backup job stores every Conditional Access policy (adopted or not), named location and authentication strength, and the tagging configuration (rules, tag types and values, condition types, saved scopes and the settings - never a secret). They are kept for 'Keep backups for (days)' (30 by default); pinned ones for good. Administration > Backups / Undo lists them, downloads a backup as JSON files and puts things back.",
         "enabled": "On (the default): the Backup job runs every night at 00:30 (Platform.TimeZone). It only reads the tenant.",
         "disabled": "Off: no nightly backup. Back up now still works, and a backup is still taken just before every change made here.",
         "risk": "Nothing changes in the tenant or the directory. Off, the newest backup gets older. Reversible.",
         "requires": "SuperAdmin.",
         "recommended": "On.",
         "docUrl": "https://invardia.com/docs/eps/settings/Backup.Enabled/"
+      }
+    },
+    {
+      "key": "Backup.RetentionDays", "group": "Backup", "label": "Keep backups for (days)", "type": "int", "min": 7, "max": 3650, "default": "30", "role": "SuperAdmin",
+      "info": {
+        "what": "How long the backups are kept: the newest this many nightly backups, and the backups taken before a change or with Back up now for this many days. A backup you pin on Administration > Backups / Undo is kept until you unpin it, whatever this says.",
+        "enabled": "The Backup job removes the older backups after each nightly backup and records how many it removed in the audit trail.",
+        "disabled": "Not a switch: the default is 30 days.",
+        "risk": "A shorter time removes older backups at the next nightly run - a mistake older than that can then only be put back from a pinned backup. Nothing changes in the tenant. A longer time keeps more backups in the installation's own database.",
+        "requires": "SuperAdmin.",
+        "recommended": "30 days, or longer when changes are reviewed later. Pin a backup before a large change.",
+        "docUrl": "https://invardia.com/docs/eps/settings/Backup.RetentionDays/"
       }
     },
     {
@@ -1201,6 +1389,34 @@
         "docUrl": "https://invardia.com/docs/eps/settings/CaOptions.Enabled/"
       }
     },
+    {       "key": "TargetingSync.Enabled", "group": "TargetingSync", "label": "Read the targeting groups, Conditional Access and Intune assignments", "type": "boolean", "default": "true", "role": "Admin",       "info": {         "what": "The TargetingSync job reads the targeting groups (Entra-CA-*, Entra-SSPR-*, Intune_*), their member counts, the Conditional Access policies and the Intune policies, profiles and apps with their assignments and filters, and the user and device attributes the targeting dimensions use. Each hour it reads only what changed since the last run (Microsoft Graph delta); once a day it reads everything again. The Targeting pages show what it read.",         "enabled": "On (the default): the job runs every hour, the next run one hour after the last one ended. Run now on the Jobs page reads everything at once.",         "disabled": "Off: nothing is read. The Targeting pages keep the last read and say how old it is.",         "risk": "Read only: nothing changes in the tenant, Intune or the groups. A part that cannot be read yet (for example Intune before its read rights are granted) is shown as not readable; the other parts are still read. Reversible.",         "requires": "Admin. The engine identity's read rights, including the Intune read rights this release adds.",         "recommended": "On.",         "docUrl": "https://invardia.com/docs/eps/settings/TargetingSync.Enabled/"       }     },     {       "key": "TargetingMembership.Enabled", "group": "TargetingMembership", "label": "Run the targeting membership engine", "type": "boolean", "default": "true", "role": "SuperAdmin",       "confirm": [ { "when": "on", "title": "Run the membership engine?", "body": "The engine computes who belongs in each Assigned targeting group and shows it. Nothing is written while EPS fills groups is off." } ],       "info": {         "what": "The TargetingMembership job compares the members each Assigned targeting group should have (from its dimensions) with the members it has, records the difference and, only while EPS fills groups is on, adds and removes members within the guard set.",         "enabled": "On (the default): the job runs every hour, after the user and device tagging of the cycle has finished, and stores the plan of every Assigned group. It writes only while EPS fills groups is on.",         "disabled": "Off: no membership is computed or changed.",         "risk": "Computing changes nothing. With EPS fills groups on, group members change, which can change who a Conditional Access or Intune policy applies to - the guard set, the kill switch and the change journal with its undo guard it. Reversible.",         "requires": "SuperAdmin.",         "recommended": "On: it only computes while EPS fills groups is off.",         "docUrl": "https://invardia.com/docs/eps/settings/TargetingMembership.Enabled/"       }     },
+    {"key":"TargetingSwitch.Enabled","group":"TargetingSwitch","label":"Run the operators' switch, roll back and Intune link requests","type":"boolean","default":"false","role":"SuperAdmin","info":{"what":"The TargetingSwitch job runs the changes an operator asked for on the Targeting pages: moving a Conditional Access policy or an Intune assignment from a Dynamic group to its Assigned twin, rolling such a move back, and linking a group to Intune objects. It runs only for a request a person made and confirmed - never on a schedule.","enabled":"On: each request runs within minutes of being made. The target is read again first and the change is refused when it changed since the preview.","disabled":"Off (the default): requests are refused with the reason, and nothing changes in Conditional Access or Intune.","risk":"A switch changes who a Conditional Access policy or an Intune object applies to. Each one is previewed, confirmed with a reason, backed up first, read back, and can be rolled back. An Intune change also needs the write right granted for that one change. Reversible.","requires":"SuperAdmin.","recommended":"Off until the targeting groups have been reviewed; switch it on when the first switch is planned.","docUrl":"https://invardia.com/docs/eps/settings/TargetingSwitch.Enabled/"}},
+    {"key":"TargetingReports.Enabled","group":"TargetingReports","label":"Make and mail the targeting reports","type":"boolean","default":"true","role":"Admin","info":{"what":"The TargetingReports job makes the targeting reports (policies in pilot, guidance gaps, wrong targeting, break-glass exclusions, Intune objects in pilot or without assignments, and the coverage gap), keeps each run as a file and mails it with the full list attached. Each report has its own schedule; Send now on the Reports page makes one at once.","enabled":"On (the default): every hour the job makes each report whose schedule is due. Send now works.","disabled":"Off: no report is made or mailed. The Reports page still shows each report from the last read.","risk":"Read only: nothing changes in the tenant. A report lists people and devices, so it goes only to the mail recipients you set. Reversible.","requires":"Admin.","recommended":"On, with the schedules you want.","docUrl":"https://invardia.com/docs/eps/settings/TargetingReports.Enabled/"}},
+    {"key":"Targeting.Membership.EpsFillsGroups","group":"Targeting","label":"EPS fills groups","type":"boolean","confirm":[{"when":"on","title":"Let Entra Policy Suite fill the assigned targeting groups?","body":"From the next run the engine adds and removes the members of the assigned targeting groups by their conditions, under the guard set: a mass removal from a group a policy uses waits for a review, such a group is never emptied, nothing is written from an incomplete read, every change to the break-glass group waits for a review, and break-glass accounts are never taken out of an exclusion or put into a broad group. A policy uses an assigned group only after it is switched to that group."}],"default":"false","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"The one switch for who fills the assigned targeting groups, Conditional Access and Intune alike. Off: Entra dynamic groups fill every group and the engine only computes and shows what it would change. On: the engine fills its assigned groups by their conditions under one guard set. An assigned group is new and used by nothing until a policy is switched to it.","enabled":"On: each run writes the planned member changes of every assigned targeting group, journaled with an undo, within the guard set; only a change that does not heal by itself waits for a review.","disabled":"Off (the default): Entra dynamic groups fill every group; the engine computes and shows the plan of each assigned group and writes nothing.","risk":"On changes group members, and a policy that uses such a group then applies to other people. The guard set holds a mass removal from a group a policy uses and break-glass changes for a review; the kill switch stops every write at once; every write can be undone. Reversible: switch it off.","requires":"SuperAdmin.","recommended":"Off until the plans of the assigned groups match the dynamic groups; then on.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Membership.EpsFillsGroups/"}},
+    {"key":"Targeting.Membership.Freeze.CA","group":"Targeting","label":"Conditional Access package: kill switch for membership writes","type":"boolean","default":"false","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"Stops every membership write of the Conditional Access package at once - also in the middle of a run, between two batches.","enabled":"On: nothing more is written to the groups of this package; what was not written is kept and planned again later.","disabled":"Off (the default): writes follow EPS fills groups and the guard set.","risk":"On only stops writes. Switching it off again lets them continue and needs a SuperAdmin and a reason. Reversible.","requires":"Changed on Administration > People & roles > Package access only: a package Operator switches it on (Stop membership writes); switching it off needs a SuperAdmin and a reason.","recommended":"Off; switch it on at once when something looks wrong.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Membership.Freeze.CA/"}},
+    {"key":"Targeting.Membership.Freeze.Intune","group":"Targeting","label":"Intune package: kill switch for membership writes","type":"boolean","default":"false","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"Stops every membership write of the Intune package at once - also in the middle of a run, between two batches.","enabled":"On: nothing more is written to the groups of this package; what was not written is kept and planned again later.","disabled":"Off (the default): writes follow EPS fills groups and the guard set.","risk":"On only stops writes. Switching it off again lets them continue and needs a SuperAdmin and a reason. Reversible.","requires":"Changed on Administration > People & roles > Package access only: a package Operator switches it on (Stop membership writes); switching it off needs a SuperAdmin and a reason.","recommended":"Off; switch it on at once when something looks wrong.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Membership.Freeze.Intune/"}},
+    {"key":"Targeting.Membership.Freeze","group":"Targeting","label":"Kill switch for every membership write","type":"boolean","default":"false","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"Stops every membership write of every targeting package at once - also in the middle of a run, between two batches.","enabled":"On: nothing more is written to any targeting group; what was not written is kept and planned again later.","disabled":"Off (the default): writes follow EPS fills groups and the guard set.","risk":"On only stops writes. Switching it off again needs a SuperAdmin and a reason. Reversible.","requires":"Changed on Administration > People & roles > Package access only: a package Operator switches it on (Stop membership writes); switching it off needs a SuperAdmin and a reason.","recommended":"Off; switch it on at once when something looks wrong.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Membership.Freeze/"}},
+    {"key":"Targeting.Stop.Percent","group":"Targeting","label":"Safety stop: most removals from a group per run (percent)","type":"int","min":0,"max":100,"default":"10","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"A mass removal from a group that a Conditional Access policy or an Intune object uses waits for a review only when it is more than this percent of the group's members (its members before the last 24 hours) AND more than the number below - the larger of the two applies. Removals of the last 24 hours and of the lower rings count too. Only the removals wait; additions are always written. A group nothing uses is never held.","enabled":"A higher number lets bigger removals through without a stop.","disabled":"A lower number holds smaller removals for a review.","risk":"Set too high, a wrong mass removal takes people out of a policy before anyone looks (Undo on the run page puts them back); set too low, normal removals wait for a review. A stop is let through by a SuperAdmin on Targeting > Safety stops. Applies from the next run; reversible.","requires":"SuperAdmin.","recommended":"Keep the default 10.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Stop.Percent/"}},
+    {"key":"Targeting.Stop.Absolute","group":"Targeting","label":"Safety stop: most removals from a group per run (number)","type":"int","min":0,"max":100000,"default":"50","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"The floor of a mass removal: a group that a policy uses may always lose up to this many members in 24 hours without a stop; above it, the percent above decides (the larger of the two applies). Only the removals wait; additions are always written.","enabled":"A higher number lets bigger removals through without a stop.","disabled":"A lower number holds smaller removals for a review.","risk":"Set too high, a wrong mass removal takes people out of a policy before anyone looks (Undo on the run page puts them back); set too low, normal removals wait for a review. A stop is let through by a SuperAdmin on Targeting > Safety stops. Applies from the next run; reversible.","requires":"SuperAdmin.","recommended":"Keep the default 50.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Stop.Absolute/"}},
+    {"key":"Targeting.Stop.Floor","group":"Targeting","label":"Safety stop: changes always allowed in a small group","type":"int","min":0,"max":1000,"default":"2","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"A run may always make this many changes in a group, so a small pilot group stays usable. Emptying a group that a policy uses always waits for a review, however small the group.","enabled":"A higher number lets bigger changes through without a stop.","disabled":"A lower number holds smaller changes for a review.","risk":"Set too high, a mistake reaches many members before anyone looks; set too low, normal runs stop and wait for a review. A stop is released by a SuperAdmin on the Targeting pages. Applies from the next run; reversible.","requires":"SuperAdmin.","recommended":"Keep the default 2.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Stop.Floor/"}},
+    {"key":"Targeting.Stop.ExcludeAddPercent","group":"Targeting","label":"Safety stop: most additions to an exclude group (percent)","type":"int","min":0,"max":100,"default":"10","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"The usual most additions to an exclude group in 24 hours, as a percent of its members; the smaller of this and the number below applies. Above it the run says so as an anomaly line on the run page - it never holds: additions are written, audited and can be undone. A removal from an exclude group waits only as a mass removal (the removal settings above).","enabled":"A higher number shows fewer anomaly lines.","disabled":"A lower number shows more anomaly lines.","risk":"Only changes which large additions are pointed out on the run page; nothing is held. Applies from the next run; reversible.","requires":"SuperAdmin.","recommended":"Keep the default 10.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Stop.ExcludeAddPercent/"}},
+    {"key":"Targeting.Stop.ExcludeAddAbsolute","group":"Targeting","label":"Safety stop: most additions to an exclude group (number)","type":"int","min":0,"max":100000,"default":"20","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"The usual most additions to an exclude group in 24 hours; the smaller of this and the percent above applies. Above it the run says so as an anomaly line on the run page - it never holds.","enabled":"A higher number shows fewer anomaly lines.","disabled":"A lower number shows more anomaly lines.","risk":"Only changes which large additions are pointed out on the run page; nothing is held. Applies from the next run; reversible.","requires":"SuperAdmin.","recommended":"Keep the default 20.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Stop.ExcludeAddAbsolute/"}},
+    {"key":"Targeting.Stop.FirstFill","group":"Targeting","label":"Hold the first fill of a group for a review","type":"boolean","default":"false","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"Whether the first time Entra Policy Suite fills a group that a policy uses, the changes wait until someone lets them through once. Off by default: a first fill heals (Undo on the run page, the next run), so it is written and audited. A group no policy or Intune assignment uses is always filled without a stop. A group counts as used when a Conditional Access policy or an Intune assignment includes or excludes it, a switch or link to it was asked in the last 2 days, it is role-assignable, an SSPR group, or a member of another group - and every group counts as used while the last Conditional Access or Intune read failed or is older than 24 hours. Not seen as a use: authentication-method policy targets and app or license assignments - give such a group a policy link, or keep this review on.","enabled":"On: the first fill of a group in use is shown and waits until a SuperAdmin lets it through once.","disabled":"Off (the default): no group waits for a first-fill review; the first-fill stops that are open now are closed at the next run and their changes are written. A mass removal from a group a policy uses and every change to the break-glass group still wait.","risk":"Off lets the first fill of a group that a policy uses through without a look first; every write is audited and can be undone. Applies from the next run; reversible.","requires":"SuperAdmin.","recommended":"Off; switch it on only when you want to look at each first fill before it is written.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Stop.FirstFill/"}},
+    {"key":"Targeting.MassWipe.Percent","group":"Targeting","label":"Safety stop: mass change of users or devices (percent)","type":"int","min":0,"max":100,"default":"5","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"When more than this percent of all users (or of all devices) changed a targeting attribute or fell out of their groups within 24 hours, every removal from a group in the tenant waits until a SuperAdmin releases it. Additions are still written.","enabled":"A higher number lets bigger changes through without a stop.","disabled":"A lower number holds smaller changes for a review.","risk":"Set too high, a mistake reaches many members before anyone looks; set too low, normal runs stop and wait for a review. A stop is released by a SuperAdmin on the Targeting pages. Applies from the next run; reversible.","requires":"SuperAdmin.","recommended":"Keep the default 5.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.MassWipe.Percent/"}},
+    {"key":"Targeting.Membership.ResumeMaxMinutes","group":"Targeting","label":"Finish an interrupted run within (minutes)","type":"int","min":1,"max":1440,"default":"60","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"A run stopped by throttling or a kill switch keeps what it did not write; the next run writes it when it is younger than this. An older rest is planned again from the members as they are then.","enabled":"A higher number lets bigger changes through without a stop.","disabled":"A lower number holds smaller changes for a review.","risk":"Set too high, a mistake reaches many members before anyone looks; set too low, normal runs stop and wait for a review. A stop is released by a SuperAdmin on the Targeting pages. Applies from the next run; reversible.","requires":"SuperAdmin.","recommended":"Keep the default 60.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Membership.ResumeMaxMinutes/"}},
+    {"key":"Targeting.Membership.PartitionAbove","group":"Targeting","label":"Evaluate in parts above this many users and devices","type":"int","min":1000,"max":10000000,"default":"20000","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"Above this many users and devices a run evaluates them in parts, to keep each part short; the writes are the same.","enabled":"A higher number lets bigger changes through without a stop.","disabled":"A lower number holds smaller changes for a review.","risk":"Set too high, a mistake reaches many members before anyone looks; set too low, normal runs stop and wait for a review. A stop is released by a SuperAdmin on the Targeting pages. Applies from the next run; reversible.","requires":"SuperAdmin.","recommended":"Keep the default 20000.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Membership.PartitionAbove/"}},
+    {"key":"Targeting.Prefixes.CA","group":"Targeting","label":"Conditional Access package: accepted group name prefixes","type":"text","maxLength":200,"default":"EPS_Entra_CA_,Entra-CA-,Entra-SSPR-","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"The name prefixes (comma separated) the targeting read recognises as groups of the Conditional Access package. New groups Entra Policy Suite builds get the prefix below; groups under the older prefixes keep working and show in the read-only rename preview.","enabled":"Every group whose name starts with one of these prefixes is read as a group of the package.","disabled":"A group under a prefix not in the list is listed as unmanaged: shown, never touched.","risk":"Read and naming only: nothing in the tenant changes and no group is renamed in this release. Taking a prefix out makes its groups unmanaged in the views. Reversible.","requires":"SuperAdmin, on Administration > People & roles > Package access (the package's settings).","recommended":"EPS_Entra_CA_,Entra-CA-,Entra-SSPR- (the default).","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Prefixes.CA/"}},
+    {"key":"Targeting.Prefixes.Intune","group":"Targeting","label":"Intune package: accepted group name prefixes","type":"text","maxLength":200,"default":"EPS_Intune_,Intune_,Intune-","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"The name prefixes (comma separated) the targeting read recognises as groups of the Intune package. New groups Entra Policy Suite builds get the prefix below; groups under the older prefixes keep working and show in the read-only rename preview.","enabled":"Every group whose name starts with one of these prefixes is read as a group of the package.","disabled":"A group under a prefix not in the list is listed as unmanaged: shown, never touched.","risk":"Read and naming only: nothing in the tenant changes and no group is renamed in this release. Taking a prefix out makes its groups unmanaged in the views. Reversible.","requires":"SuperAdmin, on Administration > People & roles > Package access (the package's settings).","recommended":"EPS_Intune_,Intune_,Intune- (the default).","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Prefixes.Intune/"}},
+    {"key":"Targeting.TargetPrefix.CA","group":"Targeting","label":"Conditional Access package: the name prefix of new groups","type":"text","maxLength":40,"default":"EPS_Entra_CA_","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"The prefix new groups of the Conditional Access package get; it must be one of the accepted prefixes. The rename preview shows which groups still carry an older prefix.","enabled":"New groups are named with this prefix.","disabled":"There is always one target prefix; the default is EPS_Entra_CA_.","risk":"Naming only: no group is renamed in this release; the rename preview is read only. Reversible.","requires":"SuperAdmin, on Administration > People & roles > Package access (the package's settings).","recommended":"EPS_Entra_CA_ (the default).","docUrl":"https://invardia.com/docs/eps/settings/Targeting.TargetPrefix.CA/"}},
+    {"key":"Targeting.TargetPrefix.Intune","group":"Targeting","label":"Intune package: the name prefix of new groups","type":"text","maxLength":40,"default":"EPS_Intune_","role":"SuperAdmin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"The prefix new groups of the Intune package get; it must be one of the accepted prefixes. The rename preview shows which groups still carry an older prefix.","enabled":"New groups are named with this prefix.","disabled":"There is always one target prefix; the default is EPS_Intune_.","risk":"Naming only: no group is renamed in this release; the rename preview is read only. Reversible.","requires":"SuperAdmin, on Administration > People & roles > Package access (the package's settings).","recommended":"EPS_Intune_ (the default).","docUrl":"https://invardia.com/docs/eps/settings/Targeting.TargetPrefix.Intune/"}},
+    {"key":"Targeting.AllowedTypes.CA","group":"Targeting","label":"Group types allowed in Conditional Access","type":"text","maxLength":40,"default":"Dynamic,Assigned","role":"Admin","editable":false,"setBy":"Administration > People & roles > Package access (the package's settings, or its kill switch)","info":{"what":"The group types (Dynamic, Assigned, comma separated) the Conditional Access package expects its policies to use. The wrong targeting report lists a policy that uses another type.","enabled":"Only the listed types count as allowed in the report.","disabled":"Both types (the default) are allowed.","risk":"A report setting only: nothing changes in the tenant. Reversible.","requires":"Admin.","recommended":"Dynamic,Assigned (the default).","docUrl":"https://invardia.com/docs/eps/settings/Targeting.AllowedTypes.CA/"}},
+    {"key":"Targeting.Report.CaPilot.Schedule","group":"Targeting","label":"Report schedule: Conditional Access policies in pilot","type":"enum","values":["Off","Daily","Weekly","Monthly"],"default":"Weekly","role":"Admin","info":{"what":"How often the report 'Conditional Access policies in pilot' is made, kept as a file and mailed (the TargetingReports job must be on).","enabled":"Weekly (Mondays, the default), Daily or Monthly: the report is made once in each period.","disabled":"Off: it is made only with Send now.","risk":"Read only: nothing changes in the tenant. The report lists people and devices. Reversible.","requires":"Admin.","recommended":"Weekly.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Report.CaPilot.Schedule/"}},
+    {"key":"Targeting.Report.CaGuidanceGaps.Schedule","group":"Targeting","label":"Report schedule: Conditional Access guidance gaps","type":"enum","values":["Off","Daily","Weekly","Monthly"],"default":"Weekly","role":"Admin","info":{"what":"How often the report 'Conditional Access guidance gaps' is made, kept as a file and mailed (the TargetingReports job must be on).","enabled":"Weekly (Mondays, the default), Daily or Monthly: the report is made once in each period.","disabled":"Off: it is made only with Send now.","risk":"Read only: nothing changes in the tenant. The report lists people and devices. Reversible.","requires":"Admin.","recommended":"Weekly.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Report.CaGuidanceGaps.Schedule/"}},
+    {"key":"Targeting.Report.CaWrongTargeting.Schedule","group":"Targeting","label":"Report schedule: Conditional Access wrong targeting","type":"enum","values":["Off","Daily","Weekly","Monthly"],"default":"Weekly","role":"Admin","info":{"what":"How often the report 'Conditional Access wrong targeting' is made, kept as a file and mailed (the TargetingReports job must be on).","enabled":"Weekly (Mondays, the default), Daily or Monthly: the report is made once in each period.","disabled":"Off: it is made only with Send now.","risk":"Read only: nothing changes in the tenant. The report lists people and devices. Reversible.","requires":"Admin.","recommended":"Weekly.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Report.CaWrongTargeting.Schedule/"}},
+    {"key":"Targeting.Report.CaBreakGlass.Schedule","group":"Targeting","label":"Report schedule: Conditional Access break-glass exclusions","type":"enum","values":["Off","Daily","Weekly","Monthly"],"default":"Weekly","role":"Admin","info":{"what":"How often the report 'Conditional Access break-glass exclusions' is made, kept as a file and mailed (the TargetingReports job must be on).","enabled":"Weekly (Mondays, the default), Daily or Monthly: the report is made once in each period.","disabled":"Off: it is made only with Send now.","risk":"Read only: nothing changes in the tenant. The report lists people and devices. Reversible.","requires":"Admin.","recommended":"Weekly.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Report.CaBreakGlass.Schedule/"}},
+    {"key":"Targeting.Report.IntunePilot.Schedule","group":"Targeting","label":"Report schedule: Intune objects in pilot","type":"enum","values":["Off","Daily","Weekly","Monthly"],"default":"Weekly","role":"Admin","info":{"what":"How often the report 'Intune objects in pilot' is made, kept as a file and mailed (the TargetingReports job must be on).","enabled":"Weekly (Mondays, the default), Daily or Monthly: the report is made once in each period.","disabled":"Off: it is made only with Send now.","risk":"Read only: nothing changes in the tenant. The report lists people and devices. Reversible.","requires":"Admin.","recommended":"Weekly.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Report.IntunePilot.Schedule/"}},
+    {"key":"Targeting.Report.IntuneUnassigned.Schedule","group":"Targeting","label":"Report schedule: Intune objects without assignments","type":"enum","values":["Off","Daily","Weekly","Monthly"],"default":"Weekly","role":"Admin","info":{"what":"How often the report 'Intune objects without assignments' is made, kept as a file and mailed (the TargetingReports job must be on).","enabled":"Weekly (Mondays, the default), Daily or Monthly: the report is made once in each period.","disabled":"Off: it is made only with Send now.","risk":"Read only: nothing changes in the tenant. The report lists people and devices. Reversible.","requires":"Admin.","recommended":"Weekly.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Report.IntuneUnassigned.Schedule/"}},
+    {"key":"Targeting.Report.CoverageGap.Schedule","group":"Targeting","label":"Report schedule: Coverage gap","type":"enum","values":["Off","Daily","Weekly","Monthly"],"default":"Weekly","role":"Admin","info":{"what":"How often the report 'Coverage gap' is made, kept as a file and mailed (the TargetingReports job must be on).","enabled":"Weekly (Mondays, the default), Daily or Monthly: the report is made once in each period.","disabled":"Off: it is made only with Send now.","risk":"Read only: nothing changes in the tenant. The report lists people and devices. Reversible.","requires":"Admin.","recommended":"Weekly.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Report.CoverageGap.Schedule/"}},
     {
       "key": "ProLicenseOpt.UnusedDays", "proFeature": "licence-optimisation", "group": "ProLicenseOpt", "label": "A license counts as unused after this many days without a sign-in", "type": "int", "min": 7, "max": 365, "default": "90", "role": "Admin",
       "info": {
@@ -1262,7 +1478,7 @@
       }
     },
     {
-      "key": "ProPolicyCode.TokenSecret", "proFeature": "policy-as-code", "group": "ProPolicyCode", "label": "Git access key (Key Vault secret)", "type": "text", "maxLength": 300,
+      "key": "ProPolicyCode.TokenSecret", "secretWrite": true, "proFeature": "policy-as-code", "group": "ProPolicyCode", "label": "Git access key (Key Vault secret)", "type": "text", "maxLength": 300,
       "pattern": "^https://[A-Za-z0-9-]{3,24}\\.vault\\.azure\\.net/secrets/[A-Za-z0-9-]{1,127}(/[0-9a-f]{32})?/?$", "default": "", "role": "SuperAdmin",
       "info": {
         "what": "Pro, policy as code: where the Git access key is kept - the address of a Key Vault secret (https://<vault>.vault.azure.net/secrets/<name>). The engine reads it at each push and read; the key itself is never stored, shown or logged by Entra Policy Suite.",

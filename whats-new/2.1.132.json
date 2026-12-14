@@ -1,0 +1,13 @@
+{
+  "version": "2.1.132",
+  "date": "2026-12-14",
+  "type": "fix-only",
+  "summary": "The release checks before wider rollout now handle a newly installed test site.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Release checks handle a new test site",
+      "text": "The speed check before a version goes to all customers no longer waits when a test site was installed after the version customers run today. Your installation is not changed by this version."
+    }
+  ]
+}

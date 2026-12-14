@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Gives Entra Policy Suite's engine the least Exchange right it needs: write the tag attributes (CustomAttribute1-15)
@@ -34,6 +32,8 @@ param(
     [string]$ResourceGroup = '',
     [switch]$RemoveRecipientAdministrator
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Initialize-EpsExchangeTagRole'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)

@@ -1,16 +1,636 @@
 # What's new in Entra Policy Suite
 
+## 2.1.132 · 2026-12-14 · Fix-only
+
+The release checks before wider rollout now handle a newly installed test site.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Release checks handle a new test site** - The speed check before a version goes to all customers no longer waits when a test site was installed after the version customers run today. Your installation is not changed by this version.
+
+## 2.1.131 · 2026-12-14 · Feature update
+
+A reused break-glass sign-in name never moves the protection to another user, and the switched-off bar follows your settings at once.
+
+### New features
+
+- **Reused break-glass sign-in name caught** - When a break-glass account's sign-in name now belongs to another user, the stored account stays protected and you get one High finding. Choose Keep the stored account, or Use the new account instead (SuperAdmin), on Tamper Detection.
+- **Invardia sees the exact code you run** - The hourly status report tells Invardia exactly which code each part of your installation runs, also after a Microsoft base image patch.
+
+### Fixes
+
+- **Switched-off bar follows settings at once** - The bar that lists switched-off settings reads the setting values at every page load, so it is gone on the next page load after the setting is turned on.
+- **Stale accounts: shorter refusal message** - Pro, stale identities: when a break-glass account cannot be checked, the message no longer shows the account's internal key. The key is kept in the run log.
+- **Entra not-found answers read reliably** - When Entra says a user or group does not exist, Entra Policy Suite now recognizes it the same way every time.
+- **Support changes marked in the change history** - A setting changed through the Invardia support link is recorded with the source support in the change history, never as a change made in the web app.
+
+## 2.1.130 · 2026-12-13 · Feature update
+
+Invardia sees whether the web app idles as it should, and tagging keeps working when the break-glass check cannot run.
+
+### New features
+
+- **Web app idle time reported** - The hourly status report now says where the choice between 24x7 and on demand came from, and in how many of the last 24 hours the web app was idle, so a web app that never sleeps is noticed.
+
+### Fixes
+
+- **Tagging goes on when break-glass check fails** - When the break-glass accounts cannot be checked, a tagging run no longer stops. Only the changes that give or take away a break-glass tag wait; every other tag change is written.
+- **Shorter break-glass hold messages** - Messages about a break-glass account that cannot be found in Entra are shorter and say what to do: press Check the tenant in Get Started > Break-glass accounts.
+- **Identity report notes are shorter** - The identity report says in one short line when Exchange Online or Intune is not licensed, which findings are held, and how to read the source again.
+- **AD break-glass accounts found by their SID** - An AD break-glass account is also recognized by its security identifier, so its synced user stays protected under another name.
+- **Clearer reasons when an action is refused** - Make the EPS groups and verify says see the reason above when the reason is already shown, and a refused tamper restore says to correct a synced account's tag in AD.
+
+## 2.1.129 · 2026-12-13 · Security
+
+Break-glass accounts keep the tag that excludes them from every Conditional Access policy, whatever changes around them.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Break-glass accounts keep their tags** - Tagging gives a break-glass account its break-glass tag and otherwise never changes or removes its tags, also after the account is renamed. While a break-glass account cannot be found in Entra, tagging removes the break-glass tag from no one.
+- **Alert when a break-glass account loses its tag** - A break-glass account losing its Break_Glass_Account value is always a High tamper alert, even when Entra Policy Suite made the change. Restoring that alert puts the value back.
+- **Group rules keep break-glass accounts in** - Conditional Access > Groups: a new rule for the break-glass group that a break-glass account would not match, or for an exclusion group that would take a break-glass account out, is refused.
+- **Stale accounts: break-glass accounts protected** - Pro, stale identities: an account is never disabled or enabled when it is a break-glass account, also under another name. When the break-glass accounts cannot be checked, nothing is changed.
+
+## 2.1.128 · 2026-12-13 · Fix-only
+
+Use EPS groups on a Conditional Access policy runs its break-glass check again, and blocked changes say why.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Use EPS groups checks break-glass accounts** - Use EPS groups on a Conditional Access policy no longer stops on "break-glass account could not be resolved": the engine stores each account's id. While one cannot be found, removals from exclusion groups wait.
+- **A blocked change shows its button** - A blocked change now shows its confirm button greyed out, with the reason beside it.
+- **Check the tenant and Strict stand out** - Get Started: Check the tenant stands out while a step is open. The header's Strict note is now a short chip you can read; hover it for the details.
+- **Monitor findings take less room** - Conditional Access: the monitor findings take one line when none is open.
+- **Clearer identity report notes** - The identity report's notes, cards and column headings say what to do next: license or switch on the source, or grant the missing right named in the report.
+
+## 2.1.127 · 2026-12-13 · Fix-only
+
+Removing the CA certificate switches the Key Vault item off, and identity report findings stay listed when a source is stale or not licensed.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **CA certificate removal keeps the Key Vault item** - Removing the CA certificate now switches the Key Vault item off instead of deleting it. Setting it up again switches it back on with the new certificates.
+- **Findings kept when a source is unread** - When Exchange or Intune has not been read for more than 7 days, the identity report lists those findings as "not checked since" that date; when the source is not licensed, as "not known - not checked since" it.
+
+## 2.1.126 · 2026-12-13 · Feature update
+
+Invardia sees which installations wait for the support query's one-time permission, and one doc line is more precise.
+
+### New features
+
+- **Support query state sent to Invardia** - After the next update check that installs nothing, the hourly status report says whether the support query job is in place, waits for its one-time permission, or is off at support level none. Invardia can give that permission unasked.
+
+### Fixes
+
+- **Identity report doc more precise** - The identity report doc says how held AD values are marked when the date of the last read is not known.
+
+## 2.1.125 · 2026-12-13 · Feature update
+
+The page says which kind of update ran, AD findings stay visible when AD was not read recently, and switching off the support link sends one last report.
+
+### New features
+
+- **A clear update notice** - After an update, the page says Entra Policy Suite is restarting and, once it is back, which kind of update ran: a feature update to the new version, or a Microsoft base image patch with no feature changes.
+- **AD findings stay visible** - When the hybrid worker has not read AD recently, the identity report keeps the AD values from the last read, marked "not known since <date>", so findings such as "Disabled in AD, enabled in Entra" stay visible.
+
+### Fixes
+
+- **No action on held AD values** - While AD values are held, they are not sent to your Log Analytics workspace as current data, and the identity report does not accept an action (disable, delete) on a finding that rests on them until AD is read again.
+- **One last report at switch-off** - When you switch off the support link, Entra Policy Suite sends one last status report saying telemetry is off, then sends nothing more while it stays off.
+- **Consistent updates** - During an update, every job and the web app get their new image and version label together, so the security image check always sees a consistent installation.
+- **Lists read in full** - The security image update uses the newest shared updater. Lists of role assignments, permissions and firewall rules are always read in full.
+- **Smaller fixes** - The Support reads page, its button and the Home link say the reads were made through the support query. The Settings page doc lists every settings area and the configuration export and import.
+
+## 2.1.124 · 2026-12-13 · Fix-only
+
+The image-update job runs the code your installation runs.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Image-update job follows each update** - The image-update job now runs the code your installation runs, so each update also updates the image-update job itself.
+
+## 2.1.123 · 2026-12-12 · Feature update
+
+You see every read Invardia made through the support query on a new Support reads page, and What's new and the image update are clearer and sturdier.
+
+### New features
+
+- **Support reads page** - A new Support reads page (Security > Audit > Support reads, linked from Home) shows each read Invardia made through the support query, for every role: when, query, ticket, reason, consent needed, rows, size, outcome, result hash and request id.
+
+### Fixes
+
+- **Each release listed once** - What's new lists each release once, by its own version. Security updates are named by Microsoft's image on Security > Release timeline.
+- **A sturdier image update** - On Pro, trial and opted-in Community installations the image-update job checks every 15 minutes and moves to a newer Microsoft image Invardia signed for your ring and version; job lists are read in full.
+- **Clearer Hybrid worker page** - The token protection text names the accounts in words. The page warns that a worker name still belongs to an earlier installation only after the old worker has stopped reporting and the new one has been refused for 30 minutes.
+- **More facts for Invardia** - The heartbeat reports your telemetry setting and whether the mail sender's right is limited to its mailbox. "Send the last run of each version to Invardia" is now on by default; a SuperAdmin can switch it off in Settings.
+- **Support query job state** - A new setting, off by default, is ready for when Invardia's heartbeat takes the support query job's state; this version sends nothing.
+
+## 2.1.122 · 2026-12-12 · Feature update
+
+Your Microsoft base images stay current by themselves, and support changes and updates are judged more reliably.
+
+### New features
+
+- **Base images kept current** - An installation connected to Invardia keeps its Microsoft base images current through Invardia's shared image update every 15 minutes, as its existing update identity; the engine identity only reads the install key. No new identity, no new permission.
+- **Worker state in the Invardia portal** - Invardia's portal shows each hybrid worker's token protection and drain state, as your installation reports them in its heartbeat.
+- **Portal link in alert mails** - The guard hold, targeting safety-stop, tamper and report alert mails end with a link to your environment's details and history in the Invardia portal, when the environment is known.
+- **A Get Started documentation page** - The documentation has a Get Started page of its own: the steps, Previous / Save & next, How to fix and the daily reminder mail.
+- **A network list for your network team** - A private installation's Get Started page lists the hosts each subnet must reach and the DNS it needs - the installer's own list - with a Copy button.
+
+### Fixes
+
+- **Clearer worker and guard texts** - The Hybrid worker page explains token protection, and names a worker re-installed under a new identity with its fix. The guard help says when a change waits: a person's Apply or undo over the limit waits for a SuperAdmin.
+- **Sturdier support changes and sessions** - A support request for another installation, or one already used, is refused before anything is queued. A close from the Invardia support app is final, and a rolled-back change keeps its audit detail.
+- **More reliable feature updates** - The rights a new version adds are read live before it installs, without downloading it again on every check, and the update's waiting state is kept reliably. A Microsoft base-image patch is never held once its package confirms it.
+- **Fewer false job failures** - When the settings database briefly does not answer, the support access job tries again in the same run. It shows as failed on the third such run in a row, or when its earlier runs cannot be read either.
+- **Smaller fixes** - The Release timeline's Base image column never shows an Entra Policy Suite version; script help shows with Get-Help; the installer's waiting stop uses exit code 10; Invardia support sees your sign-in layer and each failure's first error line.
+
+## 2.1.121 · 2026-12-11 · Feature update
+
+Support changes need a request Invardia signs for your installation, and a private install lists its network needs first.
+
+### New features
+
+- **Signed support changes** - A support change from Invardia runs only on a request Invardia signs for your installation, and each request is used once. Invardia can end an open support session; an ended session (each has its own session id) stays closed.
+- **Network needs before a private install** - A private install lists, before it creates anything, which hosts each subnet must reach without TLS inspection and which DNS it needs.
+- **Token protection** - On its own server, only the hybrid worker's own accounts can get the server's managed identity token; the worker's hourly update keeps this in place, and the Hybrid worker page shows its state per worker.
+
+### Fixes
+
+- **Updates wait for a missing right** - A feature update waits while a right the new version needs is missing; the run names it and its setup step, and the update installs once Invardia support grants it. Security releases and Microsoft base-image patches are never held.
+- **Drain wait you choose** - Drain offers a wait of 15, 30, 60 or 120 minutes.
+- **Clearer Notifications** - An Admin sees Change greyed with "needs: SuperAdmin" on a SuperAdmin's row, and "Saved" stays after a reload.
+- **Clearer names** - One name per guard ("Mass tag overwrite" for the tagging hold), "Token protection" on the Hybrid worker page, "Base image" on the Release timeline, and "Sign-in impact" in its mail.
+- **Last SuperAdmin kept** - The last SuperAdmin cannot be removed or demoted.
+
+## 2.1.120 · 2026-12-11 · Feature update
+
+Drain the hybrid worker before patching its server, and see the impacted users in the CA Policy Analyzer mail.
+
+### New features
+
+- **Drain the hybrid worker** - Before you patch the worker server, drain it: it takes no new work and lets running jobs finish. The page then says drained, safe to patch. Undrain resumes it.
+- **Impacted users in the mail** - The CA Policy Analyzer mail names the impacted users when there are fewer than 50, and links straight to the full list when there are more.
+
+### Fixes
+
+- **One word for a hold** - A run held by a safety limit is shown as Held everywhere.
+- **Notifications save at once** - Save on Notifications applies without a second confirmation, and only a SuperAdmin can change a SuperAdmin's notifications.
+- **Safer update queue** - The update job runs only its known start messages and reads its own queue with its own identity.
+
+## 2.1.119 · 2026-12-11 · Feature update
+
+Guards hold only real damage, the menu is simpler, and each person can choose their notifications.
+
+### New features
+
+- **Notifications per person** - Under Alerts & reports, choose per person the page the mail button opens, each mail type on or off, and the lowest alert severity.
+- **A simpler menu** - At most four tabs per area. Runs, Guards and Jobs are under Home; Audit and Identity Gaps are under Security. Old links still work.
+- **Parts after an update** - Guards shows each part as Testing after an update that changed it, and Stable after 3 good days.
+
+### Fixes
+
+- **Guards only hold real damage** - A tagging run with many changes runs and warns; large tag overwrites wait for a SuperAdmin while Entra fills the groups. A tenant-wide removal holds only the removals.
+- **Your time zone in mails** - Report and alert mails show times in your installation's time zone, with the zone named.
+- **Release timeline** - An image-only security update is named by Microsoft's base image.
+
+## 2.1.118 · 2026-12-10 · Feature update
+
+Each change uses its own sign-in proof, updates are asked for more reliably, and the Sync wording is used everywhere.
+
+### New features
+
+- **Sync wording everywhere** - The target groups alert, its mail and its check say "out of sync", the same words as the Sync status.
+
+### Fixes
+
+- **Sign-in proof on every change** - Each change uses its own sign-in proof. A request refused for your role can be sent again.
+- **Update now** - The engine asks for an "update now" on every check while updates are on, and records why when it cannot.
+- **Job run limits** - The setup control now shows the measured value instead of "unknown".
+- **Lighter spot-check** - The target group spot-check looks at a sample instead of every user and device.
+- **Checked downloads** - The configuration scripts and the hybrid worker installer check the release they download before they run it.
+
+## 2.1.117 · 2026-12-10 · Feature update
+
+Pick a person from a list in every person field, safer sign-in proof for each change, and more control over Targeting Packages.
+
+### New features
+
+- **Pick a person everywhere** - Every field that names a person - break-glass account, alert recipients, second approvers, test user, trace - has a search list. You can still type an address.
+- **Groups on notice mails** - Alerts about runs and the hybrid worker can go to a mail-enabled group or an outside address. Mails with tenant data still go only to people with a role, and a refused recipient is named with the reason.
+- **Hand-picked members with an end date** - In a Targeting Package you can give a hand-picked member an end date; the member is taken out after that date.
+- **Your own words in group names** - A SuperAdmin can set the words a Targeting Package uses in group names, for example a Danish name for a language.
+- **Devices matched between Intune and Entra** - Targeting matches Intune devices to Entra devices and flags devices enrolled twice and shared devices.
+
+### Fixes
+
+- **Configuration scripts sign in again** - Export-EpsConfig and Import-EpsConfig failed to sign in with "Cannot validate argument" since 2.1.89. Fixed. Until now, import and export in the web app worked.
+- **Scripts match your version** - The configuration scripts download the version your installation runs, so an import works before the version is public.
+- **Sign-in proof per change** - Each change needs its own sign-in proof. A refused change shows the reason instead of asking you to sign in again.
+- **Strict mode only warns** - After an engine update, Strict mode lists unusual changes under Data quality with what to check. It never lowers a limit or stops work.
+- **Installer message** - A wrongly formed enrollment key now gets the installer's own message.
+
+## 2.1.116 · 2026-12-10 · Security
+
+The engine image no longer carries unused developer tools from Microsoft's image; one of them held a library with a known security issue.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Smaller, safer engine image** - The engine image no longer carries the developer tools from Microsoft's image. They were never used, and one of them held a library with a known security issue.
+
+## 2.1.115 · 2026-12-10 · Feature update
+
+Safer sign-in evidence for changes, private installs that finish on their own, and your own root certificates with the shared Invardia wording.
+
+### New features
+
+- **Root certificates: same words everywhere** - The setup script, Settings, Home, the alerts and the network check use the same words for your own root certificates as every Invardia product.
+
+### Fixes
+
+- **Stronger proof of who asked** - How a change waiting to run proves who asked for it was strengthened. Requests waiting during the update must be asked again.
+- **Private install: existing network link** - A private install uses an existing DNS zone link to its network, whatever its name, instead of stopping.
+- **Private install: check image** - A private install imports its network check image by itself and leaves the registry as private as before.
+- **Removing your root certificates** - Removing your root certificates now deletes them, and setting them up again restores and replaces them.
+
+## 2.1.114 · 2026-12-09 · Feature update
+
+Fewer stops and quieter alerts: only a change that cannot heal by itself waits for a review, and the tenant check is quieter and faster.
+
+### New features
+
+- **Faster tenant check** - Check the tenant reads Microsoft Graph in batches of 20, several at once.
+
+### Fixes
+
+- **Unused groups fill at once** - A group no policy or Intune object uses is filled without a safety stop. Since 2.1.111 this did not work.
+- **Only changes that cannot heal wait** - Only a mass removal from a group a policy uses, emptying such a group, or a break-glass change waits. Additions are written, logged and can be undone.
+- **Fewer Action needed mails** - At most one Action needed mail a day, listing every held change. A stop of every write in the tenant still mails at once.
+- **Data quality alert** - The alert no longer warns about normal work. It warns when the objects read drop or jump, or failures rise, and says why.
+- **Quieter Get started** - An empty group is no longer flagged. A break-glass account is no longer flagged for a password policy EPS cannot read.
+
+## 2.1.113 · 2026-12-09 · Feature update
+
+A private install behind TLS inspection can trust your own root certificates, kept outside the image and watched for expiry.
+
+### New features
+
+- **Your own root certificates** - For a private install whose firewall inspects TLS, Invardia sets up your own root certificates with you. They stay in place on every update.
+- **Certificates on Settings** - Settings shows whether your own root certificates are on, with each subject, thumbprint and expiry date.
+- **Expiry warnings** - Home and the alert mails warn 30, 14 and 7 days before a certificate expires, and when it has expired. One mail per step.
+
+### Fixes
+
+None in this version.
+
+## 2.1.112 · 2026-12-09 · Feature update
+
+Switch each Conditional Access policy and Intune object between EPS groups and Entra dynamic groups, move Intune objects through pilot stages, and see exact member gaps.
+
+### New features
+
+- **Use EPS groups per policy** - Every Conditional Access policy and Intune object can switch to EPS groups and back to Entra dynamic groups from its own Actions menu, with a plan, one confirm, a backup and a read-back.
+- **Intune pilot stages** - Move an Intune object to Pilot 1, 2, 3 or Production, unassign groups, or roll back the last change. The install intent and assignment filter are kept.
+- **Targeting on the policy page** - Each policy page shows its groups, who fills them, members, expected members and the gap. The policy list has a Groups column and filter.
+- **Exact member gaps** - The groups list shows expected, Entra dynamic and EPS group members with their gaps side by side. Compare twins lists who differs, with export.
+- **Assigned filter in Intune** - Filter Intune objects by not assigned, assigned to EPS groups or to Entra dynamic groups. Every tile is a filter.
+
+### Fixes
+
+- **Match means no gap** - Match is shown only when the members are exactly as expected. A small difference is shown as such, never green.
+- **No bulk migration** - Move to EPS groups no longer migrates or rolls back in bulk. A policy moves on its own, from its Actions menu.
+
+## 2.1.111 · 2026-12-09 · Feature update
+
+Faster pages and fewer stops and clicks: groups nothing uses fill by themselves, no reason boxes, and several safety stops can be let through at once.
+
+### New features
+
+- **Pages load faster** - The web app answers several requests at once, and each page asks for its data only once.
+- **Let several safety stops through** - On Safety stops, tick the stops you want and let them through together, with one preview and one click.
+- **Why a run stopped, on the run** - A run stopped by a safety limit lists its stops on its own page, with "Let it through once" and "Change the limit".
+- **First-fill review can be switched off** - A new setting decides whether a group waits for a review the first time Entra Policy Suite fills it.
+
+### Fixes
+
+- **Unused groups are not held** - A group that no policy or Intune assignment uses fills without safety stops. Stops already open on such groups close by themselves.
+- **No reason boxes** - Changes no longer ask for a reason. You still see the plan and confirm with one click.
+- **Strict mode only warns** - After an update, strict mode no longer halves the limits. It marks runs that would have stopped instead.
+- **Membership runs show the right mode** - Membership runs showed "Preview only" while Entra Policy Suite was filling groups. They now show what they did.
+
+## 2.1.110 · 2026-12-09 · Feature update
+
+Home opens in about a second, Conditional Access shows what differs from its template, and group work takes far fewer clicks.
+
+### New features
+
+- **Home opens at once** - Home's numbers are worked out after each run and kept, so the page opens in about a second. Each tile shows when its number was last updated.
+- **See what differs from the template** - "differs" on the Conditional Access list opens each setting that differs, the template's value, yours and what to do, with a button to make it like the template.
+- **Accept a break-glass finding** - A SuperAdmin can accept a break-glass finding for 90 days with a reason. It comes back by itself when the policy changes.
+- **Delete groups nothing uses** - Groups that no policy or Intune assignment uses can be ticked and deleted together. Each is saved first and can be restored for 30 days.
+- **A held run can be released from Guards** - When a guard holds a run, a SuperAdmin can release it from the Guards view. This is now on by default.
+
+### Fixes
+
+- **Fewer break-glass false alarms** - A policy that cannot reach the break-glass accounts, such as one for a single service account or one that only blocks device code flow, is no longer reported.
+- **Select many groups at once** - Group actions take any number of groups, "Select all shown" ticks every row the filter shows, and ticking a row no longer jumps to the top.
+- **Used groups are managed** - A group a policy or Intune assignment uses is managed even when its name does not follow the naming. It keeps its name.
+- **Named locations with the same name** - When two named locations share a name, the run no longer fails. Operations > Named locations lists the duplicate with a button to remove it.
+- **Invardia support can change diagnostic settings** - During an open support session, Invardia support can change a short, fixed list of diagnostic settings. Every change is logged and mailed to your admins.
+
+## 2.1.109 · 2026-12-08 · Feature update
+
+Mails for held runs and unusual numbers are on by default, and a named location that is too large for Microsoft is reported clearly.
+
+### New features
+
+- **Held-run and data quality mails on by default** - The mail when a guard holds a run and the daily Data quality alert mail are now on by default. You can switch each off in Settings.
+
+### Fixes
+
+- **Named location too large** - A service tag with more IP ranges than Microsoft allows in one named location is no longer sent. Its named location keeps its ranges, and the run says which tag to replace with a smaller one.
+- **Clearer error codes** - A failed named-location write and a job that could not be started now have their own error codes with what to do, instead of an unclassified error.
+
+## 2.1.108 · 2026-12-08 · Feature update
+
+Home opens with fact tiles, and every alert and report mail has a link that opens the result.
+
+### New features
+
+- **Fact tiles on Home** - Home now starts with tiles for tagging, identity gaps, Conditional Access, guard holds, job health and the version with its update ring. Each tile opens its page. A fact that could not be read says unknown.
+- **Open the result from the mail** - Each alert and report mail now carries a link, Open in the web app, that opens the result directly. The CA Policy Analyzer mail opens the analysis itself.
+
+### Fixes
+
+- **Missing group named in a tagging rule** - A tagging rule that names an Entra group that does not exist now tells you which rule and group to fix, instead of a source that could not be read.
+- **Rollback is installed** - If Invardia releases an older version as a rollback, your install now takes it.
+- **Old images cleaned up** - The update job's clean-up of old images also removes a locked image: it unlocks it first, then deletes it, and says so in the update log.
+- **Web app restarts reported** - Invardia now sees when your web app restarts or fails its health check, so a restart loop is noticed early.
+
+## 2.1.107 · 2026-12-08 · Feature update
+
+The web app no longer restarts while a busy page loads, and the identity report says when a device view's result is unknown.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Web app stays up while pages load** - A page now sends at most four requests at a time, so the web app's health check is not stuck behind them, and Azure waits longer before it restarts the web app. Updates apply this.
+- **Unknown device views in the identity report** - When the device list could not be read, a device view says its result is unknown since the last read: in the menu, on the gap cards and in its export. It is never shown as nothing found.
+- **Support link reports on by default** - The setup report, data health verdict and held-run records are on by default (Settings > Invardia support link). The setup report is sent; the other two once Invardia accepts them.
+- **Switched-off bar shows only what matters** - The yellow bar lists only what someone switched off that normally runs, never a feature that is off by default. Hide it; it comes back when its list changes.
+
+## 2.1.106 · 2026-12-08 · Feature update
+
+Rights that are not needed are no longer shown as missing, the identity report keeps its readable columns, and the service-tag named locations read Microsoft's file again.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Write rights not needed in Preview** - A tagging write right is needed only when something writes. In Preview, or with the feature off, Optional components and the rights check say not needed instead of missing. A right you still hold is kept.
+- **Identity report without Exchange or Intune** - When Exchange or Intune refuses the engine, the identity report is still written. Only the mailbox type or device columns keep their last read values, with that date, for up to 7 days; after that they show as unknown.
+- **Service-tag named locations** - The named-locations job reads Microsoft's published service-tag file again. When no service-tag source can be read, nothing is changed and the run says so with its own code.
+
+## 2.1.105 · 2026-12-08 · Feature update
+
+The identity report no longer fails when the Exchange right is missing, and Get Started asks for a write right only when something writes.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Identity report without the Exchange right** - When Exchange refuses the engine (its Exchange right is missing), the identity report no longer fails. The run is marked partial, the last complete report stays, and the log names the right and the command that grants it.
+- **Write rights only when something writes** - Tagging in Preview writes nothing, so Get Started no longer lists the tagging write rights as missing. They are needed when you choose Apply, and the setting then asks for the grant first.
+- **Smaller fixes** - A job started without work now says so as a warning. The Install new versions text says exactly what the off setting still reads. A value that can never be stored is removed and recorded as refused.
+
+## 2.1.104 · 2026-12-07 · Feature update
+
+Your install stays patched on the version it runs, and a setting that writes in your tenant tells you the missing right before you save.
+
+### New features
+
+- **Security patches for the version you run** - Your install, Community or Pro, gets Microsoft's security patches on the version it runs, without waiting for a code update. This starts as soon as Invardia serves these patches.
+- **The right is checked before you save** - When you switch on a setting that writes in your tenant, such as tagging Apply or automatic restore, the missing right is named first. You see how to grant it, and nothing is saved.
+- **EPS-assigned groups** - Targeting Groups is now called EPS-assigned groups in the menu and the docs. Nothing else changes.
+- **System Documentation** - Administration > System Documentation shows your install's resources, identities and rights in one report, made by the nightly update. You can export it as PDF or JSON.
+- **Guards and job progress** - Operations > Guards shows what a guard holds and the data quality checks; their mails stay off until you switch them on. The Jobs page shows a progress bar for each running job.
+
+### Fixes
+
+- **Smaller fixes** - Your install takes its update ring from Invardia's record, and a license that could not be installed is shown on the License page. Deleting a group checks its live Intune use first.
+
+## 2.1.103 · 2026-12-07 · Feature update
+
+Entra Policy Suite works out of the box and moves your groups from Entra dynamic to EPS-filled, step by step.
+
+### New features
+
+- **Works out of the box** - Tagging (Preview), the tamper monitor, the CA analyzer and monitor, the identity report and targeting reads and reports are on by default; your own settings stay. Automatic restore starts on new installs only; Get Started recommends it.
+- **One switch: EPS fills groups** - Off by default, so Entra dynamic rules fill your groups. Switched on, EPS fills its assigned groups from conditions, protected by one guard set: holds on big changes, never empty, first fill previewed, break-glass kept, undo.
+- **Move to EPS groups** - A new page takes you from Entra dynamic groups to EPS-filled groups in four clicked steps: build the twins, verify the members match, move CA and Intune, pause the old groups. One-click rollback.
+- **Manage groups** - Delete, pause and resume groups, several at once, and rename them to the new prefix, each with a plan first and a read-back.
+- **Work starts when there is work** - A save, commit, Run now or a finished job wakes the engine at once; the timer only remains for scheduled starts and the check for new users and devices.
+
+### Fixes
+
+- **Smaller fixes** - A throttled run is shown as throttled, not failed, and a failed AD write is tried again once its cause is fixed. The hybrid worker page says when the worker updates itself and only warns when it missed.
+
+## 2.1.102 · 2026-12-07 · Feature update
+
+Get Started is now a real step-by-step wizard, and a private network install tells you exactly what your firewall must let through.
+
+### New features
+
+- **Get Started wizard** - Each step shows the real fields and buttons, so you set things up inside the step: Previous, Save & next or Save & exit. A step is done when the data says so; the step is in the address.
+- **Firewall and TLS inspection** - When a firewall inspects or breaks HTTPS, the installer and its check from inside the network now say so, name the host and list what to allow and exclude from TLS inspection.
+- **New users and devices tagged within minutes** - New users and devices are tagged within minutes: Entra Policy Suite reads only what changed in Entra and tags those; the daily full run still checks everyone.
+- **Break-glass exclusions in one click** - Get Started shows one button for the policies that do not leave out your break-glass accounts: see the plan, then apply it, each policy backed up and read back. CA095-CA099 get no exclusion in production.
+
+### Fixes
+
+- **A saved change shows when it is applied** - After a save the page follows it: Saving, Applying, then Applied with the result, or why it was not done. It no longer promises 5 minutes; most changes apply within a minute.
+- **Smaller fixes** - An update that installs a new version is no longer reported as stuck. An export too big for the page is refused at once, so the web app keeps answering.
+
+## 2.1.101 · 2026-12-07 · Fix-only
+
+Pages load quickly again, and still show which settings are switched off.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Pages load quickly again** - The bar naming what is switched off is now prepared in the background about every 15 minutes and after each settings change, so pages no longer wait. After the update it appears within 5 minutes.
+
+## 2.1.100 · 2026-12-07 · Fix-only
+
+An install in a private network finishes from anywhere: its checks and database setup run inside the network.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Private network installs** - In a private network the DNS check and the database setup run inside the network, started through Azure. The machine running the installer no longer needs to reach the private addresses, and a re-run continues from the first missing step.
+- **What the network blocks** - At the end the installer lists each destination the network blocked, with source, destination and port, and says when the network's DNS servers cannot resolve a public name.
+
+## 2.1.99 · 2026-12-07 · Feature update
+
+Create and fill your targeting groups from Entra Policy Suite, with a condition configurator, and see on every page which setting is off.
+
+### New features
+
+- **Create targeting groups** - Under Targeting Groups > Definitions you create a group's Dynamic group, its Assigned group or both. Entra Policy Suite fills an Assigned group itself, at once, where Entra can take up to a day in a large tenant.
+- **Condition configurator** - Per group you choose the dimensions and, for each, the condition (equals, contains, starts with and more) and the values. The page shows the group name, the Entra rule and the expected members while you edit.
+- **Which setting is off** - Every page shows at the top which setting, switch, licence or grant it depends on is off, what that stops, and where an Admin turns it on.
+- **Passkey rollout scope** - Choose which personas the passkey rollout counts, take single people out or put them in, and see who outside the scope already has a passkey.
+- **Smaller new features** - Export Excel next to every Export CSV; Mail this for reports and alerts; custom packages; Change targeting on a policy; Remove a hybrid worker that no longer reports.
+
+### Fixes
+
+- **Expected members for groups on your tags** - Groups whose rule reads your tags (for example extensionAttribute6 or 7) show their expected members again; one account without extension attributes no longer blocks the count.
+- **A group that does not exist** - A tagging rule on a group that does not exist counts as not a member again, and the run names the group, instead of leaving the tags unchanged.
+- **Dimensions page, filters and loading** - The Dimensions page loads, the column filters show their values, every page says Loading until it is drawn, and a request that fails is named.
+- **Clearer names** - The menus are now Targeting Groups and Identity Gaps; Tamper Detection of Attribute Changes and License optimization (disabled users or no sign-in) are named for what they show. Old links still work.
+
+## 2.1.98 · 2026-12-07 · Fix-only
+
+The docs describe the Rules and Tag values pages as they work now.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Rules and Tag values pages in the docs** - The docs describe the one-row-per-rule view of the Rules page and the Tag values page with users and devices apart and the overview of extension attributes.
+- **Time zone and update checks in the docs** - The docs say the time zone is picked from a list, and that a busy update check waits for the next scheduled check.
+
+## 2.1.97 · 2026-12-06 · Feature update
+
+Rules imported from v1 run in your CSV order again, and tagging runs stopped by the safety limit because of the old order clear by themselves.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Imported v1 rules back in CSV order** - Rules imported from v1 with 2.1.93 or older run in your CSV order again, top to bottom, first match wins. Rules made in the app or moved by hand keep their place.
+- **Stopped tagging runs clear by themselves** - After the update, the next tagging run is a Preview that writes nothing. When it finds no mass change, the runs stopped by the safety limit are closed; a real mass change stays stopped.
+- **Package roles apply everywhere** - Package roles and licence checks apply to every way a page's data is reached, including large exports and the Conditional Access steps of Get Started.
+- **Clearer database setup reports** - When your SQL database refuses a step of the database setup, the report to Invardia support names the step and the SQL error.
+
+## 2.1.96 · 2026-12-06 · Feature update
+
+Menus by area with Get Started first, Conditional Access and Intune by package role, a reason for every tenant change, and expected members for almost every Targeting group.
+
+**Action needed:** If you call the API from scripts, send a reason with every call that changes the tenant.
+
+### New features
+
+- **A reason for every change to your tenant** - Every change to your tenant needs a reason, in the app and in the API for scripts. A call without one is refused with "a reason is needed".
+- **Menus by area** - Get Started comes first with its count of open steps, then Home, Conditional Access, Intune, Tagging, Targeting, Identity, Operations, Administration, Security and Help. Old links open the page in its new place.
+- **Conditional Access and Intune by package role** - Conditional Access and Intune pages and actions follow the package role; the lower of the app role and the package role counts. A package with nobody named narrows nothing. Pick people and groups from the directory.
+- **Pilot this policy and Intune waiting requests** - Each Conditional Access policy row has Pilot this policy. Intune > Waiting requests lists changes waiting for the one-time write grant; the person who asked runs them once the grant is given.
+- **Large exports in the background** - An export of more than 20,000 rows is built by the engine and downloads on the page when ready, so the app keeps answering. Pages and labels use plain words, and tables page through large results.
+
+### Fixes
+
+- **Expected members for almost every group** - The targeting sync now reads every attribute the shipped group rules use, such as the enrollment profile, management type, device IDs and the extension attributes, so expected member counts are shown for nearly all managed groups.
+- **A first sync is not a mass change** - The first read of users and devices, or after new attributes are added, only sets the starting point. A stop such a read raised in 2.1.95 is marked safe to release; a SuperAdmin releases it.
+- **A stuck hybrid worker is ended and shown** - A worker cycle stops taking new work after 25 minutes and is ended after 35. The Overview, Jobs and the Hybrid worker page say when a worker task hangs and since when.
+- **Safer changes** - A scoped Apply or undo is measured against the last full Apply, a change over the limit needs a SuperAdmin, and a Conditional Access change that was sent but not confirmed can be rolled back.
+- **Smaller fixes** - Jobs added by updates start from their queues, each AD tag change is tied to its AD user, a licence must name Entra Policy Suite, and the changes monitor recovers by itself.
+
+## 2.1.95 · 2026-12-06 · Feature update
+
+The Targeting page loads, clearer menus by area, and jobs added by an update are created automatically.
+
+### New features
+
+- **Clearer menus by area** - Conditional Access, a new Intune menu and Targeting each have their own menu: policies and groups under Conditional Access, Intune groups and assignments under Intune, the packages under Targeting. Old links still work.
+
+### Fixes
+
+- **The Targeting page loads** - The Targeting page no longer fails to load. The targeting content is read once when the web app starts, every targeting call answers in plain words, and an empty page says how to switch the sync on.
+- **Jobs added by an update are created automatically** - The jobs a new version adds are created by the update, with their queues and the rights on them, when the update identity may do so. Otherwise the update log names the missing right.
+
+## 2.1.94 · 2026-12-06 · Feature update
+
+Targeting Groups for Conditional Access and Intune, the v1 CSV row order, and rule priority.
+
+### New features
+
+- **Targeting Groups for Conditional Access and Intune** - Build Conditional Access and Intune packages from dimensions. Dynamic and Assigned groups sit side by side with the same members. Everything is off or a dry run until you switch it on.
+- **A group grid with filters and saved views** - Filter the groups and save your views, compare twin groups, list and export the members, and see why a member is in scope.
+- **Policy guidance and Intune linking** - Each package shows Conditional Access guidance as Minimum, Recommended and Optional, with a break-glass check. Intune objects show their assignments and filters, and a linking wizard with presets connects them.
+- **A membership engine with previewed operator actions** - The membership engine runs in Auto or Manual mode. Switching to Assigned groups and rolling back are operator actions with a preview first.
+- **Package access, approvals, reports and names** - Each package has access roles and a second approver. Reports go out by mail and as a stored file. New names start with EPS_Entra_CA_ or EPS_Intune_, use underscores only, and a read-only preview shows renames.
+
+### Fixes
+
+- **The v1 import keeps the CSV row order** - The v1 import keeps the row order of the CSV file by default, so the first matching row wins, as in v1.
+- **Tagging rules show their Priority** - Tagging rules show their Priority, the processing order, in the list and the grid, and you can move a rule up or down.
+
+## 2.1.93 · 2026-12-06 · Feature update
+
+A 60-day trial, and the identity report on large Exchange tenants.
+
+### New features
+
+- **Start a 60-day trial** - You choose the edition when you install: Community, Trial or Pro. A trial asks Invardia for its license right after the install; after 60 days the Pro features switch off and nothing is deleted.
+- **Community and trial pages in the docs** - The docs explain the Community edition's scripts and how to start a 60-day trial.
+
+### Fixes
+
+- **Identity report on large Exchange tenants** - Every page of a large tenant's Exchange recipients is read, so the identity report no longer fails on the second page. The run log names each page.
+- **Database auditing without a filter** - Database auditing with no filter is set without an empty filter, which Azure refuses.
+
 ## 2.1.92 · 2026-12-05 · Feature update
 
 Get Started as a step-by-step guide, Settings one area at a time.
 
 ### New features
 
-- **Get Started as a step-by-step guide** - Get Started is first in the menu with the number of required steps still open. Each step has its own fields and Save & next; each check names what is missing, worst first, with how to fix it.
-- **Settings one area at a time** - Settings shows one area at a time with quick links and a search across all areas. After each save it shows the value read back. Every setting links to Read more on invardia.com.
+- **Get Started as a step-by-step guide** - Get Started is first in the menu and shows how many required steps are open. Each step has its own fields and names what is missing, worst first, with how to fix it.
+- **Settings one area at a time** - One area at a time, with quick links and a search across all areas. After each save it shows the value read back. Every setting links to Read more on invardia.com; every script command has What does this script do?
 - **Tag types in the v1 structure** - Users and devices apart, one row per rule, the extension attribute shown clearly, values and fallbacks under More info. Pickers for people and groups search a list the engine keeps.
 - **Setup reminder mail** - A daily mail lists required setup steps not done yet. On an existing install, steps new in this version join it 14 days after the update. The Overview names the next step to finish.
-- **Install and identity report** - The install parameter is now -UpdateRing (-Ring still works), and the install registers the Azure resource providers it needs. The identity report also follows owners of groups managed with PIM for Groups.
+- **Install and identity report** - The install now sets up everything it needs in Azure by itself and waits until it is ready; the update ring setting has a clearer name. The identity report follows owners of PIM for Groups groups.
 
 ### Fixes
 
@@ -113,18 +733,6 @@ None in this version.
 
 - **What's new for 2.1.84 corrected** - What's new for 2.1.84 no longer says that 2.1.82 is listed as fixes only. 2.1.82 is listed as a feature update.
 
-## 2.1.85.1 · 2026-12-03 · Fix-only
-
-A security update from Microsoft.
-
-### New features
-
-None in this version.
-
-### Fixes
-
-- **Security update from Microsoft** - Your installation runs on Microsoft's newest security update (.NET 10.0.15). Nothing else changes.
-
 ## 2.1.85 · 2026-12-03 · Fix-only
 
 Two help page sentences say plainly what happens.
@@ -151,18 +759,6 @@ None in this version.
 - **Prepare the hybrid worker server** - The hybrid worker page now says how to build a server for the worker, and how to join it to your domain by hand.
 - **Help pages corrected** - The Settings, Jobs and runs, and Install pages are corrected where they did not match the product.
 - **What's new reworded** - What's new for 2.1.75 to 2.1.81 is reworded to say what changed.
-
-## 2.1.83.2 · 2026-12-02 · Fix-only
-
-A security update from Microsoft.
-
-### New features
-
-None in this version.
-
-### Fixes
-
-- **Security update from Microsoft** - Your installation runs on Microsoft's newest security update (.NET 10.0.15). Nothing else changes.
 
 ## 2.1.83 · 2026-12-01 · Feature update
 
@@ -432,30 +1028,6 @@ None in this version.
 
 - **Names table shows earlier names** - The install guide's table of names now shows the standard name, the earlier name an install made before 2.0.55 may still use, and the identity of each part. The 2.1.59 notes now say what that version fixed.
 
-## 2.1.62.2 · 2026-11-23 · Fix-only
-
-A security update from Microsoft.
-
-### New features
-
-None in this version.
-
-### Fixes
-
-- **Security update from Microsoft** - Your installation runs on Microsoft's newest security update (.NET 10.0.15). Nothing else changes.
-
-## 2.1.62.1 · 2026-11-23 · Fix-only
-
-A security update from Microsoft.
-
-### New features
-
-None in this version.
-
-### Fixes
-
-- **Security update from Microsoft** - Your installation runs on Microsoft's newest security update (.NET 10.0.15). Nothing else changes.
-
 ## 2.1.62 · 2026-11-23 · Fix-only
 
 The security pack lists only the product's own identities.
@@ -479,18 +1051,6 @@ None in this version.
 ### Fixes
 
 - **Jobs docs explain stopped job runs** - The Update job's description says that a job run which has stopped working is stopped so the update can go on, and that a run which still writes to its log is never stopped.
-
-## 2.1.60.1 · 2026-11-23 · Fix-only
-
-A security update from Microsoft.
-
-### New features
-
-None in this version.
-
-### Fixes
-
-- **Security update from Microsoft** - Your installation runs on Microsoft's newest security update (.NET 10.0.15). Nothing else changes.
 
 ## 2.1.60 · 2026-11-21 · Fix-only
 
@@ -553,18 +1113,6 @@ None in this version.
 - **Unused sign-in code removed** - The code of the earlier sign-in, unused since Microsoft's built-in sign-in took over, is gone from the install and the update. Your installation is not changed.
 - **A support code on every failed run** - A job run that does not end OK now names a stable code, so Invardia support can tell you the cause and the next step without reading logs.
 - **Corrected help pages** - The install and security pages describe Microsoft's built-in sign-in, and the tamper monitor page says when an accepted change closes.
-
-## 2.1.55.1 · 2026-11-19 · Fix-only
-
-A security update from Microsoft.
-
-### New features
-
-None in this version.
-
-### Fixes
-
-- **Security update from Microsoft** - Your installation runs on Microsoft's newest security update (.NET 10.0.15). Nothing else changes.
 
 ## 2.1.55 · 2026-11-16 · Security
 
@@ -877,31 +1425,6 @@ None in this version.
 ### Fixes
 
 - **A stopped update is reported right away** - When an update stops while preparing the new version, your installation now tells Invardia support right away, not at its next scheduled report up to four hours later.
-
-## 2.1.28.2 · 2026-11-14 · Fix-only
-
-Security update for the sign-in page.
-
-### New features
-
-None in this version.
-
-### Fixes
-
-- **Sign-in page on Microsoft's security release** - The sign-in page in front of the web app runs on Microsoft's newest security release of ASP.NET Core (10.0.15). Nothing else changes.
-- **The previous security update installs** - Version 2.1.28.1 could not be installed and your installation kept its version. This version installs.
-
-## 2.1.28.1 · 2026-11-14 · Fix-only
-
-Security update for the sign-in page.
-
-### New features
-
-None in this version.
-
-### Fixes
-
-- **Sign-in page on Microsoft's security release** - The sign-in page in front of the web app runs on Microsoft's newest security release of ASP.NET Core (10.0.15). Nothing else changes.
 
 ## 2.1.28 · 2026-11-14 · Fix-only
 

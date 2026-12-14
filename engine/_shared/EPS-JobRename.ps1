@@ -10,6 +10,7 @@
 # the Support app), never by the updater: the update job cannot replace itself.
 
 Set-StrictMode -Off
+. (Join-Path $PSScriptRoot 'EPS-ArmList.ps1')   # 2.1.125: Get-EpsArmList - every page of an ARM list
 
 function Get-EpsJobRenamePairs {
     # PURE. The jobs an older install renames: role, old name, new name, the queue key (unchanged)
@@ -48,6 +49,21 @@ function New-EpsJobRenameBody {
     @{ Body = $body; Trigger = @{ properties = @{ configuration = $trig } } }
 }
 
+function Get-EpsJrArmAll {
+    # Every item of an ARM list, following nextLink (2.1.123; a local copy of EPS-UpdateApply's Get-EpsArmAll - the installer does
+    # not load that file). Throws when a page fails or the list does not end; -AllowNotFound: a missing list = none.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$ApiVersion, [switch]$AllowNotFound)
+    $out = [System.Collections.Generic.List[object]]::new(); $p = $Path; $pages = 0
+    while ($p) {
+        if (++$pages -gt 50) { throw "the list $Path did not end after 50 pages" }
+        $b = Invoke-EpsArm -Path $p -ApiVersion $ApiVersion -AllowNotFound:$AllowNotFound
+        foreach ($x in @($b.value)) { if ($x) { $out.Add($x) } }
+        $nl = "$($b.nextLink)".Trim()   # 2.1.123 review: only ARM itself - a nextLink to any other host THROWS (never followed, never read as the end)
+        $p = if (-not $nl) { $null } elseif ($nl -match '^https://management\.azure\.com/') { [regex]::Replace($nl, '([?&])api-version=[^&]*&?', '$1').TrimEnd('?', '&') } else { throw "the list $($Path) gave a next page on another host - refused" }
+    }
+    @($out)
+}
+
 function Get-EpsJobRenamePlan {
     <#
       READ ONLY. Per pair, from the live install: what exists and what the step would do -
@@ -60,15 +76,15 @@ function Get-EpsJobRenamePlan {
     #>
     param([Parameter(Mandatory)]$Ctx)
     $rg = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($Ctx.Names.ResourceGroup)"
-    $alerts = @(try { @((Invoke-EpsArm -Path "$rg/providers/Microsoft.Insights/scheduledQueryRules" -ApiVersion '2023-03-15-preview' -AllowNotFound).value) } catch { @() })
+    $alerts = @(try { @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Insights/scheduledQueryRules" -ApiVersion '2023-03-15-preview' -AllowNotFound)) } catch { @() })
     foreach ($p in Get-EpsJobRenamePairs) {
         $old = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($p.Old)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
         $new = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($p.New)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
         $action = if ($old -and -not $new) { 'rename' } elseif ($old -and $new) { 'finish' } elseif ($new) { 'done' } else { 'n/a' }
         $ras = @(); $running = @(); $ids = @(); $trig = ''
         if ($old) {
-            $ras = @(@((Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($p.Old)/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac).value) | Where-Object { "$($_.properties.scope)" -like "*/jobs/$($p.Old)" })
-            $running = @(@((Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($p.Old)/executions" -ApiVersion $script:EpsApi.acajob -AllowNotFound).value) | Where-Object { "$($_.properties.status)" -eq 'Running' })
+            $ras = @(@(@(Get-EpsArmList -Path "$rg/providers/Microsoft.App/jobs/$($p.Old)/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac)) | Where-Object { "$($_.properties.scope)" -like "*/jobs/$($p.Old)" })
+            $running = @(@(Get-EpsJrArmAll -Path "$rg/providers/Microsoft.App/jobs/$($p.Old)/executions" -ApiVersion $script:EpsApi.acajob -AllowNotFound) | Where-Object { "$($_.properties.status)" -eq 'Running' })
             $ids = @($old.identity.userAssignedIdentities.PSObject.Properties.Name | ForEach-Object { ($_ -split '/')[-1] })
             $trig = "$($old.properties.configuration.triggerType)"
         }
@@ -129,7 +145,7 @@ function Invoke-EpsJobRename {
     $want = @($old.identity.userAssignedIdentities.PSObject.Properties.Name | Sort-Object) -join ','
     $have = @($nj.identity.userAssignedIdentities.PSObject.Properties.Name | Sort-Object) -join ','
     if ($want -ne $have) { throw "the new job $($Row.New) signs in as [$have], not [$want] - stopped before its run" }
-    foreach ($ra in @(@((Invoke-EpsArm -Path "$oldPath/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac).value) | Where-Object { "$($_.properties.scope)" -like "*/jobs/$($Row.Old)" })) {
+    foreach ($ra in @(@(@(Get-EpsArmList -Path "$oldPath/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac)) | Where-Object { "$($_.properties.scope)" -like "*/jobs/$($Row.Old)" })) {
         Add-EpsRoleAssignment -Scope $newPath -RoleDefinitionId $ra.properties.roleDefinitionId -PrincipalId $ra.properties.principalId -PrincipalType "$($ra.properties.principalType)"
     }
     # 2. one real run of the new job
@@ -139,7 +155,7 @@ function Invoke-EpsJobRename {
     if ($w.Status -ne 'Succeeded') { throw "the proof run of $($Row.New) ($($s.Execution)) ended $($w.Status) - the old job $($Row.Old) is untouched; delete $($Row.New) to roll back" }
     # 3. the old job: wait for its running execution, then delete, read back 404
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    while (@(@((Invoke-EpsArm -Path "$oldPath/executions" -ApiVersion $script:EpsApi.acajob -AllowNotFound).value) | Where-Object { "$($_.properties.status)" -eq 'Running' }).Count) {
+    while (@(@(Get-EpsJrArmAll -Path "$oldPath/executions" -ApiVersion $script:EpsApi.acajob -AllowNotFound) | Where-Object { "$($_.properties.status)" -eq 'Running' }).Count) {
         if ($sw.Elapsed.TotalSeconds -ge $OldRunWaitSeconds) { throw "the old job $($Row.Old) is still running after $OldRunWaitSeconds s - not deleted; the new job $($Row.New) is proven (Manual) - run again" }
         Start-Sleep -Seconds $PollSeconds
     }

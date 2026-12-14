@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Names who may use the Entra Policy Suite web app: SuperAdmin, Admin or Reader. Used once to name the first SuperAdmin.
@@ -31,6 +29,8 @@ param(
     [Parameter(Mandatory)][string]$Reason,
     [string]$ResourceGroup = ''
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Set-EpsWebAccess'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)

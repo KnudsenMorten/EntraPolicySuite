@@ -126,9 +126,15 @@ function Get-EpsSettingsView {
             if (-not $proOn["$($s.proFeature)"]) { continue }
         }
         $r = $stored[$s.key]
+        # 2.1.103 review A: a default that writes in the tenant is the install-aware one where nothing is stored (Get-EpsInstallAwareDefault)
+        $dflt = $s.default; if (-not $r -and (Get-Command Get-EpsInstallAwareDefault -ErrorAction SilentlyContinue)) { $ia = Get-EpsInstallAwareDefault -ConnectionString $ConnectionString -Name $s.key -Stored $stored; if ($null -ne $ia) { $dflt = $ia } }
         [ordered]@{ key = $s.key; group = $s.group; label = $s.label; type = $s.type; values = $s.values; valueLabels = $s.valueLabels; min = $s.min; max = $s.max; maxLength = $s.maxLength
-            maxItems = $s.maxItems; itemHint = $s.itemHint; default = $s.default; role = $s.role; editable = ($s.editable -ne $false); setBy = $s.setBy; pick = $s.pick
+            maxItems = $s.maxItems; itemHint = $s.itemHint; default = $dflt; role = $s.role; editable = ($s.editable -ne $false); setBy = $s.setBy; pick = $s.pick
+            secretWrite = [bool]$s.secretWrite   # 2.1.104 SECRETS-WRITE: the page offers "Set the value" from this flag (never a key list of its own)
             active = ($s.active -ne $false); confirm = @($s.confirm | Where-Object { $_ }); info = $s.info
+            # WRITE-RIGHT-BEFORE-SAVE-1 (2.1.104): the value that writes in the tenant and the permission it needs - the page asks
+            # GET /api/settings/<key>/write-right before it saves that value
+            writeRight = $(if (Get-Command Get-EpsSettingWriteRightInfo -ErrorAction SilentlyContinue) { Get-EpsSettingWriteRightInfo -Key $s.key })
             value = $(if ($r) { $r.Value } else { $null }); isSet = [bool]$r; updatedAtUtc = $(if ($r) { & $at $r.UpdatedAtUtc }); updatedBy = $(if ($r) { $r.UpdatedBy }) }
     }
     $unknown = foreach ($k in @($stored.Keys | Sort-Object)) { if (-not $cat.ByKey[$k]) { $r = $stored[$k]; [ordered]@{ key = $k; value = $r.Value; updatedAtUtc = (& $at $r.UpdatedAtUtc); updatedBy = $r.UpdatedBy } } }
@@ -159,7 +165,7 @@ BEGIN
 END
 ELSE
 BEGIN
-    ROLLBACK;
+    COMMIT;   -- nothing was written; 2.1.121: COMMIT (not ROLLBACK) so a save inside a signed support change's transaction never ends that transaction
     SELECT CAST(0 AS BIT) AS Saved, @conflict AS Conflict, @had AS BeforeSet, @before AS Before;
 END
 '@)[0]

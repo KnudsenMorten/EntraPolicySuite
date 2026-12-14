@@ -51,6 +51,9 @@ WHERE r.RuleSet = @s ORDER BY r.[Order], r.RuleId, c.Seq
 }
 
 if (-not $script:EpsTagTestTraceMax) { $script:EpsTagTestTraceMax = 200 }   # TAG-TEST (set in EPS-Rules.ps1; here for a caller that loads only the job)
+# item 37: the directory trigger reads its changed objects by id (15 per filter) up to this many; above it, one paged read of
+# everyone filtered to those ids is cheaper. A READ strategy only - never a limit on what is read or evaluated.
+$script:EpsTagByIdReadMax = 1000
 
 function Get-EpsScopedObjects {
     # The scope (DESIGN §5.8): everyone, or a list of ids / UPNs / names, or a filter on the collected objects, or (TAG-TEST)
@@ -219,11 +222,208 @@ function Invoke-EpsApplyChanges {
     [pscustomobject]@{ Applied = $applied; Failed = $failed; Queued = $queued }
 }
 
+function Get-EpsMissingGroupRules {
+    <# PURE. 2.1.108 GROUP-MISSING-RULE-1: the enabled rules whose MemberOfGroup condition names a group in -Gone (no Entra
+       group has that name, or its pinned group is gone) -> @(@{ RuleId; TagType; Group }), one per rule and group. #>
+    param([object[]]$Rules = @(), $Gone)
+    if ($null -eq $Gone -or -not $Gone.Count) { return }
+    foreach ($r in @($Rules)) {
+        if (-not $r -or $r.Enabled -eq $false) { continue }
+        foreach ($g in @(@($r.Conditions) | Where-Object { $_ -and "$($_.ConditionType)" -eq 'MemberOfGroup' -and $Gone.Contains("$($_.Target)") } | ForEach-Object { "$($_.Target)" } | Select-Object -Unique)) {
+            [pscustomobject]@{ RuleId = "$($r.RuleId)"; TagType = "$($r.TagType)"; Group = $g }
+        }
+    }
+}
+
+function Test-EpsTagGroupsFilledByEps {
+    <# 2.1.119 review D M1: whether 'EPS fills groups' (Targeting.Membership.EpsFillsGroups) is on. On = the Targeting engine writes
+       the group members, under its own removal stop. Off (the default) = Entra's dynamic groups follow the tags and nothing in EPS
+       holds a removal they cause. Unreadable = off (fail closed: the tagging guard then holds the overwrites and clears). #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        if (Get-Command Get-EpsTgtFillsGroups -ErrorAction SilentlyContinue) { return [bool](Get-EpsTgtFillsGroups -ConnectionString $ConnectionString) }
+        "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = 'Targeting.Membership.EpsFillsGroups' } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')".Trim().ToLowerInvariant() -eq 'true'
+    } catch { $false }
+}
+
+function Get-EpsTagOverwriteHold {
+    <# PURE. 2.1.119 review D M1 (BLOCKERS-VS-ANOMALIES v2 blocker (a), "a mass removal from a group a policy uses"): while EPS does
+       NOT fill the groups, Entra's dynamic groups follow EPS's tags - a run that overwrites or clears tags beyond the overwrite
+       limit takes people out of those groups with no other hold. Then the overwrites and clears (a tag that changes or is removed:
+       Change.Overwrite) wait for a SuperAdmin; first-time tags (a tag where there was none) are written. While EPS fills the
+       groups the Targeting removal stop holds the removals, so the tagging mass change stays a warning ($null).
+       -Guard: Test-EpsMassChangeGuard of the run; -Scoped: a scoped run (the absolute overwrite limit counts too).
+       -> $null (a warning: everything is written) or @{ Hold; Write; Text } #>
+    param($Guard, [bool]$FillsGroups, [object[]]$Changes = @(), [switch]$Scoped)
+    # (not Held = let through once by a SuperAdmin's release of this plan, or under the limits)
+    if ($FillsGroups -or -not $Guard -or -not $Guard.Held -or $Guard.SuperAdminNeeded) { return $null }
+    $m = $Guard.Measured; $t = $Guard.Thresholds
+    $over = (([double]$m.overwrites - [double]$m.previousOverwrites) -gt [double]$t.maxOverwrites) -or ($Scoped -and [double]$m.overwrites -gt [double]$t.maxOverwrites)
+    if (-not $over) { return $null }   # over the changes limit by first-time tags only: no one leaves a group - a warning
+    $hold = @($Changes | Where-Object { $_ -and $_.Overwrite }); $write = @($Changes | Where-Object { $_ -and -not $_.Overwrite })
+    if (-not $hold.Count) { return $null }
+    $txt = "partly held: $($hold.Count) tag overwrite(s) or clear(s) wait for a SuperAdmin - Entra's dynamic groups follow the tags (EPS fills groups is off), so they would take people out of groups; $($write.Count) first-time tag(s) are written. $($Guard.Reason)"
+    @{ Hold = $hold; Write = $write; Text = $txt }
+}
+
+# ---- 2.1.129 BG-TAG-GUARD-1: a break-glass account's break-glass tag is given, never removed or changed -----------------------
+# Since 2.0.115 the Classification tag (extensionAttribute6) of a break-glass account could be overwritten by its fallback
+# (NonManaged_User_*) or an earlier-Order rule once its own rule stopped matching (a rename) - the account then left the
+# break-glass dynamic group (Entra-CA-BreakGlassAccounts-All-Dynamic: extensionAttribute6 = Break_Glass_Account), which every
+# policy excludes. BLOCKERS-VS-ANOMALIES v2 (b): a lock-out no undo heals is a blocker. Before ANY user tag write (the tagging
+# run, Preview included, and an undo) the break-glass accounts are read LIVE (Get-EpsTgtMemberBreakGlassIds, the 2.1.128
+# membership guard: live id + stored id + a user whose name is a break-glass account's; an account not found = '*unresolved:<key>').
+# 2.1.131 BG-REUSE-1: when the name now belongs to ANOTHER user, only the STORED id is a break-glass id - the new user is never given
+# the break-glass value (it is "a user that is not a break-glass account" below) until a SuperAdmin picks "Use the new account instead".
+$script:EpsBreakGlassTagValue = 'Break_Glass_Account'
+
+function Get-EpsTagBreakGlassKey {
+    # PURE. The account key the break-glass messages name (never the user principal name): the first 16 hex of SHA-256 over the
+    # lower-case name - the same key as Get-EpsBreakGlassUpnKey (EPS-CaManage.ps1). No name = the key of the object id.
+    param([string]$Name, [string]$ObjectId)
+    $s = if ("$Name".Trim()) { "$Name" } else { "$ObjectId" }
+    $b = [Text.Encoding]::UTF8.GetBytes($s.Trim().ToLowerInvariant())
+    (-join ([Security.Cryptography.SHA256]::HashData($b) | ForEach-Object { $_.ToString('x2') })).Substring(0, 16)
+}
+
+function Get-EpsTagBreakGlassIds {
+    <# ENGINE. The break-glass ids for the tag write guard, read LIVE through the membership guard's Get-EpsTgtMemberBreakGlassIds
+       (-Objects: the users of the run - a user whose name is a break-glass account's is caught too). THROWS when they cannot be
+       read (the guard not loaded, a read error): the caller refuses its writes (fail closed). -> the ids (lower case) and any
+       '*unresolved:<key>' marker. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Objects = @())
+    if (-not (Get-Command Get-EpsTgtMemberBreakGlassIds -ErrorAction SilentlyContinue)) { throw 'the break-glass accounts cannot be read here (the membership guard is not loaded)' }
+    $tobj = @(foreach ($o in @($Objects)) { if (-not $o) { continue }; $u = [string](Get-EpsValue $o 'userPrincipalName'); if ($u) { @{ Type = 'user'; Id = [string](Get-EpsValue $o 'id'); Attr = @{ userPrincipalName = $u } } } })
+    $raw = Get-EpsTgtMemberBreakGlassIds -ConnectionString $ConnectionString -Objects $tobj   # (assigned: it returns ONE array)
+    , @($raw)
+}
+
+function Get-EpsTagBreakGlassAttributes {
+    <# 2.1.129 fix round 1: the attributes that carry a break-glass value, as THIS install's tag types name them - Classification
+       (break-glass value Break_Glass_Account) and Authentication (Break_Glass_Account_*, e.g. Break_Glass_Account_Cloud_FIDO).
+       -TagTypes: Read-EpsTagTypes (else read with -ConnectionString). Not named / not readable = extensionAttribute6 / 7.
+       -> @{ Classification; Authentication } #>
+    param($TagTypes, [string]$ConnectionString)
+    if ($null -eq $TagTypes -and $ConnectionString) { try { $TagTypes = Read-EpsTagTypes -ConnectionString $ConnectionString } catch { $TagTypes = $null } }
+    $pick = { param($n, $d) $a = @(@(if ($TagTypes -is [System.Collections.IDictionary]) { $TagTypes.Values } else { @($TagTypes) }) | Where-Object { $_ -and "$($_.ObjectType)" -eq 'User' -and "$($_.Name)" -eq $n -and "$($_.Attribute)" } | ForEach-Object { "$($_.Attribute)" })[0]; if ($a) { $a } else { $d } }
+    @{ Classification = (& $pick 'Classification' 'extensionAttribute6'); Authentication = (& $pick 'Authentication' 'extensionAttribute7') }
+}
+
+function Test-EpsTagBreakGlassValue {
+    # PURE. $true = -Value is a break-glass value of -Attribute: Classification = Break_Glass_Account; Authentication =
+    # Break_Glass_Account_<method>. Any other attribute has no break-glass value.
+    param([string]$Attribute, [string]$Value, [hashtable]$Attributes = @{ Classification = 'extensionAttribute6'; Authentication = 'extensionAttribute7' }, [string]$BreakGlassValue = $script:EpsBreakGlassTagValue)
+    if (-not $BreakGlassValue) { $BreakGlassValue = 'Break_Glass_Account' }
+    if (-not "$Value") { return $false }
+    if ("$Attribute" -ieq "$($Attributes.Classification)") { return "$Value" -ieq $BreakGlassValue }
+    if ($Attributes.Authentication -and "$Attribute" -ieq "$($Attributes.Authentication)") { return "$Value" -like "${BreakGlassValue}_*" }
+    $false
+}
+
+function Select-EpsTagBreakGlassSafe {
+    <# PURE. 2.1.129 BG-TAG-GUARD-1. -Changes: user tag changes (ObjectId, ObjectName, Attribute, OldValue, NewValue);
+       -BreakGlassIds: Get-EpsTagBreakGlassIds (live ids + '*unresolved:<key>' markers). A break-glass value = Test-EpsTagBreakGlassValue
+       (Classification Break_Glass_Account, Authentication Break_Glass_Account_<method>).
+       On a break-glass id:
+         - KEPT: a change that GIVES the account its break-glass value where it has none - a new account in the list (resolved
+           live by its name), a recreated one, or one that lost it (fix round 1, both reviews' BLOCKER: the tag engine is the
+           only writer of that value)
+         - SKIPPED: every other change - away from a break-glass value, from one break-glass value to another, any change of
+           another attribute (Status Skipped, the reason in Error, the account by its key)
+       On any other id (fix round 2, review A HIGH):
+         - SKIPPED: a change that GIVES a break-glass value - the user is not a break-glass account (it would be excluded from
+           every policy, and a tamper Restore would loop against the next run); also while an account is unresolved
+         - HELD while a break-glass account is unresolved: a change AWAY from a break-glass value (Classification or
+           Authentication) - EPS cannot tell which user the missing account is
+         - every other change is kept
+       -> @{ Keep; Rows (the skipped / held changes, to record); Lines (one log line per account, by key; one for the others,
+             one for the hold); Skipped; Held; Given; NotBreakGlass }
+       2.1.130 (2.1.129 review A MEDIUM): -ReadError (the break-glass accounts could not be read) = EVERY account is unresolved: every
+       change that GIVES a break-glass value and every change AWAY from one is held this run (no id is known, so none is trusted);
+       every other change goes on - the user Apply is no longer stopped whole. #>
+    param([object[]]$Changes = @(), $BreakGlassIds, [string]$Attribute = 'extensionAttribute6', [string]$AuthAttribute = 'extensionAttribute7', [string]$Value = $script:EpsBreakGlassTagValue, [string]$ReadError = '')
+    if (-not $Value) { $Value = 'Break_Glass_Account' }
+    if ($ReadError) { $BreakGlassIds = @() }
+    $attrs = @{ Classification = $Attribute; Authentication = $AuthAttribute }
+    $isBg = { param($c, $v) Test-EpsTagBreakGlassValue -Attribute "$($c.Attribute)" -Value "$v" -Attributes $attrs -BreakGlassValue $Value }
+    $ids = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $unres = [System.Collections.Generic.List[string]]::new()
+    $reusedIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # 2.1.131 BG-REUSE-1 (build (1) review A LOW): '*reused:<id>' = the new user of a reused break-glass sign-in name - never given a
+    # break-glass value (it is no break-glass account), and a break-glass value it has is never taken away until the finding is answered
+    foreach ($x in @($BreakGlassIds)) { $s = "$x"; if ($s -like '[*]reused:*') { [void]$reusedIds.Add($s.Substring(8)) } }
+    foreach ($x in @($BreakGlassIds)) { $s = "$x"; if (-not $s -or $s -like '[*]reused:*') { continue }; if ($s -like '*unresolved:*') { $unres.Add($s.Substring($s.IndexOf('unresolved:') + 11)) } else { [void]$ids.Add($s.ToLowerInvariant()) } }
+    $keep = [System.Collections.Generic.List[object]]::new(); $rows = [System.Collections.Generic.List[object]]::new()
+    $perKey = [ordered]@{}; $held = 0; $skipped = 0; $given = 0; $notBg = 0; $heldR = 0
+    $skip = { param($c, $why) $c | Add-Member -NotePropertyName Status -NotePropertyValue 'Skipped' -Force; $c | Add-Member -NotePropertyName Error -NotePropertyValue $why -Force; $rows.Add($c) }
+    foreach ($c in @($Changes)) {
+        if (-not $c) { continue }
+        $newBg = & $isBg $c $c.NewValue; $oldBg = & $isBg $c $c.OldValue
+        $k = Get-EpsTagBreakGlassKey -Name "$($c.ObjectName)" -ObjectId "$($c.ObjectId)"
+        if ($ReadError -and ($newBg -or $oldBg)) {
+            & $skip $c "held: the break-glass accounts could not be read - no break-glass value is given or taken away this run; tried again on the next run"
+            $held++; continue
+        }
+        if ($ids.Contains("$($c.ObjectId)".ToLowerInvariant())) {
+            if ($newBg -and -not $oldBg) { $keep.Add($c); $given++; continue }
+            & $skip $c "a break-glass account (key $k): Entra Policy Suite never changes or removes a tag on a break-glass account - it only gives it its break-glass value. Left as it is. If the tag is wrong, correct it in Entra (in AD for a synced account); to stop this line, change the tag rule that wants to change it (Rules)."
+            $perKey[$k] = 1 + [int]$perKey[$k]; $skipped++; continue
+        }
+        if ($reusedIds.Contains("$($c.ObjectId)") -and $oldBg -and -not $newBg) {
+            & $skip $c "held: this user now has the sign-in name of a break-glass account - its break-glass value is not taken away until the finding on Tamper Detection is answered"
+            $held++; $heldR++; continue
+        }
+        if ($newBg -and -not $oldBg) {
+            & $skip $c "a user (key $k) that is not a break-glass account: Entra Policy Suite never gives it a break-glass value. If it is a break-glass account, add it in Get Started > Break-glass accounts; if not, change the tag rule that gives it this value (Rules)."
+            $notBg++; $skipped++; continue
+        }
+        if ($unres.Count -and $oldBg -and -not $newBg) {
+            & $skip $c $(if (-not @($unres | Where-Object { "$_" -notlike 'ad:*' }).Count) { "held: the synced user of an AD break-glass account could not be read - no tag is changed away from its break-glass value this run; tried again on the next run" } else { "held: a break-glass account could not be found in Entra - no tag is changed away from its break-glass value until it is fixed: press Check the tenant in Get Started > Break-glass accounts and fix the account shown as not in the tenant" })
+            $held++; continue
+        }
+        $keep.Add($c)
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($k in $perKey.Keys) { $lines.Add("break-glass account (key $k): $($perKey[$k]) tag change(s) skipped - Entra Policy Suite never changes or removes a tag on a break-glass account - it only gives it its break-glass value") }
+    if ($notBg) { $lines.Add("$notBg change(s) that would give a break-glass value to a user who is not a break-glass account skipped - if the user is a break-glass account, add it in Get Started > Break-glass accounts; if not, change the tag rule that gives the value (Rules)") }
+    if ($held -and $ReadError) { $lines.Add("$held change(s) that give or take away a break-glass value (Classification $Value, or an Authentication value that starts with ${Value}_) held this run: the break-glass accounts could not be read ($ReadError); every other change is written; tried again on the next run") }
+    if ($heldR -and -not $ReadError) { $lines.Add("$heldR change(s) away from a break-glass value held: the user now has the sign-in name of a break-glass account - it waits for an answer on Tamper Detection") }
+    if ($ReadError) { } elseif ($held - $heldR) { $lines.Add("$($held - $heldR) change(s) away from a break-glass value (Classification $Value, or an Authentication value that starts with ${Value}_) held this run: $(if (-not @($unres | Where-Object { "$_" -notlike 'ad:*' }).Count) { 'the synced user of an AD break-glass account could not be read; tried again on the next run' } else { 'a break-glass account could not be found in Entra - press Check the tenant in Get Started > Break-glass accounts and fix the account shown as not in the tenant' }) (key $($unres[0]))") }
+    @{ Keep = @($keep); Rows = @($rows); Lines = @($lines); Skipped = $skipped; Held = $held; Given = $given; NotBreakGlass = $notBg }
+}
+
+function Set-EpsTagBreakGlassQueuedSuperseded {
+    <# ENGINE (2.1.129 fix round 1, review LOW): an AD tag change already QUEUED for the hybrid worker (written before 2.1.129, or by
+       a person's Try again) that the guard would skip on a break-glass id is marked Superseded - the worker refuses a package whose
+       change is not Queued, so it is never written. -BreakGlassIds: Get-EpsTagBreakGlassIds. Returns the changes marked. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, $BreakGlassIds, [hashtable]$Attributes)
+    $ids = @(@($BreakGlassIds) | Where-Object { "$_" -and "$_" -notlike '*unresolved:*' -and "$_" -notlike '[*]reused:*' } | ForEach-Object { "$_".ToLowerInvariant() })
+    # 2.1.131 BG-REUSE-1 (build (2) review A LOW): the new user of a reused break-glass sign-in name ('*reused:<id>') too - a queued AD change
+    # that would take its break-glass value away (or give it one) is held here as well, never written by the worker
+    $reusedM = @(@($BreakGlassIds) | Where-Object { "$_" -like '[*]reused:*' } | ForEach-Object { "$_".ToLowerInvariant() })
+    $qIds = @(@($ids) + @($reusedM | ForEach-Object { $_.Substring(8) }))
+    if (-not $qIds.Count) { return 0 }
+    if (-not $Attributes) { $Attributes = Get-EpsTagBreakGlassAttributes -ConnectionString $ConnectionString }
+    $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject @($qIds) -Compress) } -Query @'
+SELECT c.ChangeId, CONVERT(NVARCHAR(40), c.ObjectId) AS ObjectId, c.ObjectName, c.Attribute, c.OldValue, c.NewValue FROM eps.TagChange c
+WHERE c.Status = 'Queued' AND c.ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j))
+  AND EXISTS (SELECT 1 FROM eps.WorkPackage w WHERE w.ChangeId = c.ChangeId AND w.Status IN ('Queued', 'Claimed'))
+'@)
+    if (-not $rows.Count) { return 0 }
+    $sel = Select-EpsTagBreakGlassSafe -Changes @($rows | ForEach-Object { [pscustomobject]@{ ChangeId = $_.ChangeId; ObjectId = "$($_.ObjectId)"; ObjectName = "$($_.ObjectName)"; Attribute = "$($_.Attribute)"; OldValue = $(if ($_.OldValue -is [string]) { $_.OldValue } else { '' }); NewValue = $(if ($_.NewValue -is [string]) { $_.NewValue } else { '' }) } }) -BreakGlassIds @(@($ids) + @($reusedM)) -Attribute $Attributes.Classification -AuthAttribute $Attributes.Authentication
+    $n = 0
+    foreach ($c in @($sel.Rows)) { $n += [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ c = [long]$c.ChangeId; e = "superseded: $($c.Error)".Substring(0, [Math]::Min(2000, "superseded: $($c.Error)".Length)) } -Query "UPDATE eps.TagChange SET Status = N'Superseded', Error = @e WHERE ChangeId = @c AND Status = N'Queued'") }
+    $n
+}
+
 function Invoke-EpsTagJob {
     <#
     .SYNOPSIS
         One tagging run. -Mode Preview builds and records the plan and writes nothing to the tenant; -Mode Apply also
-        applies it unless the mass-change guard holds the run. Returns the run record.
+        applies it (2.1.119: a mass change is a warning on the run while EPS fills the groups; while Entra's dynamic groups follow
+        the tags (EPS fills groups off, the default) the overwrites and clears beyond the limit wait for a SuperAdmin and the
+        first-time tags are written - the run is partly held; a person's Apply over MaxChanges objects without the SuperAdmin role
+        waits whole). Returns the run record.
     .PARAMETER Objects
         Pre-collected objects (a test, a re-evaluation of one object). Default: collected from Graph with exactly the
         fields the rules need.
@@ -240,7 +440,15 @@ function Invoke-EpsTagJob {
         [string]$ApprovedBy,
         [hashtable]$GuardSettings = @{},
         [string]$TenantId = $env:EPS_TENANT_ID,
-        [guid]$RunId = [guid]::NewGuid()
+        [guid]$RunId = [guid]::NewGuid(),
+        [AllowNull()][AllowEmptyString()][string]$RequesterRole,  # 2.1.96 A-H1: the signer's role NOW (a person's request); not given = a scheduled run
+        [string[]]$LeadLines = @(),  # 2.1.97 V1-ORDER-RESTORE: lines the caller has to say first in this run's log (the restore, the dry run)
+        # 2.1.104 GUARD-1.6: a SuperAdmin's release (job-entry checked the signed request and Guard.Release.Enabled): the guard lets
+        # THIS run through only when its plan hash IS the released one - a changed plan is held as usual
+        [string]$ReleasePlanHash, [string]$ReleasedBy,
+        # 2.1.111 GUARD-STRICT-WARN-1 / GUARD-STRICT v2: the strict-mode WARNING points (half of each limit) - a run that reaches
+        # them is an anomaly on its run record (the plain line + what to check), never held; -StrictRelease names the release
+        [hashtable]$StrictGuardSettings = @{}, [string]$StrictRelease
     )
     $job = "${ObjectType}Tagging"
     $runId = $RunId
@@ -262,6 +470,7 @@ function Invoke-EpsTagJob {
     $log = { param($level, $msg) if ((Get-Command Test-EpsLogLine -ErrorAction SilentlyContinue) -and -not (Test-EpsLogLine -Level $__epsLogLevel -Line $level)) { return }; $script:__seq++; Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $runId; s = $script:__seq; l = $level; m = $msg } -Query 'INSERT INTO eps.RunLog (RunId, Seq, Level, Message) VALUES (@r, @s, @l, @m)' | Out-Null }
     $script:__seq = 0
     try {
+        foreach ($ll in @($LeadLines | Where-Object { "$_".Trim() })) { & $log 'Info' "$ll" }
         $catalog = Import-EpsConditionCatalog -CustomConditions @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Id AS id, ObjectType AS objectType, Property AS property, Operator AS operator, Guard AS guard, Description AS description, CAST(1 AS bit) AS custom FROM eps.ConditionType WHERE Enabled = 1")
         $types = Read-EpsTagTypes -ConnectionString $ConnectionString
         $rules = Read-EpsTagRules -ConnectionString $ConnectionString -ObjectType $ObjectType
@@ -290,7 +499,9 @@ function Invoke-EpsTagJob {
             # TRUST-1 Q2 (backlog d): a REFUSED scope group (not one unique group, or its pinned group gone) has UNKNOWN members -
             # never "not in the tenant" and never a quietly narrower scope: the scoped run stops before anything is read or written
             $gRefused = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-            $gm = Get-EpsEntraGroupMembers -GroupNames @(& $sv 'Values') -ConnectionString $ConnectionString -Notes $gNotes -Refused $gRefused
+            # (2.1.96: a scope group that is not in the tenant is said below - -Missing keeps it apart from a REFUSED one)
+            $gMissing = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $gm = Get-EpsEntraGroupMembers -GroupNames @(& $sv 'Values') -ConnectionString $ConnectionString -Notes $gNotes -Refused $gRefused -Missing $gMissing
             foreach ($n in $gNotes) { & $log 'Warning' $n }
             if ($gRefused.Count) { throw "group scope: the members of $(@($gRefused | ForEach-Object { "'$_'" }) -join ', ') are unknown (see the warning above) - nothing was evaluated or written; give the group a unique name (or, when its pinned group was deleted, clear the pin), then run again" }
             foreach ($n in @(& $sv 'Values')) { if (-not $gm.ContainsKey("$n")) { & $log 'Warning' "group '$n' is not in the tenant - no members from it" } }
@@ -328,14 +539,17 @@ function Invoke-EpsTagJob {
                 $names = @($rules | ForEach-Object { $_.Conditions } | Where-Object { $_.ConditionType -eq 'MemberOfGroup' } | ForEach-Object { $_.Target })
                 $gNotes = [System.Collections.Generic.List[string]]::new()
                 $Context.EntraGroupsRefused = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-                try { $Context.EntraGroupMembers = Get-EpsEntraGroupMembers -GroupNames $names -ConnectionString $ConnectionString -Notes $gNotes -Refused $Context.EntraGroupsRefused }
+                $Context.EntraGroupsGone = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                try { $Context.EntraGroupMembers = Get-EpsEntraGroupMembers -GroupNames $names -ConnectionString $ConnectionString -Notes $gNotes -Refused $Context.EntraGroupsRefused -Gone $Context.EntraGroupsGone }
                 catch { $Context.EntraGroupMembers = $null; & $isolate 'Entra group membership' $_.Exception.Message }
                 foreach ($n in $gNotes) { & $log 'Warning' $n }
             }
             if ($needs -contains 'Mailboxes') {
                 if ($TenantId) {
-                    try { $Context.Mailboxes = Get-EpsExchangeRecipients -TenantId $TenantId; & $log 'Info' "read $($Context.Mailboxes.Count) Exchange recipient(s)" }
-                    catch { $Context.Mailboxes = $null; & $isolate 'Exchange recipients' $_.Exception.Message }
+                    # 2.1.93: one log line per Exchange page; a failed read is isolated (eps-src-0101 for the tags) and its log
+                    # line names the read's own catalogue code eps-src-0104
+                    try { $Context.Mailboxes = Get-EpsExchangeRecipients -TenantId $TenantId -Log $log; & $log 'Info' "read $($Context.Mailboxes.Count) Exchange recipient(s)" }
+                    catch { $Context.Mailboxes = $null; & $isolate 'eps-src-0104: Exchange recipients' $_.Exception.Message }
                 }
                 else { & $log 'Warning' 'Exchange recipients not read: no tenant id (EPS_TENANT_ID)' }
             }
@@ -365,7 +579,44 @@ function Invoke-EpsTagJob {
         $traceIds = if ($isTest) { @($scoped | Select-Object -First $script:EpsTagTestTraceMax | ForEach-Object { [string]$_.id }) }
                     elseif ($Scope -and (& $sv 'Trace') -and $scoped.Count -le 5) { @($scoped | ForEach-Object { [string]$_.id }) } else { @() }
         $plan = Invoke-EpsTagPlan -ObjectType $ObjectType -Objects $scoped -Rules $rules -TagTypes $types -Catalog $catalog -Context $Context -Trace $traceIds
+        # 2.1.129 BG-TAG-GUARD-1: before any user tag write, a break-glass account's changes come out of the plan (Skipped, named by
+        # key - Preview shows them too); an unresolved account holds every change of Classification away from Break_Glass_Account;
+        # an Apply whose break-glass accounts cannot be read writes nothing (fail closed). Measured and hashed without them.
+        # fix round 1 (both reviews' BLOCKER): a change that GIVES a break-glass account its break-glass value is written (a new,
+        # recreated or stripped account must get it); every change away from it, or of another attribute, is skipped
+        $bgRows = @(); $bgIds = $null
+        if ($ObjectType -eq 'User' -and @($plan.Changes).Count) {
+            $bgErr = $null
+            try { $bgIds = Get-EpsTagBreakGlassIds -ConnectionString $ConnectionString -Objects $scoped } catch { $bgErr = (("$($_.Exception.Message)") -split "`n")[0] }
+            # 2.1.130 (2.1.129 review A MEDIUM): a read error no longer stops the whole user Apply - every account counts as unresolved:
+            # every change that gives or takes away a break-glass value is held this run, every other change goes on
+            if ($bgErr) { & $log 'Warning' "the break-glass accounts could not be read ($bgErr) - every change that gives or takes away a break-glass value is held this run; the other changes go on" }
+            if ($bgErr -or $null -ne $bgIds) {
+                $bgAttrs = Get-EpsTagBreakGlassAttributes -TagTypes $types
+                $bgSel = Select-EpsTagBreakGlassSafe -Changes @($plan.Changes) -BreakGlassIds $bgIds -Attribute $bgAttrs.Classification -AuthAttribute $bgAttrs.Authentication -ReadError "$bgErr"
+                if (@($bgSel.Rows).Count) {
+                    $plan.Changes = [System.Collections.Generic.List[object]]::new(); foreach ($c in $bgSel.Keep) { $plan.Changes.Add($c) }
+                    foreach ($c in $bgSel.Rows) { $plan.Skipped.Add([pscustomobject]@{ ObjectId = $c.ObjectId; ObjectName = $c.ObjectName; TagType = $c.TagType; Reason = "$($c.Error)"; Persona = $c.Persona }) }
+                    $bgRows = @($bgSel.Rows)
+                }
+                foreach ($l in $bgSel.Lines) { & $log 'Warning' $l }
+            }
+        }
+        # (review LOW; fix round 2, review A LOW 3) EVERY unscoped user Apply - also one with no change planned - marks an AD tag change
+        # already queued for the hybrid worker on a break-glass id that the guard would skip as Superseded (the worker refuses it)
+        if ($ObjectType -eq 'User' -and $Mode -eq 'Apply' -and $null -eq $Scope) {
+            $sqIds = $bgIds
+            if ($null -eq $sqIds) { try { $sqIds = Get-EpsTagBreakGlassIds -ConnectionString $ConnectionString -Objects $scoped } catch { $sqIds = $null; & $log 'Warning' "the break-glass accounts could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the AD changes already queued for the hybrid worker are checked on the next run" } }
+            if ($null -ne $sqIds) {
+                try { $sq = Set-EpsTagBreakGlassQueuedSuperseded -ConnectionString $ConnectionString -BreakGlassIds $sqIds -Attributes (Get-EpsTagBreakGlassAttributes -TagTypes $types); if ($sq) { & $log 'Warning' "$sq AD tag change(s) already queued for the hybrid worker on a break-glass account marked Superseded - never written" } }
+                catch { throw "the queued AD changes on break-glass accounts could not be checked ($((("$($_.Exception.Message)") -split "`n")[0])) - no tag was written this run; tried again on the next run" }
+            }
+        }
         $sum = Get-EpsPlanSummary $plan
+        # 2.1.108 GROUP-MISSING-RULE-1: a rule that names an Entra group which does not exist is a RULE finding the customer
+        # fixes (eps-rule-0105, customer-config), named per rule and group - never a source not read (eps-src-0101)
+        $missingRules = @(Get-EpsMissingGroupRules -Rules $rules -Gone $Context.EntraGroupsGone)
+        foreach ($mr in $missingRules) { & $log 'Warning' "eps-rule-0105: rule $($mr.RuleId) ($($mr.TagType)) names the Entra group '$($mr.Group)', which does not exist - create the group, or change or delete the rule" }
         foreach ($k in $plan.Unavailable.Keys) { & $log 'Warning' "unavailable: $k ($($plan.Unavailable[$k]) condition check(s) skipped)" }
         # TRUST-1 point 3: what could not be decided is left as it is (never a fallback) - named, with its catalogue code;
         # the run itself stays whole (Succeeded), its other tags are applied
@@ -384,22 +635,85 @@ function Invoke-EpsTagJob {
         # TRUST-1 / Invardia 2026-11-12 Q4: the change rows are written FIRST (Planned; an unknown tag Skipped), then the tenant
         # is changed, then each row gets its outcome. A failed last write leaves Planned rows - EPS's own writes stay visible
         # (the tamper monitor reads a failed apply run's Planned rows as its own; undo takes only Applied rows)
-        [void](Write-EpsTagChanges -ConnectionString $ConnectionString -RunId $runId -Changes (@($plan.Changes) + @(if ($plan.UnknownRows) { $plan.UnknownRows })))
-        $status = 'Succeeded'; $held = $null; $applied = 0; $failed = 0; $queuedAd = 0
+        [void](Write-EpsTagChanges -ConnectionString $ConnectionString -RunId $runId -Changes (@($plan.Changes) + @(if ($plan.UnknownRows) { $plan.UnknownRows }) + @($bgRows)))
+        $status = 'Succeeded'; $held = $null; $applied = 0; $failed = 0; $queuedAd = 0; $guardWarning = $null; $partHold = $null
         if ($Mode -eq 'Apply') {
-            $prev = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $job; id = $runId } -Query "SELECT TOP 1 Planned, Overwrites FROM eps.Run WHERE Job = @j AND Mode = 'Apply' AND Status IN ('Succeeded', 'PartlyFailed') AND Scope IS NULL AND RunId <> @id ORDER BY StartedAtUtc DESC")[0]
-            # a scoped run (one user, a test group) is measured as it is; the guard protects the run on everyone
-            $g = Test-EpsMassChangeGuard -Summary $sum -Previous $(if ($Scope) { @{ Planned = $sum.Changes; Overwrites = $sum.Overwrites } } else { $prev }) -Settings $GuardSettings -Job $job -ApprovedBy $ApprovedBy
-            if ($g.Held) {
-                $status = 'Held'; $held = $g.Reason
-                & $log 'Warning' "HELD by the mass-change guard: $($g.Reason)"
-                foreach ($c in $plan.Changes) { $c | Add-Member -NotePropertyName Status -NotePropertyValue 'Skipped' -Force; $c | Add-Member -NotePropertyName Error -NotePropertyValue 'run held by the mass-change guard' -Force }
-            } else {
-                $res = Invoke-EpsApplyChanges -ObjectType $ObjectType -Changes @($plan.Changes) -Context $Context -TenantId $TenantId
-                $applied = $res.Applied; $failed = $res.Failed; $queuedAd = $res.Queued
-                if ($failed) { $status = 'PartlyFailed'; & $log 'Warning' "$failed change(s) failed - see the run's changes" }
+            $prev = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $job; id = $runId } -Query "SELECT TOP 1 Planned, Overwrites, Objects FROM eps.Run WHERE Job = @j AND Mode = 'Apply' AND Status IN ('Succeeded', 'PartlyFailed') AND Scope IS NULL AND RunId <> @id ORDER BY StartedAtUtc DESC")[0]
+            # 2.1.96 review A-H1: a SCOPED run (a filter, a group, a list, the directory trigger) is measured against the last FULL
+            # Apply AND the absolute limits (percent of the tenant) - never against itself; a person's Apply over MaxChanges objects
+            # needs a SuperAdmin (-RequesterRole: the signer's role now; a scheduled run has none)
+            $gp = @{ Summary = $sum; Previous = $prev; Settings = $GuardSettings; Job = $job; ApprovedBy = $ApprovedBy }
+            if ($Scope) { $gp.Scoped = $true; $gp.TenantObjects = [int]$(if ($prev) { $prev.Objects } else { 0 }) }
+            if ($PSBoundParameters.ContainsKey('RequesterRole')) { $gp.Role = $RequesterRole }
+            # 2.1.104 GUARD-1.6: the plan hash of this run (the record carries it; a release names it)
+            $planHash = if (Get-Command Get-EpsPlanHash -ErrorAction SilentlyContinue) { Get-EpsPlanHash -Changes @($plan.Changes) } else { '' }
+            # 2.1.119 review D M1: a partly held run's release names the plan of its HELD part (the overwrites and clears) - its
+            # first-time tags were written, so the re-run's whole plan is not the one the run held
+            $owHash = if (Get-Command Get-EpsPlanHash -ErrorAction SilentlyContinue) { Get-EpsPlanHash -Changes @($plan.Changes | Where-Object { $_.Overwrite }) } else { '' }
+            if ($ReleasePlanHash) {
+                if (($planHash -and $ReleasePlanHash -eq $planHash) -or ($owHash -and $ReleasePlanHash -eq $owHash)) { $gp.ApprovedBy = $ReleasedBy; & $log 'Info' "guard release by ${ReleasedBy}: this plan is the released one ($($ReleasePlanHash.Substring(0, 12))...) - the guard lets this one run through" }
+                else { & $log 'Warning' "guard release by ${ReleasedBy}: the plan changed since the release - the guard decides as usual; release again from the Guards view" }
             }
-            if ($g.Record) { $script:EpsLastGuardRecord = $g.Record }   # the job's caller sends it (mail, uplink: GUARD-1.2)
+            $g = Test-EpsMassChangeGuard @gp
+            # 2.1.119 BLOCKERS-VS-ANOMALIES v2 (owner GUARD-BUSINESS-1 2026-12-09: "Kill these guards that block my business"; the
+            # framework's closed hold list has no tag mass change) SUPERSEDES "the mass-change guard holds the whole run, every change
+            # Skipped": a mass change is a WARNING - the run goes on; one line + what to check on the run (SummaryJson.GuardWarning),
+            # shown in Guards > Data quality and the daily Data quality alert mail - WHILE EPS FILLS THE GROUPS (then the Targeting
+            # removal stop holds the group removals a tag change causes). Only the RIGHT stays a whole-run hold: a person's Apply over
+            # MaxChanges objects needs a SuperAdmin.
+            # 2.1.119 review D M1: while EPS does NOT fill the groups (the default), Entra's dynamic groups follow the tags and the
+            # Targeting engine writes nothing (EPS-TgtMembership.ps1), so nothing else holds a removal - tag overwrites and clears
+            # beyond the overwrite limit are blocker (a) of the closed list: they wait for a SuperAdmin (let through once, the
+            # at-most-one-a-day Action needed mail), first-time tags are written; the run is partly held (Get-EpsTagOverwriteHold).
+            $partHold = $null
+            if ($g.Held -and -not $g.SuperAdminNeeded) {
+                $partHold = Get-EpsTagOverwriteHold -Guard $g -FillsGroups (Test-EpsTagGroupsFilledByEps -ConnectionString $ConnectionString) -Changes @($plan.Changes) -Scoped:([bool]$Scope)
+                if ($partHold) {
+                    & $log 'Warning' "mass change, $($partHold.Text)"
+                    if ($g.Record) {
+                        $g.Record.HeldCount = $partHold.Hold.Count; $g.Record.PartlyHeld = $true
+                        $g.Record.ActionText = "$($partHold.Hold.Count) tag overwrite(s) or clear(s) wait; $($partHold.Write.Count) first-time tag(s) were written. Review the plan on the run page, then change the rules, or have a SuperAdmin let it through once."
+                    }
+                } else {
+                    $guardWarning = Get-EpsTagMassChangeWarning -Guard $g -Job $job -Summary $sum
+                    if ($guardWarning) { & $log 'Warning' "mass change (a warning, the run goes on): $($guardWarning.Line) What to check: $($guardWarning.Check)" }
+                    $g = [pscustomobject]@{ Held = $false; Tripped = $true; Reason = $g.Reason; Measured = $g.Measured; Thresholds = $g.Thresholds; Record = $null; SuperAdminNeeded = $false }
+                }
+            }
+            if ($g.Held -and -not $partHold) {
+                $status = 'Held'; $held = $g.Reason
+                & $log 'Warning' "waits for a SuperAdmin: $($g.Reason)"
+                foreach ($c in $plan.Changes) { $c | Add-Member -NotePropertyName Status -NotePropertyValue 'Skipped' -Force; $c | Add-Member -NotePropertyName Error -NotePropertyValue 'run waits for a SuperAdmin' -Force }
+            } else {
+                if ($StrictGuardSettings.Count -and -not $partHold) {
+                    # 2.1.111 GUARD-STRICT-WARN-1 (owner 2026-12-09): strict mode is a WARNING - the run goes on under the limits as set.
+                    # GUARD-STRICT v2 (framework 12.11b, owner 2026-12-09 "Kill these guards that block my business"): reaching half
+                    # of a limit is an ANOMALY - one plain line (what moved, how much, against the usual number, after release <v>)
+                    # and what to check, on the run record; the Guards view's Data quality part and the daily mail show it
+                    try {
+                        $gs = @{} + $gp; $gs.Settings = $StrictGuardSettings
+                        $gs.Remove('Role')   # the SuperAdmin rule is not a limit: only the numbers reach a warning point
+                        $gx = Test-EpsMassChangeGuard @gs
+                        $sa = Get-EpsTagStrictAnomaly -Strict $gx -Normal $g -Job $job -Release $StrictRelease -Summary $sum
+                        if ($sa) {
+                            & $log 'Warning' "strict mode (extra warnings only, limits unchanged): $($sa.Line) What to check: $($sa.Check)"
+                            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; n = $sa.Text } -Query 'UPDATE eps.Run SET StrictNote = @n WHERE RunId = @id')
+                        }
+                    } catch { & $log 'Warning' "the strict-mode check could not be made: $((("$($_.Exception.Message)") -split "`n")[0])" }
+                }
+                $toWrite = @($plan.Changes)
+                if ($partHold) {
+                    # review D M1: the overwrites and clears wait (Skipped, named); only the first-time tags are written
+                    foreach ($c in $partHold.Hold) { $c | Add-Member -NotePropertyName Status -NotePropertyValue 'Skipped' -Force; $c | Add-Member -NotePropertyName Error -NotePropertyValue 'held by the mass-change guard: waits for a SuperAdmin (Guards)' -Force }
+                    $toWrite = @($partHold.Write)
+                }
+                $res = Invoke-EpsApplyChanges -ObjectType $ObjectType -Changes $toWrite -Context $Context -TenantId $TenantId
+                $applied = $res.Applied; $failed = $res.Failed; $queuedAd = $res.Queued
+                if ($partHold) { $status = 'Held'; $held = $partHold.Text; if ($failed) { & $log 'Warning' "$failed change(s) failed - see the run's changes" } }
+                elseif ($failed) { $status = 'PartlyFailed'; & $log 'Warning' "$failed change(s) failed - see the run's changes" }
+            }
+            # the job's caller records, audits and mails it (GUARD-1.2, job-entry); a partly held run's release names its held part
+            if ($g.Record) { $g.Record.PlanHash = $(if ($partHold) { $owHash } else { $planHash }); $script:EpsLastGuardRecord = $g.Record }
         }
         # the outcome of each change (Applied / Failed / Queued / Skipped) onto its Planned row - before the work packages read Queued
         # (f) review E nit 4: the AD changes' work packages are queued EVEN WHEN the status write stops part way (its chunks
@@ -422,6 +736,14 @@ function Invoke-EpsTagJob {
         if ($pkgErr) { throw "the AD changes' work packages could not be queued: $($pkgErr.Exception.Message)" }
         if ($pkgs -lt $queuedAd) { $status = 'PartlyFailed'; & $log 'Warning' "$pkgs of $queuedAd AD-synced change(s) were queued for the hybrid worker - the others have no package" }
         $queuedAd = $pkgs
+        # 2.1.103 AD-RETRY-AFTER-CAUSE-1: a full Apply run of the users (after its own AD changes are queued, so its newer values
+        # supersede) retries ONCE each failed AD write whose cause is gone (the AD check is ok now); never fails the run
+        # (2.1.119 review D re-pass L: a PARTLY held run (Held, its first-time tags written or queued) retries too - only a run that
+        # wrote nothing at all skips it)
+        if ($Mode -eq 'Apply' -and $ObjectType -eq 'User' -and $null -eq $Scope -and ($status -ne 'Held' -or ($applied + $queuedAd) -gt 0) -and -not $isTest -and (Get-Command Invoke-EpsAdRetryAfterCause -ErrorAction SilentlyContinue)) {
+            try { $rt = Invoke-EpsAdRetryAfterCause -ConnectionString $ConnectionString -RunId $runId -BreakGlassIds $bgIds; if ($rt.Text) { & $log 'Info' $rt.Text } }
+            catch { & $log 'Warning' "the failed AD writes whose cause is gone could not be retried this run: $((("$($_.Exception.Message)") -split "`n")[0])" }
+        }
         # RULES-MATCHED: who each rule decided (the Rules page's Matched button); a failure here never fails the run
         $hitsCapped = @(foreach ($k in @($plan.Hits.Keys)) { if ([int]$plan.Matched[$k] -gt $plan.Hits[$k].Count) { "$k" } })
         # (not for a test of the STAGED rules: their rules are not the committed ones, so their lists would mislead)
@@ -434,16 +756,19 @@ function Invoke-EpsTagJob {
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{
             id = $runId; st = $status; h = $held; o = $sum.Objects; p = $sum.Changes; ow = $sum.Overwrites; a = $applied; f = $failed; sk = $sum.Skipped
             js = ([ordered]@{ ByValue = $sum.ByValue; ByRule = $sum.ByRule; Matched = $sum.Matched; Unavailable = $sum.Unavailable; Unchanged = $sum.Unchanged; ObjectsChanged = $sum.ObjectsChanged
-                    UnknownTags = $sum.UnknownTags; Codes = @($sum.Codes); Sources = @($sum.Sources); FailedConditions = @($sum.FailedConditions.Keys)
+                    UnknownTags = $sum.UnknownTags; Codes = @(@($sum.Codes) + @(if ($missingRules.Count) { 'eps-rule-0105' })); Sources = @($sum.Sources); FailedConditions = @($sum.FailedConditions.Keys)
+                    MissingRules = @($missingRules | ForEach-Object { "rule-$($_.RuleId)" } | Select-Object -Unique); MissingGroups = @($missingRules | ForEach-Object { [ordered]@{ rule = "$($_.RuleId)"; group = "$($_.Group)" } })
                     RuleSetHash = $ruleHash; Test = $isTest; TagTypes = @($pickTypes); TracedMax = $(if ($isTest) { $script:EpsTagTestTraceMax })
                     HitMax = $script:EpsRuleHitMax; HitsCapped = @($hitsCapped)
                     GoLive = $(if ($goLive) { [ordered]@{ TestRunId = $testRunId } }); Staged = $stagedInfo
+                    GuardWarning = $(if ($guardWarning) { "$($guardWarning.Text)" })   # 2.1.119: the mass-change warning (Get-EpsAnomalyReport reads it)
+                    PartlyHeld = $(if ($partHold) { [ordered]@{ Held = $partHold.Hold.Count; Written = $partHold.Write.Count } })   # 2.1.119 review D M1
                     Traces = $(if ($traceIds.Count) { @($plan.Traces.Values) }) } | ConvertTo-Json -Compress -Depth 8)
         } -Query 'UPDATE eps.Run SET EndedAtUtc = SYSUTCDATETIME(), Status = @st, HeldReason = @h, Objects = @o, Planned = @p, Overwrites = @ow, Applied = @a, Failed = @f, Skipped = @sk, SummaryJson = @js WHERE RunId = @id' | Out-Null
         # INSTALL-PRO (2.0.86): the Pro Business cap - the users a whole-tenant user run looked at, noted on the licence and
         # (at 90 % or more) as ONE warning line on this run. A warning only: tagging never stops at the cap.
         if ($ObjectType -eq 'User' -and $null -eq $Scope -and (Get-Command Invoke-EpsLicenceUsageNote -ErrorAction SilentlyContinue)) { [void](Invoke-EpsLicenceUsageNote -ConnectionString $ConnectionString -UsersInScope $sum.Objects -Log $log) }
-        [pscustomobject]@{ RunId = $runId; Job = $job; Mode = $Mode; Status = $status; HeldReason = $held; Summary = $sum; Applied = $applied; Failed = $failed; Queued = $queuedAd; Plan = $plan; RuleSetHash = $ruleHash }
+        [pscustomobject]@{ RunId = $runId; Job = $job; Mode = $Mode; Status = $status; HeldReason = $held; Summary = $sum; Applied = $applied; Failed = $failed; Queued = $queuedAd; Plan = $plan; RuleSetHash = $ruleHash; GuardWarning = $(if ($guardWarning) { "$($guardWarning.Text)" }) }
     } catch {
         $err = "$($_.Exception.Message)"
         try { & $log 'Error' $err } catch { }
@@ -455,14 +780,14 @@ function Invoke-EpsTagJob {
 function Invoke-EpsTagDirectoryCheck {
     <#
     .SYNOPSIS
-        The opt-in directory trigger (<Job>.RunOnDirectoryChange; owner 2026-10-31: off by default, "there are millions of
-        chg"): a Graph delta of EXACTLY the properties the rules read; the objects that changed are tagged, nothing else.
+        The directory trigger (<Job>.RunOnDirectoryChange; ON by default since 2.1.102 - owner 2026-12-07: "if 2 new users or
+        2 new devices were added it should startthe tagging as delta" / "and then have a full run daily"; opt-in from 2026-10-31): a Graph delta of EXACTLY the properties the rules read; the objects that changed are tagged, nothing else.
         The first check only notes "from now on" ($deltatoken=latest); a check that finds nothing records no run; the
         delta link moves on only after the run succeeded, so a failed run is tried again with the same changes.
         Returns @{ Action = Baseline | NoChange | Ran; Changed; Run }.
     #>
     param([Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType, [Parameter(Mandatory)][ValidateSet('Preview', 'Apply')][string]$Mode,
-          [Parameter(Mandatory)][string]$ConnectionString, [hashtable]$GuardSettings = @{}, [int]$MaxObjects = 1000)
+          [Parameter(Mandatory)][string]$ConnectionString, [hashtable]$GuardSettings = @{})
     $catalog = Import-EpsConditionCatalog -CustomConditions @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Id AS id, ObjectType AS objectType, Property AS property, Operator AS operator, Guard AS guard, Description AS description, CAST(1 AS bit) AS custom FROM eps.ConditionType WHERE Enabled = 1")
     $rules = Read-EpsTagRules -ConnectionString $ConnectionString -ObjectType $ObjectType
     # the properties the rules read - a delta of them (the tag attributes only when a rule reads one: the engine's own
@@ -480,9 +805,174 @@ function Invoke-EpsTagDirectoryCheck {
     $d = Invoke-EpsGraphDelta -ObjectType $ObjectType -Select $select -DeltaLink $state.link
     $ids = @($d.Items | ForEach-Object { [string]$_.id } | Where-Object { $_ } | Sort-Object -Unique)
     if (-not $ids.Count) { & $save $d.DeltaLink; return @{ Action = 'NoChange'; Changed = 0 } }
-    # many changes at once: one run on everyone is cheaper than reading them one filter at a time
-    $scope = if ($ids.Count -gt $MaxObjects) { $null } else { @{ Kind = 'Objects'; Values = $ids; ById = $true; Trigger = 'directory' } }
+    # TARGETING-ADJUSTMENTS item 37 (owner 2026-12-06, "Delta by default" - "No count limit for READING and evaluating (the 1000
+    # fallback is removed)"): the run is ALWAYS scoped to exactly the objects that changed, however many - never a run on
+    # everyone instead. Only HOW they are read depends on the count: by id (15 per filter) for a few, else one paged read of
+    # everyone filtered to these ids (Get-EpsScopedObjects) - the same objects are evaluated either way. The stops still apply to writes.
+    $scope = @{ Kind = 'Objects'; Values = $ids; ById = ($ids.Count -le $script:EpsTagByIdReadMax); Trigger = 'directory' }
     $r = Invoke-EpsTagJob -ObjectType $ObjectType -Mode $Mode -ConnectionString $ConnectionString -Scope $scope -GuardSettings $GuardSettings
     & $save $d.DeltaLink
     @{ Action = 'Ran'; Changed = $ids.Count; Run = $r }
+}
+
+# ---- V1-ORDER-RESTORE (2.1.97, owner 2026-12-06: "you can see my order and reorder as it was before" / "i just want it to
+# clear the hold" / "it must clear when order is right" / "as none should be tagged in the new order") --------------------
+# ONE time per install, after the update: the v1-imported rules of every rule set go back to their CSV order (first match
+# wins from the top, as v1 ran them; Get-EpsV1OrderRestorePlan in EPS-Rules.ps1), through the rule store's own move
+# (Move-EpsRuleCard -NewOrder: one transaction, a journal row per moved rule, Source 'engine') and an audit row per rule set.
+# The marker (eps.MonitorState 'v1OrderRestore') makes it run once. Then the NEXT run on everyone of each object type whose
+# rules moved (or that has held runs) is a DRY RUN: when it would change nothing beyond the mass-change guard's limits, every
+# OLDER held run of that job is closed as superseded (Cancelled, "replaced by run <id>: ..."), nothing is written, audited
+# (run.supersede); when it still shows a mass change the holds stay and say so - an operator releases a real mass change
+# (Principle 0), never this step.
+$script:EpsV1OrderMarker = 'v1OrderRestore'
+$script:EpsV1OrderReason = 'v1 order restored to the CSV order (owner 2026-12-06)'
+
+function Get-EpsV1OrderRestoreState {
+    # the marker as an object ($null = the restore has not run on this install)
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsV1OrderMarker } -Query 'SELECT Value FROM eps.MonitorState WHERE Name = @n'
+    if ($null -eq $v -or $v -is [DBNull] -or -not "$v".Trim()) { return $null }
+    try { "$v" | ConvertFrom-Json } catch { $null }
+}
+
+function Test-EpsV1OrderDryRunPending {
+    # is the next run on everyone of -ObjectType the restore's dry run?
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType)
+    $s = Get-EpsV1OrderRestoreState -ConnectionString $ConnectionString
+    [bool]($s -and "$($s.state)" -eq 'done' -and $s.pending -and $s.pending.$ObjectType -eq $true)
+}
+
+function Invoke-EpsV1OrderRestore {
+    <#
+      The one-time restore (the tagging jobs call it before their run; idempotent: a second call finds the marker and does
+      nothing). Returns @{ Ran; State; Moved = @{ User; Device }; Pending = @{ User; Device }; Lines }. A failure is recorded
+      in the marker (state failed) and THROWN - the next tagging run tries again; a rule set changed while it was being
+      restored is refused by the move (nothing half-written).
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version = '')
+    $n = $script:EpsV1OrderMarker
+    $start = [ordered]@{ state = 'running'; at = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); version = $Version } | ConvertTo-Json -Compress
+    $c = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ n = $n; v = $start } -Query @'
+SET NOCOUNT ON; SET XACT_ABORT ON;
+BEGIN TRAN;
+DECLARE @cur NVARCHAR(MAX) = NULL, @at DATETIME2 = NULL, @had BIT = 0, @claimed BIT = 0;
+SELECT @cur = Value, @at = UpdatedAtUtc, @had = 1 FROM eps.MonitorState WITH (UPDLOCK, HOLDLOCK) WHERE Name = @n;
+IF @had = 0
+BEGIN
+    INSERT INTO eps.MonitorState (Name, Value) VALUES (@n, @v);
+    SET @claimed = 1;
+END
+ELSE IF ISJSON(@cur) = 1 AND (JSON_VALUE(@cur, '$.state') = N'failed' OR (JSON_VALUE(@cur, '$.state') = N'running' AND @at < DATEADD(HOUR, -1, SYSUTCDATETIME())))
+BEGIN
+    UPDATE eps.MonitorState SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHERE Name = @n;
+    SET @claimed = 1;
+END
+COMMIT;
+SELECT @claimed AS Claimed, @cur AS Value;
+'@)[0]
+    if (-not [bool]$c.Claimed) { return @{ Ran = $false; State = (Get-EpsV1OrderRestoreState -ConnectionString $ConnectionString); Lines = @() } }
+    # A-1 (2.1.97 review): a retry after a partial failure carries what the failed attempt already restored
+    $prior = if ($c.Value -isnot [DBNull] -and "$($c.Value)".Trim()) { try { "$($c.Value)" | ConvertFrom-Json } catch { $null } }
+    $moved = [ordered]@{ User = 0; Device = 0 }; $pending = [ordered]@{ User = $false; Device = $false }; $sets = [System.Collections.Generic.List[object]]::new()
+    $eligible = [ordered]@{ User = 0; Device = 0 }
+    if ($prior -and "$($prior.state)" -eq 'failed') {
+        foreach ($k in 'User', 'Device') { if ($prior.moved -and $null -ne $prior.moved.$k) { $moved[$k] = [int]$prior.moved.$k } }
+        foreach ($s0 in @($prior.sets | Where-Object { $_ })) { $sets.Add($s0); if ("$($s0.objectType)" -in 'User', 'Device' -and -not $s0.skipped) { $eligible["$($s0.objectType)"]++ } }
+    }
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $save = { param($obj) [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $n; v = ($obj | ConvertTo-Json -Compress -Depth 6) } -Query 'UPDATE eps.MonitorState SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHERE Name = @n') }
+    $audit = { param($target, $before, $after, $text) if (Get-Command Write-EpsAuditEvent -ErrorAction SilentlyContinue) { [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'rule.move' -Actor 'engine' -ActorSource 'job' -Target $target -Reason $script:EpsV1OrderReason -OutcomeText $text -Before $before -After $after) } }
+    try {
+        foreach ($ot in 'User', 'Device') {
+            $t = Get-EpsRuleTable $ot
+            # per rule: was an IMPORTED rule moved by hand (a gui Move journal row), and when was it created (its Create journal
+            # row, else the v1 import's journal row, else its last change) - Principle 0: an order a person chose is kept
+            $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $t } -Query @"
+SELECT r.RuleId, r.RuleSet, r.Source, r.Notes,
+       CASE WHEN r.Source = N'v1-import' AND EXISTS (SELECT 1 FROM eps.ConfigChange m WHERE m.Entity = @t AND m.EntityKey = CAST(r.RuleId AS NVARCHAR(400)) AND m.Action = N'Move' AND ISNULL(m.Source, N'') = N'gui') THEN 1 ELSE 0 END AS HandMoved,
+       COALESCE((SELECT MIN(c.AtUtc) FROM eps.ConfigChange c WHERE c.Entity = @t AND c.EntityKey = CAST(r.RuleId AS NVARCHAR(400)) AND c.Action = N'Create'),
+                (SELECT MAX(v.AtUtc) FROM eps.ConfigChange v WHERE v.Entity = N'V1Import' AND v.AtUtc <= DATEADD(MINUTE, 5, r.UpdatedAtUtc)),
+                r.UpdatedAtUtc) AS CreatedAtUtc
+FROM eps.$t r ORDER BY r.RuleSet, r.[Order], r.RuleId
+"@)
+            foreach ($g in @($rows | Group-Object { "$($_.RuleSet)" })) {
+                if ($prior -and @($prior.sets | Where-Object { "$($_.objectType)" -eq $ot -and "$($_.ruleSet)" -eq $g.Name }).Count) { continue }   # done by the failed attempt
+                $skip = Get-EpsV1OrderRestoreSkip -Rules @($g.Group)
+                if ($skip -eq 'no rule imported from v1') { continue }
+                if ($skip) {
+                    $sets.Add([ordered]@{ objectType = $ot; ruleSet = $g.Name; moved = 0; skipped = $skip })
+                    $lines.Add("v1 order restore: the $($ot.ToLowerInvariant()) rule set '$($g.Name)' is $skip - nothing moved")
+                    & $audit "$t|$($g.Name)" $null @{ kept = $true; why = $skip; moved = 0 } $skip
+                    continue
+                }
+                $eligible[$ot]++
+                $plan = Get-EpsV1OrderRestorePlan -Rules @($g.Group)
+                if (-not $plan.Changed) { $sets.Add([ordered]@{ objectType = $ot; ruleSet = $g.Name; moved = 0; imported = $plan.Imported; kept = $plan.Kept }); continue }
+                $mv = Move-EpsRuleCard -ConnectionString $ConnectionString -ObjectType $ot -NewOrder $plan.Order -RuleSet $g.Name -Actor 'engine' -Reason $script:EpsV1OrderReason -JournalSource 'engine'
+                if ("$($mv.Result)" -ne 'ok') { throw "the $($ot.ToLowerInvariant()) rules of rule set '$($g.Name)' changed while their v1 order was restored ($($mv.Result)) - nothing was moved in that set; the next tagging run tries again" }
+                $moved[$ot] += [int]$mv.Moved
+                $sets.Add([ordered]@{ objectType = $ot; ruleSet = $g.Name; moved = [int]$mv.Moved; imported = $plan.Imported; kept = $plan.Kept })
+                & $audit "$t|$($g.Name)" @{ order = @($g.Group | ForEach-Object { [int]$_.RuleId }) } @{ order = @($plan.Order); moved = [int]$mv.Moved; imported = $plan.Imported; kept = $plan.Kept; movedRules = @($mv.MovedIds) } $null
+            }
+            # the dry run (A-2: only where a v1-imported rule set was restored): where rules moved, or where runs the
+            # mass-change guard held on everyone wait (their hold clears when the order is right)
+            $job = "${ot}Tagging"
+            $held = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = @j AND Status = N'Held' AND Mode = N'Apply' AND Scope IS NULL AND ISNULL(HeldReason, N'') NOT LIKE N'%needs a SuperAdmin%'")
+            $pending[$ot] = ($eligible[$ot] -gt 0 -and ($moved[$ot] -gt 0 -or $held -gt 0))
+            if ($eligible[$ot] -gt 0) { $lines.Add("$script:EpsV1OrderReason`: $($moved[$ot]) $($ot.ToLowerInvariant()) rule(s) moved$(if ($pending[$ot] -and $held) { "; $held held run(s) of $job wait for the dry run" })") }
+        }
+        & $save ([ordered]@{ state = 'done'; at = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); version = $Version; reason = $script:EpsV1OrderReason; moved = $moved; sets = @($sets); pending = $pending; result = [ordered]@{} })
+    } catch {
+        $err = (("$($_.Exception.Message)") -split "`n")[0]
+        try { & $save ([ordered]@{ state = 'failed'; at = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'"); version = $Version; error = $err; moved = $moved; sets = @($sets) }) } catch { }
+        throw "v1 order restore: $err"
+    }
+    @{ Ran = $true; State = 'done'; Moved = $moved; Pending = $pending; Lines = @($lines) }
+}
+
+function Complete-EpsV1OrderDryRun {
+    <#
+      After the restore's dry run (-Run: the Preview run on everyone Invoke-EpsTagJob returned). Measured by the SAME
+      mass-change guard as an Apply (against the last full Apply, the job's own limits). No mass change: every OLDER held run of
+      the job is closed as superseded - Status Cancelled, HeldReason "replaced by run <id>: ..." - nothing written, one audit
+      row per closed run (run.supersede), the attention item clears. A mass change: nothing changes, the holds stay and say so
+      (a line in the dry run's log and in the newest held run's log). Either way the dry run is done (the marker).
+      Returns @{ Outcome = cleared | held; Closed; Reason }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType, [Parameter(Mandatory)]$Run, [hashtable]$GuardSettings = @{})
+    $job = "${ObjectType}Tagging"; $runId = [guid]"$($Run.RunId)"
+    $sum = $Run.Summary
+    $prev = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $job; id = $runId } -Query "SELECT TOP 1 Planned, Overwrites, Objects FROM eps.Run WHERE Job = @j AND Mode = 'Apply' AND Status IN ('Succeeded', 'PartlyFailed') AND Scope IS NULL AND RunId <> @id ORDER BY StartedAtUtc DESC")[0]
+    $g = Test-EpsMassChangeGuard -Summary $sum -Previous $prev -Settings $GuardSettings -Job $job
+    $logLine = { param($rid, $level, $msg) [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $rid; l = $level; m = $msg } -Query 'INSERT INTO eps.RunLog (RunId, Seq, Level, Message) SELECT @r, ISNULL(MAX(Seq), 0) + 1, @l, @m FROM eps.RunLog WHERE RunId = @r') }
+    $mark = { param($res) [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsV1OrderMarker; res = ($res | ConvertTo-Json -Compress) } `
+        -Query "UPDATE eps.MonitorState SET Value = JSON_MODIFY(JSON_MODIFY(Value, '`$.pending.$ObjectType', CAST(0 AS BIT)), '`$.result.$ObjectType', JSON_QUERY(@res)), UpdatedAtUtc = SYSUTCDATETIME() WHERE Name = @n AND ISJSON(Value) = 1") }
+    if ($g.Tripped) {
+        $why = "the dry run $runId after the v1 order restore still shows a mass change ($($g.Reason)) - the held run(s) stay held and nothing was written; an operator releases a real mass change (change the rules or the guard's limits)"
+        & $logLine $runId 'Warning' $why
+        $newest = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job; id = $runId } -Query "SELECT TOP 1 RunId FROM eps.Run WHERE Job = @j AND Status = N'Held' AND Mode = N'Apply' AND Scope IS NULL AND RunId <> @id ORDER BY StartedAtUtc DESC"
+        if ($newest -and $newest -isnot [DBNull]) { & $logLine ([guid]"$newest") 'Warning' $why }
+        & $mark ([ordered]@{ run = "$runId"; outcome = 'held'; closed = 0; changes = [int]$sum.Changes; overwrites = [int]$sum.Overwrites })
+        return @{ Outcome = 'held'; Closed = 0; Reason = $g.Reason }
+    }
+    $text = if ([int]$sum.Changes -eq 0) { "replaced by run ${runId}: with the rules in v1 order nothing needs writing" }
+            else { "replaced by run ${runId}: with the rules in v1 order $([int]$sum.Changes) change(s) remain, within the mass-change guard's limits - the next run writes them" }
+    $closed = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $job; id = $runId; t = $text } -Query @'
+SET NOCOUNT ON;
+DECLARE @s DATETIME2 = (SELECT StartedAtUtc FROM eps.Run WHERE RunId = @id);
+UPDATE eps.Run SET Status = N'Cancelled', HeldReason = @t
+OUTPUT INSERTED.RunId, DELETED.HeldReason AS Was
+WHERE Job = @j AND Status = N'Held' AND Mode = N'Apply' AND Scope IS NULL AND ISNULL(HeldReason, N'') NOT LIKE N'%needs a SuperAdmin%'
+  AND RunId <> @id AND StartedAtUtc <= @s;
+'@)
+    foreach ($x in $closed) {
+        if (Get-Command Write-EpsAuditEvent -ErrorAction SilentlyContinue) {
+            [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'run.supersede' -Actor 'engine' -ActorSource 'job' -Target "Run|$($x.RunId)" -Reason $script:EpsV1OrderReason `
+                -Before @{ status = 'Held'; heldReason = $(if ($x.Was -is [DBNull]) { $null } else { "$($x.Was)" }) } -After @{ status = 'Cancelled'; replacedBy = "$runId"; text = $text } -RunId $runId)
+        }
+    }
+    & $logLine $runId 'Info' "$($closed.Count) held run(s) of $job closed as superseded: $text"
+    & $mark ([ordered]@{ run = "$runId"; outcome = 'cleared'; closed = $closed.Count; changes = [int]$sum.Changes; overwrites = [int]$sum.Overwrites })
+    @{ Outcome = 'cleared'; Closed = $closed.Count; Reason = $text }
 }

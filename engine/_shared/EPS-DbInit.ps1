@@ -14,13 +14,17 @@
 #   EPS_DBINIT_WEB_USER         the web identity's user (owner of schema signin)
 #   EPS_DBINIT_SUPERADMIN       per execution: "<upn>|<object id>" - the first SuperAdmin (only when there is none)
 #   EPS_DBINIT_DROP             per execution: database user names to remove (comma separated; never one in the list)
+#   EPS_DBINIT_SUPPORT_QUERY    '<client id of id-eps-support-read>' (2.1.119, PRIVATE-SUPPORT-READ-1 v2; the install id comes from eps.LicensePull): the
+#                               support query's journal, views and read identity (EPS-SupportQuery.ps1, dot-sourced first)
 # Dot-source EPS-SqlStore and EPS-Install (Get-EpsGrantList / Get-EpsGrantScript / Get-EpsSqlUserScript /
 # ConvertTo-EpsSqlSid) and EPS-InstallWeb (Get-EpsSigninDropSql / Get-EpsFirstSuperAdminSql) first.
 
 Set-StrictMode -Off
+. (Join-Path $PSScriptRoot 'EPS-ArmList.ps1')   # 2.1.125: Get-EpsArmList - every page of an ARM list
 
 $script:EpsDbInitNamePattern = '^[A-Za-z0-9-]{1,128}$'
 $script:EpsDbInitBanned = @('db_owner', 'db_datareader', 'db_datawriter', 'db_ddladmin')
+$script:EpsDbInitRetiredRoles = @()   # a role of the grant list no longer made (none: SUP-02's eps_supportread stays until the support query proved itself, 2.1.119)
 
 function Read-EpsDbInitInput {
     <#
@@ -39,6 +43,9 @@ function Read-EpsDbInitInput {
     $p = [System.Collections.Generic.List[object]]::new()
     foreach ($x in $list) {
         $name = "$($x.name)"; $cid = "$($x.clientId)"; $role = "$($x.role)"; if ($RoleAliases.ContainsKey($role)) { $role = $RoleAliases[$role] }
+        # 2.1.118 (PRIVATE-SUPPORT-READ-1 v2): a principal of a RETIRED role (a job set up before 2.1.118 still lists SUP-02's
+        # id-eps-support in eps_supportread) is skipped - the retire batch removes that role and user
+        if ($role -in $script:EpsDbInitRetiredRoles) { continue }
         if ($name -notmatch $script:EpsDbInitNamePattern) { return (& $no "unsafe database user name '$name'") }
         $g = [guid]::Empty
         if (-not [guid]::TryParse($cid, [ref]$g) -or $g -eq [guid]::Empty) { return (& $no "the client id of $name is not a GUID") }
@@ -147,7 +154,8 @@ function Get-EpsDbInitPlan {
     # web user's CREATE TABLE goes - idempotent, read back. Without the flag it is left as it is (an install still on the front).
     if ($DbInput.DropSignin) { $b.Add(@{ Name = "the old sign-in front's schema signin dropped (+ the web user's CREATE TABLE)"; Sql = (Get-EpsSigninDropSql -WebUser $DbInput.WebUser) }) }
     if ($DbInput.SuperAdmin) { $b.Add(@{ Name = "the first SuperAdmin $($DbInput.SuperAdmin.Upn) (only when there is none)"; Sql = (Get-EpsFirstSuperAdminSql -Upn $DbInput.SuperAdmin.Upn -ObjectId $DbInput.SuperAdmin.ObjectId) }) }
-    foreach ($x in $DbInput.Drop) { $b.Add(@{ Name = "remove the database user $x"; Sql = "IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$x') DROP USER [$x];" }) }
+    # 2.1.96: a drop may carry the user's client id ('<name>|<client id>') - then a user with that SID under another name goes too
+    foreach ($x in $DbInput.Drop) { $dn, $dc = "$x" -split '\|', 2; $b.Add(@{ Name = "remove the database user $dn"; Sql = (Get-EpsSqlDropUserScript -Name $dn -ClientId "$dc") }) }
     if ("$Version" -match '^[0-9A-Za-z.+]{1,50}$') { $b.Add(@{ Name = "the setup job's record (setup.dbjob = $Version)"; Sql = (Get-EpsUplinkStateMergeSql -Name 'setup.dbjob' -Value "$Version") }) }
     @($b)
 }
@@ -161,6 +169,7 @@ WHERE dp.type IN ('E', 'X', 'S', 'U')
 UNION ALL SELECT N'#signin-owner', NULL, USER_NAME(principal_id) FROM sys.schemas WHERE name = N'signin'
 UNION ALL SELECT N'#superadmins', NULL, CONVERT(NVARCHAR(20), COUNT(*)) FROM eps.WebAccess WHERE Role = 'SuperAdmin'
 UNION ALL SELECT N'#schema', NULL, CONVERT(NVARCHAR(20), MAX(Version)) FROM eps.SchemaVersion
+UNION ALL SELECT N'#web-claim-insert', NULL, CONVERT(NVARCHAR(20), COUNT(*)) FROM sys.database_permissions p WHERE p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'eps_web') AND p.class = 1 AND p.major_id = OBJECT_ID(N'eps.SignedTokenUse') AND p.minor_id = 0 AND p.permission_name = N'INSERT' AND p.state IN ('G', 'W')
 '@
 
 function Test-EpsDbInitReadBack {
@@ -177,15 +186,22 @@ function Test-EpsDbInitReadBack {
         $want = @($DbInput.Principals | Where-Object Name -eq $name)
         $sid = (ConvertTo-EpsSqlSid $want[0].ClientId).ToUpperInvariant()
         $have = if ($byName.ContainsKey($name)) { @($byName[$name]) } else { @() }
+        # 2.1.96: a user with this identity's SID under another name (made by an admin) IS its user - accepted, never renamed
+        $shown = $name
+        if (-not $have.Count) { $alt = @($Rows | Where-Object { "$($_.Sid)".ToUpperInvariant() -eq $sid -and "$($_.Name)" -notlike '#*' })[0]; if ($alt) { $shown = "$($alt.Name)"; $have = @($byName[$shown]) } }
         if (-not $have.Count) { $problems.Add("$name is not a database user"); continue }
         if ("$($have[0].Sid)".ToUpperInvariant() -ne $sid) { $problems.Add("$name has another sid ($($have[0].Sid)) than its client id gives"); continue }
         $roles = @($have | ForEach-Object { "$($_.RoleName)" } | Where-Object { $_ })
         foreach ($w in $want) { if ($roles -notcontains $w.Role) { $problems.Add("$name is not a member of $($w.Role)") } }
         $broad = @($roles | Where-Object { $_ -in $script:EpsDbInitBanned })
         if ($broad.Count) { $problems.Add("$name is still in $($broad -join ', ')") }
-        $lines.Add("read back: $name (sid ok) in $(@($want | ForEach-Object Role) -join ', ')")
+        $lines.Add("read back: $name (sid ok) in $(@($want | ForEach-Object Role) -join ', ')$(if ($shown -ne $name) { " - the identity is the existing database user $shown" })")
     }
-    foreach ($x in $DbInput.Drop) { if ($byName.ContainsKey($x)) { $problems.Add("$x is still a database user") } else { $lines.Add("read back: $x is gone") } }
+    foreach ($x in $DbInput.Drop) {
+        $dn, $dc = "$x" -split '\|', 2
+        $bySid = if ($dc) { $ds = (ConvertTo-EpsSqlSid $dc).ToUpperInvariant(); @($Rows | Where-Object { "$($_.Sid)".ToUpperInvariant() -eq $ds -and "$($_.Name)" -notlike '#*' } | ForEach-Object { "$($_.Name)" } | Select-Object -Unique) } else { @() }
+        if ($byName.ContainsKey($dn)) { $problems.Add("$dn is still a database user") } elseif ($bySid.Count) { $problems.Add("$($bySid -join ', ') (the same identity) is still a database user") } else { $lines.Add("read back: $dn is gone") }
+    }
     $owner = if ($byName.ContainsKey('#signin-owner')) { "$(@($byName['#signin-owner'])[0].RoleName)" } else { '' }
     if ($DbInput.DropSignin) { if ($owner) { $problems.Add("schema signin is still there (owned by '$owner') after the drop") } else { $lines.Add('read back: schema signin removed / none') } }
     else { $lines.Add("read back: schema signin $(if ($owner) { "left as it is (owned by $owner - the web app may still run the old sign-in front)" } else { 'none' })") }
@@ -193,7 +209,49 @@ function Test-EpsDbInitReadBack {
     if ($DbInput.SuperAdmin -and $sa -lt 1) { $problems.Add('no SuperAdmin after the first SuperAdmin was asked for') }
     $ver = if ($byName.ContainsKey('#schema')) { "$(@($byName['#schema'])[0].RoleName)" } else { '' }
     if (-not $ver) { $problems.Add('the schema has no version') } else { $lines.Add("read back: schema version $ver; SuperAdmins $sa") }
+    # 2.1.118 (Invardia §12.32 L3): the web app records each change's sign-in proof (eps_web INSERT on eps.SignedTokenUse). This
+    # job runs BEFORE the web app is rolled to the new version (the update's 'migrate' step, then 'apply'), so a missing grant
+    # stops the update here - never a web app that answers every change 503. (A read-back of an older job has no such row.)
+    if ($byName.ContainsKey('#web-claim-insert')) {
+        $wc = [int]"0$(@($byName['#web-claim-insert'])[0].RoleName)"
+        if ($wc -lt 1) { $problems.Add("the web app's role cannot record a change's sign-in proof (eps_web has no INSERT on eps.SignedTokenUse) - the web app is not moved until it has") }
+        else { $lines.Add('read back: eps_web may record sign-in proofs (INSERT on eps.SignedTokenUse)') }
+    }
     @{ Ok = -not $problems.Count; Problems = @($problems); Lines = @($lines) }
+}
+
+# SUPPORT-APP-DB-1 points 1 + 4 (framework; 2.1.122): the database setup job reads - READ ONLY, never a change - what the
+# Invardia Support app's database user holds, and logs ONE line 'SUPPORT-APP-DB-1 database: <ok|missing|unknown> - <reason>'.
+# The install reads that line at its end (Get-EpsSupportSqlStandingProof); an update run's job logs it the same way. The users
+# and their roles come from the job's own read-back rows; this query adds only the recorded Support app and the open grants.
+$script:EpsSupportAppDbProofSql = @'
+SELECT (SELECT TOP (1) CONVERT(NVARCHAR(100), s.AppId) FROM eps.SupportAccess s WHERE s.Id = 1) AS AppId,
+       (SELECT COUNT(*) FROM eps.SupportJitMarker m WHERE m.RevokedUtc IS NULL AND m.PreExisting = 0 AND m.RoleName = N'db_owner' AND m.ExpiresUtc > SYSUTCDATETIME()) AS OpenJit
+'@
+
+function Get-EpsSupportAppDbStanding {
+    <#
+      PURE. SUPPORT-APP-DB-1 point 1 ("standing = read-only only ... never db_owner") + point 2 (admin only in a just-in-time
+      grant): from the setup job's read-back rows (Name, Sid, RoleName) - the Support app's database user, found by its SID
+      (from -AppId) or by its name invardia-support - and -OpenJit (open just-in-time grants that ADDED a role, not expired).
+      ok = no user, or a user in the read-only role only (db_owner only while a grant is open); missing = any other role
+      membership outside an open grant (named); unknown = the rows say nothing. Reports only - nothing is removed here.
+      -> @{ State; Reason }
+    #>
+    param([object[]]$Rows = @(), [string]$AppId = '', [int]$OpenJit = 0)
+    $user = if ($script:EpsSupportUser) { $script:EpsSupportUser } else { 'invardia-support' }
+    $read = if ($script:EpsSupportRole) { $script:EpsSupportRole } else { 'eps_support_read' }
+    if (-not @($Rows | Where-Object { $_ -and "$($_.Name)" -notlike '#*' }).Count) { return @{ State = 'unknown'; Reason = 'the database read-back returned no users - the Support app''s user was not read' } }
+    $sid = if ("$AppId".Trim() -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { (ConvertTo-EpsSqlSid "$AppId".Trim()).ToUpperInvariant() } else { '' }
+    $mine = @($Rows | Where-Object { $_ -and "$($_.Name)" -notlike '#*' -and ("$($_.Name)" -eq $user -or ($sid -and "$($_.Sid)".ToUpperInvariant() -eq $sid)) })
+    if (-not $mine.Count) { return @{ State = 'ok'; Reason = 'the Invardia Support app has no database user - no standing database right' } }
+    $names = @($mine | ForEach-Object { "$($_.Name)" } | Select-Object -Unique)
+    $roles = @($mine | ForEach-Object { "$($_.RoleName)" } | Where-Object { $_ } | Select-Object -Unique)
+    $other = @($roles | Where-Object { $_ -ne $read })
+    if ($OpenJit -gt 0) { $other = @($other | Where-Object { $_ -ne 'db_owner' }) }
+    if ($other.Count) { return @{ State = 'missing'; Reason = "the Invardia Support app's database user $($names -join ', ') is in $($other -join ', ') outside an open just-in-time grant - a standing database right; Invardia support removes it (nothing is removed by this check)" } }
+    $jit = if ($OpenJit -gt 0 -and $roles -contains 'db_owner') { "; db_owner only inside an open just-in-time grant (it ends by itself)" } else { '' }
+    @{ State = 'ok'; Reason = "the Invardia Support app's database user $($names -join ', ') is $(if ($roles -contains $read) { "in the read-only role $read" } else { 'in no role' })$jit - no standing admin" }
 }
 
 function Get-EpsSchemaFileVersion {
@@ -218,11 +276,30 @@ function Test-EpsDbInitGrantsOnly {
     if ($DatabaseVersion -lt $FileVersion) { $no += "the database is at schema $DatabaseVersion and this release brings $FileVersion - the full setup runs between runs" }
     if ($DbInput.SuperAdmin) { $no += 'a first SuperAdmin (a data row)' }
     if (@($DbInput.Drop).Count) { $no += "removing users ($(@($DbInput.Drop) -join ', '))" }
-    if ("$Worker" -eq 'remove') { $no += 'removing the hybrid worker''s user' }
+    if ("$Worker" -match '^remove(:|$)') { $no += 'removing the hybrid worker''s user' }
     if ("$Seed") { $no += 'the Support app''s starting level (a data row)' }
     if ($SettingCount -gt 0) { $no += 'settings (data rows)' }
     if ($no.Count) { return @{ Ok = $false; Reason = "grants only, but this is not only grants: $($no -join '; ')" } }
     @{ Ok = $true; Reason = "grants only: schema $DatabaseVersion is this release's; roles, grants and users only" }
+}
+
+function Get-EpsDbInitRefusalText {
+    <#
+      PURE. 2.1.97 (fix requests 596a967e / fbdc2667, SUP-2026-00943): the log line of a database setup step that failed. A
+      step SQL REFUSED (a SqlException anywhere in the chain: its error number) = "failed: SQL refused the step '<step>' (SQL
+      error <n>): <message>" - the uplink classes it sql with its own code eps-run-0104 (Get-EpsUplinkErrorClass /
+      Get-EpsRunFallbackCode). Anything else keeps "failed: <message>".
+    #>
+    param([string]$Step, $Exception)
+    $msg = "$(if ($Exception) { $Exception.Message })"
+    $num = $null; $x = $Exception; $guard = 0
+    while ($x -and $guard++ -lt 10) {
+        if ($x.GetType().Name -eq 'SqlException' -and $x.PSObject.Properties['Number']) { $num = [int]$x.Number; $msg = (("$($x.Message)") -split "`r?`n")[0]; break }
+        $x = $x.InnerException
+    }
+    if ($null -ne $num -and "$Step") { return "failed: SQL refused the step '$Step' (SQL error $num): $msg" }
+    if ($null -ne $num) { return "failed: SQL refused a step (SQL error $num): $msg" }
+    "failed: $msg"
 }
 
 function Invoke-EpsDbInit {
@@ -243,6 +320,8 @@ function Invoke-EpsDbInit {
     $wk = "$(& $e 'EPS_DBINIT_WORKER')".Trim().ToLowerInvariant()
     if ($wk) {
         if ($wk -eq 'remove') { $in.Drop = @(@($in.Drop) + 'eps-hybrid-worker') }
+        # 2.1.96: 'remove:<client id>' - by its SID too (a worker user made under another name goes as well)
+        elseif ($wk -match '^remove:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$') { $in.Drop = @(@($in.Drop) + "eps-hybrid-worker|$($Matches[1])") }
         elseif ($wk -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -and $gl.roles.Contains('eps_worker')) { $in.Principals = @(@($in.Principals) + [pscustomobject]@{ Name = 'eps-hybrid-worker'; ClientId = $wk; Role = 'eps_worker' }) }
         else { & $Log "refused: EPS_DBINIT_WORKER is not a client id or 'remove'"; return 2 }
     }
@@ -256,6 +335,14 @@ function Invoke-EpsDbInit {
     }
     $set = Read-EpsDbInitSettings -Json (& $e 'EPS_DBINIT_SETTINGS')
     if (-not $set.Ok) { & $Log "refused: $($set.Reason)"; return 2 }
+    # PRIVATE-SUPPORT-READ-1 v2 (2.1.118): '<client id of id-eps-support-read>|<install id>' - the support query's database side
+    $sqIn = "$(& $e 'EPS_DBINIT_SUPPORT_QUERY')".Trim()
+    $sq = $null
+    if ($sqIn) {
+        # (a value set by a 2.1.118 build carried '|<install id>' after it - ignored: the install id is the licence pull's, read in SQL)
+        if ($sqIn -notmatch '^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(\|[A-Za-z0-9-]{3,64})?$') { & $Log "refused: EPS_DBINIT_SUPPORT_QUERY is not '<client id>'"; return 2 }
+        $sq = @{ ClientId = $Matches[1].ToLowerInvariant() }
+    }
     $by = "$(& $e 'EPS_DBINIT_BY')".Trim(); if ($by -notmatch '^[^\x00-\x1f<>''"]{1,200}$') { $by = 'setup script' }
     $steps = "$(& $e 'EPS_DBINIT_STEPS')".Trim().ToLowerInvariant()
     if ($steps -notin '', 'all', 'grants') { & $Log "refused: EPS_DBINIT_STEPS is '$steps' (all or grants)"; return 2 }
@@ -274,8 +361,20 @@ function Invoke-EpsDbInit {
         }
     }
     if (-not $ok) { & $Log "the job's identity could not sign in to SQL as the admin group's member after $LoginTries tries"; return 1 }
+    # 2.1.119 (Invardia's plan): SUP-02's read path stays until the support query PROVED itself - a journal row the read identity
+    # committed for a completed query; then (and only then) its role and user go and the proof is recorded for the updater
+    # 2.1.119 review D L4: a GRANTS-ONLY run checks the proof too (the recorded one, supportquery.proven, or the journal row) - after
+    # the proof it never makes SUP-02's role and user again; the retire itself (and its record) stays with the full run
+    $sqProven = (Test-EpsSupportQueryProven -ConnectionString $ConnectionString) -or (Test-EpsSupportQueryProvenRecorded -ConnectionString $ConnectionString)
+    if ($sqProven) {
+        $gl.roles.Remove($script:EpsSupportReadOld.Role)
+        $in.Principals = @($in.Principals | Where-Object { $_.Role -ne $script:EpsSupportReadOld.Role })
+        & $Log "the support query has proved itself: SUP-02's role $($script:EpsSupportReadOld.Role) and user $($script:EpsSupportReadOld.User) $(if ($grantsOnly) { 'are not made again (grants only)' } else { 'are removed' })"
+    }
+    $step = $null   # 2.1.97 (SUP-2026-00943): the step SQL is running, so a refusal names it
     try {
         if ($grantsOnly) {
+            $step = 'the schema version read'
             # DBINIT-GRANTS-ONLY: no schema change - the database must already be at this release's schema
             $dbv = [int]"0$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT MAX(Version) FROM eps.SchemaVersion')"
             $fv = Get-EpsSchemaFileVersion -Text (Get-Content -LiteralPath (Join-Path $SolutionRoot 'sql\eps-schema.sql') -Raw)
@@ -285,31 +384,61 @@ function Invoke-EpsDbInit {
             # only the roles and grants and the users (create-if-missing); no record rows
             $plan = @(Get-EpsDbInitPlan -DbInput $in -GrantList $gl | Where-Object { $_.Name -like 'roles and grants*' -or $_.Name -like 'database users*' })
         } else {
+        $step = 'the schema (eps-schema.sql)'
         $v = Install-EpsSchema -ConnectionString $ConnectionString -SchemaPath (Join-Path $SolutionRoot 'sql\eps-schema.sql')
         & $Log "schema: version $v"
         $plan = @(Get-EpsDbInitPlan -DbInput $in -GrantList $gl -Version $ver)
+        # PRIVATE-SUPPORT-READ-1 v2 (2.1.118): the shared journal, the views and the read identity's exact rights - with the
+        # schema run only (new objects); SUP-02's role and user are removed on every full run
+        if ($sq) { $plan += @(Get-EpsSupportQueryDeployPlan -ClientId $sq.ClientId -SolutionRoot $SolutionRoot) }
+        if ($sqProven) { $plan += @{ Name = "SUP-02's role $($script:EpsSupportReadOld.Role) and user $($script:EpsSupportReadOld.User) removed (the support query proved itself)"; Sql = (Get-EpsSupportReadRetireSql) } }
         }
         if ($seedSql) { $plan += @{ Name = "the Support app's starting level (only when none is set)"; Sql = $seedSql } }
         if ($set.Settings.Count) { $plan += @{ Name = "settings for a setup script: $(@($set.Settings.Keys) -join ', ') (by $by)"; Sql = (Get-EpsDbInitSettingsSql -Settings $set.Settings -By $by) } }
         foreach ($b in $plan) {
+            $step = "$($b.Name)"
             [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query $b.Sql)
             & $Log "done: $($b.Name)"
         }
+        $step = 'the read-back'
         $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsDbInitReadBackSql)
     } catch {
-        & $Log "failed: $($_.Exception.Message)"
+        # 2.1.97 (fix requests 596a967e / fbdc2667, SUP-2026-00943): a step SQL REFUSED (a SqlException: its error number) is
+        # said as such, with the step - the uplink gives it class sql and its own catalogue code (eps-run-0104), never
+        # "unclassified" (Get-EpsDbInitRefusalText)
+        & $Log (Get-EpsDbInitRefusalText -Step $step -Exception $_.Exception)
         [void](Write-EpsDbInitAudit -ConnectionString $ConnectionString -DbInput $in -By $by -Version $ver -Worker $wk -SupportSeed $seed -SettingKeys @($set.Settings.Keys) -Outcome 'error' -OutcomeText "$($_.Exception.Message)")
         return 1
     }
     $t = Test-EpsDbInitReadBack -DbInput $in -Rows $rows
+    # PRIVATE-SUPPORT-READ-1 v2: the support query's deploy read-back (journal + views exactly as shipped, the reader's exact
+    # rights, every pack query's view hash) - its problems fail the run like a principal that did not read back ONCE the support
+    # query has proved itself; 2.1.119 review D L3: until then they are WARNINGS (logged, in the audit row) - the new path must
+    # never stop the setup run while SUP-02's old path still carries support
+    $sqWarn = @()
+    if ($sq -and -not $grantsOnly) {
+        $sqr = try { Test-EpsSupportQueryReadBack -ConnectionString $ConnectionString -SolutionRoot $SolutionRoot -OldGone:$sqProven } catch { @{ Ok = $false; Problems = @("the support query read-back failed: $((("$($_.Exception.Message)") -split "`n")[0])"); Lines = @() } }
+        if ($sqr.Ok -or $sqProven) { $t = @{ Ok = ($t.Ok -and $sqr.Ok); Problems = @(@($t.Problems) + @($sqr.Problems)); Lines = @(@($t.Lines) + @($sqr.Lines)) } }
+        else { $t = @{ Ok = $t.Ok; Problems = @($t.Problems); Lines = @(@($t.Lines) + @($sqr.Lines)) }; $sqWarn = @($sqr.Problems) }
+    }
     foreach ($l in $t.Lines) { & $Log $l }
     foreach ($p in $t.Problems) { & $Log "NOT OK: $p" }
+    # SUPPORT-APP-DB-1 points 1 + 4 (2.1.122): the Support app's database user, READ ONLY - one line, never fails the run
+    $sdApp = if ($seed -match '^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\|') { $Matches[1] } else { '' }
+    $sd = try {
+        $sx = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsSupportAppDbProofSql)[0]
+        if (-not $sdApp -and $sx -and $sx.AppId -isnot [DBNull]) { $sdApp = "$($sx.AppId)".Trim() }
+        Get-EpsSupportAppDbStanding -Rows $rows -AppId $sdApp -OpenJit $(if ($sx -and $sx.OpenJit -isnot [DBNull]) { [int]"0$($sx.OpenJit)" } else { 0 })
+    } catch { @{ State = 'unknown'; Reason = "the Support app's database user could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+    & $Log "SUPPORT-APP-DB-1 database: $($sd.State) - $($sd.Reason)"
+    foreach ($w in $sqWarn) { & $Log "WARNING (the support query has not proved itself yet - this does not fail the setup run): $w" }
+    $sqWarnText = if ($sqWarn.Count) { "; support query read-back warnings (not proved yet): $($sqWarn -join '; ')" } else { '' }
     # AUD-01: the job's change is in the trail, with its read-back verdict (the job's log alone is not the durable store)
     $au = Write-EpsDbInitAudit -ConnectionString $ConnectionString -DbInput $in -By $by -Version $ver -Worker $wk -SupportSeed $seed -SettingKeys @($set.Settings.Keys) `
-        -Outcome $(if ($t.Ok) { 'ok' } else { 'error' }) -OutcomeText $(if ($t.Ok) { 'every principal read back' } else { $t.Problems -join '; ' })
+        -Outcome $(if ($t.Ok) { 'ok' } else { 'error' }) -OutcomeText $(if ($t.Ok) { "every principal read back$sqWarnText" } else { "$($t.Problems -join '; ')$sqWarnText" })
     & $Log "audit: setup.database.apply $(if ($au) { 'recorded' } else { 'NOT recorded (see the warning)' })"
     if (-not $t.Ok) { return 1 }
-    & $Log 'verdict: every principal read back'
+    & $Log "verdict: every principal read back$(if ($sqWarn.Count) { " - with $($sqWarn.Count) support query warning(s)" })"
     0
 }
 
@@ -324,7 +453,7 @@ function Write-EpsDbInitAudit {
         users = @($DbInput.Principals | ForEach-Object { "$($_.Name)=$($_.Role)" })
         removed = @($DbInput.Drop)
         firstSuperAdmin = $(if ($DbInput.SuperAdmin) { "$($DbInput.SuperAdmin.Upn) (only when there was none)" })
-        hybridWorker = $(if ($Worker -eq 'remove') { 'removed' } elseif ($Worker) { "added ($Worker)" })
+        hybridWorker = $(if ($Worker -match '^remove(:|$)') { 'removed' } elseif ($Worker) { "added ($Worker)" })
         supportStartingLevel = $(if ($SupportSeed) { ($SupportSeed -split '\|')[-1] })
         settings = @($SettingKeys)
     }
@@ -345,8 +474,10 @@ function Get-EpsDbInitPrincipals {
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)]$GrantList)
     $n = $Ctx.Names
     $roleOf = @{}; foreach ($r in $GrantList.roles.Keys) { $roleOf["$($GrantList.roles[$r].identity)"] = $r }
-    # SUP-02 (2.0.101): + the support read identity (eps_supportread) - only when the install has made it
-    @(foreach ($k in @('EngineIdentity', 'TickIdentity', 'WebIdentity') + @(if ($Ctx.Identities.SupportReadIdentity.ClientId) { 'SupportReadIdentity' })) {
+    # SUP-02 (2.0.101): + SUP-02's read identity id-eps-support (eps_supportread) - only where the install still has it; kept
+    # until the support query proved itself (2.1.119). The support query's own identity id-eps-support-read is never a role
+    # member: its user and exact rights come from EPS_DBINIT_SUPPORT_QUERY (Get-EpsSupportQueryDeployPlan)
+    @(foreach ($k in @('EngineIdentity', 'TickIdentity', 'WebIdentity') + @(if ($Ctx.Identities.LegacySupportReadIdentity.ClientId) { 'LegacySupportReadIdentity' })) {
         if (-not $Ctx.Identities[$k].ClientId) { throw "the client id of $($n[$k]) is not known - run the identities step" }
         [ordered]@{ name = $n[$k]; clientId = "$($Ctx.Identities[$k].ClientId)"; role = $roleOf[$k] }
     })
@@ -379,7 +510,10 @@ function Get-EpsDbInitJobBody {
                         @{ name = 'EPS_TENANT_ID'; value = $Ctx.TenantId }
                         @{ name = 'EPS_ManagedIdentityClientId'; value = "$($mi.ClientId)" }
                         @{ name = 'EPS_DBINIT_PRINCIPALS'; value = $pr }
-                        @{ name = 'EPS_DBINIT_WEB_USER'; value = $n.WebIdentity }) }) }
+                        @{ name = 'EPS_DBINIT_WEB_USER'; value = $n.WebIdentity }) + @(
+                        # PRIVATE-SUPPORT-READ-1 v2 (2.1.118): the support query's read identity (its client id) and the
+                        # install id - the job deploys the journal, the views and exactly that identity's rights
+                        if ("$($Ctx.Identities.SupportReadIdentity.ClientId)" -match '^[0-9a-fA-F-]{36}$') { @{ name = 'EPS_DBINIT_SUPPORT_QUERY'; value = "$($Ctx.Identities.SupportReadIdentity.ClientId)" } }) }) }
             }
         }
     }
@@ -388,9 +522,12 @@ function Get-EpsDbInitJobBody {
 function Get-EpsSupportJobBody {
     # PURE. caj-eps-support (OPEN-01): every 5 minutes, as id-eps-dbinit (the SQL admin group's member), the engine image,
     # EPS_JOB SupportAccess; the vault NAME for the install key (Key Vault Secrets User on uplink-key only). No secret.
+    # JOB-RUN-LIMIT timer-job exception (framework 12.24, 2026-12-08): a timer job with no customer data - its run limit is
+    # just under the 5 minutes (Get-EpsJobRunLimitSeconds, EPS-Scheduler.ps1), the value every update's roll converges to.
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Image)
     $n = $Ctx.Names; $mi = $Ctx.Identities.DbInitIdentity
     $cs = "Server=tcp:$($n.SqlServer).database.windows.net,1433;Database=$($n.Database);Encrypt=True;TrustServerCertificate=False;Connection Timeout=30"
+    $rl = if (Get-Command Get-EpsJobRunLimitSeconds -ErrorAction SilentlyContinue) { Get-EpsJobRunLimitSeconds -Key 'caj-eps-support' } else { 270 }
     [ordered]@{
         Name = $n.SupportJob
         Body = [ordered]@{
@@ -399,7 +536,7 @@ function Get-EpsSupportJobBody {
             properties = [ordered]@{
                 environmentId = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($n.Environment)"
                 workloadProfileName = 'Consumption'
-                configuration = [ordered]@{ triggerType = 'Schedule'; replicaTimeout = 604800; replicaRetryLimit = 0
+                configuration = [ordered]@{ triggerType = 'Schedule'; replicaTimeout = $rl; replicaRetryLimit = 0
                     scheduleTriggerConfig = @{ cronExpression = '*/5 * * * *'; parallelism = 1; replicaCompletionCount = 1 }
                     registries = @(@{ server = "$($n.Registry).azurecr.io"; identity = "$($mi.Id)" }) }
                 template = @{ containers = @(@{ name = 'eps'; image = $Image; resources = @{ cpu = [double]0.25; memory = '0.5Gi' }
@@ -418,7 +555,7 @@ function Find-EpsSqlAdminGroup {
     # The group by its standard name (grp-eps-sql-admins); several with that name = refused (never a guess).
     param([Parameter(Mandatory)]$Ctx)
     $name = $Ctx.Names.SqlAdminGroup
-    $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=displayName eq '$name'&`$select=id,displayName,isAssignableToRole" -All)
+    $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$name".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole" -All)   # 2.1.96: quoted + URL-encoded
     if ($g.Count -gt 1) { throw "$($g.Count) groups are named $name - say which with -SqlAdminGroupId" }
     if ($g.Count) { return @{ ObjectId = "$($g[0].id)"; Name = "$($g[0].displayName)"; RoleAssignable = ($g[0].isAssignableToRole -eq $true) } }
     $null
@@ -718,7 +855,7 @@ function Invoke-EpsSqlAdminGroupReplace {
     if ($old.isAssignableToRole -eq $true) { return @{ State = 'done'; Text = "$($old.displayName) is role-assignable - nothing to replace" } }
     $name = $n.SqlAdminGroup
     # the replacement an earlier run made: role-assignable, the standard name, not the old group
-    $new = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=displayName eq '$name'&`$select=id,displayName,isAssignableToRole,description" -All | Where-Object { "$($_.id)" -ne "$($old.id)" -and $_.isAssignableToRole -eq $true })[0]
+    $new = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$name".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole,description" -All | Where-Object { "$($_.id)" -ne "$($old.id)" -and $_.isAssignableToRole -eq $true })[0]
     $oldName = "$($old.displayName)"
     if ($oldName -eq $name) {
         $oldName = "$name-old"
@@ -726,7 +863,7 @@ function Invoke-EpsSqlAdminGroupReplace {
     }
     if (-not $new) {
         $new = Invoke-EpsGraph -Method POST -Path 'v1.0/groups' -Body @{ displayName = $name; mailEnabled = $false; mailNickname = "$name-ra"; securityEnabled = $true; isAssignableToRole = $true
-            description = 'Entra Policy Suite: the Azure SQL server admin (role-assignable). Members: the database setup job identity (and support, just in time).' }
+            description = 'Entra Policy Suite: the Azure SQL server admin (role-assignable). Members: the database setup job identity (and support, just in time).' } -Lookup { Get-EpsGroupByName -DisplayName $name -MailNickname "$name-ra" }   # 2.1.96 A-M2
         [void](Invoke-EpsWithRetry { Invoke-EpsGraph -Path "v1.0/groups/$($new.id)?`$select=id" })
     }
     # the members: everyone in the old group, and id-eps-dbinit whatever the old group holds
@@ -775,7 +912,7 @@ function Get-EpsSqlAdminReplacePlan {
     if ("$($a.principalType)" -notin 'Group', '') { return "replace the SQL admin group: the admin is $($a.login) ($($a.principalType)), not a group - not this step" }
     $old = Invoke-EpsGraph -Path "v1.0/groups/$($a.sid)?`$select=id,displayName,isAssignableToRole"
     if ($old.isAssignableToRole -eq $true) { return "replace the SQL admin group: $($old.displayName) is role-assignable - nothing to replace" }
-    $new = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=displayName eq '$($n.SqlAdminGroup)'&`$select=id,isAssignableToRole,description" -All | Where-Object { "$($_.id)" -ne "$($old.id)" -and $_.isAssignableToRole -eq $true })[0]
+    $new = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$($n.SqlAdminGroup)".Replace("'", "''"))'"))&`$select=id,isAssignableToRole,description" -All | Where-Object { "$($_.id)" -ne "$($old.id)" -and $_.isAssignableToRole -eq $true })[0]
     $since = if ($new) { Get-EpsGroupMembersAddedUtc -Description "$($new.description)" }
     if ($since -and $NowUtc -ge $since.AddHours($script:EpsSqlAdminMoveWaitHours)) { return "replace the SQL admin group: MOVE the server's admin from $($old.displayName) to $($n.SqlAdminGroup) (members in it since $($since.ToString('yyyy-MM-dd HH:mm'))Z), start $($n.DbInitJob) at once, move back if it cannot sign in (framework §4.5 G3a)" }
     "replace the SQL admin group: rename $($old.displayName) to '$($old.displayName)-old' (kept), $(if ($new) { "use the role-assignable $($n.SqlAdminGroup) an earlier run made" } else { "make a role-assignable $($n.SqlAdminGroup)" }), copy the members; the admin moves on a run 24 h after the members are in (framework §4.5 G3a)"
@@ -822,7 +959,7 @@ function Initialize-EpsSqlAdminGroup {
                 # over the database. Said explicitly, never left to a default. Adding a member then needs that right; the
                 # §4.5 point 5 order names it when refused.
                 $c = Invoke-EpsGraph -Method POST -Path 'v1.0/groups' -Body @{ displayName = $n.SqlAdminGroup; mailEnabled = $false; mailNickname = $n.SqlAdminGroup; securityEnabled = $true; isAssignableToRole = $true
-                    description = 'Entra Policy Suite: the Azure SQL server admin. Members: the database setup job identity (and support, just in time).' }
+                    description = 'Entra Policy Suite: the Azure SQL server admin. Members: the database setup job identity (and support, just in time).' } -Lookup { Get-EpsGroupByName -DisplayName $n.SqlAdminGroup -MailNickname $n.SqlAdminGroup }   # 2.1.96 A-M2
                 $grp = @{ ObjectId = "$($c.id)"; Name = "$($c.displayName)"; RoleAssignable = $true }
                 [void](Invoke-EpsWithRetry { Invoke-EpsGraph -Path "v1.0/groups/$($grp.ObjectId)?`$select=id" })
             }
@@ -860,6 +997,21 @@ function Wait-EpsAcaJobExecution {
 
 $script:EpsDbInitStaleRunHours = 24   # review U: PIM's Get-PimSchemaQuiesceStaleRunHours - an unfinished setup older than this is presumed hung
 
+function Get-EpsDbArmAll {
+    # Every item of an ARM list, following nextLink (2.1.123; a local copy of EPS-UpdateApply's Get-EpsArmAll - the installer does
+    # not load that file). Throws when a page fails or the list does not end; -AllowNotFound: a missing list = none.
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$ApiVersion, [switch]$AllowNotFound)
+    $out = [System.Collections.Generic.List[object]]::new(); $p = $Path; $pages = 0
+    while ($p) {
+        if (++$pages -gt 50) { throw "the list $Path did not end after 50 pages" }
+        $b = Invoke-EpsArm -Path $p -ApiVersion $ApiVersion -AllowNotFound:$AllowNotFound
+        foreach ($x in @($b.value)) { if ($x) { $out.Add($x) } }
+        $nl = "$($b.nextLink)".Trim()   # 2.1.123 review: only ARM itself - a nextLink to any other host THROWS (never followed, never read as the end)
+        $p = if (-not $nl) { $null } elseif ($nl -match '^https://management\.azure\.com/') { [regex]::Replace($nl, '([?&])api-version=[^&]*&?', '$1').TrimEnd('?', '&') } else { throw "the list $($Path) gave a next page on another host - refused" }
+    }
+    @($out)
+}
+
 function Invoke-EpsDbInitJob {
     <#
       The job made (PUT - the same body every run), started ONCE with this run's inputs (the first SuperAdmin, users to
@@ -876,7 +1028,7 @@ function Invoke-EpsDbInitJob {
     # ended state (Running, Processing / starting, Unknown, no status) is busy, and an executions read that FAILED is busy too
     # (never a second one on doubt); nothing started, said - the next run finds it ended and goes on
     $exP = "$rg/providers/Microsoft.App/jobs/$($n.DbInitJob)/executions"
-    $exR = try { @{ Ok = $true; Value = @(@((Invoke-EpsArm -Path $exP -ApiVersion $script:EpsApi.acajob -AllowNotFound).value) | Where-Object { $_ }) } } catch { @{ Ok = $false; Why = ((("$($_.Exception.Message)") -split "`n")[0]) } }
+    $exR = try { @{ Ok = $true; Value = @(@(Get-EpsDbArmAll -Path $exP -ApiVersion $script:EpsApi.acajob -AllowNotFound) | Where-Object { $_ }) } } catch { @{ Ok = $false; Why = ((("$($_.Exception.Message)") -split "`n")[0]) } }
     if (-not $exR.Ok) { throw "the database setup job's executions could not be read ($($exR.Why)) - no database setup is started on that doubt; the next run tries again" }
     # review U (as PIM's schema quiesce, Get-PimSchemaQuiesceStaleRunHours): an unfinished execution that started more than
     # $script:EpsDbInitStaleRunHours h ago is PRESUMED HUNG - it no longer blocks (said plainly in the run log) and is never
@@ -900,7 +1052,27 @@ function Invoke-EpsDbInitJob {
     if ($UseExisting) { $j = @{ Name = $n.DbInitJob } } else {
     $gl = Get-EpsGrantList -SolutionRoot $Ctx.SolutionRoot
     $j = Get-EpsDbInitJobBody -Ctx $Ctx -Image "$($n.Registry).azurecr.io/$($n.Image):$($Ctx.Version)" -GrantList $gl
-    [void](Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -ApiVersion $script:EpsApi.acajob -Body $j.Body) }
+    # 2.1.124 (found live on internal 2026-12-13): the re-put keeps the job's invardia-* tags (the shared image-update job groups
+    # by them) - invardia-code-version moves to this version. A read that fails puts the body as made (the converge re-tags it).
+    if (Get-Command Merge-EpsKeptIuTags -ErrorAction SilentlyContinue) {
+        $dbHad = try { Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -ApiVersion $script:EpsApi.acajob -AllowNotFound } catch { $null }
+        # 2.1.125: the update's re-put moves caj-eps-dbinit to the new image - its invardia-image / invardia-code-version are set
+        # in the SAME PUT (also where it had none yet), read back together with the image below
+        $j.Body = Merge-EpsKeptIuTags -Body $j.Body -Existing $dbHad -IuTags:(-not $script:EpsImageUpdateOff)
+    }
+    [void](Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -ApiVersion $script:EpsApi.acajob -Body $j.Body)
+    # 2.1.125: the image and its code tag read back TOGETHER (one read); a tag that did not take is said (the image-update converge
+    # after the roll puts it right) - the setup itself goes on
+    if (-not $script:EpsImageUpdateOff -and $j.Body.tags -and $j.Body.tags.Contains('invardia-code-version')) {
+        $dbBack = try { Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -ApiVersion $script:EpsApi.acajob -AllowNotFound } catch { $null }
+        $bImg = "$(@(@($dbBack.properties.template.containers) | Where-Object { $_ -and "$($_.name)" -eq 'eps' })[0].image)"
+        $bCode = if ($dbBack -and $dbBack.tags) { "$(if ($dbBack.tags -is [System.Collections.IDictionary]) { $dbBack.tags['invardia-code-version'] } else { $dbBack.tags.'invardia-code-version' })" } else { '' }
+        $wImg = "$(@(@($j.Body.properties.template.containers) | Where-Object { $_ -and "$($_.name)" -eq 'eps' })[0].image)"
+        if ($bImg -ne $wImg -or $bCode -ne "$($j.Body.tags['invardia-code-version'])") {
+            $dbMsg = "$($j.Name): the image and its code tag do not read back together ($(("$bImg" -replace '^.*/', '')) / '$bCode') - the image-update converge after the update puts the tags right"
+            if ($Log) { & $Log 'Warning' $dbMsg } else { Write-Host "  WARNING: $dbMsg" -ForegroundColor Yellow }
+        }
+    } }
     $env = @{}
     if ($SuperAdmin) { $env.EPS_DBINIT_SUPERADMIN = "$($SuperAdmin.Upn)|$($SuperAdmin.ObjectId)" }
     if (@($Drop).Count) { $env.EPS_DBINIT_DROP = (@($Drop) -join ',') }
@@ -1034,8 +1206,11 @@ function Get-EpsSqlAuditPlan {
     if ($p) { foreach ($pr in @($p.PSObject.Properties | Where-Object { $_.MemberType -eq 'NoteProperty' }) + @($(if ($p -is [System.Collections.IDictionary]) { $p.Keys | ForEach-Object { [pscustomobject]@{ Name = "$_"; Value = $p[$_] } } }))) { if ($pr.Name -and $pr.Name -ne 'storageAccountAccessKey') { $props[$pr.Name] = $pr.Value } } }
     if ("$($props['storageEndpoint'])".Trim() -or $props.Contains('storageAccountSubscriptionId')) { foreach ($sk in 'storageEndpoint', 'storageAccountSubscriptionId', 'isStorageSecondaryKeyInUse', 'isManagedIdentityInUse') { $props.Remove($sk) } }
     $props['state'] = 'Enabled'; $props['isAzureMonitorTargetEnabled'] = $true; $props['auditActionsAndGroups'] = @($groups)
-    # an EMPTY predicate is sent explicitly: it removes one an earlier candidate set (Azure's way to clear the filter)
-    $props.predicateExpression = $(if ("$Predicate".Trim()) { $Predicate } else { '' })
+    # 2.1.93 (framework SECURITY-BASELINE-1, Invardia 2026-12-05, found by PIM live): Azure REFUSES an empty filter (400
+    # BlobAuditingPredicateExpressionEmpty - the whole PUT fails). No filter = predicateExpression LEFT OUT of the body (also
+    # the one copied from the read above): a PUT resets what it omits, so an earlier filter is still cleared; the read-back
+    # proves "no filter"
+    if ("$Predicate".Trim()) { $props['predicateExpression'] = $Predicate } else { [void]$props.Remove('predicateExpression') }
     @{ Keep = $false; Reason = ''; Changed = @($ch); Body = @{ properties = $props } }
 }
 
@@ -1112,7 +1287,7 @@ function Invoke-EpsSqlAuditConverge {
         $cur = Invoke-EpsArm -Path $aPath -ApiVersion $script:EpsApi.sql -AllowNotFound
         $plan = Get-EpsSqlAuditPlan -Current $cur -Predicate $pred
         if ($plan.Keep) { $lines.Add("SQL audit: $($plan.Reason)"); return @{ Ok = $true; State = 'kept'; Lines = @($lines) } }
-        $diag = @(@((Invoke-EpsArm -Path $dPath -ApiVersion $script:EpsSqlAuditDiagApi -AllowNotFound).value) | Where-Object { $_ })
+        $diag = @(@(@(Get-EpsArmList -Path $dPath -ApiVersion $script:EpsSqlAuditDiagApi -AllowNotFound)) | Where-Object { $_ })
         # review H B5 (SECURITY-BASELINE-1 "no second target", as PIM): ANY diagnostic setting of the customer's that already sends
         # the audit somewhere (a workspace, an event hub, a storage account) = the audit is the customer's: NOTHING is written
         # EPS's OWN setting (its name eps-sql-audit, or its destination = this install's log-eps workspace) is EPS's - converged
@@ -1151,7 +1326,7 @@ function Invoke-EpsSqlAuditConverge {
         } catch { $lines.Add("SQL audit: WARNING - the audit table's retention could not be set ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again") }
         # read back after the change (and every run: drift is said)
         $back = Invoke-EpsArm -Path $aPath -ApiVersion $script:EpsApi.sql -AllowNotFound
-        $diag2 = @(@((Invoke-EpsArm -Path $dPath -ApiVersion $script:EpsSqlAuditDiagApi -AllowNotFound).value) | Where-Object { $_ })
+        $diag2 = @(@(@(Get-EpsArmList -Path $dPath -ApiVersion $script:EpsSqlAuditDiagApi -AllowNotFound)) | Where-Object { $_ })
         $rb = Test-EpsSqlAuditReadBack -Current $back -Predicate $pred -Diag $diag2 -WorkspaceId $WorkspaceId
         if (-not $rb.Ok) { $lines.Add("SQL audit: WARNING - read back NOT as wanted: $($rb.Missing -join '; ')"); return @{ Ok = $false; State = 'failed'; Lines = @($lines) } }
         $lines.Add($(if ($pred) { 'SQL audit: read back - on, to Log Analytics, the 10 groups, the ONE filter (only the engine''s and the web app''s batch / RPC completed events left out; every sign-in, rights and schema change and every person audited)' } else { 'SQL audit: read back - on, to Log Analytics, the 10 groups, nothing left out (every person and every identity audited)' }))

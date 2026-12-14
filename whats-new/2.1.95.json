@@ -1,0 +1,22 @@
+{
+  "version": "2.1.95",
+  "date": "2026-12-06",
+  "type": "feature",
+  "summary": "The Targeting page loads, clearer menus by area, and jobs added by an update are created automatically.",
+  "new": [
+    {
+      "title": "Clearer menus by area",
+      "text": "Conditional Access, a new Intune menu and Targeting each have their own menu: policies and groups under Conditional Access, Intune groups and assignments under Intune, the packages under Targeting. Old links still work."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The Targeting page loads",
+      "text": "The Targeting page no longer fails to load. The targeting content is read once when the web app starts, every targeting call answers in plain words, and an empty page says how to switch the sync on."
+    },
+    {
+      "title": "Jobs added by an update are created automatically",
+      "text": "The jobs a new version adds are created by the update, with their queues and the rights on them, when the update identity may do so. Otherwise the update log names the missing right."
+    }
+  ]
+}

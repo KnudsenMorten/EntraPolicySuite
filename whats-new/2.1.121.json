@@ -1,0 +1,42 @@
+{
+  "version": "2.1.121",
+  "date": "2026-12-11",
+  "type": "feature",
+  "summary": "Support changes need a request Invardia signs for your installation, and a private install lists its network needs first.",
+  "new": [
+    {
+      "title": "Signed support changes",
+      "text": "A support change from Invardia runs only on a request Invardia signs for your installation, and each request is used once. Invardia can end an open support session; an ended session (each has its own session id) stays closed."
+    },
+    {
+      "title": "Network needs before a private install",
+      "text": "A private install lists, before it creates anything, which hosts each subnet must reach without TLS inspection and which DNS it needs."
+    },
+    {
+      "title": "Token protection",
+      "text": "On its own server, only the hybrid worker's own accounts can get the server's managed identity token; the worker's hourly update keeps this in place, and the Hybrid worker page shows its state per worker."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Updates wait for a missing right",
+      "text": "A feature update waits while a right the new version needs is missing; the run names it and its setup step, and the update installs once Invardia support grants it. Security releases and Microsoft base-image patches are never held."
+    },
+    {
+      "title": "Drain wait you choose",
+      "text": "Drain offers a wait of 15, 30, 60 or 120 minutes."
+    },
+    {
+      "title": "Clearer Notifications",
+      "text": "An Admin sees Change greyed with \"needs: SuperAdmin\" on a SuperAdmin's row, and \"Saved\" stays after a reload."
+    },
+    {
+      "title": "Clearer names",
+      "text": "One name per guard (\"Mass tag overwrite\" for the tagging hold), \"Token protection\" on the Hybrid worker page, \"Base image\" on the Release timeline, and \"Sign-in impact\" in its mail."
+    },
+    {
+      "title": "Last SuperAdmin kept",
+      "text": "The last SuperAdmin cannot be removed or demoted."
+    }
+  ]
+}

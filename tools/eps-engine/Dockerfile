@@ -26,7 +26,7 @@
 # tests/Test-EpsContainerImage.ps1 checks every one of these rules.
 
 # ---- stage 1: the pinned SQL driver assembly (no PS module) ----
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff AS sqldriver
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS sqldriver
 WORKDIR /drv
 RUN dotnet new classlib -n shim -o shim \
  && cd shim \
@@ -37,7 +37,7 @@ RUN dotnet new classlib -n shim -o shim \
 # ---- stage 1b (2.1.42, framework c5704c10): MICROSOFT's token library, pinned - the web app and the engine verify a
 # person's token with Microsoft.IdentityModel.JsonWebTokens (no hand-written JWT code). Its own folder (never mixed with
 # the SQL driver's copies); every file's SHA-256 is checked here, so a different build of the package fails the image.
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff AS idm
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS idm
 WORKDIR /idm
 RUN dotnet new classlib -n shim -o shim \
  && cd shim \
@@ -51,15 +51,21 @@ RUN dotnet new classlib -n shim -o shim \
  && mkdir -p /idm/keep \
  && cp Microsoft.IdentityModel.JsonWebTokens.dll Microsoft.IdentityModel.Tokens.dll Microsoft.IdentityModel.Logging.dll Microsoft.IdentityModel.Abstractions.dll /idm/keep/
 # ---- stage 2: the solution tree, pruned to what runs in a container ----
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff AS src
-COPY SOLUTIONS/EntraPolicySuite /src/EntraPolicySuite
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd AS src
+# 2.1.123 (SHARED-IMAGE-JOB-MERGE-1): TWO build contexts build this file - the repo root (the install and the update job:
+# SOLUTIONS/EntraPolicySuite in it) and the release archive itself (Invardia's shared image-update job: the solution's files at
+# its root). Both end as the same tree in /src/EntraPolicySuite; this build stage never ships (the runtime copies the pruned tree).
+COPY . /ctx
+RUN mkdir -p /src \
+ && if [ -d /ctx/SOLUTIONS/EntraPolicySuite ]; then mv /ctx/SOLUTIONS/EntraPolicySuite /src/EntraPolicySuite; else mv /ctx /src/EntraPolicySuite; fi
 WORKDIR /src/EntraPolicySuite
 RUN rm -rf tests internal output docs CLAUDE.md \
+ && rm -f engine/_shared/vendor/customer-trust/*.Tests.ps1 engine/_shared/vendor/support-query/*.Tests.ps1 \
  && test -f VERSION \
  && test -f tools/eps-engine/job-entry.ps1 \
  && test -f tools/eps-web/Start-EpsWeb.ps1 \
  && test -f tools/eps-web/www/index.html \
- && test -f "whats-new/$(tr -d '\r\n' < VERSION).json" \
+ && { test -f "whats-new/$(tr -d '\r\n' < VERSION).json" || tr -d '\r\n' < VERSION | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; } \
  && test -f tools/eps-web/www/whatsnew/whats-new.js \
  && test -f sql/eps-schema.sql \
  && test -f engine/conditions/catalog.json \
@@ -67,17 +73,27 @@ RUN rm -rf tests internal output docs CLAUDE.md \
  && test -f engine/ca/templates.json \
  && test -f engine/ca/graph-enums.json \
  && test -f engine/onboarding/defaults.json \
- && for f in EPS-ApiTiers EPS-WebAppApi EPS-Conditions EPS-TagEngine EPS-FastEval EPS-V1Import EPS-SqlStore EPS-Guard EPS-Graph EPS-Exchange EPS-TagJob EPS-Scheduler EPS-TamperMonitor EPS-HybridWorker EPS-WorkerPage EPS-Mail EPS-WebAuth EPS-Audit EPS-Settings EPS-Rules EPS-CaAnalyzer EPS-CaManage EPS-CaWrite EPS-CaOptions EPS-Backup EPS-Onboarding EPS-GroupManage EPS-GroupWrite EPS-OnboardManage EPS-OnboardWrite EPS-IdentityReport EPS-SignInMethods EPS-LogAnalytics EPS-WebApi EPS-ConfigEngine EPS-Uplink EPS-Updater EPS-UpdateApply EPS-SupportAccess EPS-Arm EPS-DbInit EPS-Install EPS-InstallWeb EPS-InstallNetwork EPS-JobRename InvardiaUpdate.verify EPS-Licence EPS-SupportRead EPS-Watchdog EPS-SqlAdminPersons EPS-RightsLive EPS-Wizard EPS-DirectoryEngine; do test -f engine/_shared/$f.ps1; done
+ && test -f engine/rights/eps-rights.json \
+ && test -f engine/uplink/setup-catalog.json && test -f engine/_shared/EPS-UplinkKinds.ps1 && test -f engine/_shared/EPS-Health.ps1 \
+ && test -f engine/_shared/EPS-SecretHandover.ps1 \
+ && for f in EPS-ApiTiers EPS-WebAppApi EPS-Conditions EPS-TagEngine EPS-FastEval EPS-V1Import EPS-SqlStore EPS-Guard EPS-Graph EPS-Exchange EPS-TagJob EPS-Scheduler EPS-TamperMonitor EPS-HybridWorker EPS-WorkerPage EPS-WorkerDrain EPS-Mail EPS-WebAuth EPS-Audit EPS-Settings EPS-Rules EPS-CaAnalyzer EPS-CaManage EPS-CaWrite EPS-CaOptions EPS-Backup EPS-Onboarding EPS-GroupManage EPS-GroupWrite EPS-OnboardManage EPS-OnboardWrite EPS-IdentityReport EPS-SignInMethods EPS-LogAnalytics EPS-WebApi EPS-ConfigEngine EPS-Uplink EPS-Updater EPS-UpdateApply EPS-SupportAccess EPS-Arm EPS-ArmList EPS-DbInit EPS-Install EPS-InstallWeb EPS-InstallNetwork EPS-JobRename InvardiaUpdate.verify EPS-Licence EPS-SupportRead EPS-SupportQuery EPS-Watchdog EPS-SqlAdminPersons EPS-RightsLive EPS-Wizard EPS-DirectoryEngine EPS-TgtModel EPS-TgtSync EPS-TgtDelegation EPS-TgtMembership EPS-TgtSwitch EPS-TgtReports EPS-TgtWebBridge EPS-UplinkKinds EPS-Health EPS-SecretHandover EPS-CustomerTrust EPS-CustomerTrustText EPS-TlsExempt EPS-SupportChange EPS-ImageUpdate; do test -f engine/_shared/$f.ps1 || exit 1; done \
+ && test -f engine/_shared/vendor/customer-trust/CustomerTrust.ps1 \
+ && test -f engine/_shared/vendor/image-update/Invoke-SharedImageUpdate.ps1 && test -f engine/_shared/vendor/image-update/VERSION && test -f engine/_shared/vendor/image-update/SHA256SUMS.txt \
+ && test -f engine/_shared/vendor/support-query/SupportQuery.ps1 && test -f engine/_shared/vendor/support-query/VERSION && test -f engine/_shared/vendor/support-query/support-signing-keys.json && test -f engine/_shared/vendor/support-query/SHA256SUMS.txt && test -f engine/support-query/eps-support-query-pack.json && test -f sql/eps-supportread.sql
 
 # ---- stage 3: runtime ----
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:cf3f65c82e25016f002204a1940137934f5a368b4fa7084b6b744b08a4832eff
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:aff8e56307cc2389d1b07d60a2d9512402361d445be6e24630e1edf89ae50bcd
 
 # IMAGE-PATCH-1: the OS security updates at build (the base tag has not moved since it was pinned, its packages have).
 # Upgrade only - no package is added; the package lists are removed so no apt state ships in the layer.
+# 2.1.116 (Defender High, Microsoft.Bcl.Cryptography 10.0.2): the SDK's developer tools (DotnetTools: dotnet-user-jwts,
+# user-secrets, watch, dev-certs) are never used in this image and carried that package - removed; the build FAILS if any
+# Microsoft.Bcl.Cryptography assembly is still in the image.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
  && apt-get clean \
  && rm -rf /var/lib/apt/lists/* \
+ && rm -rf /usr/share/dotnet/sdk/*/DotnetTools \
  && pwsh -NoLogo -NoProfile -NonInteractive -Command '$v = $PSVersionTable.PSVersion; if ($v.Major -ne 7 -or $v.Minor -ne 6) { throw "PowerShell $v, not 7.6 LTS" }; if ([Environment]::Version.Major -ne 10) { throw ".NET $([Environment]::Version), not 10" }; Write-Host "PowerShell $v on .NET $([Environment]::Version)"'
 
 # NO gallery / SDK module and NO az CLI in the image (framework NO-AZ, PIM §100.52): the gallery tooling and PSReadLine
@@ -110,9 +126,18 @@ WORKDIR /app
 COPY --from=src --chown=10001:10001 /src/EntraPolicySuite /app/EntraPolicySuite
 ENV HOME=/home/eps
 
+# 2.1.116: AFTER every COPY - the build FAILS if any Microsoft.Bcl.Cryptography assembly is in the image (from the base or a
+# copied stage); fails closed: a find that cannot run fails the build too (set -e on the command substitution)
+RUN set -e; left=$(find / -xdev -iname 'Microsoft.Bcl.Cryptography*.dll' -print); if [ -n "$left" ]; then echo "Microsoft.Bcl.Cryptography is in the image: $left"; exit 1; fi; echo "Bcl.Cryptography check ok"
+
 # the version the image was built from, so the updater can tell whether a rebuild is needed
 ARG EPS_CONTENT_HASH=""
 ENV EPS_CONTENT_HASH=$EPS_CONTENT_HASH
+# 2.1.131 HEARTBEAT-FIELDS v10: the source commit the image is built from (the release package's changed-components.json
+# names it; the build passes it) as the OCI revision label - the updater reads it back for Update.runningImages[].commit.
+# Not passed (an older package, a rebuild without the argument) = an empty label = the field left out.
+ARG EPS_SOURCE_COMMIT=""
+LABEL org.opencontainers.image.revision="${EPS_SOURCE_COMMIT}"
 
 USER 10001:10001
 ENTRYPOINT ["pwsh","-NoProfile","-NonInteractive","-File","/app/EntraPolicySuite/tools/eps-engine/job-entry.ps1"]

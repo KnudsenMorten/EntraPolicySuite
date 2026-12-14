@@ -1,0 +1,38 @@
+{
+  "version": "2.1.94",
+  "date": "2026-12-06",
+  "type": "feature",
+  "summary": "Targeting Groups for Conditional Access and Intune, the v1 CSV row order, and rule priority.",
+  "new": [
+    {
+      "title": "Targeting Groups for Conditional Access and Intune",
+      "text": "Build Conditional Access and Intune packages from dimensions. Dynamic and Assigned groups sit side by side with the same members. Everything is off or a dry run until you switch it on."
+    },
+    {
+      "title": "A group grid with filters and saved views",
+      "text": "Filter the groups and save your views, compare twin groups, list and export the members, and see why a member is in scope."
+    },
+    {
+      "title": "Policy guidance and Intune linking",
+      "text": "Each package shows Conditional Access guidance as Minimum, Recommended and Optional, with a break-glass check. Intune objects show their assignments and filters, and a linking wizard with presets connects them."
+    },
+    {
+      "title": "A membership engine with previewed operator actions",
+      "text": "The membership engine runs in Auto or Manual mode. Switching to Assigned groups and rolling back are operator actions with a preview first."
+    },
+    {
+      "title": "Package access, approvals, reports and names",
+      "text": "Each package has access roles and a second approver. Reports go out by mail and as a stored file. New names start with EPS_Entra_CA_ or EPS_Intune_, use underscores only, and a read-only preview shows renames."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The v1 import keeps the CSV row order",
+      "text": "The v1 import keeps the row order of the CSV file by default, so the first matching row wins, as in v1."
+    },
+    {
+      "title": "Tagging rules show their Priority",
+      "text": "Tagging rules show their Priority, the processing order, in the list and the grid, and you can move a rule up or down."
+    }
+  ]
+}

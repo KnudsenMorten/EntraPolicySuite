@@ -1,0 +1,34 @@
+{
+  "version": "2.1.102",
+  "date": "2026-12-07",
+  "type": "feature",
+  "summary": "Get Started is now a real step-by-step wizard, and a private network install tells you exactly what your firewall must let through.",
+  "new": [
+    {
+      "title": "Get Started wizard",
+      "text": "Each step shows the real fields and buttons, so you set things up inside the step: Previous, Save & next or Save & exit. A step is done when the data says so; the step is in the address."
+    },
+    {
+      "title": "Firewall and TLS inspection",
+      "text": "When a firewall inspects or breaks HTTPS, the installer and its check from inside the network now say so, name the host and list what to allow and exclude from TLS inspection."
+    },
+    {
+      "title": "New users and devices tagged within minutes",
+      "text": "New users and devices are tagged within minutes: Entra Policy Suite reads only what changed in Entra and tags those; the daily full run still checks everyone."
+    },
+    {
+      "title": "Break-glass exclusions in one click",
+      "text": "Get Started shows one button for the policies that do not leave out your break-glass accounts: see the plan, then apply it, each policy backed up and read back. CA095-CA099 get no exclusion in production."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A saved change shows when it is applied",
+      "text": "After a save the page follows it: Saving, Applying, then Applied with the result, or why it was not done. It no longer promises 5 minutes; most changes apply within a minute."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "An update that installs a new version is no longer reported as stuck. An export too big for the page is refused at once, so the web app keeps answering."
+    }
+  ]
+}

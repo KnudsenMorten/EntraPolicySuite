@@ -1,0 +1,34 @@
+{
+  "version": "2.1.104",
+  "date": "2026-12-07",
+  "type": "feature",
+  "summary": "Your install stays patched on the version it runs, and a setting that writes in your tenant tells you the missing right before you save.",
+  "new": [
+    {
+      "title": "Security patches for the version you run",
+      "text": "Your install, Community or Pro, gets Microsoft's security patches on the version it runs, without waiting for a code update. This starts as soon as Invardia serves these patches."
+    },
+    {
+      "title": "The right is checked before you save",
+      "text": "When you switch on a setting that writes in your tenant, such as tagging Apply or automatic restore, the missing right is named first. You see how to grant it, and nothing is saved."
+    },
+    {
+      "title": "EPS-assigned groups",
+      "text": "Targeting Groups is now called EPS-assigned groups in the menu and the docs. Nothing else changes."
+    },
+    {
+      "title": "System Documentation",
+      "text": "Administration > System Documentation shows your install's resources, identities and rights in one report, made by the nightly update. You can export it as PDF or JSON."
+    },
+    {
+      "title": "Guards and job progress",
+      "text": "Operations > Guards shows what a guard holds and the data quality checks; their mails stay off until you switch them on. The Jobs page shows a progress bar for each running job."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Smaller fixes",
+      "text": "Your install takes its update ring from Invardia's record, and a license that could not be installed is shown on the License page. Deleting a group checks its live Intune use first."
+    }
+  ]
+}

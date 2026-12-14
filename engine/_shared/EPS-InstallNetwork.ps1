@@ -2,28 +2,26 @@
 # privte network install like pim and si does"): the spoke network and its two subnets, the privatelink DNS zones,
 # one private endpoint per data resource (Azure SQL, Key Vault, the job queues, the registry), the Container Apps
 # environment inside the network (internal, its own DNS zone), the optional hub peering / zone links, the network
-# hand-off for the network team, the DNS check from the install machine, the registry's build pool, the inside check
+# hand-off for the network team, the DNS check INSIDE the network (IN-VNET-1: a one-time job, through ARM - never from the
+# install machine), the registry's build pool, the inside check
 # and the final read-back that public access is off. Parameter names are SecurityInsight's, so the products read the same.
 # PIM's model (New-PimHostingPrerequisites, Convert-PimToPrivate, New-PimHubPrepareScript), copied, not shared.
 # Dot-sourced by EPS-Install.ps1. Everything here runs only when $Ctx.Network.Private is set - the public install never
 # calls it.
 
 Set-StrictMode -Off
-$script:EpsNetApi = @{ net = '2023-09-01'; dns = '2020-06-01'; graph = '2021-03-01'; perm = '2022-04-01'; acrPool = '2019-06-01-preview'; acaexec = '2024-03-01' }
-# the privatelink zones a private install needs, by the public DNS suffix of the name it answers for. The job queues
-# are the only storage service EPS uses (EPS-Scheduler: <account>.queue.core.windows.net) - no blob, table or file
-# endpoint is made.
-$script:EpsPrivateZones = [ordered]@{
-    'database.windows.net'   = 'privatelink.database.windows.net'
-    'vault.azure.net'        = 'privatelink.vaultcore.azure.net'
-    'queue.core.windows.net' = 'privatelink.queue.core.windows.net'
-    'azurecr.io'             = 'privatelink.azurecr.io'
-}
+. (Join-Path $PSScriptRoot 'EPS-ArmList.ps1')   # 2.1.125: Get-EpsArmList - every page of an ARM list
+$script:EpsNetApi = @{ net = '2023-09-01'; dns = '2020-06-01'; graph = '2021-03-01'; perm = '2022-04-01'; acrPool = '2019-06-01-preview'; acaexec = '2025-01-01' }
+# 2.1.122 PRIVATE-NO-TLS-INSPECT-1 point 1: the privatelink zones ($script:EpsPrivateZones), the TLS-exempt hosts
+# ($script:EpsTlsExemptHosts), the build pool's service tags and Get-EpsTlsExemptPlanLines live in ONE file the web app's
+# Get Started page loads too (EPS-Wizard.ps1) - the same list in the installer, the hand-off and the page
+. (Join-Path $PSScriptRoot 'EPS-TlsExempt.ps1')
 $script:EpsVnetIdRx = '(?i)^/subscriptions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/resourceGroups/([^/]+)/providers/Microsoft\.Network/virtualNetworks/([^/]+)$'
 $script:EpsRgIdRx = '(?i)^/subscriptions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/resourceGroups/([^/]+?)/?$'
 $script:EpsSubnetNameRx = '^[A-Za-z0-9][A-Za-z0-9_.-]{0,78}[A-Za-z0-9_]$'
-# the hosts a private install reaches OUTBOUND (the customer's firewall decides; the installer's help lists them)
-$script:EpsOutboundHosts = @('graph.microsoft.com', 'login.microsoftonline.com', 'outlook.office365.com', 'management.azure.com', 'invardia.com', 'mcr.microsoft.com (the base images of the build)', 'archive.ubuntu.com and security.ubuntu.com (the OS security updates of the build)')
+# the hosts a private install reaches OUTBOUND (the customer's firewall decides; the installer's help lists them) - 2.1.122
+# walk-through S2: built from the ONE list in EPS-TlsExempt.ps1 (the TLS-exempt hosts, the build's nuget and Ubuntu hosts), never a second list
+$script:EpsOutboundHosts = @($script:EpsTlsExemptHosts) + @('api.nuget.org (the image build)', "$($script:EpsBuildHttpHosts -join ' and ') on TCP 80 (the OS security updates of the image build)")
 
 # ---------------------------------------------------------------- addresses (PURE) ----------------------------------
 function ConvertFrom-EpsCidr {
@@ -198,16 +196,61 @@ function Get-EpsZoneLinkName {
     "link-$($n.Substring(0, [math]::Min(60, $n.Length)))-$h"
 }
 
+function Find-EpsZoneLinkToVnet {
+    <#
+      ZONE-LINK-REUSE-1 (a private install, 2026-12-09): Azure allows ONE link per network per zone, so a zone already linked
+      to the network under another name (an older install, the customer's own) refuses EPS's standard name. -> the zone's
+      link to THIS network under any name (the link object), or $null. Ids compared in full, case-insensitive, no trailing
+      '/'. Every page is read; a list that cannot be read throws.
+    #>
+    param([Parameter(Mandatory)][string]$ZoneId, [Parameter(Mandatory)][string]$VnetId)
+    $want = "$VnetId".Trim().TrimEnd('/'); $p = "$ZoneId/virtualNetworkLinks"; $pages = 0
+    while ($p) {
+        if (++$pages -gt 50) { throw "the links of the private DNS zone $(($ZoneId -split '/')[-1]) did not end after 50 pages" }
+        $b = Invoke-EpsArm -Path $p -ApiVersion $script:EpsNetApi.dns -AllowNotFound
+        foreach ($l in @($b.value)) { if ($l -and "$($l.properties.virtualNetwork.id)".Trim().TrimEnd('/') -ieq $want) { return $l } }
+        $nl = "$($b.nextLink)".Trim()   # 2.1.123 review: only ARM itself - a nextLink to any other host THROWS (never followed, never read as the end)
+        $p = if (-not $nl) { $null } elseif ($nl -match '^https://management\.azure\.com/') { [regex]::Replace($nl, '([?&])api-version=[^&]*&?', '$1').TrimEnd('?', '&') } else { throw "the links of the private DNS zone $(($ZoneId -split '/')[-1]) gave a next page on another host - refused" }
+    }
+    $null
+}
+
+function Set-EpsZoneLink {
+    <#
+      ZONE-LINK-REUSE-1: links a zone to a network. A link to the SAME network under ANOTHER name is reused - no PUT (Azure
+      refuses a second link), read back, the name said. Otherwise the standard name (Get-EpsZoneLinkName) is PUT, as before
+      (a link of the standard name is PUT again, so a Failed one is made again). A list that cannot be read changes nothing
+      (the standard name is PUT). Read back either way (Confirm-EpsZoneLink). -> @{ Name; Reused }
+    #>
+    param([Parameter(Mandatory)][string]$ZoneId, [Parameter(Mandatory)][string]$VnetId, $Ctx)
+    $std = Get-EpsZoneLinkName -VnetId $VnetId
+    $ex = try { Find-EpsZoneLinkToVnet -ZoneId $ZoneId -VnetId $VnetId } catch { $null }
+    if ($ex -and "$($ex.name)" -and "$($ex.name)" -ne $std) {
+        $name = "$($ex.name)"
+        Confirm-EpsZoneLink -ZoneId $ZoneId -VnetId $VnetId -Ctx $Ctx -LinkName $name
+        $msg = "the private DNS zone $(($ZoneId -split '/')[-1]) already had a link to $(($VnetId -split '/')[-1]) under the name '$name' - reused (read back), no second link made"
+        Write-Host "  NOTE  $msg" -ForegroundColor DarkYellow
+        if ($Ctx -and $Ctx.Network) { $Ctx.Network.Notes = @($Ctx.Network.Notes) + @($msg); $Ctx.Network.ReusedLinks = @($Ctx.Network.ReusedLinks | Where-Object { $_ }) + @("$ZoneId/virtualNetworkLinks/$name") }
+        return @{ Name = $name; Reused = $true }
+    }
+    [void](Invoke-EpsArm -Method PUT -Path "$ZoneId/virtualNetworkLinks/$std" -ApiVersion $script:EpsNetApi.dns -Body @{ location = 'global'; properties = @{ virtualNetwork = @{ id = $VnetId }; registrationEnabled = $false } })
+    Confirm-EpsZoneLink -ZoneId $ZoneId -VnetId $VnetId -Ctx $Ctx -LinkName $std
+    @{ Name = $std; Reused = $false }
+}
+
 function Confirm-EpsZoneLink {
     # framework rule 13: a zone's link to a network counts only when READ BACK - it is there, it points at that network,
     # and Azure says it is done (provisioningState Succeeded, virtualNetworkLinkState Completed). Waits up to ~5 minutes.
-    param([Parameter(Mandatory)][string]$ZoneId, [Parameter(Mandatory)][string]$VnetId, $Ctx)
+    # -LinkName: the link to read (ZONE-LINK-REUSE-1: a reused link has another name); none = the zone's link to the network
+    # under any name, else the standard name.
+    param([Parameter(Mandatory)][string]$ZoneId, [Parameter(Mandatory)][string]$VnetId, $Ctx, [string]$LinkName)
     $zone = ($ZoneId -split '/')[-1]; $net = ($VnetId -split '/')[-1]
-    $p = "$ZoneId/virtualNetworkLinks/$(Get-EpsZoneLinkName -VnetId $VnetId)"
+    if (-not $LinkName) { $f = try { Find-EpsZoneLinkToVnet -ZoneId $ZoneId -VnetId $VnetId } catch { $null }; $LinkName = if ($f -and "$($f.name)") { "$($f.name)" } else { Get-EpsZoneLinkName -VnetId $VnetId } }
+    $p = "$ZoneId/virtualNetworkLinks/$LinkName"
     for ($i = 0; $i -lt 30; $i++) {
         $l = Invoke-EpsArm -Path $p -ApiVersion $script:EpsNetApi.dns -AllowNotFound
         if (-not $l) { throw "the private DNS zone $zone has no link to $net after it was made" }
-        if ("$($l.properties.virtualNetwork.id)" -ne $VnetId) { throw "the link of the private DNS zone $zone points at $($l.properties.virtualNetwork.id), not $net" }
+        if ("$($l.properties.virtualNetwork.id)".Trim().TrimEnd('/') -ne "$VnetId".Trim().TrimEnd('/')) { throw "the link of the private DNS zone $zone points at $($l.properties.virtualNetwork.id), not $net" }
         $st = "$($l.properties.provisioningState)"; $ls = "$($l.properties.virtualNetworkLinkState)"
         if ($st -in 'Failed', 'Canceled') { throw "the link of the private DNS zone $zone to $net is '$st'" }
         if ($st -in '', 'Succeeded' -and $ls -in '', 'Completed') { return }
@@ -256,7 +299,7 @@ function Test-EpsArmActions {
     # may the signed-in person do -Actions at -Scope? Azure's own answer (Microsoft.Authorization/permissions), read
     # BEFORE any change (a hub change is never tried and then half undone). @{ Ok; Missing; Reason }
     param([Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][string[]]$Actions)
-    $perms = try { @((Invoke-EpsArm -Path "$Scope/providers/Microsoft.Authorization/permissions" -ApiVersion $script:EpsNetApi.perm).value) } catch { return @{ Ok = $false; Missing = $Actions; Reason = "your rights on $Scope cannot be read: $($_.Exception.Message)" } }
+    $perms = try { @(@(Get-EpsArmList -Path "$Scope/providers/Microsoft.Authorization/permissions" -ApiVersion $script:EpsNetApi.perm)) } catch { return @{ Ok = $false; Missing = $Actions; Reason = "your rights on $Scope cannot be read: $($_.Exception.Message)" } }
     $missing = @(foreach ($a in $Actions) {
         $allowed = @($perms | Where-Object { $p = $_; @($p.actions | Where-Object { $a -like $_ }).Count -and -not @($p.notActions | Where-Object { $a -like $_ }).Count }).Count
         if (-not $allowed) { $a }
@@ -332,7 +375,7 @@ function Invoke-EpsNetworkStep {
             if (-not $pfx) { throw "the subnet $name does not exist in $($vnet.name): give -$($role)SubnetPrefix (a free range inside the network) to create it" }
             $c = ConvertFrom-EpsCidr $pfx
             if (-not @($space | Where-Object { Test-EpsCidrInside $c $_ }).Count) { throw "-$($role)SubnetPrefix $pfx is not inside the network's range ($(@($vnet.properties.addressSpace.addressPrefixes) -join ', '))" }
-            foreach ($o in @(Invoke-EpsArm -Path "$vid/subnets" -ApiVersion $api -AllowNotFound).value) {
+            foreach ($o in @(Get-EpsArmList -Path "$vid/subnets" -ApiVersion $api -AllowNotFound)) {
                 foreach ($op in @($o.properties.addressPrefix) + @($o.properties.addressPrefixes) | Where-Object { $_ }) { if (Test-EpsCidrOverlap $c (ConvertFrom-EpsCidr $op)) { throw "-$($role)SubnetPrefix $pfx overlaps the subnet $($o.name) ($op) - refused" } }
             }
             $props = @{ addressPrefix = $pfx; privateEndpointNetworkPolicies = 'Enabled' }
@@ -444,8 +487,7 @@ function Invoke-EpsDnsZonesStep {
         if ($other) { $net.ZoneIds[$z] = $other; $net.ZoneSource[$z] = 'reused'; continue }
         $zid = "$rg/providers/Microsoft.Network/privateDnsZones/$z"
         [void](Invoke-EpsArm -Method PUT -Path $zid -ApiVersion $api -Body @{ location = 'global'; tags = @{ product = 'EntraPolicySuite' } })
-        [void](Invoke-EpsArm -Method PUT -Path "$zid/virtualNetworkLinks/$(Get-EpsZoneLinkName -VnetId $vid)" -ApiVersion $api -Body @{ location = 'global'; properties = @{ virtualNetwork = @{ id = $vid }; registrationEnabled = $false } })
-        Confirm-EpsZoneLink -ZoneId $zid -VnetId $vid -Ctx $Ctx
+        [void](Set-EpsZoneLink -ZoneId $zid -VnetId $vid -Ctx $Ctx)   # ZONE-LINK-REUSE-1: a link to the spoke under another name is reused
         $net.ZoneIds[$z] = $zid; $net.ZoneSource[$z] = 'eps'
     }
 }
@@ -502,8 +544,8 @@ function Invoke-EpsEnvironmentDnsStep {
     [void](Invoke-EpsArm -Method PUT -Path $zid -ApiVersion $api -Body @{ location = 'global'; tags = @{ product = 'EntraPolicySuite' } })
     foreach ($r in '@', '*', '*.internal') { [void](Invoke-EpsArm -Method PUT -Path "$zid/A/$r" -ApiVersion $api -Body @{ properties = @{ ttl = 300; aRecords = @(@{ ipv4Address = $net.EnvStaticIp }) } }) }
     $vid = Get-EpsSpokeVnetId $Ctx
-    [void](Invoke-EpsArm -Method PUT -Path "$zid/virtualNetworkLinks/$(Get-EpsZoneLinkName -VnetId $vid)" -ApiVersion $api -Body @{ location = 'global'; properties = @{ virtualNetwork = @{ id = $vid }; registrationEnabled = $false } })
-    Confirm-EpsZoneLink -ZoneId $zid -VnetId $vid -Ctx $Ctx
+    # ZONE-LINK-REUSE-1 (a private install, 2026-12-09): this zone already linked to the spoke under an older name is reused
+    [void](Set-EpsZoneLink -ZoneId $zid -VnetId $vid -Ctx $Ctx)
     $net.EnvZoneId = $zid
 }
 
@@ -538,7 +580,7 @@ function Invoke-EpsHubStep {
     # the hand-off list says so, and -PeerToHub makes no second one (Azure allows one peering per remote network). A list
     # that cannot be read changes nothing (the step goes on as before).
     $ex = $null
-    try { $ex = Find-EpsHubPeering -Peerings @((Invoke-EpsArm -Path "$spoke/virtualNetworkPeerings" -ApiVersion $api -AllowNotFound).value) -HubVnetId $hub } catch { $ex = $null }
+    try { $ex = Find-EpsHubPeering -Peerings @(@(Get-EpsArmList -Path "$spoke/virtualNetworkPeerings" -ApiVersion $api -AllowNotFound)) -HubVnetId $hub } catch { $ex = $null }
     if ($ex -and $ex.State -eq 'Connected') { $out.Peering = "Connected (the existing peering '$($ex.Name)')" }
     # (EPS's OWN peering name that is not Connected - e.g. the hub side deleted - is repaired by -PeerToHub as before)
     elseif ($net.PeerToHub -and $ex -and $ex.Name -ne $pn.Spoke) { $out.Peering = "not made - the spoke already has the peering '$($ex.Name)' to the hub, state $($ex.State) (on the hand-off list)" }
@@ -571,7 +613,7 @@ function Invoke-EpsHubStep {
         if (-not $r.Ok) { $out.Links = "not made - $($r.Reason) (on the hand-off list)" }
         else {
             $own = @(@($net.ZoneIds.Keys | Where-Object { $net.ZoneSource[$_] -eq 'eps' } | ForEach-Object { $net.ZoneIds[$_] }) + @($net.EnvZoneId) | Where-Object { $_ })
-            foreach ($zid in $own) { [void](Invoke-EpsArm -Method PUT -Path "$zid/virtualNetworkLinks/$(Get-EpsZoneLinkName -VnetId $hub)" -ApiVersion $script:EpsNetApi.dns -Body @{ location = 'global'; properties = @{ virtualNetwork = @{ id = $hub }; registrationEnabled = $false } }); Confirm-EpsZoneLink -ZoneId $zid -VnetId $hub -Ctx $Ctx }
+            foreach ($zid in $own) { [void](Set-EpsZoneLink -ZoneId $zid -VnetId $hub -Ctx $Ctx) }   # ZONE-LINK-REUSE-1: an existing hub link of any name is reused
             $out.Links = "$($own.Count) zone(s) linked to the hub (each read back)"
         }
     }
@@ -612,8 +654,8 @@ function Get-EpsNetworkHandoff {
     foreach ($z in @($net.MissingLinks | Where-Object { $_ })) { $L.Add("   Your zone $z is not linked to the spoke: link it ($($net.ZonesRgId))") }
     if ($net.HubVnetId) { $L.Add("   Zone links to the hub: $($net.Hub.Links)") }
     $L.Add('')
-    $L.Add('3. Outbound HTTPS from the apps subnet (default outbound, or allow them on your firewall):')
-    foreach ($h in $script:EpsOutboundHosts) { $L.Add("   $h") }
+    # 2.1.122 walk-through S2: ONE list - section 3c below (the installer's own per-subnet list), never a second one here
+    $L.Add('3. Outbound: allow what 3c below lists, from the subnet it names (default outbound, or your firewall).')
     $L.Add('')
     # framework rule 11d: the return route - made and read back on a spoke EPS makes with the answers, else named here
     $L.Add('3b. The return route on the apps subnet (when your clients reach the spoke through a hub firewall):')
@@ -624,9 +666,16 @@ function Get-EpsNetworkHandoff {
         $L.Add('   Replies time out without it: they leave by Azure''s default route instead of back through the firewall.')
     }
     $L.Add('')
+    # 2.1.122 PRIVATE-NO-TLS-INSPECT-1 point 1: the SAME per-subnet list the installer printed first (one source)
+    # 2.1.122 walk-through N1: indented under its heading like sections 1-4 (the lines themselves unchanged)
+    $tlN = 0; foreach ($tl in @(Get-EpsTlsExemptPlanLines -Ctx $Ctx -Heading '3c. No TLS inspection - the hosts each subnet reaches, and the DNS the install needs:')) { $L.Add($(if ($tlN++) { "   $tl" } else { $tl })) }
+    $L.Add('')
     $L.Add('4. The check, from a machine in your network: each name above answers with its private address, e.g.')
     $L.Add("   Resolve-DnsName $($Ctx.Names.SqlServer).database.windows.net   (expect $(if ($net.EndpointIps) { $net.EndpointIps["$($Ctx.Names.SqlServer).database.windows.net"] } else { 'the private address' }))")
-    $L.Add('   Then run the install again from that machine - it resumes.')
+    $L.Add('   The install checks the same from INSIDE the network itself (a one-time job, through Azure Resource Manager) - run the')
+    $L.Add('   install again from any machine that reaches Azure Resource Manager; it resumes.')
+    # IN-VNET-1 (owner 2026-12-07): what the in-network jobs found blocked, source -> destination:port
+    if (@($net.Blocked).Count) { $L.Add(''); foreach ($b in @(Format-EpsBlockedList -Blocked $net.Blocked)) { $L.Add($b) } }
     foreach ($x in @($net.Notes)) { if ($x) { $L.Add("Note: $x") } }
     @($L)
 }
@@ -693,7 +742,12 @@ Write-Host "Plan:  peering $HubPeering on the hub; $SpokePeering on the spoke if
 if (-not $Apply) { Write-Host 'Nothing changed. Run again with -Apply.' -ForegroundColor Yellow; return }
 [void](Arm PUT "$HubId/virtualNetworkPeerings/$HubPeering" '2023-09-01' (& $peer $SpokeId))
 try { [void](Arm PUT "$SpokeId/virtualNetworkPeerings/$SpokePeering" '2023-09-01' (& $peer $HubId)) } catch { Write-Host "The spoke side is left to the Entra Policy Suite install (-PeerToHub): $($_.Exception.Message)" -ForegroundColor Yellow }
-foreach ($z in $Zones) { [void](Arm PUT "$z/virtualNetworkLinks/$LinkName" '2020-06-01' @{ location = 'global'; properties = @{ virtualNetwork = @{ id = $HubId }; registrationEnabled = $false } }) }
+foreach ($z in $Zones) {
+    # a zone already linked to the hub under any name is kept (Azure allows one link per network per zone)
+    $have = @(@((Arm GET "$z/virtualNetworkLinks" '2020-06-01').value) | Where-Object { $_ -and "$($_.properties.virtualNetwork.id)".TrimEnd('/') -ieq $HubId.TrimEnd('/') })
+    if ($have.Count) { Write-Host "Zone $(($z -split '/')[-1]) is already linked to the hub ($($have[0].name)) - kept"; continue }
+    [void](Arm PUT "$z/virtualNetworkLinks/$LinkName" '2020-06-01' @{ location = 'global'; properties = @{ virtualNetwork = @{ id = $HubId }; registrationEnabled = $false } })
+}
 if ($Who) {
     $role = "/subscriptions/$(($HubId -split '/')[2])/providers/Microsoft.Authorization/roleDefinitions/4d97b98b-1d4f-4787-a291-c67834d212e7"
     $name = [guid]::new([Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes("$HubId|$Who".ToLowerInvariant())))
@@ -723,32 +777,578 @@ function Invoke-EpsHandoffStep {
     }
 }
 
+# ================================================================ IN-VNET-1 (owner 2026-12-07, relayed by Invardia: "but you
+# have access via arm, i have said this 100000000x now, why and where is it that having a private install blocks your
+# thinking") - a private install NEVER needs line of sight from the machine that runs it. The DNS check and the database
+# steps run INSIDE the network as one-time Container Apps jobs in the install's own environment, started and read back
+# through Azure Resource Manager (the execution's status; its lines from the install's Log Analytics workspace through the
+# workspace's ARM query endpoint). The machine running the install talks to ARM, Entra and Graph only - never a private
+# name, never SQL. What the network blocks (source subnet / address -> destination host : port) is collected from the
+# jobs' own lines and printed at the end for the customer's network admin.
+$script:EpsLawQueryApi = '2020-08-01'   # POST <workspace>/api/query through management.azure.com (the workspace's ARM query endpoint)
+# what the jobs in the apps subnet reach OUTBOUND (host:port) - checked by the in-network DNS check, reported when blocked
+$script:EpsJobEgress = @('login.microsoftonline.com:443', 'management.azure.com:443', 'graph.microsoft.com:443', 'outlook.office365.com:443', 'invardia.com:443')
+$script:EpsPrivatePort = @{ registry = 443; sql = 1433; queue = 443; vault = 443 }
+$script:EpsAcrImportApi = '2023-07-01'
+
+function Get-EpsNetCheckImage {
+    <#
+      PURE (reads the Dockerfile). The image the in-network DNS check runs: the SAME pinned base image the engine image is
+      built from (the first 'FROM mcr.microsoft.com/<repo>@sha256:<digest>' of tools/eps-engine/Dockerfile - it ships
+      PowerShell). IN-VNET-1 (found live 2026-12-07: a VNet on custom DNS servers could not resolve mcr.microsoft.com, the
+      job failed to provision and its start said "No such host is known"): NO in-network job ever pulls from MCR. The image is
+      IMPORTED into the install's own registry through ARM (importImage - Azure copies it on its side, no network path of
+      the customer's, also with the registry's public access off) and the job pulls it from the private registry, through
+      its private endpoint, as an identity holding AcrPull. -> @{ SourceRegistry; SourceImage (repo@sha256:...); Target
+      (netprobe/<repo>:<12 hex of the digest>) }
+    #>
+    param([Parameter(Mandatory)][string]$SolutionRoot)
+    $df = Join-Path $SolutionRoot 'tools/eps-engine/Dockerfile'
+    $m = [regex]::Match((Get-Content -LiteralPath $df -Raw), '(?m)^FROM\s+mcr\.microsoft\.com/([^\s@:]+)(?::[^\s@]+)?@sha256:([0-9a-f]{64})')
+    if (-not $m.Success) { throw "no pinned mcr.microsoft.com base image in $df" }
+    $repo = $m.Groups[1].Value; $dg = $m.Groups[2].Value
+    @{ SourceRegistry = 'mcr.microsoft.com'; SourceImage = "$repo@sha256:$dg"; Target = "netprobe/$($repo -replace '/', '-'):$($dg.Substring(0, 12))" }
+}
+
+function Import-EpsNetCheckImage {
+    <#
+      IN-VNET-1: the check's pinned base image copied INTO the install's own registry through ARM (POST <registry>/importImage,
+      mode Force - the same image again is a no-op). Azure imports on its side: neither this machine nor the customer's network
+      needs a path to mcr.microsoft.com. Returns the private image reference (<registry>.azurecr.io/<target>); a refused
+      import throws, said plainly (it is not the customer's network).
+      IMPORT-PRIVATE-1 (a private install, 2026-12-09; Invardia's framework call): Azure imports from Microsoft's side, so a
+      registry with public access off and no trusted-services exception refuses it. For such a registry the exception is
+      TIME-BOXED: opened (networkRuleBypassOptions AzureServices, read back) right before the import and closed again in a
+      `finally` (None, READ BACK) whatever the import did; a close that is not read back throws, naming the registry and
+      that the exception is still open. A public registry, or one that already has the exception, is not touched. An image
+      this machine already imported into this same registry (the state folder's record, the registry's creation date
+      matching) is not imported again - no exception opened at all. No build pool.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)]$Image)
+    $n = $Ctx.Names
+    $regId = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)"
+    $ref = "$($n.Registry).azurecr.io/$($Image.Target)"
+    $say = { param($t) Write-Host "  $t" -ForegroundColor DarkCyan; if ($Ctx.Network) { $Ctx.Network.ImportLog = @(@($Ctx.Network.ImportLog | Where-Object { $_ }) + @($t)) } }
+    $reg = try { Invoke-EpsArm -Path $regId -ApiVersion $script:EpsApi.acr -AllowNotFound } catch { $null }
+    $made = "$($reg.properties.creationDate)"
+    $mark = if ($Ctx.StatePath) { Join-Path $Ctx.StatePath 'netcheck-image.json' }
+    if ($mark -and $made -and (Test-Path -LiteralPath $mark)) {
+        $m = try { Get-Content -LiteralPath $mark -Raw | ConvertFrom-Json } catch { $null }
+        if ($m -and "$($m.registryId)" -ieq $regId -and "$($m.created)" -eq $made -and "$($m.target)" -eq $Image.Target) {
+            # 2.1.116 (2.1.115 review): the record alone is never trusted - the registry's tag must point to the pinned digest
+            # NOW (read in the registry); a tag that cannot be read, is missing or points elsewhere is imported again
+            $want = if ("$($Image.SourceImage)" -match '@(sha256:[0-9a-f]{64})$') { $Matches[1] } else { '' }
+            $have = Get-EpsNetCheckTagDigest -Ctx $Ctx -Registry $reg -Target $Image.Target
+            if ($want -and $have -eq $want) {
+                & $say "the DNS check's image $($Image.Target) is already in the registry $($n.Registry) (imported by an earlier run; its tag read back: $want) - not imported again, the registry's network rules not touched"
+                return $ref
+            }
+            & $say "the DNS check's image $($Image.Target): $(if ($have) { "the registry's tag points to $have, not $want" } else { 'its tag could not be confirmed in the registry' }) - imported again"
+        }
+    }
+    # only a PRIVATE registry (public access off) without the exception gets the time-boxed one
+    $open = $reg -and "$($reg.properties.publicNetworkAccess)" -eq 'Disabled' -and "$($reg.properties.networkRuleBypassOptions)" -ne 'AzureServices'
+    $opened = $false; $fail = $null
+    try {
+        if ($open) {
+            $opened = $true   # set first: a half-done open is closed again too
+            try { Set-EpsRegistryBypass -Ctx $Ctx -RegistryId $regId -Value 'AzureServices' }
+            catch { throw "EPS-OPEN: the registry $($n.Registry)'s trusted-services exception for the import could not be opened: $((("$($_.Exception.Message)") -split "`n")[0])" }
+            & $say "the registry $($n.Registry): trusted Azure services allowed for the image import (time-boxed, read back) - closed again right after it"
+        }
+        [void](Invoke-EpsArm -Method POST -Path "$regId/importImage" -ApiVersion $script:EpsAcrImportApi -Body @{ source = @{ registryUri = $Image.SourceRegistry; sourceImage = $Image.SourceImage }; targetTags = @($Image.Target); mode = 'Force' } -PollSeconds ($Ctx.PollSeconds ?? 5))
+    }
+    catch { $fail = "$($_.Exception.Message)" }
+    finally {
+        if ($opened) {
+            $cl = try { Set-EpsRegistryBypass -Ctx $Ctx -RegistryId $regId -Value 'None'; '' } catch { "$((("$($_.Exception.Message)") -split "`n")[0])" }
+            if ($cl) { throw "the registry $($n.Registry): the time-boxed trusted-services exception for the image import could NOT be closed - the exception is STILL OPEN (networkRuleBypassOptions is not None): $cl. Close it now (the registry > Networking > untick 'Allow trusted Microsoft services to access this container registry'), then run the same command again$(if ($fail) { ". The import itself: $((($fail) -split "`n")[0])" })" }
+            & $say "the registry $($n.Registry): trusted Azure services exception closed again (networkRuleBypassOptions None, read back)"
+        }
+    }
+    if ($fail) {
+        if ($fail.StartsWith('EPS-OPEN: ')) { throw $fail.Substring(10) }
+        throw "the DNS check's image $($Image.SourceRegistry)/$($Image.SourceImage) could not be imported into the registry $($n.Registry) through Azure Resource Manager (importImage): $((($fail) -split "`n")[0]). Azure imports on its own side - this is not your network; check that the registry exists and that you may import into it (Owner / Contributor on it), then run the same command again - it resumes here"
+    }
+    if ($mark -and $made) { try { New-Item -ItemType Directory -Force -Path $Ctx.StatePath | Out-Null; [ordered]@{ registryId = $regId; created = $made; target = $Image.Target } | ConvertTo-Json | Set-Content -LiteralPath $mark -Encoding utf8 } catch { } }
+    $ref
+}
+
+function Get-EpsNetCheckTagDigest {
+    <#
+      2.1.116 (2.1.115 review): the digest the registry's tag of the DNS check's image (-Target 'repo:tag') points to NOW, read
+      in the registry (the token exchange with this person's ARM token, then GET /v2/<repo>/manifests/<tag> ->
+      Docker-Content-Digest). A PRIVATE registry (public access off) is never called from this machine (IN-VNET-1: ARM, Entra
+      and Graph only) - '' then, and the caller imports again (time-boxed, IMPORT-PRIVATE-1). Never throws: '' = not confirmed.
+    #>
+    param([Parameter(Mandatory)]$Ctx, $Registry, [Parameter(Mandatory)][string]$Target)
+    try {
+        if (-not $Registry -or "$($Registry.properties.publicNetworkAccess)" -eq 'Disabled') { return '' }
+        $login = "$($Registry.properties.loginServer)"; if (-not $login) { $login = "$($Registry.name).azurecr.io" }
+        $i = $Target.LastIndexOf(':'); if ($i -lt 1) { return '' }
+        $repo = $Target.Substring(0, $i); $tag = $Target.Substring($i + 1)
+        $form = @{ 'Content-Type' = 'application/x-www-form-urlencoded' }
+        $aad = Get-EpsToken -Resource 'https://management.azure.com'
+        $e = & $script:EpsHttp 'POST' "https://$login/oauth2/exchange" $form ("grant_type=access_token&service=$login$(if ($Ctx.TenantId) { "&tenant=$($Ctx.TenantId)" })&access_token=$([uri]::EscapeDataString("$aad"))")
+        if ([int]$e.Status -ne 200) { return '' }
+        $rt = ("$($e.Body)" | ConvertFrom-Json).refresh_token
+        $k = & $script:EpsHttp 'POST' "https://$login/oauth2/token" $form ("grant_type=refresh_token&service=$login&scope=$([uri]::EscapeDataString("repository:$($repo):pull"))&refresh_token=$([uri]::EscapeDataString("$rt"))")
+        if ([int]$k.Status -ne 200) { return '' }
+        $at = ("$($k.Body)" | ConvertFrom-Json).access_token
+        $accept = 'application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json'
+        $r = & $script:EpsHttp 'HEAD' "https://$login/v2/$repo/manifests/$tag" @{ Authorization = "Bearer $at"; Accept = $accept } $null
+        if ([int]$r.Status -ne 200) { return '' }
+        $dg = "$(@($r.Headers['Docker-Content-Digest'])[0])".Trim().ToLowerInvariant()
+        if ($dg -match '^sha256:[0-9a-f]{64}$') { $dg } else { '' }
+    } catch { '' }
+}
+
+function Set-EpsRegistryBypass {
+    # IMPORT-PRIVATE-1: the registry's trusted-services exception set (PATCH) and READ BACK - throws when the read does not
+    # show it within ~6 reads
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$RegistryId, [Parameter(Mandatory)][ValidateSet('AzureServices', 'None')][string]$Value)
+    [void](Invoke-EpsArm -Method PATCH -Path $RegistryId -ApiVersion $script:EpsApi.acr -Body @{ properties = @{ networkRuleBypassOptions = $Value } })
+    $got = ''
+    for ($i = 0; $i -lt 6; $i++) {
+        $r = Invoke-EpsArm -Path $RegistryId -ApiVersion $script:EpsApi.acr -AllowNotFound
+        $got = "$($r.properties.networkRuleBypassOptions)"
+        if ($got -eq $Value) { return }
+        Start-Sleep -Seconds ($Ctx.PollSeconds ?? 5)
+    }
+    throw "networkRuleBypassOptions reads '$got', not '$Value'"
+}
+
+function Get-EpsVnetDnsServers {
+    # the DNS servers the network gives its resources (ARM: the network's dhcpOptions.dnsServers); none set = Azure-provided DNS
+    param([Parameter(Mandatory)]$Ctx)
+    $v = try { Invoke-EpsArm -Path (Get-EpsSpokeVnetId $Ctx) -ApiVersion $script:EpsNetApi.net -AllowNotFound } catch { $null }
+    $s = @(@($v.properties.dhcpOptions.dnsServers) | Where-Object { $_ })
+    if ($s.Count) { "your network's DNS servers $($s -join ', ')" } else { 'Azure-provided DNS (168.63.129.16)' }
+}
+
+function Get-EpsNetCheckScript {
+    # PURE. What the one-time job runs inside the network. EPS_NET_DNS = host=ip=port,... (each private name, the address its
+    # endpoint has, the port its service answers on); EPS_NET_EGRESS = host:port,... (outbound). One line per finding:
+    #   EPS-NET SOURCE ip=<the job's own address>
+    #   EPS-NET DNS-FAIL host=<name> want=<ip> got=<what resolved>
+    #   EPS-NET BLOCKED src=<ip> dst=<host> port=<port> why=<reason>             (resolves, but TCP does not answer)
+    #   EPS-NET DNS-PUBLIC host=<host> port=<port> servers=<the DNS servers>     (a public name the DNS cannot resolve)
+    # Exit 0 = every name resolves to its endpoint and answers, every outbound host answers; else 1.
+    @'
+$src = try { @([Net.Dns]::GetHostAddresses([Net.Dns]::GetHostName()) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.IPAddressToString })[0] } catch { '' }
+if (-not $src) { $src = 'unknown' }
+Write-Host "EPS-NET SOURCE ip=$src"
+$bad = 0
+$tcp = { param($h, [int]$p) $c = [Net.Sockets.TcpClient]::new(); try { if (-not $c.ConnectAsync($h, $p).Wait(8000)) { 'no answer within 8 s' } elseif ($c.Connected) { '' } else { 'refused' } } catch { "$($_.Exception.GetBaseException().Message)" } finally { $c.Dispose() } }
+foreach ($e in ("$env:EPS_NET_DNS" -split ',' | Where-Object { $_ })) {
+    $h, $want, $port = $e -split '='
+    $got = try { @([Net.Dns]::GetHostAddresses($h) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.IPAddressToString }) } catch { @() }
+    if ($got -notcontains $want) { Write-Host "EPS-NET DNS-FAIL host=$h want=$want got=$(if ($got) { $got -join ' ' } else { 'none' })"; $bad++; continue }
+    $why = & $tcp $want ([int]$port)
+    if ($why) { Write-Host "EPS-NET BLOCKED src=$src dst=$h port=$port why=$why"; $bad++ }
+}
+$servers = "$env:EPS_NET_DNS_SERVERS"
+$ns = try { @(Get-Content -LiteralPath '/etc/resolv.conf' -ErrorAction Stop | Where-Object { $_ -match '^\s*nameserver\s+(\S+)' } | ForEach-Object { ($_ -split '\s+')[1] }) -join ' ' } catch { '' }
+if ($ns) { $servers = "$servers (this job asks $ns)".Trim() }
+if (-not $servers) { $servers = 'the network''s DNS servers' }
+foreach ($e in ("$env:EPS_NET_EGRESS" -split ',' | Where-Object { $_ })) {
+    $h, $port = $e -split ':'
+    $a = try { @([Net.Dns]::GetHostAddresses($h)) } catch { @() }
+    # a public name the network's DNS servers cannot resolve (custom DNS without forwarding) is NOT a TCP block - said apart
+    if (-not $a.Count) { Write-Host "EPS-NET DNS-PUBLIC host=$h port=$port servers=$servers"; $bad++; continue }
+    $why = & $tcp $h ([int]$port)
+    if ($why) { Write-Host "EPS-NET BLOCKED src=$src dst=$h port=$port why=$why"; $bad++ }
+}
+if ($bad) { exit 1 }
+Write-Host 'EPS-NET OK'; exit 0
+'@
+}
+
+function Get-EpsNetCheckTargets {
+    # PURE. The private names the check proves: @(@{ Fqdn; Ip; Port }) from the endpoints' read addresses (ARM)
+    param([Parameter(Mandatory)]$Ctx)
+    @(foreach ($s in Get-EpsPrivateEndpointSpecs -Ctx $Ctx) { foreach ($f in $s.Fqdns) { @{ Fqdn = $f.ToLowerInvariant(); Ip = "$($Ctx.Network.EndpointIps[$f.ToLowerInvariant()])"; Port = [int]$script:EpsPrivatePort[$s.Key] } } })
+}
+
+function New-EpsNetCheckJobBody {
+    # PURE. The one-time DNS check job: manual trigger, in the install's environment (the apps subnet). IN-VNET-1: its image
+    # comes from the install's OWN registry (imported there first, Import-EpsNetCheckImage) and is pulled through the
+    # registry's private endpoint as the engine identity (AcrPull on the registry, eps-rights.json - no new right); it signs
+    # in to nothing else. Never an image from mcr.microsoft.com.
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Image, [string]$DnsServers = '')
+    $n = $Ctx.Names; $mi = $Ctx.Identities.EngineIdentity
+    if ($Image -notlike "$($n.Registry).azurecr.io/*") { throw "the DNS check's image must come from the install's own registry $($n.Registry).azurecr.io, not $Image" }
+    if (-not $mi.Id) { throw "the engine identity $($n.EngineIdentity) is not known - run the identities step" }
+    $dns = @(Get-EpsNetCheckTargets -Ctx $Ctx | ForEach-Object { "$($_.Fqdn)=$($_.Ip)=$($_.Port)" }) -join ','
+    $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-EpsNetCheckScript)))
+    [ordered]@{ location = $Ctx.Location; tags = @{ product = 'EntraPolicySuite'; job = 'NetCheck' }
+        identity = @{ type = 'UserAssigned'; userAssignedIdentities = @{ $mi.Id = @{} } }
+        properties = [ordered]@{ environmentId = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($n.Environment)"; workloadProfileName = 'Consumption'
+            configuration = [ordered]@{ triggerType = 'Manual'; replicaTimeout = 604800; replicaRetryLimit = 0; manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 }
+                registries = @(@{ server = "$($n.Registry).azurecr.io"; identity = $mi.Id }) }
+            template = @{ containers = @(@{ name = 'netcheck'; image = $Image; resources = @{ cpu = 0.25; memory = '0.5Gi' }
+                command = @('pwsh'); args = @('-NoProfile', '-NonInteractive', '-EncodedCommand', $enc)
+                env = @(@{ name = 'EPS_NET_DNS'; value = $dns }, @{ name = 'EPS_NET_EGRESS'; value = ($script:EpsJobEgress -join ',') }, @{ name = 'EPS_NET_DNS_SERVERS'; value = $DnsServers }) }) } } }
+}
+
+function Invoke-EpsInVnetJob {
+    <#
+      One one-time job INSIDE the network, all through ARM: PUT the job, POST start, poll the execution until it ends (or
+      -WaitSeconds), DELETE the job (always). @{ Started; Ran; Status; Execution; Reason } - never throws.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)]$Body, [int]$WaitSeconds = 900)
+    # Phase: where it stopped - 'put' (the job was not made / provisioned), 'start', 'run' (started, did not end), 'done'
+    $r = @{ Started = $false; Ran = $false; Status = ''; Execution = ''; Reason = ''; Phase = 'put' }
+    try {
+        [void](Invoke-EpsArm -Method PUT -Path $Path -ApiVersion $script:EpsApi.acajob -Body $Body)
+        $r.Phase = 'start'
+        $s = Invoke-EpsArm -Method POST -Path "$Path/start" -ApiVersion $script:EpsApi.acajob -Body @{}
+        $ex = "$($s.name)"; if (-not $ex) { $ex = "$($s.id)" -replace '^.*/', '' }
+        if (-not $ex) { throw 'Azure returned no execution name' }
+        $r.Started = $true; $r.Execution = $ex; $r.Phase = 'run'
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            $e = Invoke-EpsArm -Path "$Path/executions/$ex" -ApiVersion $script:EpsNetApi.acaexec -AllowNotFound
+            $st = "$($e.properties.status)"
+            if ($st -in 'Succeeded', 'Failed', 'Stopped', 'Degraded') { $r.Ran = $true; $r.Status = $st; $r.Phase = 'done'; break }
+            if ($sw.Elapsed.TotalSeconds -ge $WaitSeconds) { $r.Status = $(if ($st) { $st } else { 'no status' }); $r.Reason = "execution $ex did not end within $WaitSeconds s ('$($r.Status)')"; break }
+            Start-Sleep -Seconds ($Ctx.PollSeconds ?? 15)
+        }
+    } catch { $r.Reason = (("$($_.Exception.Message)") -split "`n")[0] }
+    finally { try { [void](Invoke-EpsArm -Method DELETE -Path $Path -ApiVersion $script:EpsApi.acajob -AllowNotFound) } catch { } }
+    $r
+}
+
+function Read-EpsJobLogLines {
+    <#
+      An in-network job's own console lines, read through ARM: the install's Log Analytics workspace, its ARM query endpoint
+      (POST <workspace>/api/query - no data-plane host, no private name). Lines take a few minutes to arrive, so it asks
+      again until some arrive or -WaitSeconds pass. -Match: only lines that contain it. Returns the lines (oldest first);
+      none = @(). Never throws.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Job, [Parameter(Mandatory)][string]$Execution, [string]$Match = '', [int]$WaitSeconds = 300)
+    if ($Job -notmatch '^[A-Za-z0-9-]{1,64}$' -or $Execution -notmatch '^[A-Za-z0-9-]{1,100}$' -or $Match -notmatch '^[A-Za-z0-9 -]{0,60}$') { return @() }
+    $n = $Ctx.Names
+    $ws = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.OperationalInsights/workspaces/$($n.Logs)"
+    $q = "ContainerAppConsoleLogs_CL | where ContainerJobName_s == '$Job' and ContainerGroupName_s startswith '$Execution'$(if ($Match) { " and Log_s contains '$Match'" }) | order by TimeGenerated asc | project TimeGenerated, Log_s"
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        $lines = @()
+        try {
+            $r = Invoke-EpsArm -Method POST -Path "$ws/api/query" -ApiVersion $script:EpsLawQueryApi -Body @{ query = $q; timespan = 'PT12H' }
+            $t = @($r.tables)[0]
+            $ix = [array]::IndexOf([string[]]@(@($t.columns) | ForEach-Object { "$($_.name)" }), 'Log_s')
+            if ($ix -ge 0) { $lines = @(@($t.rows) | ForEach-Object { "$(@($_)[$ix])" } | Where-Object { $_ }) }
+        } catch { $lines = @() }
+        if ($lines.Count -or $sw.Elapsed.TotalSeconds -ge $WaitSeconds) { return @($lines) }
+        Start-Sleep -Seconds ($Ctx.PollSeconds ?? 15)
+    }
+}
+
+function ConvertFrom-EpsNetCheckLines {
+    # PURE. The DNS check job's lines -> @{ Source; DnsFail = @(@{ Host; Want; Got }); Blocked = @(@{ Src; Host; Port; Why });
+    # DnsPublic = @(@{ Host; Port; Servers }) - a public name the network's DNS cannot resolve, kept apart from a TCP block }
+    param([string[]]$Lines = @())
+    $o = @{ Source = ''; DnsFail = [System.Collections.Generic.List[object]]::new(); Blocked = [System.Collections.Generic.List[object]]::new(); DnsPublic = [System.Collections.Generic.List[object]]::new() }
+    foreach ($l in @($Lines)) {
+        if ("$l" -match 'EPS-NET SOURCE ip=(\S+)') { $o.Source = $Matches[1] }
+        elseif ("$l" -match 'EPS-NET DNS-PUBLIC host=(\S+) port=(\d+) servers=(.*)$') { $o.DnsPublic.Add(@{ Host = $Matches[1].ToLowerInvariant(); Port = [int]$Matches[2]; Servers = $Matches[3].Trim() }) }
+        elseif ("$l" -match 'EPS-NET DNS-FAIL host=(\S+) want=(\S*) got=(.*)$') { $o.DnsFail.Add(@{ Host = $Matches[1].ToLowerInvariant(); Want = $Matches[2]; Got = $Matches[3].Trim() }) }
+        elseif ("$l" -match 'EPS-NET BLOCKED src=(\S+) dst=(\S+) port=(\d+) why=(.*)$') { $o.Blocked.Add(@{ Src = $Matches[1]; Host = $Matches[2].ToLowerInvariant(); Port = [int]$Matches[3]; Why = $Matches[4].Trim() }) }
+    }
+    $o
+}
+
+function Get-EpsBlockedFromText {
+    <#
+      PURE. Destinations a job / build could not reach, from its own text (a build log, a job's lines): @(@{ Host; Port; Why }).
+      Recognised: "Temporary failure resolving 'h'" (apt, port 80), "Could not resolve host: h", "Failed to fetch http(s)://h",
+      "h:port ... i/o timeout | connection refused | timed out | no route to host | network is unreachable". -DefaultHost /
+      -DefaultPort: a line matching -DefaultWhen names no host (a SQL client error) - it is taken as that destination.
+    #>
+    param([string]$Text, [string]$DefaultHost = '', [int]$DefaultPort = 0, [string]$DefaultWhen = '')
+    $out = [System.Collections.Generic.List[object]]::new(); $seen = @{}
+    $add = { param($h, [int]$p, $w) $k = "$("$h".ToLowerInvariant())|$p"; if ($h -and $p -and -not $seen.ContainsKey($k)) { $seen[$k] = 1; $out.Add(@{ Host = "$h".ToLowerInvariant().TrimEnd('.'); Port = $p; Why = $w }) } }
+    foreach ($l in ("$Text" -split "`r?`n")) {
+        if ($l -match "(?i)Temporary failure resolving '([^']+)'") { & $add $Matches[1] 80 'no DNS answer'; continue }
+        if ($l -match '(?i)Could not resolve host:?\s*''?([a-z0-9][a-z0-9.-]*\.[a-z]{2,})') { & $add $Matches[1] 443 'no DNS answer'; continue }
+        if ($l -match '(?i)https?://([a-z0-9][a-z0-9.-]*\.[a-z]{2,})[^\s"]*"?:?\s*dial tcp [0-9a-f.:\[\]]+:(\d{2,5}):?\s*(i/o timeout|connection refused|connection timed out|no route to host|network is unreachable)') { & $add $Matches[1] ([int]$Matches[2]) $Matches[3]; continue }
+        if ($l -match '(?i)Failed to fetch (https?)://([a-z0-9][a-z0-9.-]*\.[a-z]{2,})(?::(\d+))?') { & $add $Matches[2] $(if ($Matches[3]) { [int]$Matches[3] } elseif ($Matches[1] -ieq 'http') { 80 } else { 443 }) 'the download failed'; continue }
+        if ($l -match '(?i)([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\.[a-z]{2,}):(\d{2,5})\b.{0,120}?(i/o timeout|connection refused|connection timed out|timed out|no route to host|network is unreachable)') { & $add $Matches[1] ([int]$Matches[2]) $Matches[3]; continue }
+        if ($DefaultHost -and $DefaultWhen -and $l -match $DefaultWhen) { & $add $DefaultHost $DefaultPort ((("$l".Trim()) -replace '\s+', ' ').Substring(0, [math]::Min(160, ("$l".Trim() -replace '\s+', ' ').Length))) }
+    }
+    @($out)
+}
+
+# TLS-INSPECTION-1 (owner 2026-12-07: "it is due to tls inspection"): the public hosts the install and its jobs reach over
+# HTTPS from inside the network = $script:EpsTlsExemptHosts (EPS-TlsExempt.ps1, dot-sourced at the top of this file)
+$script:EpsTlsWhy = 'TLS inspection or a dropped HTTPS connection (exempt it from inspection)'
+
+function Get-EpsTlsInspectionMatch {
+    <#
+      PURE. TLS-INSPECTION-1: does an error text look like a firewall that breaks or inspects HTTPS? -> $null or
+      @{ Host (the host of the first https://<host>/ in the text, '' when none); Evidence (the matched words) }.
+      Recognised: an HTTPS request that ends in EOF (Azure's image check: Get "https://mcr.microsoft.com/v2/": EOF),
+      "x509: certificate signed by unknown authority" / any x509 certificate error, "tls: failed to verify certificate",
+      "remote error: tls", "connection reset by peer" on an https / :443 line, .NET's "The SSL connection could not be
+      established", "The remote certificate is invalid", "UntrustedRoot", "unexpected EOF or 0 bytes from the transport
+      stream", "the remote party has closed the transport stream". Anything else (a refused right, a timeout) = $null.
+    #>
+    param([string]$Text)
+    if (-not "$Text") { return $null }
+    $ev = $null; $hostName = ''
+    foreach ($l in ("$Text" -split "`r?`n")) {
+        $hit = $null
+        if ($l -match '(?i)https://[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?::\d+)?[^\s"]*"?\s*:\s*((?:unexpected )?EOF)\b') { $hit = $Matches[1] }
+        elseif ($l -match '(?i)(x509: [a-z][^"\r\n]{0,80})') { $hit = $Matches[1] }
+        elseif ($l -match '(?i)(tls: failed to verify certificate|remote error: tls[^"\r\n]{0,40}|tls: handshake failure)') { $hit = $Matches[1] }
+        elseif ($l -match '(?i)(The SSL connection could not be established|The remote certificate is invalid[^"\r\n]{0,60}|UntrustedRoot|unexpected EOF or 0 bytes from the transport stream|the remote party has closed the transport stream)') { $hit = $Matches[1] }
+        elseif ($l -match '(?i)(https://|:443\b)' -and $l -match '(?i)(connection reset by peer)') { $hit = $Matches[1] }
+        if (-not $hit) { continue }
+        if (-not $ev) { $ev = "$hit".Trim() }
+        if (-not $hostName -and $l -match '(?i)https://([a-z0-9][a-z0-9.-]*\.[a-z]{2,})') { $hostName = $Matches[1].ToLowerInvariant().TrimEnd('.') }
+        if (-not $hostName -and $l -match '(?i)\b([a-z0-9][a-z0-9-]*(?:\.[a-z0-9-]+)+\.[a-z]{2,}):443\b') { $hostName = $Matches[1].ToLowerInvariant() }
+    }
+    if (-not $ev) { return $null }
+    if (-not $hostName -and "$Text" -match '(?i)https://([a-z0-9][a-z0-9.-]*\.[a-z]{2,})') { $hostName = $Matches[1].ToLowerInvariant().TrimEnd('.') }
+    @{ Host = $hostName; Evidence = $ev }
+}
+
+. (Join-Path $PSScriptRoot 'EPS-CustomerTrustText.ps1')   # 2.1.115: CUSTOMER-TRUST-LAYER-1 CT-NET texts (word for word)
+
+function Get-EpsCtNetLines {
+    <#
+      PURE. 2.1.115 CUSTOMER-TRUST-LAYER-1 point 8 + its Text set: with the customer's CA certificate set up, the network ask is the
+      shared CT-NET wording - the handshake line (CT-NET-HANDSHAKE, the no-decrypt list), then the printed exempt list (CT-NET-INTRO:
+      the no-decrypt hosts; CT-NET-OTHER: every other host, which may be inspected). -> the lines, in that order.
+    #>
+    param([string]$TlsHost = '', [string]$Source = '')
+    $from = if ($Source) { $Source } else { 'the Container Apps subnet and the endpoints (build) subnet' }
+    $nd = @($script:EpsCtNoDecryptHosts)
+    $other = @($script:EpsTlsExemptHosts | Where-Object { $nd -notcontains $_ })
+    @(
+        (Get-EpsCtText -Id 'CT-NET-HANDSHAKE' -Values @{ host = $(if ($TlsHost) { $TlsHost } else { 'the hosts below' }); source = $from; hosts = ($nd -join ', ') })
+        (Get-EpsCtText -Id 'CT-NET-INTRO') + ' ' + ($nd -join ', ')
+        (Get-EpsCtText -Id 'CT-NET-OTHER' -Values @{ source = $from; hosts = ($other -join ', ') })
+    )
+}
+
+function Get-EpsTlsInspectionHint {
+    <#
+      PURE. TLS-INSPECTION-1: the plain-language ask for the customer's network admin when an error text looks like TLS
+      inspection (Get-EpsTlsInspectionMatch), else $null. -Source: the subnet the connection came from (the Container Apps
+      subnet, the build pool's subnet); none = "the Container Apps and endpoints subnets". -TrustLayerOn (2.1.115): the
+      customer's CA certificate is set up - the shared CT-NET wording instead (Get-EpsCtNetLines).
+    #>
+    param([string]$Text, [string]$Source = '', [bool]$TrustLayerOn = $false)
+    $m = Get-EpsTlsInspectionMatch -Text $Text
+    if (-not $m) { return $null }
+    if ($TrustLayerOn) { return ((@(Get-EpsCtNetLines -TlsHost "$($m.Host)" -Source $Source) -join "`n") + "`nThen run the same command again - it resumes.") }
+    $to = if ($m.Host) { $m.Host } else { 'the hosts below' }
+    $from = if ($Source) { $Source } else { 'the Container Apps subnet and the endpoints (build) subnet' }
+    "Your firewall breaks or inspects HTTPS to $to (TLS/SSL inspection; seen: $($m.Evidence)). Allow TCP 443 from $from to the hosts below and exclude them from TLS inspection (no decrypt): $($script:EpsTlsExemptHosts -join ', '). Then run the same command again - it resumes."
+}
+
+# PRIVATE-NO-TLS-INSPECT-1 point 1: $script:EpsBuildPoolServiceTags and Get-EpsTlsExemptPlanLines are in EPS-TlsExempt.ps1 (2.1.122)
+
+function Get-EpsSubnetSource {
+    # the SOURCE of a blocked connection, as the network admin needs it: the subnet, its range, its way out (and a NAT
+    # gateway's public address). ARM reads only, kept per run. -Role Apps (the jobs) | Endpoints (the registry's build pool)
+    param([Parameter(Mandatory)]$Ctx, [ValidateSet('Apps', 'Endpoints')][string]$Role = 'Apps')
+    $net = $Ctx.Network; if (-not $net.SourceText) { $net.SourceText = @{} }
+    if ($net.SourceText[$Role]) { return $net.SourceText[$Role] }
+    Read-EpsNetworkFacts -Ctx $Ctx
+    $name = $net["$($Role)SubnetName"]; $t = "the subnet $name"
+    try {
+        $sub = Invoke-EpsArm -Path $net["$($Role)SubnetId"] -ApiVersion $script:EpsNetApi.net -AllowNotFound
+        if ($sub) {
+            $pfx = @(@($sub.properties.addressPrefix) + @($sub.properties.addressPrefixes) | Where-Object { $_ })[0]
+            if ($pfx) { $t += " ($pfx)" }
+            $o = Get-EpsSubnetOutbound -Subnet $sub
+            $t += $(if ($o.Ok) { ", out via $($o.Path)" } else { ", no way out: $($o.Reason)" })
+            if ("$($sub.properties.natGateway.id)") {
+                $ng = Invoke-EpsArm -Path "$($sub.properties.natGateway.id)" -ApiVersion $script:EpsNetApi.net -AllowNotFound
+                $ips = @(foreach ($p in @($ng.properties.publicIpAddresses)) { if ("$($p.id)") { "$((Invoke-EpsArm -Path "$($p.id)" -ApiVersion $script:EpsNetApi.net -AllowNotFound).properties.ipAddress)" } }) | Where-Object { $_ }
+                if ($ips) { $t += " (public address $($ips -join ', '))" }
+            }
+        }
+    } catch { }
+    $net.SourceText[$Role] = $t; $t
+}
+
+function Add-EpsBlocked {
+    # one blocked connection for the end-of-run list (deduplicated by source subnet, destination and port)
+    # -Servers: a name the network's DNS servers cannot resolve (Kind dns) - not a TCP block, said apart
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Source, [Parameter(Mandatory)][string]$Destination, [int]$Port, [string]$Step, [string]$Why, [string]$Servers = '')
+    if (-not $Ctx.Network) { return }
+    if (-not $Ctx.Network.Blocked) { $Ctx.Network.Blocked = [System.Collections.Generic.List[object]]::new() }
+    $kind = if ($Servers) { 'dns' } else { 'tcp' }
+    if (@($Ctx.Network.Blocked | Where-Object { $_.Source -eq $Source -and $_.Destination -eq $Destination.ToLowerInvariant() -and $_.Port -eq $Port -and $_.Kind -eq $kind }).Count) { return }
+    $Ctx.Network.Blocked.Add([ordered]@{ Kind = $kind; Source = $Source; Destination = $Destination.ToLowerInvariant(); Port = $Port; Step = $Step; Why = $Why; Servers = $Servers })
+}
+
+function Format-EpsBlockedList {
+    # PURE. The list printed at the end of a run (and in the network hand-off) for the customer's network admin: first the
+    # names the network's DNS cannot resolve ("DNS cannot resolve <host> via <servers>"), then the TCP blocks
+    param($Blocked)
+    $b = @($Blocked | Where-Object { $_ })
+    if (-not $b.Count) { return @() }
+    $d = @($b | Where-Object { $_.Kind -eq 'dns' }); $t = @($b | Where-Object { $_.Kind -ne 'dns' })
+    @("Blocked by the network: $($b.Count) connection(s) - for your network admin (source -> destination:port):") +
+    @($d | ForEach-Object { "  DNS cannot resolve $($_.Destination) via $($_.Servers) - from $($_.Source), needed on port $($_.Port)$(if ($_.Step) { "  ($($_.Step))" })" }) +
+    @($t | ForEach-Object { "  $($_.Source) -> $($_.Destination):$($_.Port)$(if ($_.Step -or $_.Why) { "  ($(@($_.Step, $_.Why | Where-Object { $_ }) -join ': '))" })" }) +
+    @('  Allow these on your firewall / NSG / route (a "DNS cannot resolve" line: let those DNS servers resolve or forward public names), then run the same command again - it resumes.')
+}
+
+function Get-EpsDnsRecordLines {
+    # PURE. The exact A records for names that did not resolve inside the network (one line each)
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)]$Names, [hashtable]$Got = @{})
+    @(foreach ($f in @($Names)) {
+        $want = $Ctx.Network.EndpointIps["$f".ToLowerInvariant()]; $rec = Get-EpsARecordFor -Fqdn "$f"
+        ("  {0,-58} A {1,-15}  (zone {2}, record '{3}') - inside the network: {4}" -f $f, $(if ($want) { $want } else { '?' }), $rec.Zone, $rec.Record, $(if ($Got["$f".ToLowerInvariant()]) { $Got["$f".ToLowerInvariant()] } else { 'no answer read yet' }))
+    })
+}
+
 function Invoke-EpsDnsCheckStep {
     <#
-      From THIS machine, before any read or write of a data plane (the image upload, SQL): every private name resolves
-      to its endpoint's address - the registry's TWO names included. When one does not, the install STOPS (exit 1, it
-      resumes) and prints the exact A records the hub (or your DNS) needs. The database steps run from this machine, so a
-      private install runs from a machine inside your network.
+      IN-VNET-1 (owner 2026-12-07): the DNS check runs INSIDE the network, never from the machine that runs the install. A
+      one-time job in the install's environment (the apps subnet - where every job of the install runs) resolves every
+      private name - the registry's TWO names included - checks it is its endpoint's address and that the endpoint answers
+      on its port, and checks the outbound hosts. Started and read back through ARM only.
+        - Succeeded: proven, the install goes on.
+        - a name does not resolve to its endpoint (or the endpoint does not answer on its port): the install WAITS (exit 10,
+          resumable) with the exact A records / the blocked connections, source -> destination:port.
+        - only an OUTBOUND host is blocked: said, kept for the end-of-run list; the install goes on (a later step that needs
+          it fails with it named).
+        - its image is first IMPORTED into the install's own registry through ARM (a refused import fails the step, said
+          plainly); the job pulls it through the registry's private endpoint as the engine identity (AcrPull) - never from
+          mcr.microsoft.com inside the network (live 2026-12-07: a VNet on custom DNS could not resolve MCR).
+        - the job is not provisioned, does not start or never runs: it could not pull from the private registry - WAITS,
+          naming the registry's private endpoint / private DNS (with its two A records), not internet egress.
+        - a public name the network's DNS servers cannot resolve: "DNS cannot resolve <host> via <servers>", apart from a
+          TCP block.
+      The job is deleted again. Nothing here resolves a name or opens a connection from this machine.
     #>
     param([Parameter(Mandatory)]$Ctx)
     $net = $Ctx.Network; Read-EpsNetworkFacts -Ctx $Ctx
-    $resolve = if ($global:EPS_DnsResolveOverride) { $global:EPS_DnsResolveOverride } else { { param($h) try { @([System.Net.Dns]::GetHostAddresses($h) | Where-Object { $_.AddressFamily -eq 'InterNetwork' } | ForEach-Object { $_.IPAddressToString }) } catch { @() } } }
-    $bad = [System.Collections.Generic.List[string]]::new()
-    foreach ($s in Get-EpsPrivateEndpointSpecs -Ctx $Ctx) {
-        foreach ($f in $s.Fqdns) {
-            $want = $net.EndpointIps[$f.ToLowerInvariant()]
-            $got = @(& $resolve $f)
-            if (-not $want -or $got -notcontains $want) {
-                $rec = Get-EpsARecordFor -Fqdn $f
-                $bad.Add(("  {0,-58} A {1,-15}  (zone {2}, record '{3}') - this machine got: {4}" -f $f, $(if ($want) { $want } else { '?' }), $rec.Zone, $rec.Record, $(if ($got) { $got -join ' ' } else { 'no answer' })))
+    $n = $Ctx.Names; $jp = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.App/jobs/$($n.InsideCheckJob)"
+    $targets = @(Get-EpsNetCheckTargets -Ctx $Ctx)
+    $noIp = @($targets | Where-Object { -not $_.Ip } | ForEach-Object Fqdn)
+    if ($noIp.Count) { throw "the private endpoints give no address for $($noIp -join ', ') - run the endpoint steps again (the install resumes from them)" }
+    # IN-VNET-1 (live 2026-12-07): the image is IMPORTED into the install's own registry through ARM first, and pulled from
+    # there through its private endpoint - never from mcr.microsoft.com inside the network. A refused import throws, plainly.
+    & { if (-not $Ctx.Identities.EngineIdentity) { $m = Invoke-EpsArm -Path "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n.EngineIdentity)" -ApiVersion $script:EpsApi.mi; $Ctx.Identities.EngineIdentity = @{ Id = $m.id; ClientId = $m.properties.clientId; PrincipalId = $m.properties.principalId } } }
+    $net.ImportLog = @()
+    $img = Import-EpsNetCheckImage -Ctx $Ctx -Image (Get-EpsNetCheckImage -SolutionRoot $Ctx.SolutionRoot)
+    $imp = $(if (@($net.ImportLog).Count) { " - $(@($net.ImportLog) -join '; ')" })   # IMPORT-PRIVATE-1: both registry changes in the step's line
+    $servers = Get-EpsVnetDnsServers -Ctx $Ctx
+    $run = Invoke-EpsInVnetJob -Ctx $Ctx -Path $jp -Body (New-EpsNetCheckJobBody -Ctx $Ctx -Image $img -DnsServers $servers) -WaitSeconds ($Ctx.NetCheckWaitSeconds ?? 900)
+    $where = "inside your network (the job $($n.InsideCheckJob) in $($n.Environment), subnet $($net.AppsSubnetName))"
+    $hand = $(if ($net.HandoffPath) { "`nThe full network hand-off: $($net.HandoffPath)" })
+    $src = Get-EpsSubnetSource -Ctx $Ctx -Role Apps
+    if (-not $run.Ran) {
+        # the image was imported (Azure's side), so a job that is not provisioned, not started or never runs could not PULL it
+        # from the private registry: the registry's private endpoint or its private DNS inside the network - not internet egress
+        $regNames = @(@(Get-EpsPrivateEndpointSpecs -Ctx $Ctx | Where-Object Key -eq 'registry')[0].Fqdns)
+        foreach ($f in $regNames) { Add-EpsBlocked -Ctx $Ctx -Source $src -Destination $f -Port 443 -Step 'dnscheck' -Why "the check's image $img was not pulled through the registry's private endpoint ($($run.Phase): $($run.Reason))" }
+        throw ("EPS-WAITING: the DNS check $where could not pull its image $img from the install's own registry ($(switch ($run.Phase) { 'put' { 'the job was not provisioned' } 'start' { 'the job did not start' } default { 'the job did not run' } }): $($run.Reason)). The image IS in the registry (imported through Azure Resource Manager), so this points at the registry's private endpoint or its private DNS inside your network ($servers) - NOT at internet egress. Both registry names must resolve to the registry's private endpoint inside the network:`n" +
+               (@(Get-EpsDnsRecordLines -Ctx $Ctx -Names $regNames) -join "`n") + "`nRun the same command again from any machine - it resumes here.$hand")
+    }
+    $count = $targets.Count
+    if ($run.Status -eq 'Succeeded') { return @{ Resolved = $count; Note = "$where ($($run.Execution)): $count private names resolve to their endpoints and answer, the outbound hosts answer - no lookup or connection from this machine$imp" } }
+    $lines = @(Read-EpsJobLogLines -Ctx $Ctx -Job $n.InsideCheckJob -Execution $run.Execution -Match 'EPS-NET' -WaitSeconds ($Ctx.JobLogWaitSeconds ?? 300))
+    $p = ConvertFrom-EpsNetCheckLines -Lines $lines
+    $srcIp = { param($ip) "$src$(if ($ip -and $ip -ne 'unknown') { ", address $ip" })" }
+    foreach ($b in $p.Blocked) { Add-EpsBlocked -Ctx $Ctx -Source (& $srcIp $b.Src) -Destination $b.Host -Port $b.Port -Step 'dnscheck' -Why $b.Why }
+    # a public name the network's DNS servers cannot resolve (custom DNS without forwarding): "DNS cannot resolve <host> via
+    # <servers>" - apart from the TCP blocks
+    foreach ($d in $p.DnsPublic) { Add-EpsBlocked -Ctx $Ctx -Source (& $srcIp $p.Source) -Destination $d.Host -Port $d.Port -Step 'dnscheck' -Why 'no DNS answer' -Servers $(if ($d.Servers) { $d.Servers } else { $servers }) }
+    if (-not $lines.Count) {
+        throw ("EPS-WAITING: the DNS check ran $where ($($run.Execution)) and ended '$($run.Status)', but its lines could not be read from $($n.Logs) within $($Ctx.JobLogWaitSeconds ?? 300) s. Its lines are in $($n.Logs) (ContainerAppConsoleLogs_CL, ContainerJobName_s = '$($n.InsideCheckJob)', lines 'EPS-NET'). The names it checks, each must resolve to its private address inside the network:`n" +
+               (@(Get-EpsDnsRecordLines -Ctx $Ctx -Names @($targets | ForEach-Object Fqdn)) -join "`n") + "`nRun the same command again - it resumes here.$hand")
+    }
+    $privNames = @($targets | ForEach-Object Fqdn)
+    $privBlocked = @($p.Blocked | Where-Object { $privNames -contains $_.Host })
+    if ($p.DnsFail.Count -or $privBlocked.Count) {
+        $got = @{}; foreach ($d in $p.DnsFail) { $got[$d.Host] = $(if ($d.Got -and $d.Got -ne 'none') { $d.Got } else { 'no answer' }) }
+        $msg = "EPS-WAITING: DNS check $where ($($run.Execution)):"
+        if ($p.DnsFail.Count) { $msg += " $($p.DnsFail.Count) private name(s) do not resolve to their private endpoint via $servers. Add these A records (or link the zones to your hub / your DNS servers), then run the same command again from any machine - it resumes:`n" + (@(Get-EpsDnsRecordLines -Ctx $Ctx -Names @($p.DnsFail | ForEach-Object Host) -Got $got) -join "`n") }
+        if ($privBlocked.Count) { $msg += "`n$($privBlocked.Count) private endpoint(s) resolve but do not answer from $src - an NSG or a route blocks them:`n" + (@($privBlocked | ForEach-Object { "  -> $($_.Host):$($_.Port) ($($_.Why))" }) -join "`n") }
+        $other = @(Format-EpsBlockedList -Blocked $Ctx.Network.Blocked); if ($other.Count) { $msg += "`n" + ($other -join "`n") }
+        throw ($msg + $hand)
+    }
+    # only outbound hosts blocked / not resolvable: said now, printed again at the end; the install goes on
+    foreach ($d in $p.DnsPublic) { Write-Host "  WARNING  DNS cannot resolve $($d.Host) via $(if ($d.Servers) { $d.Servers } else { $servers }) (from $src) - the jobs need it on port $($d.Port)" -ForegroundColor Yellow }
+    foreach ($b in $p.Blocked) { Write-Host "  WARNING  blocked by the network: $(& $srcIp $b.Src) -> $($b.Host):$($b.Port) ($($b.Why)) - the jobs need it" -ForegroundColor Yellow }
+    @{ Resolved = $count; Note = "$where ($($run.Execution)): $count private names resolve to their endpoints and answer; outbound not reachable: $(@(@($p.DnsPublic | ForEach-Object { "$($_.Host) (DNS)" }) + @($p.Blocked | ForEach-Object { "$($_.Host):$($_.Port)" })) -join ', ') (listed at the end)$imp" }
+}
+
+function Test-EpsPrivateStepInAzure {
+    <#
+      IN-VNET-1 point 3 (resume): a private-network step whose result Azure already shows in full - read back through ARM -
+      is SKIPPED, never made again, also when this machine has no journal of it (another machine, a newer version, the
+      Invardia Support app). Only the steps whose whole result is visible in ARM and that leave nothing in memory the
+      later steps need (Read-EpsNetworkFacts reads it again): the four private endpoints (Approved, their zone group, an
+      address for every name), the environment (internal, in the apps subnet, Succeeded) and its own zone (@, *, *.internal
+      to its address, linked to the spoke). Reads only; any doubt = $false (the step runs; it is idempotent).
+    #>
+    param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)]$Ctx)
+    if (-not $Ctx.Network.Private) { return $false }
+    $n = $Ctx.Names; $net = $Ctx.Network; $rg = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)"
+    try {
+        switch ($Id) {
+            { $_ -in 'registryendpoint', 'sqlendpoint', 'queueendpoint', 'keyvaultendpoint' } {
+                $s = @(Get-EpsPrivateEndpointSpecs -Ctx $Ctx | Where-Object { $_.Step -eq $Id })[0]
+                $pePath = "$rg/providers/Microsoft.Network/privateEndpoints/$($s.Name)"
+                $pe = Invoke-EpsArm -Path $pePath -ApiVersion $script:EpsNetApi.net -AllowNotFound
+                if (-not $pe -or "$($pe.properties.provisioningState)" -ne 'Succeeded') { return $false }
+                $c = @($pe.properties.privateLinkServiceConnections)[0].properties
+                if ("$($c.privateLinkServiceId)" -ne $s.Target -or "$($c.privateLinkServiceConnectionState.status)" -ne 'Approved') { return $false }
+                if (-not (Invoke-EpsArm -Path "$pePath/privateDnsZoneGroups/default" -ApiVersion $script:EpsNetApi.net -AllowNotFound)) { return $false }
+                $a = Get-EpsPrivateEndpointAddresses -Pe $pe -PePath $pePath
+                if (@($s.Fqdns | Where-Object { -not $a[$_.ToLowerInvariant()] }).Count) { return $false }
+                if (-not $net.EndpointIps) { $net.EndpointIps = @{} }
+                foreach ($k in $a.Keys) { $net.EndpointIps[$k] = $a[$k] }
+                return $true
+            }
+            'environment' {
+                $e = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/managedEnvironments/$($n.Environment)" -ApiVersion $script:EpsApi.aca -AllowNotFound
+                $vid = Get-EpsSpokeVnetId $Ctx
+                return [bool]($e -and "$($e.properties.provisioningState)" -eq 'Succeeded' -and $e.properties.vnetConfiguration.internal -eq $true -and "$($e.properties.vnetConfiguration.infrastructureSubnetId)" -ieq "$vid/subnets/$($net.AppsSubnetName)")
+            }
+            'environmentdns' {
+                $e = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/managedEnvironments/$($n.Environment)" -ApiVersion $script:EpsApi.aca -AllowNotFound
+                $dom = "$($e.properties.defaultDomain)".ToLowerInvariant(); $ip = "$($e.properties.staticIp)"
+                if (-not $dom -or -not $ip) { return $false }
+                $zid = "$rg/providers/Microsoft.Network/privateDnsZones/$dom"
+                if (-not (Invoke-EpsArm -Path $zid -ApiVersion $script:EpsNetApi.dns -AllowNotFound)) { return $false }
+                foreach ($r in '@', '*', '*.internal') { $a = Invoke-EpsArm -Path "$zid/A/$r" -ApiVersion $script:EpsNetApi.dns -AllowNotFound; if (-not @(@($a.properties.aRecords) | Where-Object { "$($_.ipv4Address)" -eq $ip }).Count) { return $false } }
+                $l = Find-EpsZoneLinkToVnet -ZoneId $zid -VnetId (Get-EpsSpokeVnetId $Ctx)   # ZONE-LINK-REUSE-1: the spoke's link under any name
+                if (-not $l -or "$($l.properties.provisioningState)" -notin '', 'Succeeded' -or "$($l.properties.virtualNetworkLinkState)" -notin '', 'Completed') { return $false }
+                $net.EnvDomain = $dom; $net.EnvStaticIp = $ip; $net.EnvZoneId = $zid
+                return $true
             }
         }
+    } catch { return $false }
+    $false
+}
+
+function Find-EpsAcrBuiltImage {
+    <#
+      IN-VNET-1 point 3 (resume): a build of THIS image (repository:tag) that already SUCCEEDED in the registry - read from the
+      registry's own run records through ARM (its data plane is closed) - is not built again: @{ RunId; Digest } or $null.
+      Any doubt (the read refused, no digest) = $null: the image is built.
+    #>
+    param([Parameter(Mandatory)][string]$RegistryId, [Parameter(Mandatory)][string]$ImageName)
+    $repo, $tag = $ImageName -split ':', 2
+    $f = [uri]::EscapeDataString("contains(OutputImageManifests, '$ImageName') and Status eq 'Succeeded'")
+    $r = try { Invoke-EpsArm -Path "$RegistryId/runs?`$filter=$f&`$top=10" -ApiVersion $script:EpsAcrTasksApi -AllowNotFound } catch { $null }
+    foreach ($x in @($r.value)) {
+        if ("$($x.properties.status)" -ne 'Succeeded') { continue }
+        $img = @(@($x.properties.outputImages) | Where-Object { "$($_.repository)" -eq $repo -and "$($_.tag)" -eq $tag -and "$($_.digest)" })[0]
+        if ($img) { return @{ RunId = "$($x.properties.runId)"; Digest = "$($img.digest)" } }
     }
-    if ($bad.Count) {
-        throw ("EPS-WAITING: DNS check from this machine: $($bad.Count) private name(s) do not resolve to their private endpoint. Add these A records (or link the zones to your hub), then run the same command again from a machine in your network - it resumes:`n" +
-               ($bad -join "`n") + $(if ($net.HandoffPath) { "`nThe full network hand-off: $($net.HandoffPath)" }))
-    }
-    @{ Resolved = @(Get-EpsPrivateEndpointSpecs -Ctx $Ctx | ForEach-Object { $_.Fqdns }).Count }
+    $null
 }
 
 function Get-EpsSubnetOutbound {
@@ -853,6 +1453,26 @@ $tok = try { (Invoke-RestMethod -Uri "$($env:IDENTITY_ENDPOINT)?api-version=2019
 foreach ($q in ($env:EPS_CHECK_QUEUES -split ',' | Where-Object { $_ })) {
     try { [void](Invoke-WebRequest -Uri "https://$env:EPS_STORAGE_ACCOUNT.queue.core.windows.net/$q/messages?peekonly=true&numofmessages=1" -Headers @{ Authorization = "Bearer $tok"; 'x-ms-version' = '2021-08-06' } -UseBasicParsing) } catch { $bad += "queue $q $($_.Exception.Message)" }
 }
+# TLS-INSPECTION-1 (owner 2026-12-07): each public host the jobs need, a TLS handshake with the NORMAL validation - the
+# callback only RECORDS who issued the certificate and accepts exactly what the default would (no policy error). A
+# validation failure (a certificate from the firewall's own CA) or a handshake cut off (EOF / reset) = the firewall
+# inspects TLS. A synchronous SslStream: its callback runs on this thread (a PowerShell callback needs this runspace).
+foreach ($h in ($env:EPS_CHECK_TLS -split ',' | Where-Object { $_ })) {
+    $rec = @{ Issuer = ''; Errors = '' }; $c = [Net.Sockets.TcpClient]::new(); $ssl = $null
+    try {
+        if (-not $c.ConnectAsync($h, 443).Wait(10000)) { $bad += "egress $h no answer on 443 within 10 s"; continue }
+        $cb = [Net.Security.RemoteCertificateValidationCallback]{ param($s, $cert, $chain, $errs)
+            $rec.Errors = "$errs"
+            $rec.Issuer = $(if ($chain -and $chain.ChainElements.Count) { "$($chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Subject)" } elseif ($cert) { "$($cert.Issuer)" } else { '' })
+            $errs -eq [Net.Security.SslPolicyErrors]::None }
+        $ssl = [Net.Security.SslStream]::new($c.GetStream(), $false, $cb)
+        $c.ReceiveTimeout = 10000; $c.SendTimeout = 10000
+        $ssl.AuthenticateAsClient($h)
+    } catch {
+        $m = "$($_.Exception.GetBaseException().Message)" -replace '\s+', ' '
+        $bad += "tls $h $(if ($rec.Errors -and $rec.Errors -ne 'None') { "certificate not trusted ($($rec.Errors)), issued under '$($rec.Issuer)'" } else { $m })"
+    } finally { if ($ssl) { $ssl.Dispose() }; $c.Dispose() }
+}
 if ($bad) { $bad | ForEach-Object { Write-Host "INSIDE-CHECK FAIL $_" }; exit 1 }
 Write-Host 'INSIDE-CHECK OK'; exit 0
 '@
@@ -863,7 +1483,9 @@ function New-EpsInsideCheckJobBody {
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$WebFqdn)
     $n = $Ctx.Names; $mi = $Ctx.Identities.EngineIdentity
     $hosts = @(Get-EpsPrivateEndpointSpecs -Ctx $Ctx | ForEach-Object { $_.Fqdns }) + @($WebFqdn)
-    $queues = @(Get-EpsDefaultJobSchedule | Where-Object Implemented | ForEach-Object { Get-EpsJobQueueName $_.AcaJobName })
+    # (2.1.120, owner decision d9d532f5: the engine identity this check runs as holds only Sender on the update job's queue -
+    # that queue is read by id-eps-updater, so it is not peeked here)
+    $queues = @(Get-EpsDefaultJobSchedule | Where-Object { $_.Implemented -and "$($_.Job)" -ne 'Update' } | ForEach-Object { Get-EpsJobQueueName $_.AcaJobName })
     $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-EpsInsideCheckScript)))
     [ordered]@{ location = $Ctx.Location; tags = @{ product = 'EntraPolicySuite'; job = 'InsideCheck' }
         identity = @{ type = 'UserAssigned'; userAssignedIdentities = @{ $mi.Id = @{} } }
@@ -873,14 +1495,32 @@ function New-EpsInsideCheckJobBody {
             template = @{ containers = @(@{ name = 'insidecheck'; image = "$($n.Registry).azurecr.io/$($n.Image):$($Ctx.Version)"; resources = @{ cpu = 0.25; memory = '0.5Gi' }
                 command = @('pwsh'); args = @('-NoProfile', '-NonInteractive', '-EncodedCommand', $enc)
                 env = @(@{ name = 'EPS_CHECK_HOSTS'; value = ($hosts -join ',') }, @{ name = 'EPS_CHECK_WEB'; value = $WebFqdn }, @{ name = 'EPS_STORAGE_ACCOUNT'; value = $n.Storage }
-                        @{ name = 'EPS_CHECK_QUEUES'; value = ($queues -join ',') }, @{ name = 'EPS_ManagedIdentityClientId'; value = $mi.ClientId }) }) } } }
+                        @{ name = 'EPS_CHECK_QUEUES'; value = ($queues -join ',') }, @{ name = 'EPS_ManagedIdentityClientId'; value = $mi.ClientId }
+                        @{ name = 'EPS_CHECK_TLS'; value = (@($script:EpsTlsExemptHosts | Where-Object { $_ -notlike '*`**' -and $_ -notlike '*mcr.microsoft.com' }) -join ',') }) }) } } }
+}
+
+function ConvertFrom-EpsInsideCheckLines {
+    <#
+      PURE. The inside check's 'INSIDE-CHECK FAIL ...' lines -> the blocked destinations for Add-EpsBlocked:
+      @(@{ Destination; Port; Why }). dns <host> / web </path> <why> / queue <name> <why> (as before), and
+      TLS-INSPECTION-1: tls <host> <issuer or error> (Why = TLS inspection, exempt it) and egress <host> <why>.
+    #>
+    param([string[]]$Lines = @(), [string]$WebFqdn = '', [string]$Storage = '')
+    @(foreach ($l in @($Lines)) {
+        if ("$l" -match 'INSIDE-CHECK FAIL dns (\S+)') { @{ Destination = $Matches[1]; Port = 443; Why = 'does not resolve to a private address inside the network' } }
+        elseif ("$l" -match 'INSIDE-CHECK FAIL web (/\S*) (.*)$') { @{ Destination = $WebFqdn; Port = 443; Why = "the web app $($Matches[1]): $($Matches[2])" } }
+        elseif ("$l" -match 'INSIDE-CHECK FAIL queue (\S+) (.*)$') { @{ Destination = "$Storage.queue.core.windows.net"; Port = 443; Why = "queue $($Matches[1]): $($Matches[2])" } }
+        elseif ("$l" -match 'INSIDE-CHECK FAIL tls (\S+) ?(.*)$') { @{ Destination = $Matches[1].ToLowerInvariant(); Port = 443; Why = "$($script:EpsTlsWhy)$(if ($Matches[2].Trim()) { ': ' + $Matches[2].Trim() })" } }
+        elseif ("$l" -match 'INSIDE-CHECK FAIL egress (\S+) ?(.*)$') { @{ Destination = $Matches[1].ToLowerInvariant(); Port = 443; Why = $Matches[2].Trim() } }
+    })
 }
 
 function Invoke-EpsInsideCheckStep {
     <#
       Success of a private install is proven from INSIDE the network: the one-time job caj-eps-insidecheck (always tried;
-      ARM starts it from anywhere) - a job that ran and FAILED stops the install; else this machine reaching the web app;
-      else -ConfirmedFromInside (you checked it yourself). The job is deleted again. @{ Ok; How }
+      ARM starts it from anywhere) - a job that ran and FAILED stops the install with its own lines (read through ARM) and
+      the blocked destinations; a job that could not run = WAITING, unless -ConfirmedFromInside (you checked it yourself).
+      IN-VNET-1: this machine never probes the web app's private address. The job is deleted again. @{ Ok; How }
     #>
     param([Parameter(Mandatory)]$Ctx)
     $n = $Ctx.Names; $rg = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)"; $jp = "$rg/providers/Microsoft.App/jobs/$($n.InsideCheckJob)"
@@ -908,11 +1548,26 @@ function Invoke-EpsInsideCheckStep {
         if (-not $job.Ran) { $job.Reason = "execution $ex did not finish in time" }
     } catch { $job.Reason = "$($_.Exception.Message)" }
     finally { try { [void](Invoke-EpsArm -Method DELETE -Path $jp -ApiVersion $script:EpsApi.acajob -AllowNotFound) } catch { } }
-    if ($job.Ran -and $job.Status -ne 'Succeeded') { throw "the inside check ($($n.InsideCheckJob), $($job.Reason)) ran INSIDE the network and ended '$($job.Status)': a private name, the web app or a job queue cannot be reached from there - see its log in $($n.Logs) (lines 'INSIDE-CHECK FAIL')" }
+    if ($job.Ran -and $job.Status -ne 'Succeeded') {
+        # IN-VNET-1 point 4: what failed, from the job's own lines (read through ARM) - each unreachable destination named
+        # with its source for the end-of-run list
+        $ex = ("$($job.Reason)" -replace '^execution ', '')
+        $lines = @(Read-EpsJobLogLines -Ctx $Ctx -Job $n.InsideCheckJob -Execution $ex -Match 'INSIDE-CHECK FAIL' -WaitSeconds ($Ctx.JobLogWaitSeconds ?? 300))
+        $src = Get-EpsSubnetSource -Ctx $Ctx -Role Apps
+        foreach ($b in @(ConvertFrom-EpsInsideCheckLines -Lines $lines -WebFqdn "$fqdn" -Storage "$($n.Storage)")) { Add-EpsBlocked -Ctx $Ctx -Source $src -Destination $b.Destination -Port $b.Port -Step 'insidecheck' -Why $b.Why }
+        # TLS-INSPECTION-1: a handshake broken or a certificate not trusted = the exact ask (exempt the hosts from inspection)
+        $tlsLines = @($lines | Where-Object { "$_" -match 'INSIDE-CHECK FAIL tls ' })
+        $tlsHosts = @($tlsLines | ForEach-Object { if ("$_" -match 'INSIDE-CHECK FAIL tls (\S+)') { $Matches[1] } }) -join ', '
+        # (2.1.115: with the customer's CA certificate set up = the shared CT-NET wording, word for word)
+        $tlsAsk = if ($tlsLines.Count -and "$($Ctx.CustomerTrustSwitch)" -ceq 'on') { "`n" + (@(Get-EpsCtNetLines -TlsHost $tlsHosts -Source $src) -join "`n") }
+                  elseif ($tlsLines.Count) { "`n" + "Your firewall breaks or inspects HTTPS to $(@($tlsLines | ForEach-Object { if ("$_" -match 'INSIDE-CHECK FAIL tls (\S+)') { $Matches[1] } }) -join ', ') (TLS/SSL inspection). Allow TCP 443 from $src to the hosts below and exclude them from TLS inspection (no decrypt): $($script:EpsTlsExemptHosts -join ', ')." }
+        $said = if ($lines.Count) { "`n" + (@($lines | ForEach-Object { "  $_" }) -join "`n") + $tlsAsk + $(if (@($Ctx.Network.Blocked).Count) { "`n" + (@(Format-EpsBlockedList -Blocked $Ctx.Network.Blocked) -join "`n") }) } else { " - its lines were not readable yet; they are in $($n.Logs) (lines 'INSIDE-CHECK FAIL')" }
+        throw "the inside check ($($n.InsideCheckJob), $($job.Reason)) ran INSIDE the network and ended '$($job.Status)': a private name, the web app, a job queue or a public host over HTTPS cannot be reached from there$said"
+    }
+    # IN-VNET-1 (owner 2026-12-07): proven from INSIDE only - this machine never probes the web app's private address
     $r = if ($job.Ran) { @{ Ok = $true; How = "inside the environment ($($n.InsideCheckJob)): private DNS, the web app and every job queue through its endpoint" } }
-         elseif ((Test-EpsBuiltInSigninAnswers -Fqdn $fqdn -WaitSeconds ($Ctx.InsideMachineWaitSeconds ?? 60) -PollSeconds ($Ctx.PollSeconds ?? 10)).Ok) { @{ Ok = $true; How = "from this machine: the web app answers at https://$fqdn/ (the inside job did not run: $($job.Reason))" } }
-         elseif ($Ctx.Network.ConfirmedFromInside) { @{ Ok = $true; How = "-ConfirmedFromInside (the inside job did not run: $($job.Reason); this machine cannot reach the web app)" } }
-         else { throw "EPS-WAITING: the private install is not proven from inside the network: the inside job did not run ($($job.Reason)) and this machine cannot reach https://$fqdn/. Run the install again from a machine in your network, or check the web app from one and run again with -ConfirmedFromInside" }
+         elseif ($Ctx.Network.ConfirmedFromInside) { @{ Ok = $true; How = "-ConfirmedFromInside (the inside job did not run: $($job.Reason))" } }
+         else { throw "EPS-WAITING: the private install is not proven from inside the network: the inside job did not run ($($job.Reason)). Run the same command again (from any machine that reaches Azure Resource Manager), or check the web app from a machine in your network and run again with -ConfirmedFromInside" }
     $Ctx.Network.InsideCheck = $r; $r
 }
 
@@ -985,9 +1640,12 @@ function Test-EpsPrivateInstallStep {
         'environmentdns' { return @{ Action = 'run'; Detail = "the environment's default domain as a zone in $($n.ResourceGroup): @, *, *.internal -> its static address; linked to the spoke" } }
         'hub' { return @{ Action = 'run'; Detail = $(if (-not $net.HubVnetId) { 'no -HubVnetId: nothing (the peering is on the hand-off list)' } else { "peering: $(if ($net.PeerToHub) { 'both sides, after a check of your rights (never half a peering)' } else { 'not asked (hand-off list)' }); zone links to the hub: $(if ($net.LinkZonesToHub) { 'EPS''s zones, after a check of your rights' } else { 'not asked (hand-off list)' })" }) } }
         'handoff' { return @{ Action = 'run'; Detail = "network-hand-off.txt in the state folder$(if ($net.HubVnetId) { ' + prepare-hub-entrapolicysuite.ps1 for the hub owner' })" } }
-        'dnscheck' { return @{ Action = 'run'; Detail = "from this machine: $(@(Get-EpsPrivateEndpointSpecs -Ctx $Ctx | ForEach-Object { $_.Fqdns }) -join ', ') must resolve to their endpoints - stops with the A records when not" } }
+        'dnscheck' {
+            return @{ Action = 'run'; Detail = "INSIDE the network: a one-time job $($n.InsideCheckJob) in $($n.Environment) ($($net.AppsSubnetName)), its pinned base image imported into $($n.Registry) through Azure Resource Manager (importImage; a private registry allows trusted Azure services only for the import, closed again and read back) and pulled from there as $($n.EngineIdentity) - never from mcr.microsoft.com inside the network; started and read back through Azure Resource Manager -$(@(Get-EpsPrivateEndpointSpecs -Ctx $Ctx | ForEach-Object { $_.Fqdns }) -join ', ') must resolve to their endpoints and answer, the outbound hosts ($($script:EpsJobEgress -join ', ')) must answer; waits with the A records / the blocked source -> destination:port when not. This machine makes no lookup and no connection to them" }
+        }
+        'database' { return @{ Action = 'run'; Detail = "INSIDE the network: the job $($n.DbInitJob) as $($n.DbInitIdentity) (schema, roles, grants, users, read back), started and read back through Azure Resource Manager - never SQL from this machine" } }
         'agentpool' { return @{ Action = 'run'; Detail = "$($n.AgentPool) (S1 x 1) in $($net.EndpointsSubnetName): the image builds run inside the network (the subnet's way out - NAT gateway, route or default outbound access - is read first)" } }
-        'insidecheck' { return @{ Action = 'run'; Detail = "one-time job $($n.InsideCheckJob) inside the environment (private DNS, the web app, every job queue through its endpoint), else this machine, else -ConfirmedFromInside" } }
+        'insidecheck' { return @{ Action = 'run'; Detail = "one-time job $($n.InsideCheckJob) inside the environment (private DNS, the web app, every job queue through its endpoint), started and read back through Azure Resource Manager; else -ConfirmedFromInside - never a probe from this machine" } }
         'retireoldenv' { if (& $has "$rg/providers/Microsoft.App/managedEnvironments/$($n.PublicEnvironment)" $script:EpsApi.aca) { return @{ Action = 'run'; Detail = "remove the old public $($n.PublicEnvironment) (its redirect URIs first) - after the inside check" } }; return @{ Action = 'exists'; Detail = 'no public environment to remove' } }
         'lockdown' { return @{ Action = 'run'; Detail = "public network access Disabled, read back: $($n.SqlServer) (public firewall rules removed), $($n.KeyVault), $($n.Storage), $($n.Registry) - only after the inside check" } }
     }
@@ -1010,7 +1668,8 @@ function Invoke-EpsLockdownStep {
         @{ Path = "$rg/providers/Microsoft.Storage/storageAccounts/$($n.Storage)"; Api = $script:EpsApi.st; Patch = @{ properties = @{ publicNetworkAccess = 'Disabled'; networkAcls = @{ defaultAction = 'Deny'; bypass = 'AzureServices'; ipRules = @(); virtualNetworkRules = @() } } } }   # rule 11: lockdown keeps the bypass
         @{ Path = "$rg/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)"; Api = $script:EpsApi.acr; Patch = @{ properties = @{ publicNetworkAccess = 'Disabled'; networkRuleBypassOptions = 'None' } } }
     )
-    foreach ($fw in 'AllowAllWindowsAzureIps', 'AllowSetupHost') { [void](Invoke-EpsArm -Method DELETE -Path "$($targets[0].Path)/firewallRules/$fw" -ApiVersion $script:EpsApi.sql -AllowNotFound) }
+    # the public firewall rules of a converted install: read first, removed only when there (IN-VNET-1: a re-run sends no DELETE for what is not there)
+    foreach ($fw in 'AllowAllWindowsAzureIps', 'AllowSetupHost') { $fwp = "$($targets[0].Path)/firewallRules/$fw"; if (Invoke-EpsArm -Path $fwp -ApiVersion $script:EpsApi.sql -AllowNotFound) { [void](Invoke-EpsArm -Method DELETE -Path $fwp -ApiVersion $script:EpsApi.sql -AllowNotFound) } }
     $open = @()
     foreach ($t in $targets) {
         $r = Invoke-EpsArm -Path $t.Path -ApiVersion $t.Api

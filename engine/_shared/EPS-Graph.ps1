@@ -48,9 +48,22 @@ $script:EpsHttp = if ($global:EPS_HttpOverride) { $global:EPS_HttpOverride } els
             $p.Body = $rb.Body; $p.ContentType = $rb.ContentType
         }
         $r = Invoke-WebRequest @p
-        @{ Status = [int]$r.StatusCode; Headers = $r.Headers; Body = [string]$r.Content }
+        # 2.1.106 (SUP-2026-00961): a file served as bytes (download.microsoft.com's ServiceTags_Public_<n>.json is
+        # application/octet-stream) is DECODED as UTF-8 text - [string] on a byte[] gave "239 187 191 123 ..." (the BOM's bytes)
+        @{ Status = [int]$r.StatusCode; Headers = $r.Headers; Body = (ConvertTo-EpsHttpText $r.Content) }
     }
 }   # $global:EPS_HttpOverride: a test (or a live check) that runs a whole entry script in another scope
+# 2.1.114: the product's own HTTP (never an override) - a reader that sends many GETs at once (the tenant check's $batch waves)
+# does so only while $script:EpsHttp is still this one; a stubbed or overridden one is sent one by one through it
+$script:EpsHttpStock = if (-not $global:EPS_HttpOverride) { $script:EpsHttp }
+
+function ConvertTo-EpsHttpText {
+    <# PURE (2.1.106). An HTTP answer's content as text: bytes = UTF-8 decoded; a leading byte order mark dropped; $null = ''. #>
+    param($Content)
+    if ($null -eq $Content) { return '' }
+    $s = if ($Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($Content) } else { [string]$Content }
+    $s.TrimStart([char]0xFEFF)
+}
 
 function Test-EpsTransportError {
     <# PURE. Did this request get NO HTTP answer at all - a TLS handshake that failed, a connection that was reset or
@@ -90,10 +103,16 @@ function Invoke-EpsGraph {
         Retries 429 / 503 / 504 after Retry-After (at most -MaxRetry times); any other error throws with Graph's message.
     #>
     # -MaxItems (with -All): stop reading pages once that many items are in (0 = every page) - the analyzer's sign-in cap
-    param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Path, $Body, [switch]$All, [switch]$Eventual, [int]$MaxRetry = 6, [int]$MaxItems = 0)
+    # -Lookup (2.1.96 review A-M2): a POST that CREATES something is never sent again blindly after a 503 / 504 - the service
+    # may have created it before it timed out. The scriptblock looks the object up (by its name / tag) and returns it when it is
+    # there (then that is the answer, nothing is sent again); only when it is not there is the POST sent again. A creating POST
+    # without -Lookup is not sent again at all (the error is thrown). 429 (not taken) and the POSTs that only read or set a
+    # whole list (Test-EpsGraphPostRepeatable) are retried as before.
+    param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Path, $Body, [switch]$All, [switch]$Eventual, [int]$MaxRetry = 6, [int]$MaxItems = 0, [scriptblock]$Lookup)
     $uri = if ($Path -match '^https://') { $Path } else { "$script:EpsGraphRoot/$($Path.TrimStart('/'))" }
     $items = [System.Collections.Generic.List[object]]::new()
     $json = if ($null -ne $Body -and $Body -isnot [string]) { $Body | ConvertTo-Json -Depth 10 -Compress } else { $Body }
+    $postOnce = $Method -eq 'POST' -and -not (Test-EpsGraphPostRepeatable -Path $Path -Body $json)
     while ($uri) {
         $try = 0
         while ($true) {
@@ -102,17 +121,27 @@ function Invoke-EpsGraph {
             # a GET only reads: one with no answer at all is sent once more (Invoke-EpsHttpRead); a write never is
             $r = if ($Method -eq 'GET') { Invoke-EpsHttpRead $Method $uri $h $json } else { & $script:EpsHttp $Method $uri $h $json }
             if ($r.Status -in 429, 503, 504 -and $try -lt $MaxRetry) {
+                if ($postOnce -and $r.Status -ne 429 -and -not $Lookup) { break }   # a creating POST: never sent again blindly
                 $try++
                 $wait = 0; $ra = if ($r.Headers) { $r.Headers['Retry-After'] }
                 if (-not [int]::TryParse([string](@($ra)[0]), [ref]$wait)) { $wait = [math]::Min(60, [math]::Pow(2, $try)) }
                 Start-Sleep -Seconds ([math]::Max(1, $wait))
+                if ($postOnce -and $r.Status -ne 429) {
+                    $found = & $Lookup
+                    if ($found) { Write-Warning "Graph POST $($uri -replace '\?.*$', '') answered $($r.Status), but the object is there - taken, not sent again"; return $found }
+                }
                 continue
             }
             break
         }
         if ($r.Status -ge 400) {
             $msg = try { ($r.Body | ConvertFrom-Json).error.message } catch { $r.Body }
-            throw "Graph $Method $($uri -replace '\?.*$', '') -> $($r.Status): $msg"
+            # 2.1.131 (2.1.130 review low): the same message as before, plus Graph's status and error code on the exception (Data
+            # GraphStatus / GraphCode), so a caller tells a 404 by the code field first (Test-EpsGraphNotFound) - never by words only
+            $code = try { "$(($r.Body | ConvertFrom-Json).error.code)" } catch { '' }
+            $gx = [System.Management.Automation.RuntimeException]::new("Graph $Method $($uri -replace '\?.*$', '') -> $($r.Status): $msg")
+            $gx.Data['GraphStatus'] = [int]$r.Status; $gx.Data['GraphCode'] = $code
+            throw $gx
         }
         if ($script:EpsWatchOn) { [EpsRunWatchdog]::Step() }   # STALL-1: a page read is progress (a 429 retry is not)
         $obj = if ($r.Body) { $r.Body | ConvertFrom-Json -Depth 20 }
@@ -125,6 +154,50 @@ function Invoke-EpsGraph {
     }
     # the items, one by one (", $items" made "-All | Where-Object" see ONE object: the list; "@(...)[0]" the whole list)
     $items.ToArray()
+}
+
+function Test-EpsGraphNotFound {
+    <# PURE. 2.1.131 (2.1.130 review low): $true = the Graph error says the object is not there. The error CODE field first (Invoke-EpsGraph
+       puts Graph's status and code on the exception: GraphStatus 404, GraphCode Request_ResourceNotFound), the message text only as the
+       fallback (an error thrown without them). -Fallback: the caller's own text pattern (default: '-> 404' or Request_ResourceNotFound). #>
+    param($ErrorRecord, [string]$Fallback = '-> 404\b|Request_ResourceNotFound')
+    $ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } elseif ($ErrorRecord -is [System.Exception]) { $ErrorRecord } else { $null }
+    if ($ex -and $ex.Data -and $ex.Data.Contains('GraphStatus')) {
+        if ([int]$ex.Data['GraphStatus'] -eq 404 -or "$($ex.Data['GraphCode'])" -eq 'Request_ResourceNotFound') { return $true }
+        if ("$($ex.Data['GraphCode'])" -or [int]$ex.Data['GraphStatus'] -gt 0) { return $false }   # the fields say: another error
+    }
+    $m = if ($ex) { "$($ex.Message)" } else { "$ErrorRecord" }
+    [bool]($Fallback -and $m -match $Fallback)
+}
+
+function Test-EpsGraphPostRepeatable {
+    <# PURE (2.1.96 review A-M2). A POST that may be sent again after a 503 / 504: it only reads (checkMemberGroups, getByIds,
+       evaluateDynamicMembership, a $batch of GETs only) or it sets a whole list (Intune's /assign - the same list again is the
+       same result). Every other POST creates something and is never sent again blindly. #>
+    param([string]$Path, $Body)
+    $p = ("$Path" -replace '\?.*$', '').TrimEnd('/')
+    if ($p -match '(?i)/(checkMemberGroups|checkMemberObjects|getMemberGroups|getMemberObjects|getByIds|evaluateDynamicMembership|assign)$') { return $true }
+    if ($p -match '(?i)(^|/)\$batch$') {
+        $b = try { if ($Body -is [string]) { $Body | ConvertFrom-Json } else { $Body } } catch { $null }
+        $reqs = @($b.requests)
+        return ($reqs.Count -gt 0 -and -not @($reqs | Where-Object { "$($_.method)".ToUpperInvariant() -ne 'GET' }).Count)
+    }
+    $false
+}
+
+function Get-EpsCaPolicyByName {
+    # 2.1.96 A-M2: the -Lookup of a CA policy create - the ONE policy with exactly this name, else $null
+    param([Parameter(Mandatory)][string]$DisplayName)
+    $m = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies?$select=id,displayName,state' -All | Where-Object { "$($_.displayName)" -ceq $DisplayName })
+    if ($m.Count -eq 1) { $m[0] } else { $null }
+}
+
+function Get-EpsGroupByName {
+    # 2.1.96 A-M2: the -Lookup of a group create - the ONE group with exactly this name (and mail nickname when given), else $null
+    param([Parameter(Mandatory)][string]$DisplayName, [string]$MailNickname)
+    $f = "displayName eq '$($DisplayName.Replace("'", "''"))'"
+    $m = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString($f))&`$select=id,displayName,mailNickname" -All | Where-Object { "$($_.displayName)" -ceq $DisplayName -and (-not $MailNickname -or "$($_.mailNickname)" -ieq $MailNickname) })
+    if ($m.Count -eq 1) { $m[0] } else { $null }
 }
 
 function Get-EpsGraphPageSize {
@@ -164,7 +237,15 @@ function Get-EpsEntraGroupMembers {
     # group (and has no pin) is REFUSED, and so is a pinned group that is gone. Each refusal is a note (-Notes).
     # -Refused (TRUST-1 point 3, Invardia 2026-11-12 Q2): each REFUSED name is added - its membership is UNKNOWN (the
     # MemberOfGroup condition then leaves the tag as it is), never "nobody is a member"
-    param([string[]]$GroupNames, [string]$ConnectionString, [System.Collections.Generic.List[string]]$Notes, [System.Collections.Generic.HashSet[string]]$Refused)
+    # 2.1.96 (review A low): a name that matches NO group is UNAVAILABLE too (added to -Refused, so its rules leave their tags
+    # as they are) and WARNED on every run - never a silent "nobody is a member". -Missing (a scope's caller): such names go
+    # there instead, the caller says what a missing scope group means.
+    # SUPERSEDED by 2.1.99 GROUP-MISSING-1 (owner 2026-12-07 "yes do all"): a name that matches no group = an EMPTY member set
+    # (nobody is a member), still warned by name on every run; -Missing unchanged.
+    # -Gone (2.1.108 GROUP-MISSING-RULE-1): each name with NO group in the tenant - never there, or its pinned group is gone -
+    # is added, so the tagging run reports the rules that name it as a rule finding (eps-rule-0105, the customer fixes the
+    # rule), never as a source not read (eps-src-0101). What each case means for the tags is unchanged.
+    param([string[]]$GroupNames, [string]$ConnectionString, [System.Collections.Generic.List[string]]$Notes, [System.Collections.Generic.HashSet[string]]$Refused, [System.Collections.Generic.HashSet[string]]$Missing, [System.Collections.Generic.HashSet[string]]$Gone)
     $out = @{}
     $note = { param($m) if ($null -ne $Notes) { $Notes.Add($m) } else { Write-Warning $m } }
     foreach ($name in @($GroupNames | Where-Object { $_ } | Select-Object -Unique)) {
@@ -172,12 +253,21 @@ function Get-EpsEntraGroupMembers {
         $pin = if ($ConnectionString) { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $name } -Query "SELECT ObjectId FROM eps.GroupPin WHERE Source = 'Entra' AND Name = @n" }
         if ($pin) {
             $g = try { Invoke-EpsGraph -Path "v1.0/groups/$([guid]$pin)?`$select=id,displayName" } catch { if ("$_" -match '-> 404') { $null } else { throw } }
-            if (-not $g) { & $note "group '$name': the pinned group $pin no longer exists - the rule leaves its tags as they are until its pin is cleared"; if ($null -ne $Refused) { [void]$Refused.Add($name) }; continue }
+            if (-not $g) { & $note "group '$name': the pinned group $pin no longer exists - the rule leaves its tags as they are until its pin is cleared"; if ($null -ne $Refused) { [void]$Refused.Add($name) }; if ($null -ne $Gone) { [void]$Gone.Add($name) }; continue }
             $gid = [string]$g.id
         } else {
             $esc = $name.Replace("'", "''")
             $groups = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$esc'"))&`$select=id,displayName" -All)
-            if (-not $groups.Count) { continue }
+            if (-not $groups.Count) {
+                if ($null -ne $Missing) { [void]$Missing.Add($name); continue }
+                # 2.1.99 GROUP-MISSING-1 (owner 2026-12-07, internal: 3 old v1 rules on groups that do not exist held 89 tags on
+                # every run): a group that does not exist has no members - KNOWN, not unknown. Nobody is a member, and the run
+                # still says so by name on every run. Unknown stays for two groups with one name and a pinned group that is gone.
+                & $note "group '$name': no group in the tenant has this name - nobody is a member, so the rules that name it do not match (create the group, or change or delete the rule)"
+                $out[$name] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                if ($null -ne $Gone) { [void]$Gone.Add($name) }
+                continue
+            }
             if ($groups.Count -gt 1) { & $note "group '$name': $($groups.Count) groups have this name - refused (the rule leaves its tags as they are until one is pinned)"; if ($null -ne $Refused) { [void]$Refused.Add($name) }; continue }
             $gid = [string]$groups[0].id
             if ($ConnectionString) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $name; o = [guid]$gid } -Query "IF NOT EXISTS (SELECT 1 FROM eps.GroupPin WHERE Source = 'Entra' AND Name = @n) INSERT INTO eps.GroupPin (Source, Name, ObjectId) VALUES ('Entra', @n, @o)" | Out-Null }

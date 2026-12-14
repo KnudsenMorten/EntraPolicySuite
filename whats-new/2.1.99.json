@@ -1,0 +1,46 @@
+{
+  "version": "2.1.99",
+  "date": "2026-12-07",
+  "type": "feature",
+  "summary": "Create and fill your targeting groups from Entra Policy Suite, with a condition configurator, and see on every page which setting is off.",
+  "new": [
+    {
+      "title": "Create targeting groups",
+      "text": "Under Targeting Groups > Definitions you create a group's Dynamic group, its Assigned group or both. Entra Policy Suite fills an Assigned group itself, at once, where Entra can take up to a day in a large tenant."
+    },
+    {
+      "title": "Condition configurator",
+      "text": "Per group you choose the dimensions and, for each, the condition (equals, contains, starts with and more) and the values. The page shows the group name, the Entra rule and the expected members while you edit."
+    },
+    {
+      "title": "Which setting is off",
+      "text": "Every page shows at the top which setting, switch, licence or grant it depends on is off, what that stops, and where an Admin turns it on."
+    },
+    {
+      "title": "Passkey rollout scope",
+      "text": "Choose which personas the passkey rollout counts, take single people out or put them in, and see who outside the scope already has a passkey."
+    },
+    {
+      "title": "Smaller new features",
+      "text": "Export Excel next to every Export CSV; Mail this for reports and alerts; custom packages; Change targeting on a policy; Remove a hybrid worker that no longer reports."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Expected members for groups on your tags",
+      "text": "Groups whose rule reads your tags (for example extensionAttribute6 or 7) show their expected members again; one account without extension attributes no longer blocks the count."
+    },
+    {
+      "title": "A group that does not exist",
+      "text": "A tagging rule on a group that does not exist counts as not a member again, and the run names the group, instead of leaving the tags unchanged."
+    },
+    {
+      "title": "Dimensions page, filters and loading",
+      "text": "The Dimensions page loads, the column filters show their values, every page says Loading until it is drawn, and a request that fails is named."
+    },
+    {
+      "title": "Clearer names",
+      "text": "The menus are now Targeting Groups and Identity Gaps; Tamper Detection of Attribute Changes and License optimization (disabled users or no sign-in) are named for what they show. Old links still work."
+    }
+  ]
+}

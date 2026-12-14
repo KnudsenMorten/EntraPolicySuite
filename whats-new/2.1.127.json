@@ -1,0 +1,17 @@
+{
+  "version": "2.1.127",
+  "date": "2026-12-13",
+  "type": "fix-only",
+  "summary": "Removing the CA certificate switches the Key Vault item off, and identity report findings stay listed when a source is stale or not licensed.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "CA certificate removal keeps the Key Vault item",
+      "text": "Removing the CA certificate now switches the Key Vault item off instead of deleting it. Setting it up again switches it back on with the new certificates."
+    },
+    {
+      "title": "Findings kept when a source is unread",
+      "text": "When Exchange or Intune has not been read for more than 7 days, the identity report lists those findings as \"not checked since\" that date; when the source is not licensed, as \"not known - not checked since\" it."
+    }
+  ]
+}

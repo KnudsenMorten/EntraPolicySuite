@@ -1,4 +1,5 @@
-# EntraPolicySuite -- the scheduler: the tick job (Container Apps Job, every 5 min) works out which recurring job is due
+# EntraPolicySuite -- the scheduler: the engine check (started by a WAKE when work waits, and by the engine job's timer -
+# every 5 min while the directory check is on, else every 15 min; ENGINE-ONDEMAND-1, 2.1.103) works out which recurring job is due
 # and STARTS that job's own Container Apps Job (DESIGN §2, §4). The tick runs no job itself, so a long user tagging run
 # never delays the tamper monitor.
 #
@@ -9,7 +10,10 @@
 # Dot-source EPS-SqlStore.ps1 and EPS-Graph.ps1 (Get-EpsToken, $script:EpsHttp) first.
 
 Set-StrictMode -Off
-$script:EpsAcaApi = '2024-03-01'   # pinned, as PIM: a floating api-version turns a platform change into a broken tick
+# ENGINE-ONDEMAND-1 (2.1.103): an 'every <N>' schedule is due N minus this slack after its last start / end / heartbeat - a
+# check that starts some seconds earlier than the last one (the container start varies) never slips a whole timer step
+$script:EpsEveryDueSlackSeconds = 120
+$script:EpsAcaApi = '2025-01-01'   # pinned, as PIM: a floating api-version turns a platform change into a broken tick
 
 function Get-EpsDefaultJobSchedule {
     # DESIGN §4: today's VisualCron jobs, de-duplicated. Implemented = this release has the job's code; the tick never
@@ -20,9 +24,9 @@ function Get-EpsDefaultJobSchedule {
     # no-progress rule (60 min, EPS-Watchdog.ps1; the jobs without a run row end themselves) + STALE-RUN-1. The install
     # writes it; every update raises an existing job to it (Get-EpsJobTimeoutPatch).
     @(
-        [pscustomobject]@{ Job = 'UserTagging';    Schedule = 'daily 01:00'; AcaJobName = 'caj-eps-usertag';   Implemented = $true; TimeoutSeconds = 604800 }
-        [pscustomobject]@{ Job = 'DeviceTagging';  Schedule = 'daily 01:30'; AcaJobName = 'caj-eps-devicetag'; Implemented = $true; TimeoutSeconds = 604800 }
-        [pscustomobject]@{ Job = 'IdentityReport'; Schedule = 'daily 02:00'; AcaJobName = 'caj-eps-idreport';  Implemented = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'UserTagging';    Schedule = 'daily 01:00'; AcaJobName = 'caj-eps-usertag';   Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'DeviceTagging';  Schedule = 'daily 01:30'; AcaJobName = 'caj-eps-devicetag'; Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'IdentityReport'; Schedule = 'daily 02:00'; AcaJobName = 'caj-eps-idreport';  Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
         # the per-user sign-in methods, cached per user and re-read on change (SecurityInsight's design; owner 2026-11-09
         # "Both, as SI" / "remember to do the cachin"): 8 minutes per run at most, the next run carries on (EPS-SignInMethods)
         # FAST-START (owner 2026-11-09: "why is it not starting automatically if not running" -> "Web may send a wake-up" /
@@ -30,13 +34,13 @@ function Get-EpsDefaultJobSchedule {
         # request; this job then runs ONE normal engine check (Invoke-EpsTick, the same claims and guards) - the work starts
         # within seconds instead of at the next 5-minute check. The web identity may only SEND to this one queue.
         [pscustomobject]@{ Job = 'Wake';           Schedule = 'manual';      AcaJobName = 'caj-eps-wake';      Implemented = $true; AlwaysOn = $true; TimeoutSeconds = 604800 }
-        [pscustomobject]@{ Job = 'SignInMethods';  Schedule = 'every 15m';   AcaJobName = 'caj-eps-signinmethods'; Implemented = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'SignInMethods';  Schedule = 'every 15m';   AcaJobName = 'caj-eps-signinmethods'; Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
         [pscustomobject]@{ Job = 'NamedLocations'; Schedule = 'daily 06:00'; AcaJobName = 'caj-eps-namedloc';  Implemented = $true; TimeoutSeconds = 604800 }   # V1-PARITY P8 (2.0.82): v1's service-tag job
-        [pscustomobject]@{ Job = 'TamperMonitor';  Schedule = 'every 15m';   AcaJobName = 'caj-eps-tamper';    Implemented = $true; TimeoutSeconds = 604800 }   # UPD-STUCK-RUN: a 30-s job, never 7 days
+        [pscustomobject]@{ Job = 'TamperMonitor';  Schedule = 'every 15m';   AcaJobName = 'caj-eps-tamper';    Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }   # UPD-STUCK-RUN: a 30-s job, never 7 days
         [pscustomobject]@{ Job = 'PolicyDeploy';   Schedule = 'manual';      AcaJobName = 'caj-eps-policy';    Implemented = $false; TimeoutSeconds = 604800 }
         # the CA Policy Analyzer (DESIGN §5.7): manual - its MONITORS have their own schedules (eps.CaMonitor); Parallel =
         # several executions side by side, one per request / monitor (owner 2026-10-30), the overlap guard per monitor
-        [pscustomobject]@{ Job = 'CAPolicyAnalyzer'; Schedule = 'manual';    AcaJobName = 'caj-eps-caanalyzer'; Implemented = $true; Parallel = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'CAPolicyAnalyzer'; Schedule = 'manual';    AcaJobName = 'caj-eps-caanalyzer'; Implemented = $true; EnabledDefault = $true; Parallel = $true; TimeoutSeconds = 604800 }
         # SEC-AUDIT-1 S1: the engine applies every configuration change (signed requests from the web app); always on
         [pscustomobject]@{ Job = 'Config';         Schedule = 'manual';      AcaJobName = 'caj-eps-config';    Implemented = $true; AlwaysOn = $true; TimeoutSeconds = 604800 }
         # UPLINK-1 (owner 2026-11-01 "Yes, identified only"): the Invardia heartbeat (framework §8.4) + run and alert records,
@@ -53,7 +57,83 @@ function Get-EpsDefaultJobSchedule {
         # CA-EDIT-PICKERS (owner 2026-11-05: "consider a discovery process monthly to get available options per field via
         # graph"): Graph v1.0's $metadata + the tenant's lists -> the Edit form's options (EPS-CaOptions.ps1); reads only
         [pscustomobject]@{ Job = 'CaOptions';      Schedule = 'monthly 1 04:00'; AcaJobName = 'caj-eps-caoptions'; Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
+        # 2.1.103 DEFAULTS-ON-1 (owner 2026-12-07 "eps have become useless, since everything is turned off my default
+        # everywhere"): EnabledDefault = on unless a person switched it off - the tagging jobs (their modes stay Preview), the
+        # tamper monitor, the analyzer, the identity report, the sign-in methods and the three targeting jobs (the membership
+        # engine only COMPUTES while 'EPS fills groups' is off). A switch a person set keeps its value (no row = the default).
+        # (the older "off until switched on" notes below are kept as history - SUPERSEDED by this line)
+        # TARGETING PACKAGES (2.1.94, internal/TARGETING-ADJUSTMENTS.md items 37-41): the read job (delta + snapshot, read only;
+        # off until switched on, as every feature - only the uplink and the backup start on their own) and the membership engine (off by default; dry-run per package). Both in the 'Targeting' AREA: never
+        # two runs of one job, never a delta and a scheduled run of the area side by side, and the membership waits for the
+        # cycle's tagging (After). SCHED-1 as PIM: FinishBased = the next run is due the interval after the last run ENDED
+        # (Test-EpsFinishJobDue); a slot missed while the area was busy runs ONCE when it is free (one schedule row, no pile-up).
+        [pscustomobject]@{ Job = 'TargetingSync';       Schedule = 'every 1h'; AcaJobName = 'caj-eps-tgtsync';   Implemented = $true; EnabledDefault = $true; Area = 'Targeting'; FinishBased = $true; TimeoutSeconds = 604800 }
+        # the operator's switch / rollback / Intune link (Principle 0: request only, never scheduled) and the targeting reports
+        # (each report's own schedule, Off by default, checked hourly; "Send now" = a request) - both off until switched on
+        [pscustomobject]@{ Job = 'TargetingSwitch';     Schedule = 'manual';   AcaJobName = 'caj-eps-tgtswitch'; Implemented = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'TargetingReports';    Schedule = 'every 1h'; AcaJobName = 'caj-eps-tgtreports'; Implemented = $true; EnabledDefault = $true; FinishBased = $true; TimeoutSeconds = 604800 }
+        [pscustomobject]@{ Job = 'TargetingMembership'; Schedule = 'every 1h'; AcaJobName = 'caj-eps-tgtmember'; Implemented = $true; EnabledDefault = $true; Area = 'Targeting'; FinishBased = $true; After = @('UserTagging', 'DeviceTagging'); TimeoutSeconds = 604800 }
     )
+}
+
+function Test-EpsFinishJobDue {
+    <#
+      PURE. SCHED-1 (PIM's scheduler, internal/TARGETING-ADJUSTMENTS.md item 38): an 'every <N>' job is due N after its last
+      run ENDED (-LastEndedUtc), never while it runs (-Running) - a long run never makes the next one start right behind it,
+      and a slot missed while it ran or its area was busy is run ONCE when it is free (the due stays true; one row, no
+      pile-up). Never ended (first run) = from the last start, as Test-EpsJobDue. Any other schedule = Test-EpsJobDue.
+      -> @{ Due; Reason; OccurrenceUtc }
+    #>
+    param([Parameter(Mandatory)][string]$Schedule, [Parameter(Mandatory)][datetime]$NowUtc, $LastStartedUtc, $LastEndedUtc, [bool]$Running = $false, [string]$TimeZone = 'UTC')
+    $p = ConvertFrom-EpsSchedule $Schedule
+    if ($p.Kind -ne 'every') { return (Test-EpsJobDue -Schedule $Schedule -NowUtc $NowUtc -LastStartedUtc $LastStartedUtc -TimeZone $TimeZone) }
+    if ($Running) { return @{ Due = $false; Reason = 'its previous run is still running - the next is due the interval after it ends' } }
+    $now = [datetime]::SpecifyKind($NowUtc, 'Utc')
+    $ls = if ($LastStartedUtc -and $LastStartedUtc -isnot [DBNull]) { [datetime]::SpecifyKind([datetime]$LastStartedUtc, 'Utc') }
+    $le = if ($LastEndedUtc -and $LastEndedUtc -isnot [DBNull]) { [datetime]::SpecifyKind([datetime]$LastEndedUtc, 'Utc') }
+    # a start after the last end = that run has not written its end yet (starting): not due
+    if ($ls -and (-not $le -or $ls -gt $le) -and ($now - $ls).TotalMinutes -lt 15) { return @{ Due = $false; Reason = "started $([math]::Round(($now - $ls).TotalMinutes)) min ago - waits for that run" } }
+    $base = if ($le) { $le } else { $ls }
+    if (-not $base -or ($now - $base).TotalSeconds -ge ($p.Every * 60 - $script:EpsEveryDueSlackSeconds)) { return @{ Due = $true; Reason = "every $($p.Every)m after the last run ended$(if ($le) { " ($($le.ToString('HH:mm'))Z)" })"; OccurrenceUtc = $now } }
+    @{ Due = $false; Reason = "every $($p.Every)m after the last run ended: $([math]::Round(($now - $base).TotalMinutes)) min ago" }
+}
+
+function Test-EpsFinishBasedSchedule {
+    <#
+      PURE. SCHED-1 (2.1.104, every product, owner 2026-10-04 "its cadence starts x min when job finishes"): EVERY job whose
+      schedule is 'every <N>' follows finish + N (Test-EpsFinishJobDue) - the default interval jobs (SignInMethods,
+      TamperMonitor, the Targeting jobs) and any job a person set to an interval. A fixed time of day keeps its clock and
+      never overlaps (the overlap guard). The one exception: the support link (Uplink) - its clock is the last SENT heartbeat
+      (HEARTBEAT-CLOCK-1, Test-EpsUplinkHeartbeatDue), which already counts from the end of the send. A schedule it cannot
+      read = $false (the old rule, never a stop).
+    #>
+    param([Parameter(Mandatory)][string]$Job, [string]$Schedule, [bool]$DefaultFinishBased = $false)
+    if ($Job -eq 'Uplink') { return $false }
+    if ($DefaultFinishBased) { return $true }
+    $p = try { ConvertFrom-EpsSchedule "$Schedule" } catch { $null }
+    [bool]($p -and $p.Kind -eq 'every')
+}
+
+function Get-EpsJobAreaBusy {
+    <#
+      The AREA LOCK (item 38): which other job of -Job's area runs, is dispatched, or was started in the last 15 minutes and
+      has not ended - and which of its -After jobs (the cycle's tagging) runs now. $null = free, else the reason. Read on the
+      scheduler's own tables (eps.Run, eps.JobRequest, eps.JobSchedule); a failed read = busy (never two writers on a doubt).
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Job, [string[]]$AreaJobs = @(), [string[]]$After = @(), [string[]]$StartedNow = @())
+    $others = @($AreaJobs | Where-Object { $_ -and $_ -ne $Job })
+    foreach ($o in $others) { if ($StartedNow -contains $o) { return "$o was started in this engine check" } }
+    try {
+        foreach ($o in $others) {
+            $busy = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $o } -Query "SELECT (SELECT COUNT(*) FROM eps.Run WHERE Job = @j AND Status = 'Running') + (SELECT COUNT(*) FROM eps.JobRequest WHERE Job = @j AND Status IN ('Dispatched', 'Running')) + (SELECT COUNT(*) FROM eps.JobSchedule s WHERE s.Job = @j AND s.LastStartedUtc > DATEADD(MINUTE, -15, SYSUTCDATETIME()) AND NOT EXISTS (SELECT 1 FROM eps.Run r WHERE r.Job = @j AND r.EndedAtUtc IS NOT NULL AND r.StartedAtUtc >= DATEADD(SECOND, -5, s.LastStartedUtc)))")
+            if ($busy -gt 0) { return "$o runs in the same area" }
+        }
+        foreach ($a in @($After | Where-Object { $_ })) {
+            $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $a } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = @j AND Status = 'Running'")
+            if ($n -gt 0) { return "waits for $a to finish (the cycle's tagging first)" }
+        }
+    } catch { return "the area could not be checked ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    $null
 }
 
 function ConvertFrom-EpsSchedule {
@@ -92,8 +172,9 @@ function Test-EpsJobDue {
     switch ($p.Kind) {
         'manual' { return @{ Due = $false; Reason = 'manual (Run now only)' } }
         'every' {
-            # 30 s of slack: a tick that fires a few seconds early must not push an every-15m job to 20 minutes
-            if (-not $last -or ($now - $last).TotalSeconds -ge ($p.Every * 60 - 30)) { return @{ Due = $true; Reason = "every $($p.Every)m"; OccurrenceUtc = $now } }
+            # slack (2 min since 2.1.103 ENGINE-ONDEMAND-1, 30 s before): a check that starts a little early must not push an
+            # every-15m job to the next timer step
+            if (-not $last -or ($now - $last).TotalSeconds -ge ($p.Every * 60 - $script:EpsEveryDueSlackSeconds)) { return @{ Due = $true; Reason = "every $($p.Every)m"; OccurrenceUtc = $now } }
             return @{ Due = $false; Reason = "every $($p.Every)m: last start $([math]::Round(($now - $last).TotalMinutes)) min ago" }
         }
     }
@@ -126,7 +207,7 @@ function Test-EpsUplinkHeartbeatDue {
     if (-not $p -or $p.Kind -ne 'every' -or -not $slot) { return (Test-EpsJobDue -Schedule $Schedule -NowUtc $NowUtc -LastStartedUtc $LastStartedUtc) }
     $now = [datetime]::SpecifyKind($NowUtc, 'Utc')
     $since = ($now - $slot).TotalSeconds
-    if ($since -lt ($p.Every * 60 - 30)) { return @{ Due = $false; Reason = "every $($p.Every)m from the last heartbeat sent ($($slot.ToString('yyyy-MM-dd HH:mm'))Z): $([math]::Round($since / 60)) min ago" } }
+    if ($since -lt ($p.Every * 60 - $script:EpsEveryDueSlackSeconds)) { return @{ Due = $false; Reason = "every $($p.Every)m from the last heartbeat sent ($($slot.ToString('yyyy-MM-dd HH:mm'))Z): $([math]::Round($since / 60)) min ago" } }
     # 2.1.89 (hourly heartbeat): the gap is never longer than the schedule allows - 'every 1h' waits at most 50 min after the
     # link's last start (a 60-min gap would push every hourly heartbeat to the 65th minute)
     $gap = [math]::Min($MinGapMinutes, [math]::Max(5, $p.Every - 10))
@@ -135,6 +216,84 @@ function Test-EpsUplinkHeartbeatDue {
         if (($now - $ls).TotalMinutes -lt $gap) { return @{ Due = $false; Reason = "the heartbeat is due (last sent $($slot.ToString('yyyy-MM-dd HH:mm'))Z) - the link started $([math]::Round(($now - $ls).TotalMinutes)) min ago, tried again after $gap min" } }
     }
     @{ Due = $true; Reason = "every $($p.Every)m from the last heartbeat sent ($($slot.ToString('yyyy-MM-dd HH:mm'))Z)"; OccurrenceUtc = $now }
+}
+
+function Get-EpsReleaseModeSchedule {
+    <# PURE. RELEASE-CONTROL pt 3: the support link's schedule while release mode asks for a report every -EveryMinutes: 'every
+       <N>m' when that is SHORTER than the schedule as set ('every 1h' -> 'every 15m'); a daily / cron / shorter schedule, or
+       no release mode (-EveryMinutes 60 or more than the schedule), stays as it is. #>
+    param([string]$Schedule, [int]$EveryMinutes = 60)
+    $p = try { ConvertFrom-EpsSchedule $Schedule } catch { $null }
+    if ($EveryMinutes -ge 1 -and $p -and $p.Kind -eq 'every' -and [int]$p.Every -gt $EveryMinutes) { return "every ${EveryMinutes}m" }
+    $Schedule
+}
+
+# 2.1.125 HEARTBEAT-FIELDS Telemetry, the final opt-out beat (framework UPDATE-1.4 "opt-out / opt-in are reported once"; the
+# HEARTBEAT-FIELDS row: "an opt-out: the last heartbeat before the uplink stops carries enabled: false"). When a SuperAdmin
+# switches the support link off (Uplink.Enabled -> false), ONE last heartbeat carries Telemetry { enabled: false, changedUtc }
+# and then nothing leaves. The setting save is never touched: the tick starts the link once for it (the feature check is
+# skipped for this one start only), or the link's next run sends it. Recorded in eps.Setting 'uplink.optout-beat' (the tick
+# may read eps.Setting, never eps.UplinkState) as "<changedUtc>|<handledUtc>|<sent|refused|no-key>".
+$script:EpsUplinkOptOutBeatSetting = 'uplink.optout-beat'
+$script:EpsUplinkOptOutBeatHours = 24           # a switch-off older than this is never reported late (nothing leaves) - 2.1.125 security review 9(d): 24 h (was 7 days)
+$script:EpsUplinkOptOutBeatRetryMinutes = 60    # a beat that could not be sent is tried again by the tick at most hourly
+function ConvertFrom-EpsOptOutBeatTime {
+    # PURE. A [datetime] / ISO text -> UTC [datetime]; $null / DBNull / not a time -> $null
+    param([AllowNull()]$Value)
+    if ($null -eq $Value -or $Value -is [DBNull]) { return $null }
+    if ($Value -is [datetime]) { return $(if ($Value.Kind -eq 'Local') { $Value.ToUniversalTime() } else { [datetime]::SpecifyKind($Value, 'Utc') }) }
+    $t = "$Value".Trim(); if (-not $t) { return $null }
+    try { [datetime]::Parse($t, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal) } catch { $null }
+}
+function Test-EpsUplinkOptOutBeatDue {
+    <#
+      PURE. Is the ONE last heartbeat after a switch-off due? -Value / -ChangedUtc = the Uplink.Enabled row (Value, UpdatedAtUtc);
+      -Mark = eps.Setting 'uplink.optout-beat'; -HeartbeatSlotUtc = the last REGULAR heartbeat sent ('uplink.heartbeat-slot').
+      Due only when: the link is off ('false'), the switch time is known and at most EpsUplinkOptOutBeatHours old, a regular
+      heartbeat was sent before (the link was running), and this switch-off is not handled yet. "Not handled yet" = no mark,
+      or a mark for an EARLIER switch-off with a regular heartbeat after it (the link was on again in between) - a re-save of
+      the setting while it stays off moves its time but sends nothing more. The tick (no -IgnoreRetryGap) also waits
+      EpsUplinkOptOutBeatRetryMinutes after the link's last start since the switch-off (a send that failed is retried hourly).
+      -> @{ Due; Reason; ChangedUtc }
+    #>
+    param([AllowNull()]$Value, [AllowNull()]$ChangedUtc, [AllowNull()]$Mark, [AllowNull()]$HeartbeatSlotUtc, [Parameter(Mandatory)][datetime]$NowUtc, [AllowNull()]$LastStartedUtc, [switch]$IgnoreRetryGap)
+    $now = [datetime]::SpecifyKind($NowUtc, 'Utc')
+    if ("$Value".Trim().ToLowerInvariant() -ne 'false') { return @{ Due = $false; Reason = 'the support link is on'; ChangedUtc = $null } }
+    $ch = ConvertFrom-EpsOptOutBeatTime $ChangedUtc
+    if (-not $ch) { return @{ Due = $false; Reason = 'when the support link was switched off is not known - nothing is sent'; ChangedUtc = $null } }
+    $chIso = $ch.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+    if (($now - $ch).TotalHours -gt $script:EpsUplinkOptOutBeatHours) { return @{ Due = $false; Reason = "switched off at $chIso, more than $($script:EpsUplinkOptOutBeatHours) h ago - nothing is sent"; ChangedUtc = $ch } }
+    $slot = ConvertFrom-EpsOptOutBeatTime $HeartbeatSlotUtc
+    if (-not $slot) { return @{ Due = $false; Reason = 'no regular report was sent before the switch-off - nothing is sent'; ChangedUtc = $ch } }
+    $mk = "$Mark".Trim()
+    if ($mk) {
+        $p = $mk -split '\|'
+        $mCh = ConvertFrom-EpsOptOutBeatTime $p[0]; $mAt = if ($p.Count -gt 1) { ConvertFrom-EpsOptOutBeatTime $p[1] } else { $null }
+        # compared to the second (the mark keeps whole seconds; the setting's time has fractions)
+        if ($mCh -and $mCh.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) -eq $chIso) { return @{ Due = $false; Reason = "the last report for the switch-off at $chIso was already handled ($(if ($p.Count -gt 2) { $p[2] } else { 'sent' }))"; ChangedUtc = $ch } }
+        if (-not $mAt -or $slot -le $mAt) { return @{ Due = $false; Reason = 'the last report for this switch-off was already handled (no regular report since)'; ChangedUtc = $ch } }
+    }
+    if (-not $IgnoreRetryGap) {
+        $ls = ConvertFrom-EpsOptOutBeatTime $LastStartedUtc
+        if ($ls -and $ls -ge $ch -and ($now - $ls).TotalMinutes -lt $script:EpsUplinkOptOutBeatRetryMinutes) { return @{ Due = $false; Reason = "the last report after the switch-off at $chIso was tried at $($ls.ToString('HH:mm'))Z - again after $($script:EpsUplinkOptOutBeatRetryMinutes) min"; ChangedUtc = $ch } }
+    }
+    @{ Due = $true; Reason = "the support link was switched off at $chIso - one last report, then nothing more"; ChangedUtc = $ch }
+}
+function Get-EpsUplinkOptOutBeatFacts {
+    # The rows Test-EpsUplinkOptOutBeatDue reads, in ONE read of eps.Setting (the tick and the link may both read it).
+    # -> @{ Value; ChangedUtc; Slot; Mark }
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $o = @{ Value = $null; ChangedUtc = $null; Slot = $null; Mark = $null }
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ m = $script:EpsUplinkOptOutBeatSetting } -Query "SELECT Name, Value, UpdatedAtUtc FROM eps.Setting WHERE Name IN (N'Uplink.Enabled', N'uplink.heartbeat-slot', @m)")) {
+        if (-not $r) { continue }
+        $v = if ($r.Value -is [DBNull]) { $null } else { "$($r.Value)" }
+        switch ("$($r.Name)") {
+            'Uplink.Enabled' { $o.Value = $v; $o.ChangedUtc = $r.UpdatedAtUtc }
+            'uplink.heartbeat-slot' { $o.Slot = $v }
+            default { $o.Mark = $v }
+        }
+    }
+    $o
 }
 
 function Test-EpsUplinkAfterUpdate {
@@ -155,13 +314,19 @@ function Test-EpsUplinkAfterUpdate {
 function Get-EpsNextRunUtc {
     # ADMIN-WALK (2026-11-05): when the schedule starts the job next (the Jobs page's Next run). $null = manual / off / a
     # schedule it cannot read. An every-N job: the last start + N (now when it never ran or is overdue).
-    param([string]$Schedule, [Parameter(Mandatory)][datetime]$NowUtc, $LastStartedUtc, [string]$TimeZone = 'UTC')
+    # SCHED-1 (2.1.104): -LastEndedUtc given = the finish rule (Test-EpsFinishJobDue): the last run's END + N when it ended
+    # after its last start; a run going now (started after the last end) = no next time yet ($null, the page says "after it finishes")
+    param([string]$Schedule, [Parameter(Mandatory)][datetime]$NowUtc, $LastStartedUtc, [string]$TimeZone = 'UTC', $LastEndedUtc, [switch]$FinishBased)
     $p = try { ConvertFrom-EpsSchedule $Schedule } catch { return $null }
     $now = [datetime]::SpecifyKind($NowUtc, 'Utc')
     if ($p.Kind -eq 'manual') { return $null }
     if ($p.Kind -eq 'every') {
-        if (-not $LastStartedUtc -or $LastStartedUtc -is [DBNull]) { return $now }
-        $n = ([datetime]::SpecifyKind([datetime]$LastStartedUtc, 'Utc')).AddMinutes($p.Every); if ($n -lt $now) { return $now }; return $n
+        $ls = if ($LastStartedUtc -and $LastStartedUtc -isnot [DBNull]) { [datetime]::SpecifyKind([datetime]$LastStartedUtc, 'Utc') }
+        $le = if ($LastEndedUtc -and $LastEndedUtc -isnot [DBNull]) { [datetime]::SpecifyKind([datetime]$LastEndedUtc, 'Utc') }
+        if ($FinishBased -and $ls -and (-not $le -or $ls -gt $le) -and ($now - $ls).TotalDays -lt 7) { return $null }
+        $base = if ($FinishBased -and $le) { $le } else { $ls }
+        if (-not $base) { return $now }
+        $n = $base.AddMinutes($p.Every); if ($n -lt $now) { return $now }; return $n
     }
     $tz = try { [TimeZoneInfo]::FindSystemTimeZoneById($TimeZone) } catch { [TimeZoneInfo]::Utc }
     $local = [TimeZoneInfo]::ConvertTimeFromUtc($now, $tz)
@@ -170,6 +335,65 @@ function Get-EpsNextRunUtc {
     elseif ($p.Kind -eq 'monthly') { $occ = [datetime]::new($local.Year, $local.Month, $p.Day, $p.Hour, $p.Minute, 0, [DateTimeKind]::Unspecified); if ($occ -le $local) { $occ = $occ.AddMonths(1) } }
     elseif ($occ -le $local) { $occ = $occ.AddDays(1) }
     [TimeZoneInfo]::ConvertTimeToUtc($occ, $tz)
+}
+
+$script:EpsRunPhaseLast = @{}   # JOB-PROGRESS: per run id, the last phase written and when (the 15-s cadence)
+function Set-EpsRunPhase {
+    <#
+      JOB-PROGRESS (framework 12.20 point 1, 2.1.104): the running job's phase record on its own eps.Run row - phase, done,
+      total (when known), since when the phase runs. Written at every phase change and at most every -EverySeconds (15) in
+      between. Point 4: best-effort - never throws, never fails or slows a run (a failed write is dropped). -> $true written.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$RunId, [Parameter(Mandatory)][string]$Phase,
+          [Nullable[int]]$Done = $null, [Nullable[int]]$Total = $null, [datetime]$NowUtc = [datetime]::UtcNow, [int]$EverySeconds = 15)
+    try {
+        $k = "$RunId"; $ph = ($Phase -replace '[\x00-\x1F]', ' ').Trim(); if ($ph.Length -gt 80) { $ph = $ph.Substring(0, 80) }
+        $last = $script:EpsRunPhaseLast[$k]
+        $changed = -not $last -or $last.Phase -ne $ph
+        if (-not $changed -and ($NowUtc - $last.At).TotalSeconds -lt $EverySeconds) { return $false }
+        $since = if ($changed) { $NowUtc } else { $last.Since }
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $k; p = $ph; d = $(if ($null -ne $Done) { [int]$Done } else { [DBNull]::Value }); t = $(if ($null -ne $Total) { [int]$Total } else { [DBNull]::Value }); s = $since; a = $NowUtc } `
+            -Query "UPDATE eps.Run SET Phase = @p, PhaseDone = @d, PhaseTotal = @t, PhaseSinceUtc = @s, PhaseAtUtc = @a WHERE RunId = @r AND Status = 'Running'")
+        $script:EpsRunPhaseLast[$k] = @{ Phase = $ph; At = $NowUtc; Since = $since }
+        $true
+    } catch { $false }
+}
+
+function Get-EpsJobUsualMinutes {
+    # JOB-PROGRESS: the job's last 10 completed runs' lengths in minutes (the watchdog's Get-EpsJobDurations rule, here so the
+    # web app needs no watchdog). A failed read = none (the page then shows 'running' only).
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Job)
+    try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $Job } -Query "SELECT TOP 10 DATEDIFF(second, StartedAtUtc, EndedAtUtc) / 60.0 AS M FROM eps.Run WHERE Job = @j AND EndedAtUtc IS NOT NULL AND Status IN ('Succeeded', 'PartlyFailed') ORDER BY StartedAtUtc DESC" | ForEach-Object { [double]$_.M }) } catch { @() }
+}
+
+function Get-EpsRunProgressView {
+    <#
+      PURE. JOB-PROGRESS points 1-2 (2.1.104): what the Jobs page, the run report and the uplink show for a RUNNING run.
+      The whole run: elapsed vs the job's usual length (the median of its last completed runs, -UsualMinutes) -> percent
+      (at most 99 while it runs) and the expected end. The step: the phase, done of total, and its ETA from the observed rate
+      (remaining x seconds per item since the phase began); no total = no step ETA (the whole-run one still shows). No
+      usual length and no total = 'running' only (point 4: as today, never a failure signal).
+      -> @{ phase; done; total; stepPercent; stepEtaUtc; runPercent; runEtaUtc; basis ('items' | 'usual' | 'none') }
+    #>
+    param([Parameter(Mandatory)][datetime]$StartedUtc, [Parameter(Mandatory)][datetime]$NowUtc, [string]$Phase, $Done, $Total, $PhaseSinceUtc, [double[]]$UsualMinutes = @())
+    $now = [datetime]::SpecifyKind($NowUtc, 'Utc'); $st = [datetime]::SpecifyKind($StartedUtc, 'Utc')
+    $v = [ordered]@{ phase = $(if ("$Phase".Trim()) { "$Phase".Trim() } else { $null }); done = $null; total = $null; stepPercent = $null; stepEtaUtc = $null; runPercent = $null; runEtaUtc = $null; basis = 'none' }
+    $d = if ($null -ne $Done -and $Done -isnot [DBNull]) { [int]$Done }; $t = if ($null -ne $Total -and $Total -isnot [DBNull]) { [int]$Total }
+    $v.done = $d; $v.total = $t
+    if ($null -ne $d -and $t -gt 0) {
+        $v.stepPercent = [int][math]::Min(100, [math]::Floor(100.0 * $d / $t)); $v.basis = 'items'
+        $ps = if ($PhaseSinceUtc -and $PhaseSinceUtc -isnot [DBNull]) { [datetime]::SpecifyKind([datetime]$PhaseSinceUtc, 'Utc') }
+        if ($ps -and $d -gt 0 -and $d -lt $t) { $secPer = ($now - $ps).TotalSeconds / $d; if ($secPer -ge 0) { $v.stepEtaUtc = $now.AddSeconds($secPer * ($t - $d)).ToString('o') } }
+    }
+    $u = @($UsualMinutes | Where-Object { $_ -gt 0 } | Sort-Object)
+    if ($u.Count) {
+        $med = if ($u.Count % 2) { $u[[int][math]::Floor($u.Count / 2)] } else { ($u[$u.Count / 2 - 1] + $u[$u.Count / 2]) / 2 }
+        $el = ($now - $st).TotalMinutes
+        $v.runPercent = [int][math]::Max(0, [math]::Min(99, [math]::Floor(100.0 * $el / $med)))
+        $v.runEtaUtc = $(if ($el -lt $med) { $st.AddMinutes($med) } else { $now }).ToString('o')
+        if ($v.basis -eq 'none') { $v.basis = 'usual' }
+    }
+    $v
 }
 
 function Sync-EpsJobSchedule {
@@ -228,6 +452,174 @@ function Get-EpsJobQueueName {
     $q
 }
 
+# APPLY-FOLLOW-1 / SAVE-APPLIES-NOW-1 (owner 2026-12-07: "why do we still run things with a scheduler - we redeisnged
+# everything to delta"): how often KEDA looks at a queue-started job's queue. The two jobs a saved change waits for - the
+# wake-up (caj-eps-wake: the engine check the web app wakes) and the configuration job (caj-eps-config: applies the save) -
+# look every 10 s; every other job keeps 30 s. The install (Get-EpsJobBodies) and every update's roll
+# (Get-EpsJobTimeoutPatch) use this ONE value. Not taken: the web app starting the job itself through the Container Apps
+# start action - a new right for the web identity.
+# JOB-RUN-LIMIT timer-job exception (framework 12.24, Invardia 2026-12-08): a job on a fixed short timer (<= 1 h) that
+# processes NO customer data keeps a run limit just under its interval, so a stuck run ends before the next tick and runs never
+# pile up. EPS has one: caj-eps-support (OPEN-01, every 5 minutes: applies the support consent to the Support app's database
+# user - no tenant or customer data). It is named as a timer job in engine/uplink/setup-catalog.json (control run-limits).
+# Every other job: 604,800 s. The install (Get-EpsSupportJobBody) and every update's roll (Get-EpsJobTimeoutPatch) read THIS
+# value, so an existing install converges at its next update.
+$script:EpsJobDefaultRunLimitSeconds = 604800
+$script:EpsTimerJobRunLimits = [ordered]@{ 'caj-eps-support' = 270 }   # every 5 min (300 s): 270 s, 30 s for the platform to stop it
+# framework PRIVATE-SUPPORT-READ-1 v2 point 1 (2.1.118): the support query job's HARD job timeout - 120 s for an inline query (EPS
+# ships no export query, so never the 15 min of an export). Not a timer job: a framework-fixed limit of its own.
+$script:EpsFrameworkJobRunLimits = [ordered]@{ 'caj-eps-support-query' = 120 }
+
+function Get-EpsJobRunLimitSeconds {
+    # PURE. -Key = the job's key / resource name (e.g. caj-eps-support) -> its replicaTimeout in seconds
+    param([string]$Key)
+    $k = "$Key".Trim().ToLowerInvariant()
+    if ($script:EpsTimerJobRunLimits.Contains($k)) { return [int]$script:EpsTimerJobRunLimits[$k] }
+    if ($script:EpsFrameworkJobRunLimits.Contains($k)) { return [int]$script:EpsFrameworkJobRunLimits[$k] }
+    $script:EpsJobDefaultRunLimitSeconds
+}
+
+function Get-EpsJobPollingInterval {
+    # PURE. -Key = the job's key (its AcaJobName, e.g. caj-eps-wake) -> seconds
+    param([string]$Key)
+    if ("$Key".ToLowerInvariant() -in @('caj-eps-wake', 'caj-eps-config')) { return 10 }
+    30
+}
+
+# ---- ENGINE-ONDEMAND-1 (2.1.103; owner 2026-12-05: "we also need an ondemand engine trigger instead of timer. read logic in
+# pim"; owner 2026-12-07: "why do we still run things with a scheduler - we redeisnged everything to delta"). Framework
+# EVENTS-WAKE-1 (wake only when work waits; a flood of events = one wake; a peek before a send; the queue rule counts VISIBLE
+# messages only). The engine's work is started by a WAKE (eps-wake -> caj-eps-wake -> one engine check) at every event that
+# creates work: a signed request (a commit, Run now, a setting saved), a directory lookup (the web app), and a work job that
+# ENDS while a request waits behind it (Send-EpsEngineWake, as the engine identity - it already holds Sender + Processor +
+# Reader on every job queue, eps-wake included: no new right). The engine job's TIMER stays only for what no event can
+# announce: the directory delta check (DELTA-TAG-DEFAULT-1 - Graph pushes nothing to an install, the check must ask) and a
+# scheduled start at its due time. So the timer is every 5 minutes WHILE the directory check is on (or a schedule needs a
+# 5-minute step), and every 15 minutes (the slow fallback: daily / hourly times on the quarter hour, the every-15-minute
+# jobs, a request whose wake was lost) when it is not (Get-EpsEngineTimerCron; the install writes it, every updater run
+# converges it - Invoke-EpsEngineTimerConverge). Not taken: a self-scheduled delayed wake per due time - the wake job refuses
+# a message older than 15 minutes (WEB-NO-JOB-RIGHTS) and an invisible message cannot be peeked, so the timer is the
+# honest and cheaper shape for the directory check.
+$script:EpsEngineTimerFastCron = '*/5 * * * *'
+$script:EpsEngineTimerSlowCron = '*/15 * * * *'
+$script:EpsWakeQueue = 'eps-wake'
+
+function Get-EpsEngineTimerCron {
+    <#
+      PURE. ENGINE-ONDEMAND-1: the engine timer's cron. -DirectoryCheck = the directory delta check is on for user or device
+      tagging (<Job>.RunOnDirectoryChange not 'false' - the default since 2.1.102), -Schedules = the schedules the engine
+      starts on time (eps.JobSchedule rows that are enabled, the CA analyzer's monitors). Every 5 minutes when the directory
+      check is on or a schedule's time is not on the quarter hour ('daily 01:10', 'every 5m', 'every 10m' - an unreadable
+      one counts too, never a late start on a doubt); else every 15 minutes. -> @{ Cron; Minutes; Reason }
+    #>
+    param([bool]$DirectoryCheck = $true, [string[]]$Schedules = @())
+    if ($DirectoryCheck) { return @{ Cron = $script:EpsEngineTimerFastCron; Minutes = 5; Reason = 'the directory check is on (new and changed users and devices are tagged within minutes)' } }
+    foreach ($s in @($Schedules | Where-Object { "$_".Trim() })) {
+        $p = try { ConvertFrom-EpsSchedule "$s" } catch { $null }
+        if (-not $p) { return @{ Cron = $script:EpsEngineTimerFastCron; Minutes = 5; Reason = "the schedule '$s' cannot be read - every 5 minutes (never a late start on a doubt)" } }
+        if ($p.Kind -eq 'manual') { continue }
+        if ($p.Kind -eq 'every' -and ($p.Every % 15) -ne 0) { return @{ Cron = $script:EpsEngineTimerFastCron; Minutes = 5; Reason = "the schedule '$s' needs a 5-minute step" } }
+        if ($p.Kind -in 'daily', 'weekly', 'monthly' -and ($p.Minute % 15) -ne 0) { return @{ Cron = $script:EpsEngineTimerFastCron; Minutes = 5; Reason = "the schedule '$s' is not on the quarter hour" } }
+    }
+    @{ Cron = $script:EpsEngineTimerSlowCron; Minutes = 15; Reason = 'the directory check is off and every schedule is on the quarter hour - the timer is the slow fallback; requests start by their wake' }
+}
+
+function Test-EpsWakeAfterJob {
+    <#
+      PURE. ENGINE-ONDEMAND-1 (EVENTS-WAKE-1 "wake only when work waits"): does a job that ENDS send a wake? Only a work job
+      (the checks themselves - Tick, Wake - never: no wake loop; nor the web app, the database setup, the support jobs or the
+      mail probe), and only while a request waits (-PendingRequests > 0: a request held behind the run that just ended - the
+      overlap guard, the update hold - can start now instead of at the next timer).
+    #>
+    param([string]$Job, [int]$PendingRequests = 0)
+    # 2.1.103 review A: nor Update, Uplink and Backup - their identities may hold no Sender right on eps-wake (a request held
+    # behind the update starts at the next timer check)
+    if ("$Job" -in 'Tick', 'Wake', 'Web', 'DbInit', 'SupportAccess', 'SupportRead', 'MailProbe', 'Update', 'Uplink', 'Backup' -or -not "$Job".Trim()) { return $false }
+    $PendingRequests -gt 0
+}
+
+function Send-EpsEngineWake {
+    <#
+      ENGINE-ONDEMAND-1: the ENGINE's wake (the web app's is Send-EpsWake in EPS-WebApi.ps1). As the engine identity (Sender +
+      Reader on eps-wake, held since 2.0.9 like on every job queue): EVENTS-WAKE-1's peek first - a wake that is still
+      waiting (visible) = none sent (one doorbell is enough); else ONE message, the same text the web app sends ({"job":
+      "caj-eps-wake"} - the wake job's reader accepts nothing else), alive 10 minutes. Never throws: @{ Ok; Sent; Reason }.
+      -Http { param($method, $uri, $headers, $body) -> @{ Status; Body } } and -Token are seams (default $script:EpsHttp and
+      Get-EpsToken).
+    #>
+    param([string]$StorageAccount = $env:EPS_STORAGE_ACCOUNT, [scriptblock]$Http, [scriptblock]$Token, [string]$Why = '')
+    if ("$StorageAccount" -notmatch '^[a-z0-9]{3,24}$') { return @{ Ok = $false; Sent = $false; Reason = 'no storage account (EPS_STORAGE_ACCOUNT) - the next timer check takes the work' } }
+    try {
+        if (-not $Http) { $Http = $script:EpsHttp }
+        $tok = if ($Token) { "$(& $Token)" } else { "$(Get-EpsToken -Resource 'https://storage.azure.com/')" }
+        $h = @{ Authorization = "Bearer $($tok.Trim())"; 'x-ms-version' = '2021-08-06' }
+        $base = "https://$StorageAccount.queue.core.windows.net/$($script:EpsWakeQueue)/messages"
+        $pk = & $Http 'GET' "$base`?peekonly=true&numofmessages=1" $h $null
+        if ($pk -and [int]$pk.Status -lt 300 -and "$($pk.Body)" -match '<MessageId>') { return @{ Ok = $true; Sent = $false; Reason = 'a wake-up is already waiting - none sent' } }
+        $text = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((@{ job = 'caj-eps-wake'; env = @{} } | ConvertTo-Json -Compress)))
+        $h2 = @{} + $h; $h2['Content-Type'] = 'application/xml'
+        $r = & $Http 'POST' "$base`?messagettl=600" $h2 "<QueueMessage><MessageText>$text</MessageText></QueueMessage>"
+        if ($r -and [int]$r.Status -lt 300) { return @{ Ok = $true; Sent = $true; Reason = "wake-up sent$(if ($Why) { " ($Why)" })" } }
+        @{ Ok = $false; Sent = $false; Reason = "wake queue: HTTP $(if ($r) { $r.Status } else { 'no answer' }) - the next timer check takes the work" }
+    } catch { @{ Ok = $false; Sent = $false; Reason = "wake queue: $((("$($_.Exception.Message)") -split "`n")[0]) - the next timer check takes the work" } }
+}
+
+function Clear-EpsWakeQueue {
+    <#
+      ENGINE-ONDEMAND-1 (EVENTS-WAKE-1 "consume at the start of every execution ... repeat the GET until it returns no
+      message"): the wake job, after it took its own message, takes and deletes every OTHER wake-up waiting - a flood of
+      requests is ONE engine check (each wake-up only says "look"; this check sees all the work they announced). Only the
+      wake queue (a work job's message carries its own parameters - never drained). At most -MaxRounds x 32. Never throws:
+      the number removed (-1 = the queue could not be read; the check runs anyway). -Http / -Token seams as above.
+    #>
+    # -Proofs (PROOF-START-1, 2.1.104): a list that receives the proof part of every drained wake-up that carries one
+    # (ConvertFrom-EpsWakeProofMessage) with its insertion time, so a drained proof request is checked, never lost unseen
+    param([string]$StorageAccount = $env:EPS_STORAGE_ACCOUNT, [scriptblock]$Http, [scriptblock]$Token, [int]$MaxRounds = 5, [System.Collections.Generic.List[object]]$Proofs)
+    if ("$StorageAccount" -notmatch '^[a-z0-9]{3,24}$') { return 0 }
+    $n = 0
+    try {
+        if (-not $Http) { $Http = $script:EpsHttp }
+        $tok = if ($Token) { "$(& $Token)" } else { "$(Get-EpsToken -Resource 'https://storage.azure.com/')" }
+        $h = @{ Authorization = "Bearer $($tok.Trim())"; 'x-ms-version' = '2021-08-06' }
+        $base = "https://$StorageAccount.queue.core.windows.net/$($script:EpsWakeQueue)/messages"
+        for ($i = 0; $i -lt [Math]::Max(1, $MaxRounds); $i++) {
+            $r = & $Http 'GET' "$base`?numofmessages=32&visibilitytimeout=60" $h $null
+            if (-not $r -or [int]$r.Status -ge 300) { if ($i -eq 0) { return -1 }; break }
+            $ms = [regex]::Matches("$($r.Body)", '(?s)<QueueMessage>.*?<MessageId>([^<]+)</MessageId>.*?<PopReceipt>([^<]+)</PopReceipt>.*?</QueueMessage>')
+            if (-not $ms.Count) { break }
+            foreach ($m in $ms) {
+                if ($null -ne $Proofs -and (Get-Command ConvertFrom-EpsWakeProofMessage -ErrorAction SilentlyContinue)) {
+                    $mt = if ($m.Value -match '<MessageText>([^<]*)</MessageText>') { $Matches[1] } else { '' }
+                    $pf = ConvertFrom-EpsWakeProofMessage -MessageText $mt
+                    if ($null -ne $pf) { $Proofs.Add(@{ Proof = $pf; Inserted = $(if ($m.Value -match '<InsertionTime>([^<]+)</InsertionTime>') { $Matches[1].Trim() } else { '' }) }) }
+                }
+                $d = & $Http 'DELETE' "$base/$($m.Groups[1].Value)?popreceipt=$([uri]::EscapeDataString([System.Net.WebUtility]::HtmlDecode($m.Groups[2].Value)))" $h $null
+                if ($d -and ([int]$d.Status -lt 300 -or [int]$d.Status -eq 404)) { $n++ }
+            }
+        }
+    } catch { if (-not $n) { return -1 } }
+    $n
+}
+
+function Test-EpsTransientQueueFailure {
+    # PURE. 2.1.108 TICK-QUEUE-RETRY-1: a queue post that failed on a timeout or a 5xx (a platform transient the next tick
+    # retries) - never a 4xx (a missing right or queue stays a failed start at once)
+    param([string]$Reason)
+    "$Reason" -match '^queue eps-[a-z0-9-]{1,60}: ' -and "$Reason" -match '(?i)time(d)? ?out|HttpClient\.Timeout|HTTP 5\d\d'
+}
+
+function Get-EpsTickQueueStreak {
+    # PURE. How many of the previous ticks (newest first, their SummaryJson = the decisions) failed the SAME queue post in a
+    # row (StartRetry or StartFailed of that decision); a tick without it ends the streak
+    param([string[]]$PreviousSummaries = @(), [Parameter(Mandatory)][string]$Job)
+    $n = 0
+    foreach ($s in $PreviousSummaries) {
+        $ds = @(try { @("$s" | ConvertFrom-Json) } catch { })
+        if (@($ds | Where-Object { "$($_.Job)" -eq $Job -and "$($_.Action)" -in 'StartRetry', 'StartFailed' }).Count) { $n++ } else { break }
+    }
+    $n
+}
+
 function Send-EpsJobMessage {
     <#
       SEC-AUDIT-1 S4 (2.0.9): the tick no longer STARTS a job through ARM - the start API takes a container override, so
@@ -250,6 +642,107 @@ function Send-EpsJobMessage {
     @{ Ok = $false; Execution = ''; Reason = "queue $q`: HTTP $($r.Status)" }
 }
 
+# 2.1.120 (owner decision d9d532f5 "A) Queue start - the existing wake pattern"; framework RIGHTS-1 point 7b): the update job's
+# ALLOWED ACTIONS - exactly what the engine (the scheduler and its wake-up check, the only senders on eps-update) puts on the
+# update job's queue: 'run' (the daily schedule, "update now", a person's run request - no parameter), 'image-only' (the
+# 15-minute check's short security-image swap, SEC-PATCH-PIPELINE-1) and 'force' (Invardia's forced update, UPDATE-NOW-FORCE-1:
+# the mode + the version + raisedAt, all three). The web app never sends here (it may only send to eps-wake).
+$script:EpsUpdateMessageActions = [ordered]@{
+    'run'        = [ordered]@{}
+    'image-only' = [ordered]@{ EPS_UPDATE_MODE = '^ImageOnly$' }
+    'force'      = [ordered]@{ EPS_UPDATE_MODE = '^Force$'; EPS_FORCE_VERSION = '^\d{1,4}\.\d{1,4}\.\d{1,6}(\.\d{1,6})?$'; EPS_FORCE_RAISED_AT = '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?Z$' }
+    # 2.1.127 (agreed with Invardia 2026-12-13): the tick's once-per-newly-installed-version run that installs nothing
+    'converge'   = [ordered]@{ EPS_UPDATE_MODE = '^Converge$' }
+}
+$script:EpsUpdateMessageMaxText = 2048   # the base64 message text; the largest allowed action is ~250 characters
+
+function Test-EpsUpdateMessageAction {
+    <#
+      PURE. One decoded message for the update job (-Message: the JSON as a hashtable, $null when it was not base64 JSON;
+      -Text: the raw message text, for its length) -> @{ Ok; Action; Env; Reason }. Ok only when the message is an object with
+      exactly 'job' = caj-eps-update and 'env' (an object, may be empty), and env's names are EXACTLY one allowed action's
+      names, each value in its shape. Anything else is refused: malformed, too long, another job, an unknown or missing
+      parameter, an extra field. Reason never carries a value from the message (only a parameter NAME of the plain form).
+    #>
+    param($Message, [AllowEmptyString()][string]$Text = '')
+    $no = { param($why) @{ Ok = $false; Action = ''; Env = @{}; Reason = $why } }
+    if ("$Text".Length -gt $script:EpsUpdateMessageMaxText) { return (& $no "the message is longer than $($script:EpsUpdateMessageMaxText) characters") }
+    if ($Message -isnot [System.Collections.IDictionary]) { return (& $no 'the message is not a JSON object (malformed)') }
+    $extra = @($Message.Keys | Where-Object { "$_" -cnotin 'job', 'env' })
+    if ($extra.Count) { return (& $no "the message carries $($extra.Count) field(s) besides job and env") }
+    if ("$($Message['job'])" -cne 'caj-eps-update') { return (& $no 'the message is not for the update job') }
+    $env0 = $Message['env']
+    if ($null -eq $env0) { $env0 = @{} }
+    if ($env0 -isnot [System.Collections.IDictionary]) { return (& $no 'its env is not an object (malformed)') }
+    $vals = @{}
+    foreach ($k in @($env0.Keys)) {
+        $v = $env0[$k]
+        # UPDATE-NOW-FORCE-1: ConvertFrom-Json turns an ISO time (raisedAt) into a DateTime - back to the plain UTC text the
+        # scheduler sent, never a culture's date text
+        if ($v -is [datetime]) { $v = ([datetime]$v).ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+        elseif ($v -is [datetimeoffset]) { $v = ([datetimeoffset]$v).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+        elseif ($v -isnot [string]) { return (& $no "a parameter is not a text value ($(if ("$k" -match '^[A-Z][A-Z_]{0,39}$') { $k } else { 'an unnamed parameter' }))") }
+        $vals["$k"] = "$v"
+    }
+    $names = @($vals.Keys | Sort-Object)
+    # 2.1.127: two actions may take the same names (image-only and converge: EPS_UPDATE_MODE only) - a value out of one action's
+    # shape tries the next one with those names; refused only when none takes it
+    $outOfShape = ''
+    foreach ($a in $script:EpsUpdateMessageActions.Keys) {
+        $want = $script:EpsUpdateMessageActions[$a]
+        if (($names -join ',') -cne (@($want.Keys | Sort-Object) -join ',')) { continue }
+        $bad = @($want.Keys | Where-Object { $vals[$_] -notmatch $want[$_] })
+        if ($bad.Count) { if (-not $outOfShape) { $outOfShape = "action $a with a value out of shape ($($bad -join ', '))" }; continue }
+        $e = @{}; foreach ($k in $want.Keys) { $e[$k] = $vals[$k] }
+        return @{ Ok = $true; Action = $a; Env = $e; Reason = '' }
+    }
+    if ($outOfShape) { return (& $no $outOfShape) }
+    $shown = @($names | ForEach-Object { if ("$_" -match '^[A-Z][A-Z_]{0,39}$') { $_ } else { '(an unnamed parameter)' } } | Select-Object -First 5)
+    & $no "not an allowed action ($($script:EpsUpdateMessageActions.Keys -join ', ')): parameters $(if ($shown.Count) { $shown -join ', ' } else { 'none' })"
+}
+
+function Test-EpsRollHeldReason {
+    # PURE. 2.1.127 review A HIGH: does an update run's summary say the roll is held (a give-up, a stop in the roll, a stale read) -
+    # the same patterns Get-EpsRollRetryDecision retries ($script:EpsRollRetry, EPS-Updater.ps1)
+    param([AllowEmptyString()][string]$HeldReason = '')
+    if (-not $script:EpsRollRetry) { return $true }   # (build (2) review A LOW: fail closed - the patterns not loaded = held, Converge waits)
+    "$HeldReason" -match "$($script:EpsRollRetry.GiveUp)|$($script:EpsRollRetry.Stopped)|$($script:EpsRollRetry.StaleRead)"
+}
+
+function Get-EpsConvergeReasonPrefix {
+    # PURE. 2.1.127: the start reason's fixed head - the once-per-version guard reads it in earlier engine checks' run records
+    param([Parameter(Mandatory)][string]$Version)
+    "converge for $($Version.Trim()):"
+}
+
+function Get-EpsConvergeStartDecision {
+    <#
+      PURE. 2.1.127 (agreed with Invardia 2026-12-13): whether the tick starts the update job's Converge mode now ->
+      @{ Start; Say; Reason }. Start only when an update run INSTALLED the version this check runs (-Installed), no earlier
+      engine check started a Converge run for it (-AlreadyStarted) and no update run runs now (-UpdateRunning: never beside
+      another update run - the next check decides again). Say = a NotDue line worth recording (only the wait for a running
+      update); a version that was not installed by an update run, or was already converged, adds no line.
+    #>
+    param([string]$RunningVersion = '', [bool]$Installed = $false, [bool]$AlreadyStarted = $false, [bool]$UpdateRunning = $false,
+          # 2.1.127 review A HIGH (b): the newest finished normal update run gave up / stopped in the roll (ROLL-RETRY-1 retries it first)
+          [bool]$RollHeld = $false)
+    $v = "$RunningVersion".Trim()
+    if (-not $v) { return @{ Start = $false; Say = $false; Reason = 'the running version is not known' } }
+    if (-not $Installed) { return @{ Start = $false; Say = $false; Reason = "$v was not installed by an update run - the daily update run converges" } }
+    if ($AlreadyStarted) { return @{ Start = $false; Say = $false; Reason = "the converge run for $v was already started (once per version)" } }
+    if ($UpdateRunning) { return @{ Start = $false; Say = $true; Reason = "the converge run for $v waits: an update run runs now (the next engine check decides again)" } }
+    if ($RollHeld) { return @{ Start = $false; Say = $true; Reason = "the converge run for $v waits: a held roll is retried first (ROLL-RETRY-1)" } }
+    @{ Start = $true; Say = $true; Reason = "$(Get-EpsConvergeReasonPrefix -Version $v) the first update run on the newly installed version installs nothing and converges the jobs, the support query state and the database setup definition" }
+}
+
+function Get-EpsQueueReaderToken {
+    # A storage token as ANOTHER user-assigned identity of the same job (-ClientId; the update job's id-eps-updater, 2.1.120).
+    # A test or live check that set $global:EPS_TokenProvider gets the client id as the provider's second argument.
+    param([Parameter(Mandatory)][string]$ClientId, [string]$Resource = 'https://storage.azure.com/')
+    if ($global:EPS_TokenProvider) { return (& $global:EPS_TokenProvider $Resource $ClientId) }
+    Get-EpsManagedIdentityToken -Resource $Resource -ClientId $ClientId
+}
+
 function Read-EpsJobMessage {
     <#
       The job's side (2.0.9): take ONE message from its own queue and delete it at once (KEDA starts an execution per
@@ -261,11 +754,28 @@ function Read-EpsJobMessage {
       so the reader checks the age itself. Used for the web's wake queue (an internet-facing sender). 0 = no age check.
       An accepted message's id and age come back as Note (not a parameter; the caller logs it).
     #>
-    param([Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$AcaJobName, [int]$MaxAgeMinutes = 0, [Nullable[datetime]]$NowUtc = $null)
+    # -ReaderClientId (2.1.120, owner decision d9d532f5 "A) Queue start - the existing wake pattern", RIGHTS-1 point 7b): the
+    # update job reads its own queue as ITS OWN identity id-eps-updater (EPS_UPDATER_CLIENT_ID). During the per-install swap
+    # (Invardia grants the updater's two rights, reads back, THEN removes the engine's two) the updater may not hold them yet:
+    # a refused read (HTTP 403) or no token as the reader = the same read once more as the job's identity, said in Note - so
+    # "update now" works in both states. Any other failure is not retried.
+    param([Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$AcaJobName, [int]$MaxAgeMinutes = 0, [Nullable[datetime]]$NowUtc = $null, [string]$ReaderClientId = '')
     $q = Get-EpsJobQueueName $AcaJobName
     $base = "https://$StorageAccount.queue.core.windows.net/$q/messages"
-    $h = @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://storage.azure.com/')"; 'x-ms-version' = '2021-08-06' }
-    $r = & $script:EpsHttp 'GET' "$base`?numofmessages=1&visibilitytimeout=300" $h $null
+    $as = ''
+    $r = $null
+    if ("$ReaderClientId".Trim()) {
+        $rt = try { Get-EpsQueueReaderToken -ClientId "$ReaderClientId".Trim() } catch { '' }
+        if ($rt) {
+            $h = @{ Authorization = "Bearer $rt"; 'x-ms-version' = '2021-08-06' }
+            $r = & $script:EpsHttp 'GET' "$base`?numofmessages=1&visibilitytimeout=300" $h $null
+            if ($r.Status -eq 403) { $r = $null; $as = ' (read as the job identity: the update identity holds no read right on its queue yet)' } else { $as = ' (read as the update identity)' }
+        } else { $as = ' (read as the job identity: no token for the update identity)' }
+    }
+    if (-not $r) {
+        $h = @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://storage.azure.com/')"; 'x-ms-version' = '2021-08-06' }
+        $r = & $script:EpsHttp 'GET' "$base`?numofmessages=1&visibilitytimeout=300" $h $null
+    }
     if ($r.Status -ge 300) { throw "queue $q`: HTTP $($r.Status)" }
     $x = "$($r.Body)"
     if ($x -notmatch '<MessageId>([^<]+)</MessageId>') { return $null }
@@ -294,17 +804,20 @@ function Read-EpsJobMessage {
         EPS_CA_MONITOR  = '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$'
         EPS_TAG_TRIGGER = '^directory$'
     }
-    # SEC-PATCH-PIPELINE-1 G3/G5: the update job's short image-only mode - only on the update job's own queue, one value.
-    # Safe to ask for: the short mode still verifies the signed release, its image-only name and the package's marker.
-    if ($AcaJobName -eq 'caj-eps-update') {
-        $allowed['EPS_UPDATE_MODE'] = '^(ImageOnly|Force)$'
-        # UPDATE-NOW-FORCE-1 (2.1.81): the forced update's version + raisedAt - only plain shapes; the job reads Invardia's
-        # signal itself and acts only when it still orders exactly this (a message alone never cancels a run)
-        $allowed['EPS_FORCE_VERSION'] = '^\d{1,4}\.\d{1,4}\.\d{1,6}(\.\d{1,6})?$'
-        $allowed['EPS_FORCE_RAISED_AT'] = '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?Z$'
-    }
+    # (the update job's own parameters - its image-only and forced modes - are checked as WHOLE actions by
+    # Test-EpsUpdateMessageAction, 2.1.120; never this per-name list)
     $out = @{}
     $m = try { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($txt)) | ConvertFrom-Json -AsHashtable } catch { $null }
+    # 2.1.120 (owner decision d9d532f5, RIGHTS-1 point 7b): the update job checks EVERY message against its allowed action
+    # list (Test-EpsUpdateMessageAction) - anything else was already deleted above, is refused with one log line (no value
+    # from the message) and is never run
+    if ($AcaJobName -eq 'caj-eps-update') {
+        $ua = Test-EpsUpdateMessageAction -Message $m -Text $txt
+        if (-not $ua.Ok) { return @{ Refused = "message $id refused - not run: $($ua.Reason)$as" } }
+        foreach ($k in @($ua.Env.Keys)) { $out[$k] = $ua.Env[$k] }
+        $out.Note = "message $id accepted: action $($ua.Action)$ageText$as"
+        return $out
+    }
     if (-not $m -or "$($m.job)" -ne $AcaJobName) { return @{ Refused = "message $id is not a message for $AcaJobName - ignored, a normal run" } }
     foreach ($k in @($m.env.Keys)) {
         $v = [string]$m.env[$k]
@@ -315,6 +828,9 @@ function Read-EpsJobMessage {
         if (-not $allowed.ContainsKey($k) -or $v -notmatch $allowed[$k]) { return @{ Refused = "message $id carries a parameter this job does not take ($k) - refused" } }
         $out[$k] = $v
     }
+    # PROOF-START-1 (2.1.104, OFF until the owner's yes): a wake-up may carry ONE proof part (the publisher's signed proof
+    # request, internal only) - handed back as Proof, never as a parameter; the wake job checks it (Invoke-EpsProofStart)
+    if ($AcaJobName -eq 'caj-eps-wake' -and $m.ContainsKey('proof')) { $out.Proof = $m['proof'] }
     $out.Note = "message $id accepted$ageText"
     $out
 }
@@ -333,10 +849,26 @@ function Get-EpsSecImgRefreshDecision {
 }
 
 function Test-EpsSupportLevelGivesAdmin {
-    <# PURE. THE one rule (framework SECAUDIT-1a 2b, Invardia's ruling confirmed 2026-12-04): which consent level gives the
-       Support app admin DURING an open support session - troubleshoot and setup (troubleshoot = admin during an open session,
-       like setup); read and none never. Used by the support job's plan (EPS-SupportAccess.ps1) AND the heartbeat's session
+    <# PURE. THE one rule (framework SECAUDIT-1a 2b; 2.1.110 SHARED-METHOD-1 pick 6): which consent level gives the
+       Support app admin DURING an open support session - setup only (troubleshoot was admin in a session 2.1.89-2.1.109);
+       troubleshoot, read and none never. Used by the support job's plan (EPS-SupportAccess.ps1) AND the heartbeat's session
        check (Test-EpsSupportWithinConsent, EPS-Uplink.ps1), so the two can never differ. #>
+    param([AllowEmptyString()][AllowNull()][string]$Level)
+    # 2.1.110 SHARED-METHOD-1 pick 6 (Invardia settled 2026-12-08, least privilege): TROUBLESHOOT is READ-ONLY - read + the
+    # database performance summary eps.SupportPerfStats (owner decision 6ac8f69b), never db_owner; only SETUP (the "fix" level) gets admin in a session
+    "$Level".Trim().ToLowerInvariant() -eq 'setup'
+}
+
+function Test-EpsSupportLevelAllowsSession {
+    <# PURE. 2.1.110: which consent level keeps an OPEN support session (the heartbeat's Test-EpsSupportWithinConsent) -
+       troubleshoot (read-only) and setup; read and none never. Admin inside the session is Test-EpsSupportLevelGivesAdmin. #>
+    param([AllowEmptyString()][AllowNull()][string]$Level)
+    "$Level".Trim().ToLowerInvariant() -in 'troubleshoot', 'setup'
+}
+
+function Test-EpsSupportLevelGetsPerfView {
+    <# PURE. 2.1.110 (owner decision 6ac8f69b "A) Yes"): the Support app's database user may EXECUTE eps.SupportPerfStats
+       (aggregate wait / query statistics only, read-only) at troubleshoot and setup; read and none never. #>
     param([AllowEmptyString()][AllowNull()][string]$Level)
     "$Level".Trim().ToLowerInvariant() -in 'troubleshoot', 'setup'
 }
@@ -382,7 +914,45 @@ function Invoke-EpsSupportJitSweep {
 function Get-EpsSetting {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Name, $Default)
     $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $Name } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n'
-    if ($null -eq $v -or "$v" -eq '') { $Default } else { $v }
+    if ($null -eq $v -or "$v" -eq '') {
+        # 2.1.103 reviews A/B: a default that WRITES in the tenant is decided at READ time, fail closed (Get-EpsInstallAwareDefault)
+        $ia = Get-EpsInstallAwareDefault -ConnectionString $ConnectionString -Name $Name
+        if ($null -ne $ia) { return $ia }
+        $Default
+    } else { $v }
+}
+
+# ---- 2.1.103 DEFAULTS-ON-1 at existing installs (Invardia 2026-12-07, review A): a default that writes in the customer's tenant
+# never switches on at an existing install by itself - decided where the setting is READ (no wait for the next update cycle):
+#   TamperMonitor.AutoRestore, no row: an install that existed before 2.1.103 = 'false'; a new install = the catalog default
+#   (User|Device)Tagging.Enabled, no row: a person chose Mode = Apply before (a *.Mode row 'Apply') = 'false' - the default only
+#     turns tagging on where nobody chose Apply (Preview)
+# A row always means its value. A read that fails = 'false' (fail closed). "Existed before 2.1.103" = an eps.Run row started
+# before the cutoff (the day after the 2.1.103 build; eps.Run rows carry no version, and the engine never deletes them).
+$script:EpsInstallAwareCutoffUtc = [datetime]::new(2026, 12, 8, 0, 0, 0, [DateTimeKind]::Utc)
+$script:EpsInstallBeforeCache = @{}
+function Test-EpsInstallExistedBefore2103 {
+    # $true when an eps.Run row is older than the cutoff; a failed read = $true (fail closed); a read answer is kept per database
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    if ($script:EpsInstallBeforeCache.ContainsKey($ConnectionString)) { return $script:EpsInstallBeforeCache[$ConnectionString] }
+    try {
+        $x = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ cut = $script:EpsInstallAwareCutoffUtc } -Query 'SELECT CASE WHEN EXISTS (SELECT 1 FROM eps.Run WHERE StartedAtUtc < @cut) THEN 1 ELSE 0 END')
+        $script:EpsInstallBeforeCache[$ConnectionString] = ($x -eq 1); $x -eq 1
+    } catch { $true }
+}
+function Get-EpsInstallAwareDefault {
+    # -> 'false' (the install-aware default) or $null (the caller's / the catalog's default applies). -Stored: the eps.Setting
+    # rows already read (Name -> row with .Value), so a page that read them all asks SQL nothing more for the Mode check
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Name, [hashtable]$Stored)
+    try {
+        if ($Name -ceq 'TamperMonitor.AutoRestore') { if (Test-EpsInstallExistedBefore2103 -ConnectionString $ConnectionString) { return 'false' }; return $null }
+        if ($Name -cmatch '^(User|Device)Tagging\.Enabled$') {
+            $mk = "$($Matches[1])Tagging.Mode"
+            $mode = if ($Stored) { if ($Stored[$mk]) { "$($Stored[$mk].Value)" } else { '' } } else { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $mk } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')" }
+            if ($mode.Trim() -eq 'Apply') { return 'false' }
+        }
+        $null
+    } catch { 'false' }
 }
 
 # ---- UPDATE-NOW-FORCE-1 (2.1.81, framework §8.18; owner 2026-11-29): the tick's part of a forced update. The words below
@@ -620,6 +1190,17 @@ function Get-EpsImageOnlyGate {
     @{ Why = $(if ($busy -gt 0) { 'an image-only swap runs now' } else { $null }); OffNote = $off }
 }
 
+function Test-EpsExpediteCheckOn {
+    <#
+      PURE. 2.1.118 (Invardia 2026-12-10, update-now e55bd8b6): does this engine check ask the 15-minute "update now" check
+      (Invoke-EpsUpdateExpediteCheck)? Yes whenever updates are on (Update.Enabled) - never tied to the update job's schedule
+      row. With updates off it still asks while the update job has its row: a security (image-only) release and an urgent
+      update's outcome need the answer (SEC-AUTO-UPDATE-1, UPDATE-NOW-FORCE-1). -> [bool]
+    #>
+    param([bool]$UpdatesOn, [bool]$HasUpdateRow)
+    [bool]($UpdatesOn -or $HasUpdateRow)
+}
+
 function Invoke-EpsTick {
     <#
     .SYNOPSIS
@@ -649,6 +1230,8 @@ function Invoke-EpsTick {
     try {
         [void](Sync-EpsJobSchedule -ConnectionString $ConnectionString)
         $impl = @{}; $parallel = @{}; $alwaysOn = @{}; $enDef = @{}; foreach ($d in Get-EpsDefaultJobSchedule) { $impl[$d.Job] = $d.Implemented; $parallel[$d.Job] = [bool]$d.Parallel; $alwaysOn[$d.Job] = [bool]$d.AlwaysOn; $enDef[$d.Job] = [bool]$d.EnabledDefault }
+        # item 38 (2.1.94): the jobs of one AREA never run side by side; FinishBased jobs are due the interval after their last END
+        $areaOf = @{}; $areaJobs = @{}; $afterOf = @{}; $finishBased = @{}; foreach ($d in Get-EpsDefaultJobSchedule) { if ($d.Area) { $areaOf[$d.Job] = "$($d.Area)"; if (-not $areaJobs["$($d.Area)"]) { $areaJobs["$($d.Area)"] = [System.Collections.Generic.List[string]]::new() }; $areaJobs["$($d.Area)"].Add($d.Job) }; if ($d.After) { $afterOf[$d.Job] = @($d.After) }; if ($d.FinishBased) { $finishBased[$d.Job] = $true } }
         $tz = [string](Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.TimeZone' -Default 'UTC')
         $master = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.JobsEnabled' -Default 'true')" -eq 'true'
         $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ k = $script:EpsForceRow } -Query 'SELECT * FROM eps.JobSchedule WHERE Job <> @k')
@@ -667,7 +1250,20 @@ function Invoke-EpsTick {
         # stops blocking the job (found live 2026-10-31: a crashed test mail held the tamper monitor back)
         # (the database's own clock: UpdatedAtUtc is written by it)
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery `
-            -Query "UPDATE q SET Status = 'Failed', StatusText = 'the job ended without finishing this request - closed by the engine', UpdatedAtUtc = SYSUTCDATETIME() FROM eps.JobRequest q WHERE q.Status IN ('Dispatched', 'Running') AND q.UpdatedAtUtc < DATEADD(MINUTE, -60, SYSUTCDATETIME()) AND NOT EXISTS (SELECT 1 FROM eps.Run r WHERE r.Job = q.Job AND r.Status = 'Running')" | Out-Null
+            -Query "UPDATE q SET Status = 'Failed', StatusText = 'the job ended without finishing this request - closed by the engine', SignedToken = NULL, UpdatedAtUtc = SYSUTCDATETIME() FROM eps.JobRequest q WHERE q.Status IN ('Dispatched', 'Running') AND q.UpdatedAtUtc < DATEADD(MINUTE, -60, SYSUTCDATETIME()) AND NOT EXISTS (SELECT 1 FROM eps.Run r WHERE r.Job = q.Job AND r.Status = 'Running')" | Out-Null
+        # 2.1.96 review A-M4: a request nobody started within 24 hours is EXPIRED - closed (Refused) and its token cleared, so no
+        # token stays readable in a request that will never run (the closing paths above and in the jobs clear it too)
+        Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery `
+            -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = 'not started within 24 hours - expired; ask again', SignedToken = NULL, UpdatedAtUtc = SYSUTCDATETIME() WHERE Status = 'Pending' AND Job <> N'Config' AND RequestedAtUtc < DATEADD(HOUR, -24, SYSUTCDATETIME())" | Out-Null   # (a configuration change is never refused - 2.1.81 AJ L1)
+        # 2.1.118 (review C Low): the sign-in proof records older than 2 days go on the engine's own schedule too - once per check
+        # (one indexed COUNT while there is nothing to remove), not only when a change request runs. Never fails the check:
+        # Clear-EpsOldTokenClaims never throws (-1 = it could not run, said in the log; the next check tries again), and a throw
+        # would be caught here all the same.
+        if (Get-Command Clear-EpsOldTokenClaims -ErrorAction SilentlyContinue) {
+            $oldClaims = try { [int](Clear-EpsOldTokenClaims -ConnectionString $ConnectionString) } catch { -1 }
+            if ($oldClaims -lt 0) { Write-Host '  [auth] the old sign-in proof records could not be cleared in this check - the next check tries again' }
+            elseif ($oldClaims -gt 0) { Write-Host "  [auth] $oldClaims sign-in proof record(s) older than 2 days removed" }
+        }
 
         # PREVIEW-WHEN-OFF (2.1.88, reviews A + C): while <Job>.Enabled is off a REQUEST runs ONLY from this ALLOW-LIST - a
         # tagging Preview (UserTagging / DeviceTagging, Mode exactly 'Preview': a preview or a test run writes nothing), Back
@@ -696,6 +1292,7 @@ function Invoke-EpsTick {
             $running = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = @j AND Status = 'Running'"
             $dispatched = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(RequestId) FROM eps.JobRequest WHERE Job = @j AND Status IN ('Dispatched', 'Running')"
             if ($running -or $dispatched) { return 'the previous run is still running (overlap guard)' }
+            if ($areaOf[$job]) { $ab = Get-EpsJobAreaBusy -ConnectionString $ConnectionString -Job $job -AreaJobs @($areaJobs[$areaOf[$job]]) -After @($afterOf[$job]) -StartedNow @($startedNow.Keys); if ($ab) { return "$ab - starts once the $($areaOf[$job]) area is free (overlap guard)" } }
             $null
         }
         $startedNow = @{}
@@ -710,9 +1307,30 @@ function Invoke-EpsTick {
                 return @{ Job = $job; Action = $(if ($res.Ok) { 'Started' } else { 'StartFailed' }); Reason = $(if ($res.Ok) { $why } else { $res.Reason }); Execution = $res.Execution }
             }
             # the claim: only one tick can move LastStartedUtc from the value it read
-            $won = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = $job; now = $NowUtc; old = $r.LastStartedUtc } `
-                -Query 'UPDATE eps.JobSchedule SET LastStartedUtc = @now WHERE Job = @j AND ((LastStartedUtc IS NULL AND @old IS NULL) OR LastStartedUtc = @old)'
-            if ($won -ne 1) { return @{ Job = $job; Action = 'Skipped'; Reason = 'another engine check claimed it' } }
+            $areaOthers = if ($areaOf[$job]) { @($areaJobs[$areaOf[$job]] | Where-Object { $_ -and $_ -ne $job }) } else { @() }
+            if ($areaOthers.Count) {
+                # item 38 (review M): the AREA claim is one compare-and-set - under an application lock for the area (held to the
+                # end of this transaction), the row moves only while no other job of the area runs, is dispatched or was started
+                # in the last 15 minutes without an end - so two engine checks can never start two jobs of one area (the read in
+                # Get-EpsJobAreaBusy alone was read-then-start)
+                $won = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = $job; now = $NowUtc; old = $r.LastStartedUtc; a = (ConvertTo-Json -InputObject @($areaOthers) -Compress); lk = "eps-area-$($areaOf[$job])" } -Query @'
+SET XACT_ABORT ON; BEGIN TRAN;
+DECLARE @rc INT; EXEC @rc = sp_getapplock @Resource = @lk, @LockMode = 'Exclusive', @LockOwner = 'Transaction', @LockTimeout = 15000;
+IF @rc >= 0
+UPDATE eps.JobSchedule SET LastStartedUtc = @now
+WHERE Job = @j AND ((LastStartedUtc IS NULL AND @old IS NULL) OR LastStartedUtc = @old)
+  AND NOT EXISTS (SELECT 1 FROM eps.Run r WHERE r.Job IN (SELECT value FROM OPENJSON(@a)) AND r.Status = 'Running')
+  AND NOT EXISTS (SELECT 1 FROM eps.JobRequest q WHERE q.Job IN (SELECT value FROM OPENJSON(@a)) AND q.Status IN ('Dispatched', 'Running'))
+  AND NOT EXISTS (SELECT 1 FROM eps.JobSchedule s WHERE s.Job IN (SELECT value FROM OPENJSON(@a)) AND s.LastStartedUtc > DATEADD(MINUTE, -15, SYSUTCDATETIME())
+                  AND NOT EXISTS (SELECT 1 FROM eps.Run r2 WHERE r2.Job = s.Job AND r2.EndedAtUtc IS NOT NULL AND r2.StartedAtUtc >= DATEADD(SECOND, -5, s.LastStartedUtc)));
+COMMIT;
+'@
+                if ($won -ne 1) { return @{ Job = $job; Action = 'Skipped'; Reason = "another engine check claimed it, or another job of the $($areaOf[$job]) area started first (area lock)" } }
+            } else {
+                $won = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = $job; now = $NowUtc; old = $r.LastStartedUtc } `
+                    -Query 'UPDATE eps.JobSchedule SET LastStartedUtc = @now WHERE Job = @j AND ((LastStartedUtc IS NULL AND @old IS NULL) OR LastStartedUtc = @old)'
+                if ($won -ne 1) { return @{ Job = $job; Action = 'Skipped'; Reason = 'another engine check claimed it' } }
+            }
             # (the per-run parameters ride on the message - e.g. the update job's EPS_UPDATE_MODE=ImageOnly, SEC-PATCH-PIPELINE-1)
             $res = if ($envs) { & $Starter $r.AcaJobName $envs } else { & $Starter $r.AcaJobName }
             Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = $job; s = "$(if ($res.Ok) { "started $($res.Execution)" } else { "start failed: $($res.Reason)" })"; old = $r.LastStartedUtc; ok = [bool]$res.Ok } `
@@ -724,7 +1342,12 @@ function Invoke-EpsTick {
         # a forced update holds this check's starts too (review round 1 B L2 - work it would start now would only be cancelled
         # minutes later). "update now" itself is still decided in step 4. Never fails the tick.
         $un = $null; $forceStarted = $false
-        if ($byJob['Update']) {
+        # 2.1.118 (Invardia 2026-12-10, update-now e55bd8b6): the check runs on EVERY engine check while updates are on - it is
+        # never tied to the update job's schedule row; its own 15-minute window (Invoke-EpsUpdateExpediteCheck) still applies
+        # a failed read never fails the tick: the check then still asks (harmless - Invardia answers "not now")
+        $updatesOn = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Update.Enabled' -Default 'true')".Trim() -eq 'true' } catch { $true }
+        $expediteOn = Test-EpsExpediteCheckOn -UpdatesOn $updatesOn -HasUpdateRow ([bool]$byJob['Update'])
+        if ($expediteOn) {
             $already = {
                 param($v)
                 # only a STARTED update-now decision carries this text (a skipped one says "... (update now waits)")
@@ -956,7 +1579,7 @@ function Invoke-EpsTick {
             }
             $why = & $blocked $q.Job (& $writesNothing $q.Job $q.Mode)
             if ($why -and $why -notmatch 'overlap|update hold') {
-                Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId; t = $why } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id" | Out-Null
+                Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId; t = $why } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, SignedToken = NULL, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id" | Out-Null   # 2.1.96 A-M4: a closed request keeps no token
                 $decisions.Add(@{ Job = $q.Job; Action = 'Refused'; Reason = $why; RequestId = $q.RequestId }); continue
             }
             if ($why) { $decisions.Add(@{ Job = $q.Job; Action = 'Waiting'; Reason = $why; RequestId = $q.RequestId }); continue }
@@ -964,20 +1587,45 @@ function Invoke-EpsTick {
             $won = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId } -Query "UPDATE eps.JobRequest SET Status = 'Dispatched', UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = 'Pending'"
             if ($won -ne 1) { $decisions.Add(@{ Job = $q.Job; Action = 'Skipped'; Reason = 'another engine check took this request'; RequestId = $q.RequestId }); continue }
             $d = & $start $q.Job "request by $($q.RequestedBy) ($($q.Mode))" $true $(if ($parallel[$q.Job]) { @{ EPS_REQUEST_ID = "$($q.RequestId)" } })
-            if ($d.Action -ne 'Started') { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId } -Query "UPDATE eps.JobRequest SET Status = 'Pending' WHERE RequestId = @id" | Out-Null }
+            # 2.1.96 (review A low): back to Pending ONLY while it is still Dispatched - a job that already took it (Running) or a
+            # cancel that closed it is never put back
+            if ($d.Action -ne 'Started') { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId } -Query "UPDATE eps.JobRequest SET Status = 'Pending', UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = 'Dispatched'" | Out-Null }
             else { $startedNow[$q.Job] = $true; $byJob[$q.Job].LastStartedUtc = $NowUtc }
             $d.RequestId = $q.RequestId; $decisions.Add($d)
         }
         # 2. the scheduled jobs
         # (2.1.82 HEARTBEAT-CLOCK-1: the support link's clock = its last SENT heartbeat - read once, a failed read = as before)
         $hbSlot = try { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = 'uplink.heartbeat-slot' } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n' } catch { $null }
+        # RELEASE-CONTROL pt 3: in release mode (24 h after a release that changed engine code) the support link reports every
+        # 15 minutes - its schedule is shortened for that window only (never lengthened); a failed read = the schedule as set
+        $uplEvery = try { if (Get-Command Get-EpsHeartbeatEveryMinutes -ErrorAction SilentlyContinue) { Get-EpsHeartbeatEveryMinutes -State (Get-EpsGuardStrictNow -ConnectionString $ConnectionString -NowUtc $NowUtc) -NormalMinutes 60 } else { 60 } } catch { 60 }
+        # 2.1.125 HEARTBEAT-FIELDS Telemetry: the ONE last report after a switch-off (Test-EpsUplinkOptOutBeatDue) - read once; a
+        # failed read = nothing extra (the link stays off as before)
+        $optOutBeat = $null
+        if ($byJob['Uplink'] -and -not $startedNow['Uplink']) { $optOutBeat = try { $of = Get-EpsUplinkOptOutBeatFacts -ConnectionString $ConnectionString; Test-EpsUplinkOptOutBeatDue -Value $of.Value -ChangedUtc $of.ChangedUtc -Mark $of.Mark -HeartbeatSlotUtc $of.Slot -NowUtc $NowUtc -LastStartedUtc $byJob['Uplink'].LastStartedUtc } catch { $null } }
         foreach ($r in $rows | Sort-Object Job) {
             if ($startedNow[$r.Job]) { continue }
-            $due = try { if ($r.Job -eq 'Uplink') { Test-EpsUplinkHeartbeatDue -Schedule $r.Schedule -NowUtc $NowUtc -LastStartedUtc $r.LastStartedUtc -HeartbeatSlotUtc $hbSlot } else { Test-EpsJobDue -Schedule $r.Schedule -NowUtc $NowUtc -LastStartedUtc $r.LastStartedUtc -TimeZone $tz } } catch { @{ Due = $false; Reason = "schedule error: $($_.Exception.Message)" } }
+            if ($r.Job -eq 'Uplink' -and $optOutBeat -and $optOutBeat.Due) { continue }   # started below, once, for the last report
+            $due = try { if ($r.Job -eq 'Uplink') { Test-EpsUplinkHeartbeatDue -Schedule (Get-EpsReleaseModeSchedule -Schedule "$($r.Schedule)" -EveryMinutes $uplEvery) -NowUtc $NowUtc -LastStartedUtc $r.LastStartedUtc -HeartbeatSlotUtc $hbSlot }
+                # SCHED-1 (2.1.104): every interval job, not only the Targeting ones; a 'Running' row older than 7 days (Azure's
+                # replicaTimeout - that execution is gone) never holds the schedule
+                elseif (Test-EpsFinishBasedSchedule -Job $r.Job -Schedule "$($r.Schedule)" -DefaultFinishBased ([bool]$finishBased[$r.Job])) { $fe = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $r.Job } -Query "SELECT MAX(EndedAtUtc) AS LastEnded, SUM(CASE WHEN Status = 'Running' AND StartedAtUtc > DATEADD(DAY, -7, SYSUTCDATETIME()) THEN 1 ELSE 0 END) AS Running FROM eps.Run WHERE Job = @j")[0]; Test-EpsFinishJobDue -Schedule $r.Schedule -NowUtc $NowUtc -LastStartedUtc $r.LastStartedUtc -LastEndedUtc $fe.LastEnded -Running ([int]"0$($fe.Running)" -gt 0) -TimeZone $tz }
+                else { Test-EpsJobDue -Schedule $r.Schedule -NowUtc $NowUtc -LastStartedUtc $r.LastStartedUtc -TimeZone $tz } } catch { @{ Due = $false; Reason = "schedule error: $($_.Exception.Message)" } }
             if (-not $due.Due) { $decisions.Add(@{ Job = $r.Job; Action = 'NotDue'; Reason = $due.Reason }); continue }
-            $why = & $blocked $r.Job
+            # UPDATE-1 1.6(g) (2.1.104): the SCHEDULED update run is not stopped by 'Install new versions' (Update.Enabled) off - it
+            # runs and only reports what it would do (job-entry -> Invoke-EpsUpdateReportOnly). The job's own on / off and
+            # Platform.JobsEnabled still stop it; "update now", roll retry, clean-up and Run now keep the old guard (nothing to report)
+            $updOff = $r.Job -eq 'Update' -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Update.Enabled' -Default 'true')".Trim() -ne 'true'
+            $why = & $blocked $r.Job $updOff
             if ($why) { $decisions.Add(@{ Job = $r.Job; Action = 'Skipped'; Reason = $why }); continue }
-            $decisions.Add((& $start $r.Job $due.Reason $false))
+            $decisions.Add((& $start $r.Job $(if ($updOff) { "$($due.Reason) - report only: updates are switched off (Update.Enabled)" } else { $due.Reason }) $false))
+        }
+        # 2-opt-out. 2.1.125: the support link switched off -> its job starts ONCE for the last report (Telemetry enabled false);
+        # only the feature check is skipped - the master switch, the job's own switch and the overlap guard still hold it
+        if ($optOutBeat -and $optOutBeat.Due -and -not $startedNow['Uplink']) {
+            $whyO = & $blocked 'Uplink' $true
+            if ($whyO) { $decisions.Add(@{ Job = 'Uplink'; Action = 'Skipped'; Reason = "$($optOutBeat.Reason) - not started: $whyO" }) }
+            else { $dO = & $start 'Uplink' "$($optOutBeat.Reason)" $false; if ($dO.Action -eq 'Started') { $startedNow['Uplink'] = $true }; $decisions.Add($dO) }
         }
         # 2-force. UPDATE-NOW-FORCE-1 (c): the FULL run after a forced update that read back - every scheduled work job started
         # once, through the schedule's own start path and guards (a job switched off stays off), as soon as the tick runs on
@@ -1035,11 +1683,12 @@ function Invoke-EpsTick {
                 if ($why) { $decisions.Add(@{ Job = 'Uplink'; Action = 'Skipped'; Reason = $why }) } else { $decisions.Add((& $start 'Uplink' $ua.Reason $false)) }
             }
         }
-        # 2b. tag a changed user / device within minutes - OPT-IN (owner 2026-10-31: "chg in directory must not by default
-        # trigger a run, as there are millions of chg"). The job reads a Graph delta of the rule properties and tags only
+        # 2b. tag a new / changed user / device within minutes - ON BY DEFAULT since 2.1.102 (owner 2026-12-07: "if 2 new users
+        # or 2 new devices were added it should startthe tagging as delta" / "and then have a full run daily"; replaces the
+        # 2026-10-31 opt-in - the daily full run stays). The job reads a Graph delta of the rule properties and tags only
         # what changed; a check that finds nothing records no run. Never moves the schedule's LastStartedUtc.
         foreach ($job in 'UserTagging', 'DeviceTagging') {
-            if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$job.RunOnDirectoryChange" -Default 'false')" -ne 'true') { continue }
+            if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$job.RunOnDirectoryChange" -Default 'true')" -eq 'false') { continue }
             $label = "${job}:directory"
             if (@($decisions | Where-Object { $_.Job -eq $job -and $_.Action -eq 'Started' }).Count) { $decisions.Add(@{ Job = $label; Action = 'NotDue'; Reason = 'a full run of the job started in this engine check' }); continue }
             $why = & $blocked $job
@@ -1072,7 +1721,10 @@ function Invoke-EpsTick {
         # an earlier tick's record of it (UpdateNow, "update now for <version>:") is the guard. Off when the update job is off or held
         # back by the usual reasons - EXCEPT an image-only security release (2.1.92 SEC-AUTO-UPDATE-1: no switch holds it); never
         # fails the tick.
-        if (-not (@($decisions | Where-Object { $_.Job -eq 'Update' -and $_.Action -eq 'Started' }).Count) -and $byJob['Update']) {
+        if (-not (@($decisions | Where-Object { $_.Job -eq 'Update' -and $_.Action -eq 'Started' }).Count) -and $expediteOn) {
+            # 2.1.118: a check that ran but could not ask (no update-head-check, no install key, no licence, ...) says why in the
+            # run record - only the 15-minute window itself stays silent
+            if ($un -and -not $un.Checked -and "$($un.Reason)".Trim() -and "$($un.Reason)" -notmatch '^not due') { $decisions.Add(@{ Job = 'UpdateNow'; Action = 'NotDue'; Reason = "update now could not be asked: $($un.Reason)" }) }
             if ($un -and $un.Checked -and -not $forceStarted) {
                 if (-not $un.Start) { $decisions.Add(@{ Job = 'UpdateNow'; Action = 'NotDue'; Reason = "$($un.Reason)" }) }
                 else {
@@ -1105,7 +1757,7 @@ function Invoke-EpsTick {
         # tick, at most once an hour, until an update run installs or says up to date (Get-EpsRollRetryDecision); never fails the tick
         if (-not (@($decisions | Where-Object { $_.Job -in 'Update', 'UpdateNow', 'ForceUpdate' -and $_.Action -eq 'Started' }).Count) -and $byJob['Update'] -and (Get-Command Get-EpsRollRetryDecision -ErrorAction SilentlyContinue)) {
             try {
-                $ur = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (30) Status, HeldReason, StartedAtUtc, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")
+                $ur = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (30) Status, HeldReason, StartedAtUtc, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND ISNULL(HeldReason, N'') NOT LIKE N'%converge run on ring %' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")
                 $rr = Get-EpsRollRetryDecision -Runs $ur -NowUtc $NowUtc
                 if ($rr.Start) {
                     $why = & $blocked 'Update'
@@ -1138,6 +1790,37 @@ function Invoke-EpsTick {
                 }
             } catch { $decisions.Add(@{ Job = 'ImageCleanup'; Action = 'Skipped'; Reason = "the image clean-up check failed: $($_.Exception.Message)" }) }
         }
+        # 2.1.127 CONVERGE-ON-NEW-VERSION (agreed with Invardia 2026-12-13): the per-cycle converges (the support query state,
+        # JOBS-CONVERGE-1, the database setup definition, the image-update job, ...) run only on an update run that installs
+        # nothing - the daily one; at a fast release pace that run did not come for 72 h. So the tick starts ONE update run in
+        # Converge mode (EPS_UPDATE_MODE=Converge: installs nothing, even when a newer version is available) once per newly
+        # installed version: an update run that installed the version this check runs, and no earlier engine check's record of
+        # a Converge start for it ("converge for <version>:", this run record's own decision = the once-per-version guard). Never
+        # beside another update run (the overlap guard, and the job's own direct-start row guard), never in a check that started
+        # the update job already. Never fails the tick.
+        if (-not (@($decisions | Where-Object { $_.Job -in 'Update', 'UpdateNow', 'ForceUpdate', 'RollRetry', 'ImageCleanup', 'ForceFullRun' -and $_.Action -eq 'Started' }).Count) -and -not $forceStarted -and $byJob['Update'] -and "$RunningVersion".Trim()) {
+            try {
+                $cv = "$RunningVersion".Trim() -replace '[\[\]%_]', ''
+                # (review A LOW: the install run's end bounds the later reads; the tick's own records are read only once one exists)
+                $cvAt = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ p = "%updated % -> $cv on ring %" } -Query "SELECT TOP (1) EndedAtUtc FROM eps.Run WHERE Job = N'Update' AND Status = N'Succeeded' AND EndedAtUtc IS NOT NULL AND HeldReason LIKE @p ORDER BY EndedAtUtc DESC"
+                $cvInstalled = [bool]($cvAt -and $cvAt -isnot [DBNull])
+                $cvStarted = 0; $cvUpdRunning = $false; $cvRollHeld = $false
+                if ($cvInstalled) {
+                    $cvStarted = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ p = ('%"Reason":"' + (Get-EpsConvergeReasonPrefix -Version $cv) + '%'); e = $cvAt } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = N'Tick' AND StartedAtUtc > @e AND SummaryJson LIKE @p")
+                    $cvUpdRunning = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = N'Update' AND Status = N'Running' AND EndedAtUtc IS NULL AND StartedAtUtc > DATEADD(HOUR, -$([int]$script:EpsUpdateGuardHours), SYSUTCDATETIME())") -gt 0
+                    # review A HIGH (b): never while a roll is HELD - the newest finished normal update run (not a Converge one) gave up
+                    # waiting, stopped in the roll or read a stale release: ROLL-RETRY-1 tries it again first
+                    $cvLast = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ e = $cvAt } -Query "SELECT TOP (1) HeldReason FROM eps.Run WHERE Job = N'Update' AND Status <> N'Running' AND EndedAtUtc IS NOT NULL AND StartedAtUtc > @e AND ISNULL(HeldReason, N'') NOT LIKE N'%converge run on ring %' ORDER BY StartedAtUtc DESC")[0]
+                    $cvRollHeld = [bool]($cvLast -and (Test-EpsRollHeldReason -HeldReason "$($cvLast.HeldReason)"))
+                }
+                $cd = Get-EpsConvergeStartDecision -RunningVersion $cv -Installed $cvInstalled -AlreadyStarted ($cvStarted -gt 0) -UpdateRunning $cvUpdRunning -RollHeld $cvRollHeld
+                if ($cd.Start) {
+                    $why = & $blocked 'Update'
+                    if ($why) { $decisions.Add(@{ Job = 'Converge'; Action = 'Skipped'; Reason = "$why (the converge run for $cv waits)" }) }
+                    else { $d = & $start 'Update' $cd.Reason $false @{ EPS_UPDATE_MODE = 'Converge' }; $d.Job = 'Converge'; $d.Mode = 'Converge'; $decisions.Add($d) }
+                } elseif ($cd.Say) { $decisions.Add(@{ Job = 'Converge'; Action = 'NotDue'; Reason = "$($cd.Reason)" }) }
+            } catch { $decisions.Add(@{ Job = 'Converge'; Action = 'Skipped'; Reason = "the converge check failed: $((("$($_.Exception.Message)") -split "`n")[0])" }) }
+        }
         # SECIMG-1 (2.1.74, agreed with Invardia 2026-11-26): an image-only update marks eps.Setting 'update.secimg-refresh';
         # the support link then reads this install's security image releases from Invardia ONCE (it holds the install key -
         # this check does not read it) and clears the mark. The update starts the link itself; this is the fallback when
@@ -1158,11 +1841,24 @@ function Invoke-EpsTick {
                 }
             } catch { $decisions.Add(@{ Job = 'SecurityImages'; Action = 'Skipped'; Reason = "the security image check failed: $($_.Exception.Message)" }) }
         }
+        # 2.1.108 TICK-QUEUE-RETRY-1 (SUP-2026-00968): a queue post that timed out or got a 5xx is retried by the next tick -
+        # a warning ('queue retry:' in the run's text, platform-timeout at Invardia), the tick Succeeded; only the SAME queue
+        # post failing on 3 ticks in a row is a failed start (PartlyFailed, the queue named)
+        $retry = @()
+        if (@($decisions | Where-Object { $_.Action -eq 'StartFailed' -and (Test-EpsTransientQueueFailure "$($_.Reason)") }).Count) {
+            $prev = @(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ id = $runId } -Query "SELECT TOP (2) SummaryJson FROM eps.Run WHERE Job = N'Tick' AND RunId <> @id AND EndedAtUtc IS NOT NULL ORDER BY StartedAtUtc DESC") | ForEach-Object { "$($_.SummaryJson)" } } catch { })
+            foreach ($d in @($decisions | Where-Object { $_.Action -eq 'StartFailed' -and (Test-EpsTransientQueueFailure "$($_.Reason)") })) {
+                $n = Get-EpsTickQueueStreak -PreviousSummaries $prev -Job "$($d.Job)"
+                if ($n -lt 2) { $d.Action = 'StartRetry'; $d.Reason = "$($d.Reason) - retried by the next engine check ($($n + 1) of 3)"; $retry += $d }
+                else { $d.Reason = "$($d.Reason) - the queue post failed on 3 engine checks in a row" }
+            }
+        }
         $failed = @($decisions | Where-Object { $_.Action -eq 'StartFailed' }).Count
         $status = if ($failed) { 'PartlyFailed' } else { 'Succeeded' }
         # SUP-2026-00438 (Invardia 2026-11-07): the failed starts in words ("<job>: <reason>; ...") - the run record's
         # ErrorText, and its class (only queue-start timeouts = queue-start-timeout, a transient the next tick heals)
         $why = @($decisions | Where-Object { $_.Action -eq 'StartFailed' } | ForEach-Object { "$($_.Job): $($_.Reason)" }) -join '; '
+        if (-not $why -and $retry.Count) { $why = 'queue retry: ' + (@($retry | ForEach-Object { "$($_.Job): $($_.Reason)" }) -join '; ') }
         if ($why.Length -gt 1000) { $why = $why.Substring(0, 1000) }
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; s = $status; j = ($decisions | ConvertTo-Json -Compress -Depth 4); n = @($decisions | Where-Object { $_.Action -eq 'Started' }).Count; f = $failed; h = $(if ($why) { $why } else { $null }) } `
             -Query 'UPDATE eps.Run SET EndedAtUtc = SYSUTCDATETIME(), Status = @s, SummaryJson = @j, Applied = @n, Failed = @f, HeldReason = @h WHERE RunId = @id' | Out-Null

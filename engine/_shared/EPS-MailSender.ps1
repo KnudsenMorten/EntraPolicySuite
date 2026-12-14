@@ -11,6 +11,24 @@
 
 Set-StrictMode -Off
 
+function Resolve-EpsMailSenderAddress {
+    <# 2.1.104 MAIL-1 (owner 2026-10-09: "we must be able to define the name of the shared mailbox ... as parameter on the
+       scripts"). PURE. The sender address from -Sender, or from -MailboxName (local part) + -MailboxDomain; both given must
+       agree. Throws a plain reason. #>
+    param([string]$Sender = '', [string]$MailboxName = '', [string]$MailboxDomain = '')
+    $n = "$MailboxName".Trim(); $d = "$MailboxDomain".Trim().TrimStart('@')
+    if ($n -or $d) {
+        if (-not $n -or -not $d) { throw 'give -MailboxName AND -MailboxDomain (or the whole address as -Sender)' }
+        if ($n -notmatch '^[A-Za-z0-9._%+-]{1,64}$') { throw "-MailboxName '$n' is not a mailbox name (letters, digits and . _ % + -)" }
+        if ($d -notmatch '^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$') { throw "-MailboxDomain '$d' is not a domain" }
+        $built = "$n@$d"
+        if ("$Sender".Trim() -and "$Sender".Trim() -ne $built) { throw "-Sender '$Sender' and -MailboxName / -MailboxDomain ($built) differ - give one of them" }
+        return $built
+    }
+    if (-not "$Sender".Trim()) { throw 'give the sender: -Sender <address>, or -MailboxName <name> -MailboxDomain <domain>' }
+    "$Sender".Trim()
+}
+
 function Get-EpsMailSenderPlan {
     <#
     .SYNOPSIS
@@ -18,13 +36,16 @@ function Get-EpsMailSenderPlan {
         @{ Mailbox (or $null); Dehydrated; ServicePrincipals = @(@{ AppId }); Scopes = @(@{ Name; RecipientRestrictionFilter });
            Assignments = @(@{ Name; Role; CustomResourceScope; App/RoleAssignee }); GraphMailSendAssignmentIds = @() }
     #>
+    # 2.1.104 MAIL-1 ("the company names the mailbox - every name is a parameter", owner 2026-10-09): -MailboxDisplayName is
+    # the new shared mailbox's display name (default 'Entra Policy Suite'); its local part and domain are the -Sender address
     param([Parameter(Mandatory)][string]$Sender, [Parameter(Mandatory)][string]$AppId, [Parameter(Mandatory)][string]$ObjectId, [string]$DisplayName = 'id-eps-engine',
-          [Parameter(Mandatory)]$State)
+          [Parameter(Mandatory)]$State, [string]$MailboxDisplayName = 'Entra Policy Suite')
     if ($Sender -notmatch "^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$") { throw "-Sender '$Sender' is not a mail address" }
+    if (-not "$MailboxDisplayName".Trim() -or "$MailboxDisplayName".Length -gt 256 -or "$MailboxDisplayName" -match '[\x00-\x1f<>"]') { throw "-MailboxDisplayName '$MailboxDisplayName' is not a display name (1-256 characters, no < > "" or control characters)" }
     $steps = [System.Collections.Generic.List[object]]::new()
     if (-not $State.Mailbox) {
         $alias = ($Sender -split '@')[0]
-        $steps.Add([pscustomobject]@{ Cmdlet = 'New-Mailbox'; What = "create the shared mailbox $Sender (no licence)"; Parameters = @{ Shared = $true; Name = $alias; DisplayName = 'Entra Policy Suite'; Alias = $alias; PrimarySmtpAddress = $Sender } })
+        $steps.Add([pscustomobject]@{ Cmdlet = 'New-Mailbox'; What = "create the shared mailbox $Sender ('$("$MailboxDisplayName".Trim())', no licence)"; Parameters = @{ Shared = $true; Name = $alias; DisplayName = "$MailboxDisplayName".Trim(); Alias = $alias; PrimarySmtpAddress = $Sender } })
     }
     if ($State.Dehydrated) { $steps.Add([pscustomobject]@{ Cmdlet = 'Enable-OrganizationCustomization'; What = 'enable organization customization (a fresh Exchange organization refuses custom RBAC until then)'; Parameters = @{} }) }
     if (-not @($State.ServicePrincipals | Where-Object { "$($_.AppId)" -eq $AppId }).Count) {

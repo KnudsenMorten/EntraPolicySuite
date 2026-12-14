@@ -76,7 +76,16 @@ function Invoke-EpsTagPlan {
     $isUser = $ObjectType -eq 'User'
     $types = @{}
     foreach ($t in $TagTypes.Values) { if ($t.ObjectType -eq $ObjectType) { $types[$t.Name] = $t } }
-    $cards = @($Rules | Where-Object { $_ } | Sort-Object { [int]$_.Order })
+    # PRIORITY-1 (2.1.94, owner 2026-12-06: "the priority to match the order it is processed in the gui + grid mode"): the
+    # run order = Order, and on an equal Order the order the cards came in (Read-EpsTagRules: [Order], RuleId). Sort-Object
+    # alone keeps that tie only for a short list (its default sort is not stable), so the input position is the second key.
+    # Get-EpsRulePriority (EPS-Rules.ps1) uses the same two keys for the Priority the Rules page shows.
+    $seq = 0
+    $cards = @($Rules | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ I = ($seq++); C = $_ } } | Sort-Object { [int]$_.C.Order }, { $_.I } | ForEach-Object { $_.C })
+    # each card's priority = its place among the cards of its tag type in that order (disabled ones count too: the page
+    # shows them in their place) - named in the trace with the rule that won (the test run's "priority 2 of 5")
+    $prioOf = @{}; $prioN = @{}
+    foreach ($c in $cards) { $pk = "$($c.TagType)"; $prioN[$pk] = 1 + [int]$prioN[$pk]; $prioOf["$($c.RuleId)"] = $prioN[$pk] }
     # each card's conditions with their definition looked up ONCE per run (not once per object)
     $compiled = [System.Collections.Generic.Dictionary[object, object]]::new()   # keyed by the card itself (reference)
     foreach ($c in $cards) {
@@ -121,7 +130,10 @@ function Invoke-EpsTagPlan {
             if ($null -eq $hl) { $hl = [System.Collections.Generic.List[object]]::new(); $plan.Hits["$rid"] = $hl }
             if ($hl.Count -lt $hitMax) { $hl.Add(@($id, $name, $tt.Name, $value, $oldS, (-not $same))) }
         }
-        if ($tr) { $tr.Decisions.Add(@{ TagType = $tt.Name; Attribute = $attr; Current = $oldS; Wanted = $value; Reason = $reason; Persona = $persona; Action = $(if ($same) { 'NoChange' } else { 'Change' }) }) }
+        # PRIORITY-1: the rule(s) that decided it, each with its priority in its tag type at run time
+        if ($tr) { $tr.Decisions.Add(@{ TagType = $tt.Name; Attribute = $attr; Current = $oldS; Wanted = $value; Reason = $reason; Persona = $persona; Action = $(if ($same) { 'NoChange' } else { 'Change' })
+            RuleIds = @($ruleIds | Where-Object { $null -ne $_ -and "$_" -ne '' } | ForEach-Object { "$_" })
+            Priorities = @($ruleIds | Where-Object { $null -ne $_ -and "$_" -ne '' } | ForEach-Object { @{ RuleId = "$_"; Priority = [int]$prioOf["$_"]; Of = [int]$prioN[$tt.Name] } }) }) }
         if ($same) { $plan.Unchanged++; return }
         $plan.Changes.Add([pscustomobject]@{
             ObjectType = $ObjectType; ObjectId = $id; ObjectName = $name
@@ -276,9 +288,11 @@ function Get-EpsPlanSummary {
         Skipped = $Plan.Skipped.Count; ByValue = $byValue; ByRule = $byRule; Unavailable = $Plan.Unavailable
         # TRUST-1 point 3: what was left as it is, and the catalogue codes it raises (internal/errors/errors.json)
         UnknownTags = [int]$Plan.UnknownTags; FailedConditions = $(if ($Plan.Failed) { $Plan.Failed } else { @{} })
-        Codes = @(@(if ($Plan.Failed -and $Plan.Failed.Count) { 'eps-rule-0101' }) + @(if ([int]$Plan.UnknownTags -gt 0 -and @($Plan.Unavailable.Keys | Where-Object { "$_" -notlike 'the condition * failed' -and "$_" -notlike 'unknown condition type *' }).Count) { 'eps-src-0101' }))
+        # 2.1.108 GROUP-MISSING-RULE-1: an Entra group that does not exist is the rule's (eps-rule-0105, added by the tagging
+        # job), never a source not read - left out of eps-src-0101 and its Sources
+        Codes = @(@(if ($Plan.Failed -and $Plan.Failed.Count) { 'eps-rule-0101' }) + @(if ([int]$Plan.UnknownTags -gt 0 -and @($Plan.Unavailable.Keys | Where-Object { "$_" -notlike 'the condition * failed' -and "$_" -notlike 'unknown condition type *' -and "$_" -notlike "Entra group '*' does not exist*" }).Count) { 'eps-src-0101' }))
         # framework §8.16 MissingName: WHICH source was not read (a stable id), so Invardia keeps one item per source
-        Sources = @(@(foreach ($k in @($Plan.Unavailable.Keys)) { switch -Wildcard ("$k") { 'Exchange recipients*' { 'exchange-recipients' } 'Entra group*' { 'entra-group-members' } 'AD group*' { 'ad-group-snapshot' } 'the tenant licence list*' { 'sku-list' } } }) | Select-Object -Unique)
+        Sources = @(@(foreach ($k in @($Plan.Unavailable.Keys)) { if ("$k" -like "Entra group '*' does not exist*") { continue }; switch -Wildcard ("$k") { 'Exchange recipients*' { 'exchange-recipients' } 'Entra group*' { 'entra-group-members' } 'AD group*' { 'ad-group-snapshot' } 'the tenant licence list*' { 'sku-list' } } }) | Select-Object -Unique)
         FailedSample = $(if ($Plan.FailedSample) { $Plan.FailedSample } else { @{} })
         Matched = $(if ($Plan.Matched) { $Plan.Matched } else { @{} })
     }

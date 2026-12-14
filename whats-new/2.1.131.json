@@ -1,0 +1,34 @@
+{
+  "version": "2.1.131",
+  "date": "2026-12-14",
+  "type": "feature",
+  "summary": "A reused break-glass sign-in name never moves the protection to another user, and the switched-off bar follows your settings at once.",
+  "new": [
+    {
+      "title": "Reused break-glass sign-in name caught",
+      "text": "When a break-glass account's sign-in name now belongs to another user, the stored account stays protected and you get one High finding. Choose Keep the stored account, or Use the new account instead (SuperAdmin), on Tamper Detection."
+    },
+    {
+      "title": "Invardia sees the exact code you run",
+      "text": "The hourly status report tells Invardia exactly which code each part of your installation runs, also after a Microsoft base image patch."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Switched-off bar follows settings at once",
+      "text": "The bar that lists switched-off settings reads the setting values at every page load, so it is gone on the next page load after the setting is turned on."
+    },
+    {
+      "title": "Stale accounts: shorter refusal message",
+      "text": "Pro, stale identities: when a break-glass account cannot be checked, the message no longer shows the account's internal key. The key is kept in the run log."
+    },
+    {
+      "title": "Entra not-found answers read reliably",
+      "text": "When Entra says a user or group does not exist, Entra Policy Suite now recognizes it the same way every time."
+    },
+    {
+      "title": "Support changes marked in the change history",
+      "text": "A setting changed through the Invardia support link is recorded with the source support in the change history, never as a change made in the web app."
+    }
+  ]
+}

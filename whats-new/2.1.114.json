@@ -1,0 +1,34 @@
+{
+  "version": "2.1.114",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "Fewer stops and quieter alerts: only a change that cannot heal by itself waits for a review, and the tenant check is quieter and faster.",
+  "new": [
+    {
+      "title": "Faster tenant check",
+      "text": "Check the tenant reads Microsoft Graph in batches of 20, several at once."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Unused groups fill at once",
+      "text": "A group no policy or Intune object uses is filled without a safety stop. Since 2.1.111 this did not work."
+    },
+    {
+      "title": "Only changes that cannot heal wait",
+      "text": "Only a mass removal from a group a policy uses, emptying such a group, or a break-glass change waits. Additions are written, logged and can be undone."
+    },
+    {
+      "title": "Fewer Action needed mails",
+      "text": "At most one Action needed mail a day, listing every held change. A stop of every write in the tenant still mails at once."
+    },
+    {
+      "title": "Data quality alert",
+      "text": "The alert no longer warns about normal work. It warns when the objects read drop or jump, or failures rise, and says why."
+    },
+    {
+      "title": "Quieter Get started",
+      "text": "An empty group is no longer flagged. A break-glass account is no longer flagged for a password policy EPS cannot read."
+    }
+  ]
+}

@@ -1,0 +1,25 @@
+{
+  "version": "2.1.107",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "The web app no longer restarts while a busy page loads, and the identity report says when a device view's result is unknown.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Web app stays up while pages load",
+      "text": "A page now sends at most four requests at a time, so the web app's health check is not stuck behind them, and Azure waits longer before it restarts the web app. Updates apply this."
+    },
+    {
+      "title": "Unknown device views in the identity report",
+      "text": "When the device list could not be read, a device view says its result is unknown since the last read: in the menu, on the gap cards and in its export. It is never shown as nothing found."
+    },
+    {
+      "title": "Support link reports on by default",
+      "text": "The setup report, data health verdict and held-run records are on by default (Settings > Invardia support link). The setup report is sent; the other two once Invardia accepts them."
+    },
+    {
+      "title": "Switched-off bar shows only what matters",
+      "text": "The yellow bar lists only what someone switched off that normally runs, never a feature that is off by default. Hide it; it comes back when its list changes."
+    }
+  ]
+}

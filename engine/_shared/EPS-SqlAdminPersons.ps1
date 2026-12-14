@@ -24,7 +24,7 @@ function Get-EpsSqlAdminPersonCount {
     try {
         $rid = "/subscriptions/$SubscriptionId/resourcegroups/$ResourceGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$DbInitName".ToLowerInvariant()
         $name = $DbInitName.Replace("'", "''")
-        $sp = @(& $get "v1.0/servicePrincipals?`$filter=displayName eq '$name'&`$select=id,alternativeNames" | Where-Object { @($_.alternativeNames | ForEach-Object { "$_".ToLowerInvariant() }) -contains $rid })
+        $sp = @(& $get "v1.0/servicePrincipals?`$filter=$([uri]::EscapeDataString("displayName eq '$name'"))&`$select=id,alternativeNames" | Where-Object { @($_.alternativeNames | ForEach-Object { "$_".ToLowerInvariant() }) -contains $rid })
         if ($sp.Count -ne 1) { return (& $no "the database setup identity $DbInitName of this install was $(if ($sp.Count) { 'found more than once' } else { 'not found' }) in the directory") }
         $groups = @(& $get "v1.0/servicePrincipals/$($sp[0].id)/memberOf?`$select=id" | Where-Object { (& $type $_) -eq '#microsoft.graph.group' })
         if (-not $groups.Count) { return (& $no "the database setup identity is in no group - nothing to check (the install puts it in the SQL admin group)") }
@@ -93,7 +93,7 @@ function Get-EpsSupportSqlAdminCheck {
     $get = if ($Graph) { $Graph } else { { param($path) @(Invoke-EpsGraph -Path $path -All) } }
     try {
         $rid = "/subscriptions/$SubscriptionId/resourcegroups/$ResourceGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$DbInitName".ToLowerInvariant()
-        $sp = @(& $get "v1.0/servicePrincipals?`$filter=displayName eq '$($DbInitName.Replace("'", "''"))'&`$select=id,alternativeNames" | Where-Object { @($_.alternativeNames | ForEach-Object { "$_".ToLowerInvariant() }) -contains $rid })
+        $sp = @(& $get "v1.0/servicePrincipals?`$filter=$([uri]::EscapeDataString("displayName eq '$($DbInitName.Replace("'", "''"))'"))&`$select=id,alternativeNames" | Where-Object { @($_.alternativeNames | ForEach-Object { "$_".ToLowerInvariant() }) -contains $rid })
         if ($sp.Count -ne 1) { return @{ Checked = $false; Hits = @(); Reason = "the database setup identity $DbInitName was $(if ($sp.Count) { 'found more than once' } else { 'not found' }) - the Support app's PIM-for-Groups schedules were not read" } }
         $groups = @(& $get "v1.0/servicePrincipals/$($sp[0].id)/memberOf?`$select=id" | Where-Object { "$($_.'@odata.type')" -eq '#microsoft.graph.group' } | ForEach-Object { "$($_.id)" })
         if (-not $groups.Count) { return @{ Checked = $false; Hits = @(); Reason = 'the database setup identity is in no group - the Support app''s PIM-for-Groups schedules were not read' } }

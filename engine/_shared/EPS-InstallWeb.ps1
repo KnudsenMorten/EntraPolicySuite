@@ -7,6 +7,7 @@
 # the I/O is EPS-Arm / EPS-Graph / Invoke-EpsSetupSql, as in the other steps.
 
 Set-StrictMode -Off
+. (Join-Path $PSScriptRoot 'EPS-ArmList.ps1')   # 2.1.125: Get-EpsArmList - every page of an ARM list
 $script:EpsWeb = @{
     Scope = 'user_impersonation'
     SessionHours = 8
@@ -404,6 +405,16 @@ function Remove-EpsRetiredFrontKey {
     param([Parameter(Mandatory)]$Ctx)
     $n = $Ctx.Names; $kv = "https://$("$($n.KeyVault)".ToLowerInvariant()).vault.azure.net"
     $say = { param($c, $t) Write-Host "  $t" -ForegroundColor $c }
+    # IN-VNET-1 (owner 2026-12-07): a PRIVATE install's vault answers its data plane only inside the network - this machine
+    # never calls it. Whether the old key is there is read through ARM (management plane); a key found is LEFT and said
+    # (harmless: no identity holds a role on it since 2.1.35) - nothing is deleted from here
+    if ($Ctx.Network -and $Ctx.Network.Private) {
+        $kp = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.KeyVault/vaults/$($n.KeyVault)/keys/$($script:EpsWeb.KeyName)"
+        $k = try { Invoke-EpsArm -Path $kp -ApiVersion $script:EpsWeb.KvApi -AllowNotFound } catch { $null }
+        if (-not $k) { return @{ State = 'none'; Line = 'the old sign-in front key: none' } }
+        & $say 'Yellow' "note     the old sign-in front key '$($script:EpsWeb.KeyName)' is left in $($n.KeyVault) (harmless: no identity holds a role on it). A private vault's keys are reached only from inside your network - a Key Vault Administrator there may delete it"
+        return @{ State = 'left'; Line = 'left (private vault)' }
+    }
     try {
         $h = @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://vault.azure.net')" }
         $g = & $script:EpsHttp 'GET' "$kv/keys/$($script:EpsWeb.KeyName)?api-version=7.4" $h $null
@@ -424,7 +435,7 @@ function Remove-EpsWebKeyVaultRights {
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$VaultPath)
     $wp = "$($Ctx.Identities.WebIdentity.PrincipalId)"
     if (-not $wp) { return }
-    $list = { @(@((Invoke-EpsArm -Path "$VaultPath/providers/Microsoft.Authorization/roleAssignments?`$filter=principalId eq '$wp'" -ApiVersion $script:EpsApi.rbac -AllowNotFound).value) | Where-Object { $_ -and "$($_.properties.principalId)" -eq $wp -and ("$($_.properties.scope)" -like "$VaultPath*" -or "$($_.id)" -like "$VaultPath*") }) }
+    $list = { @(@(@(Get-EpsArmList -Path "$VaultPath/providers/Microsoft.Authorization/roleAssignments?`$filter=principalId eq '$wp'" -ApiVersion $script:EpsApi.rbac -AllowNotFound)) | Where-Object { $_ -and "$($_.properties.principalId)" -eq $wp -and ("$($_.properties.scope)" -like "$VaultPath*" -or "$($_.id)" -like "$VaultPath*") }) }
     foreach ($ra in (& $list)) { [void](Invoke-EpsArm -Method DELETE -Path "$($ra.id)" -ApiVersion $script:EpsApi.rbac -AllowNotFound); Write-Host "  removed  $($Ctx.Names.WebIdentity): its Key Vault right at $(("$($ra.properties.scope)" -split '/providers/')[-1]) (2.1.35: the web identity holds no Key Vault right)" -ForegroundColor Yellow }
     $left = @(& $list)
     if ($left.Count) { throw "the web identity $($Ctx.Names.WebIdentity) still holds $($left.Count) Key Vault role assignment(s) after the removal - run the install again" }
@@ -446,10 +457,19 @@ function Invoke-EpsWebAppStep {
     # 2.1.36: the platform refuses a sign-in config whose setting the app does not hold yet (AuthConfigSecretRefNotFound,
     # internal 2026-11-14) - an EXISTING app gets the setting first, then the sign-in config (while its old front still
     # runs), then the new shape; a NEW app is made first (with the setting), then its sign-in config
-    $authBody = New-EpsWebAuthConfigBody -TenantId $Ctx.TenantId -ClientId $Ctx.Web.ClientId -StorageAccount $n.Storage -WebIdentityId $Ctx.Identities.WebIdentity.Id
+    # 2.1.115 (SECURITY-BASELINE-1 v2 point 2): allowedAudiences follow the registration's access token version, READ first
+    $atv = Get-EpsWebAccessTokenVersion -Tag "eps-install-$($n.Suffix)" -ClientId $Ctx.Web.ClientId
+    Write-Host "  sign-in: $((Get-EpsWebAllowedAudiences -ClientId $Ctx.Web.ClientId -AccessTokenVersion $atv).Line)" -ForegroundColor Gray
+    $authBody = New-EpsWebAuthConfigBody -TenantId $Ctx.TenantId -ClientId $Ctx.Web.ClientId -StorageAccount $n.Storage -WebIdentityId $Ctx.Identities.WebIdentity.Id -AccessTokenVersion $atv
     $had = Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { 10 })
     # WEBAPP-ALWAYSON-APPLY-1 (2.1.89): a re-run keeps the running app's tags, replicas and size (-Existing)
     $body = New-EpsBuiltInWebAppBody -Ctx $Ctx -Image "$($n.Registry).azurecr.io/$($n.Image):$($Ctx.Version)" -ClientId $Ctx.Web.ClientId -Existing $had
+    # 2.1.111 CUSTOMER-TRUST-LAYER-1 (reviewers A L6 / B M2): a re-run keeps the web app's own copy of the customer's root
+    # certificates (its stored value, checked again, the same mount) - nothing drops before the updater runs; no layer = no change
+    if ($had -and (Get-Command Add-EpsCustomerTrustKeepWeb -ErrorAction SilentlyContinue)) {
+        $kw = Add-EpsCustomerTrustKeepWeb -Body $body -Existing $had -AppPath $appPath -VaultName "$($n.KeyVault)"
+        $body = $kw.Body; if ($kw.Line) { Write-Host "  $($kw.Line)" -ForegroundColor $(if ($kw.Line -like 'WARNING*') { 'Yellow' } else { 'Gray' }) }
+    }
     if ($had) {
         [void](Set-EpsWebFicSetting -AppPath $appPath -WebClientId "$($Ctx.Identities.WebIdentity.ClientId)")
         [void](Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { 10 }))
@@ -496,6 +516,27 @@ $script:EpsWeb.BlobDataRole   = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'     # Sto
 $script:EpsWeb.FicSecretName  = 'override-use-mi-fic-assertion-client-id'  # lowercase: the App Service name fails on Container Apps
 $script:EpsWeb.AuthApi        = '2024-10-02-preview'                       # the token store with a managed identity
 $script:EpsWeb.AppPort        = 8080
+# 2.1.107 PROBE-TOLERANCE (the owner hit it on internal 2026-12-08: probes with a 3 s timeout and 3 misses restarted the web
+# app while the Home page's calls ran - reason ProbeFailure, "The app is restarting", in a loop). The ONE place the web app's
+# probe values live: the install's body (New-EpsBuiltInWebAppBody) and the update's converge (Set-EpsWebProbeValues,
+# EPS-UpdateApply.ps1) both read them here. 10 s timeout x 6 misses = about a minute before a restart; readiness waits 5 s
+# for PowerShell to start. ROLLBACK-SAFE (Invardia 2026-12-08): the path stays '/healthz' on port 8080, as in every earlier
+# version - an image rolled back to any older version still answers the probes; only the timing changes.
+$script:EpsWebProbePath = '/healthz'
+$script:EpsWebProbeValues = [ordered]@{
+    Liveness  = [ordered]@{ initialDelaySeconds = 5; periodSeconds = 10; timeoutSeconds = 10; failureThreshold = 6 }
+    Readiness = [ordered]@{ initialDelaySeconds = 5; periodSeconds = 10; timeoutSeconds = 10; failureThreshold = 6 }
+}
+
+function Get-EpsWebProbes {
+    <# PURE. The web app's two probes (Liveness, Readiness) on $script:EpsWebProbePath at -Port, with $script:EpsWebProbeValues. #>
+    param([int]$Port = $script:EpsWeb.AppPort)
+    foreach ($t in 'Liveness', 'Readiness') {
+        $v = $script:EpsWebProbeValues[$t]
+        [ordered]@{ type = $t; httpGet = [ordered]@{ path = $script:EpsWebProbePath; port = $Port; scheme = 'HTTP' }
+            initialDelaySeconds = $v.initialDelaySeconds; periodSeconds = $v.periodSeconds; failureThreshold = $v.failureThreshold; timeoutSeconds = $v.timeoutSeconds }
+    }
+}
 
 function New-EpsBuiltInWebAppBody {
     <#
@@ -513,9 +554,9 @@ function New-EpsBuiltInWebAppBody {
     $n = $Ctx.Names; $w = $Ctx.Identities.WebIdentity
     $fqdn = "$($n.SqlServer).database.windows.net"
     $kept = Get-EpsWebAppKept -Existing $Existing -AlwaysOn $Ctx.WebAppAlwaysOn
+    [void](Set-EpsIuCodeTagFromImage -Tags $kept.Tags -Image $Image)   # 2.1.124: the kept invardia-code-version follows the code it runs
     $envId = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($n.Environment)"
     $port = $script:EpsWeb.AppPort
-    $probe = { param($t) [ordered]@{ type = $t; httpGet = [ordered]@{ path = '/healthz'; port = $port; scheme = 'HTTP' }; initialDelaySeconds = 3; periodSeconds = 10; failureThreshold = 3; timeoutSeconds = 3 } }
     $e = { param([hashtable]$h) @($h.Keys | Sort-Object | ForEach-Object { [ordered]@{ name = $_; value = "$($h[$_])" } }) }
     [ordered]@{
         location = $Ctx.Location; tags = $kept.Tags
@@ -527,7 +568,7 @@ function New-EpsBuiltInWebAppBody {
                 secrets = @(@{ name = $script:EpsWeb.FicSecretName; value = "$($w.ClientId)" }) }
             template = [ordered]@{
                 containers = @(
-                    [ordered]@{ name = 'eps'; image = $Image; resources = $kept.Resources; probes = @((& $probe 'Liveness'), (& $probe 'Readiness'))
+                    [ordered]@{ name = 'eps'; image = $Image; resources = $kept.Resources; probes = @(Get-EpsWebProbes -Port $port)
                         env = & $e @{ EPS_JOB = 'Web'; EPS_SQL_CONNECTION = "Server=tcp:$fqdn,1433;Database=$($n.Database);Encrypt=True;TrustServerCertificate=False;Connection Timeout=30"
                             EPS_TENANT_ID = $Ctx.TenantId; EPS_STORAGE_ACCOUNT = $n.Storage; EPS_WEB_CLIENT_ID = $ClientId; EPS_WEB_PORT = $port; EPS_WEB_LISTEN = 'all'; EPS_ManagedIdentityClientId = $w.ClientId } }
                 )
@@ -602,6 +643,8 @@ function Merge-EpsKeptJobBody {
     if ($et) { foreach ($p in @(if ($et -is [System.Collections.IDictionary]) { $et.Keys } else { $et.PSObject.Properties.Name })) { $tags["$p"] = "$(if ($et -is [System.Collections.IDictionary]) { $et[$p] } else { $et.$p })" } }
     foreach ($k in @($Body.tags.Keys)) { $tags["$k"] = "$($Body.tags[$k])" }
     $Body.tags = $tags
+    # 2.1.124: invardia-code-version follows the code the body runs (a re-put on a new version never leaves the old one behind)
+    [void](Set-EpsIuCodeTagFromImage -Tags $tags -Image "$(@(@($Body.properties.template.containers) | Where-Object { $_ -and "$($_.name)" -eq 'eps' })[0].image)")
     # SIZING-1 b / CONVERGE-DEFAULTS (2.1.92): a job with a VALID invardia-sizing-override keeps its size exactly - also below
     # the release default (a malformed value is ignored: the job follows the default, raise-only)
     $pin = Get-EpsSizingOverride -Value "$($tags[$script:EpsSizingOverrideTag])"
@@ -612,6 +655,41 @@ function Merge-EpsKeptJobBody {
             else { $c.resources = Merge-EpsKeptResources -Default $c.resources -Existing $ec.resources }
         }
     }
+    $Body
+}
+
+function Set-EpsIuCodeTagFromImage {
+    <# PURE. 2.1.124 (found live on internal 2026-12-13): a tag set that carries invardia-code-version gets the code version the
+       image names (<repo>:<version> or <repo>:<version>-iu<n>); a digest reference or any other tag = the value stays. A set
+       without that tag is left as it is (the image-update converge writes it). Changes -Tags in place; returns it. #>
+    param([System.Collections.IDictionary]$Tags, [AllowEmptyString()][string]$Image = '')
+    if (-not $Tags -or -not $Tags.Contains('invardia-code-version')) { return $Tags }
+    if ("$Image" -notmatch '@sha256:' -and "$Image" -match ':([A-Za-z0-9_][A-Za-z0-9._-]{0,127})$' -and $Matches[1] -match '^(\d+\.\d+\.\d+(\.\d+)?)(-iu\d+)?$') { $Tags['invardia-code-version'] = $Matches[1] }
+    $Tags
+}
+
+function Merge-EpsKeptIuTags {
+    <# PURE. 2.1.124 (found live on internal 2026-12-13: the 2.1.123 update re-put caj-eps-dbinit with a fresh tags object and
+       its invardia-image / invardia-code-version were gone - the shared image-update job then refused the set): a job or app
+       body that is PUT over an existing resource keeps every invardia-* tag the resource has (-Existing = as ARM read it;
+       $null = a new resource, the body as made). A tag the body sets itself wins; invardia-code-version then follows the code
+       the body's 'eps' container runs (Set-EpsIuCodeTagFromImage). Returns the body.
+       2.1.125 review: EVERY tag the resource has is kept (the customer's own too), as Merge-EpsKeptJobBody does - a tag the
+       body sets wins. 2.1.125 (-IuTags, the roll's same-write rule): invardia-image = eps and invardia-code-version = the code
+       the body's image names are SET in this write even when the resource did not carry them yet (a digest = the code tag kept). #>
+    param([Parameter(Mandatory)]$Body, $Existing, [switch]$IuTags)
+    $et = if ($Existing) { $Existing.tags } else { $null }
+    if (-not $et -and -not $IuTags) { return $Body }
+    $tags = [ordered]@{}
+    if ($et) { foreach ($p in @(if ($et -is [System.Collections.IDictionary]) { $et.Keys } else { $et.PSObject.Properties.Name })) { $tags["$p"] = "$(if ($et -is [System.Collections.IDictionary]) { $et[$p] } else { $et.$p })" } }
+    if ($Body.tags) { foreach ($k in @(if ($Body.tags -is [System.Collections.IDictionary]) { $Body.tags.Keys } else { $Body.tags.PSObject.Properties.Name })) { $tags["$k"] = "$(if ($Body.tags -is [System.Collections.IDictionary]) { $Body.tags[$k] } else { $Body.tags.$k })" } }
+    $img = "$(@(@($Body.properties.template.containers) | Where-Object { $_ -and "$($_.name)" -eq 'eps' })[0].image)"
+    if ($IuTags) {
+        $tags['invardia-image'] = 'eps'
+        if (-not $tags.Contains('invardia-code-version') -and "$img" -notmatch '@sha256:' -and "$img" -match ':([A-Za-z0-9_][A-Za-z0-9._-]{0,127})$' -and $Matches[1] -match '^(\d+\.\d+\.\d+(\.\d+)?)(-iu\d+)?$') { $tags['invardia-code-version'] = $Matches[1] }
+    }
+    [void](Set-EpsIuCodeTagFromImage -Tags $tags -Image $img)
+    $Body.tags = $tags
     $Body
 }
 
@@ -634,20 +712,44 @@ function Get-EpsSizingOverride {
     @{ Set = $true; Valid = $true; Cpu = $c; Memory = "$($m.ToString($ci))Gi" }
 }
 
+function Get-EpsWebAllowedAudiences {
+    <#
+      PURE. 2.1.115 (framework SECURITY-BASELINE-1 v2 point 2): the built-in sign-in's allowedAudiences from the registration's
+      api.requestedAccessTokenVersion, read first. null / 1 = api://<client id> ONLY (the bare client id is an ID token's
+      audience); 2 = api://<client id> AND the bare client id (a v2 access token's aud IS the bare client id) - kept and said.
+      The app's own check refuses an ID token in every case (no scp; idtyp + role + no nonce for applications).
+      -> @{ Audiences; Line }.
+    #>
+    param([Parameter(Mandatory)][string]$ClientId, [AllowNull()][AllowEmptyString()]$AccessTokenVersion)
+    if ("$AccessTokenVersion".Trim() -eq '2') { return @{ Audiences = @("api://$ClientId", $ClientId); Line = 'allowedAudiences keeps the bare client id: v2 access tokens' } }
+    @{ Audiences = @("api://$ClientId"); Line = "allowedAudiences = api://<client id> only (access token version $(if ("$AccessTokenVersion".Trim()) { "$AccessTokenVersion".Trim() } else { 'not set = 1' }))" }
+}
+
+function Get-EpsWebAccessTokenVersion {
+    # the registration's api.requestedAccessTokenVersion (2, 1 or $null), read by its tag - only the registration of -ClientId
+    param([Parameter(Mandatory)][string]$Tag, [Parameter(Mandatory)][string]$ClientId)
+    $reg = Find-EpsWebAppRegistration -Tag $Tag
+    if (-not $reg -or "$($reg.appId)" -ne $ClientId) { return $null }
+    $reg.api.requestedAccessTokenVersion
+}
+
 function New-EpsWebAuthConfigBody {
     <#
       PURE. authConfigs/current (api 2024-10-02-preview) - the body proven at internal 2026-11-14, as PIM's: sign-in
       required on every path (a browser goes to Entra, anything else gets 401), the Entra v2.0 issuer, the registration's
       own client id with the web identity as its credential, the app's own scope requested so the access token EPS
       verifies comes back, the session 8 h, the token store in the install's storage account through the web identity.
+      2.1.115: -AccessTokenVersion (the registration's api.requestedAccessTokenVersion) decides allowedAudiences
+      (Get-EpsWebAllowedAudiences).
     #>
-    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$ClientId, [Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$WebIdentityId)
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$ClientId, [Parameter(Mandatory)][string]$StorageAccount, [Parameter(Mandatory)][string]$WebIdentityId,
+          [Parameter(Mandatory)][AllowNull()][AllowEmptyString()]$AccessTokenVersion)
     [ordered]@{ properties = [ordered]@{
         platform = [ordered]@{ enabled = $true }
         globalValidation = [ordered]@{ unauthenticatedClientAction = 'RedirectToLoginPage'; redirectToProvider = 'azureactivedirectory' }
         identityProviders = [ordered]@{ azureActiveDirectory = [ordered]@{ enabled = $true
             registration = [ordered]@{ clientId = $ClientId; clientSecretSettingName = $script:EpsWeb.FicSecretName; openIdIssuer = "https://login.microsoftonline.com/$TenantId/v2.0" }
-            validation = [ordered]@{ allowedAudiences = @("api://$ClientId", $ClientId) }
+            validation = [ordered]@{ allowedAudiences = @((Get-EpsWebAllowedAudiences -ClientId $ClientId -AccessTokenVersion $AccessTokenVersion).Audiences) }
             login = [ordered]@{ loginParameters = @("scope=openid profile email offline_access api://$ClientId/$($script:EpsWeb.Scope)", 'prompt=select_account') } } }   # owner 2026-11-14: "many places we use an admin account, not the office user that the admin is logged in with" - Entra always shows the account picker
         login = [ordered]@{
             cookieExpiration = [ordered]@{ convention = 'FixedTime'; timeToExpiration = ('{0:00}:00:00' -f [int]$script:EpsWeb.SessionHours) }
@@ -828,6 +930,16 @@ function Set-EpsWebFicSetting {
     $true
 }
 
+function New-EpsBuiltInSwitchBody {
+    <# PURE. 2.1.126 (review follow-up of 2.1.125): the body the updater's sign-in switch re-puts (Invoke-EpsBuiltInAuthConverge) -
+       New-EpsBuiltInWebAppBody for the image the app runs now, with the eps container's env IU_IMAGE_DIGEST kept true to that image
+       (Update-EpsIuDigestEnv, UPDATE-NOTICE-1 pt 2): <repo>@sha256:<hex> = IU_IMAGE_DIGEST sha256:<hex>; a tag image = none. #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Image, [Parameter(Mandatory)][string]$ClientId, $Existing)
+    $b = New-EpsBuiltInWebAppBody -Ctx $Ctx -Image $Image -ClientId $ClientId -Existing $Existing
+    if (Get-Command Update-EpsIuDigestEnv -ErrorAction SilentlyContinue) { [void](Update-EpsIuDigestEnv -Container @($b.properties.template.containers)[0] -Image $Image) }
+    $b
+}
+
 function Invoke-EpsBuiltInAuthConverge {
     <#
       2.1.35, the UPDATER (Contributor on the install's resource group; no role-assignment write, no registration write):
@@ -854,7 +966,7 @@ function Invoke-EpsBuiltInAuthConverge {
         $fics = @(Invoke-EpsGraph -Path "v1.0/applications/$($reg.id)/federatedIdentityCredentials" -All)
         $contPath = "$rg/providers/Microsoft.Storage/storageAccounts/$($n.Storage)/blobServices/default/containers/$($script:EpsWeb.TokenContainer)"
         $cont = Invoke-EpsArm -Path $contPath -ApiVersion $script:EpsApi.st -AllowNotFound
-        $ras = if ($cont) { @((Invoke-EpsArm -Path "$contPath/providers/Microsoft.Authorization/roleAssignments?`$filter=atScope()" -ApiVersion $script:EpsApi.rbac).value) } else { @() }
+        $ras = if ($cont) { @(@(Get-EpsArmList -Path "$contPath/providers/Microsoft.Authorization/roleAssignments?`$filter=atScope()" -ApiVersion $script:EpsApi.rbac)) } else { @() }
         $pid0 = "$($wi.properties.principalId)"
         $ready = Get-EpsBuiltInAuthReadiness -Registration $reg -Fqdn $fqdn -Fics $fics -FicSpec (Get-EpsFicSpec -TenantId $TenantId -PrincipalId $pid0) -ContainerExists ([bool]$cont) -RoleAssignments $ras -WebPrincipalId $pid0 -BlobRoleId $script:EpsWeb.BlobDataRole
         if (-not $ready.Ready) { return @{ State = 'waiting'; Lines = @("sign-in: still the sign-in front - Microsoft's built-in sign-in waits for: $($ready.Missing -join '; '). One install run (or Invardia support) makes them; nothing changed") } }
@@ -867,14 +979,14 @@ function Invoke-EpsBuiltInAuthConverge {
         $app = Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $PollSeconds
         [void](Set-EpsWebFicSetting -AppPath $appPath -WebClientId "$($wi.properties.clientId)")
         $app = Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $PollSeconds
-        [void](Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path "$appPath/authConfigs/current" -ApiVersion $script:EpsWeb.AuthApi -Body (New-EpsWebAuthConfigBody -TenantId $TenantId -ClientId "$($reg.appId)" -StorageAccount $n.Storage -WebIdentityId "$($wi.id)") })
+        [void](Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path "$appPath/authConfigs/current" -ApiVersion $script:EpsWeb.AuthApi -Body (New-EpsWebAuthConfigBody -TenantId $TenantId -ClientId "$($reg.appId)" -StorageAccount $n.Storage -WebIdentityId "$($wi.id)" -AccessTokenVersion $reg.api.requestedAccessTokenVersion) })
         $app = Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $PollSeconds
-        $put = Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path $appPath -ApiVersion $script:EpsApi.aca -Body (New-EpsBuiltInWebAppBody -Ctx $ctx -Image $img -ClientId "$($reg.appId)" -Existing $app) }
+        $put = Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path $appPath -ApiVersion $script:EpsApi.aca -Body (New-EpsBuiltInSwitchBody -Ctx $ctx -Image $img -ClientId "$($reg.appId)" -Existing $app) }
         for ($i = 0; "$($put.properties.provisioningState)" -in 'InProgress', 'Updating', '' -and $i -lt 40; $i++) { Start-Sleep -Seconds $PollSeconds; $put = Invoke-EpsArm -Path $appPath -ApiVersion $script:EpsApi.aca }
         $back = Get-EpsWebSigninMode -App $put -AuthConfig (Invoke-EpsArm -Path "$appPath/authConfigs/current" -ApiVersion $script:EpsWeb.AuthApi -AllowNotFound)
         if ($back -ne 'builtin' -or "$($put.properties.provisioningState)" -ne 'Succeeded') { return @{ State = 'error'; Lines = @("WARNING sign-in: the switch to Microsoft's built-in sign-in reads back '$back' (provisioning $($put.properties.provisioningState)) - the next update run tries again") } }
         $proof = Test-EpsBuiltInSigninAnswers -Fqdn $fqdn -WaitSeconds $WaitSeconds -PollSeconds $PollSeconds
         if (-not $proof.Ok) { return @{ State = 'error'; Lines = @("WARNING sign-in: switched to Microsoft's built-in sign-in, but $($proof.Reason)") } }
-        @{ State = 'switched'; Lines = @("sign-in: switched from the sign-in front to Microsoft's built-in sign-in (one container, $(("$img" -split '/')[-1])); read back; $($proof.Reason)") }
+        @{ State = 'switched'; Lines = @("sign-in: switched from the sign-in front to Microsoft's built-in sign-in (one container, $(("$img" -split '/')[-1])); read back; $($proof.Reason); $((Get-EpsWebAllowedAudiences -ClientId "$($reg.appId)" -AccessTokenVersion $reg.api.requestedAccessTokenVersion).Line)") }
     } catch { @{ State = 'error'; Lines = @("WARNING sign-in: $((("$($_.Exception.Message)") -split "`n")[0]) - the next update run tries again") } }
 }

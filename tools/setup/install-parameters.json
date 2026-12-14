@@ -73,6 +73,20 @@
       "help": "The resource group; created when it does not exist. Empty: rg-eps for a new install, or rg-entrapolicysuite when an install made before 2.0.55 is there."
     },
     {
+      "key": "edition",
+      "parameter": "-Edition",
+      "page": "target",
+      "type": "enum",
+      "options": [
+        "Community",
+        "Trial",
+        "Pro"
+      ],
+      "required": false,
+      "default": "",
+      "help": "Community, Trial or Pro. Empty: what the downloaded copy installs (GitHub: Community; invardia.com: Pro). Trial installs the 60-day trial of Pro the same way as Pro; the license arrives by itself after the install. After the trial the Pro features switch off and the install goes on as Community; nothing is deleted. A re-run keeps the edition the install has."
+    },
+    {
       "key": "statePath",
       "parameter": "-StatePath",
       "page": "advanced",
@@ -129,6 +143,22 @@
       "help": "An enrollment key from Invardia (ek-...). The install hands it to its own update job as a protected job secret; the first update run claims the install key with it, stores the key in the install's Key Vault and removes the job secret. Never shown or logged."
     },
     {
+      "key": "askEnrollmentKey",
+      "parameter": "-AskEnrollmentKey",
+      "page": "advanced",
+      "type": "bool",
+      "default": false,
+      "help": "Ask for the enrollment key (hidden input) instead of typing it on the command line, so it is not kept in the shell's history. The key can also come from -EnrollmentKeyFile or the environment variable EPS_ENROLLMENT_KEY."
+    },
+    {
+      "key": "enrollmentKeyFile",
+      "parameter": "-EnrollmentKeyFile",
+      "page": "advanced",
+      "type": "string",
+      "default": "",
+      "help": "A file that holds only the enrollment key (instead of -EnrollmentKey on the command line)."
+    },
+    {
       "key": "updateRing",
       "parameter": "-UpdateRing",
       "page": "advanced",
@@ -158,7 +188,7 @@
       "page": "network",
       "type": "bool",
       "default": false,
-      "help": "Off (default): the web app has a public address behind the Entra sign-in; the database, Key Vault, job queues and registry use their public endpoints, protected by Entra sign-in and managed identities. On: everything runs in your virtual network - the Container Apps environment has no public address (the web app is reachable from your network only), and the database, Key Vault, job queues and registry (Premium) are created with public access off and reached through private endpoints and private DNS zones. Run a private install from a machine inside your network."
+      "help": "Off (default): the web app has a public address behind the Entra sign-in; the database, Key Vault, job queues and registry use their public endpoints, protected by Entra sign-in and managed identities. On: everything runs in your virtual network - the Container Apps environment has no public address (the web app is reachable from your network only), and the database, Key Vault, job queues and registry (Premium) are created with public access off and reached through private endpoints and private DNS zones. The machine that runs the install needs no line of sight into your network: the DNS check and the database steps run inside it as one-time jobs, through Azure Resource Manager."
     },
     {
       "key": "vnetId",
@@ -361,6 +391,14 @@
       "help": "The Support app's starting level: troubleshoot (read only), setup (read, plus admin only during an open support session of at most 8 hours), or none. Used only with -SupportAppId."
     },
     {
+      "key": "supportGrantsSubscription",
+      "parameter": "-SupportGrantsSubscription",
+      "page": "advanced",
+      "type": "bool",
+      "default": false,
+      "help": "Only for an install run through the Invardia Support app with support level setup, when you gave the Support app User Access Administrator at a parent scope: it grants itself Contributor on this subscription for this run only and removes it again at the end, read back each time. Off by default."
+    },
+    {
       "key": "connectToInvardia",
       "parameter": "-ConnectToInvardia",
       "page": "advanced",
@@ -390,6 +428,41 @@
       "required": false,
       "default": false,
       "help": "Continue an interrupted install with the same values: finished steps are skipped. Refused when there is no interrupted install."
+    },
+    {
+      "key": "mailboxName",
+      "parameter": "-MailboxName",
+      "page": "advanced",
+      "type": "string",
+      "required": false,
+      "default": "",
+      "help": "A new install only (no alert mail set up yet): the name of the shared mailbox the alerts are sent from, with the right to send as that mailbox only (Exchange admin rights needed). Empty: eps-alerts. An install whose alert mail is set up is left as it is."
+    },
+    {
+      "key": "mailboxDomain",
+      "parameter": "-MailboxDomain",
+      "page": "advanced",
+      "type": "string",
+      "required": false,
+      "default": "",
+      "help": "A verified domain of your tenant for that mailbox. Empty: the domain of your own sign-in."
+    },
+    {
+      "key": "alertRecipients",
+      "parameter": "-AlertRecipients",
+      "page": "advanced",
+      "type": "stringList",
+      "default": [],
+      "help": "Who receives the alert mails. Empty: you."
+    },
+    {
+      "key": "skipMailSender",
+      "parameter": "-SkipMailSender",
+      "page": "advanced",
+      "type": "bool",
+      "required": false,
+      "default": false,
+      "help": "Do not set up the alert mail sender now; run Initialize-EpsMailSender.ps1 later."
     }
   ],
   "requiredRights": [

@@ -1,0 +1,50 @@
+{
+  "version": "2.1.110",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "Home opens in about a second, Conditional Access shows what differs from its template, and group work takes far fewer clicks.",
+  "new": [
+    {
+      "title": "Home opens at once",
+      "text": "Home's numbers are worked out after each run and kept, so the page opens in about a second. Each tile shows when its number was last updated."
+    },
+    {
+      "title": "See what differs from the template",
+      "text": "\"differs\" on the Conditional Access list opens each setting that differs, the template's value, yours and what to do, with a button to make it like the template."
+    },
+    {
+      "title": "Accept a break-glass finding",
+      "text": "A SuperAdmin can accept a break-glass finding for 90 days with a reason. It comes back by itself when the policy changes."
+    },
+    {
+      "title": "Delete groups nothing uses",
+      "text": "Groups that no policy or Intune assignment uses can be ticked and deleted together. Each is saved first and can be restored for 30 days."
+    },
+    {
+      "title": "A held run can be released from Guards",
+      "text": "When a guard holds a run, a SuperAdmin can release it from the Guards view. This is now on by default."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Fewer break-glass false alarms",
+      "text": "A policy that cannot reach the break-glass accounts, such as one for a single service account or one that only blocks device code flow, is no longer reported."
+    },
+    {
+      "title": "Select many groups at once",
+      "text": "Group actions take any number of groups, \"Select all shown\" ticks every row the filter shows, and ticking a row no longer jumps to the top."
+    },
+    {
+      "title": "Used groups are managed",
+      "text": "A group a policy or Intune assignment uses is managed even when its name does not follow the naming. It keeps its name."
+    },
+    {
+      "title": "Named locations with the same name",
+      "text": "When two named locations share a name, the run no longer fails. Operations > Named locations lists the duplicate with a button to remove it."
+    },
+    {
+      "title": "Invardia support can change diagnostic settings",
+      "text": "During an open support session, Invardia support can change a short, fixed list of diagnostic settings. Every change is logged and mailed to your admins."
+    }
+  ]
+}

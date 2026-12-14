@@ -1,0 +1,21 @@
+{
+  "version": "2.1.106",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "Rights that are not needed are no longer shown as missing, the identity report keeps its readable columns, and the service-tag named locations read Microsoft's file again.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Write rights not needed in Preview",
+      "text": "A tagging write right is needed only when something writes. In Preview, or with the feature off, Optional components and the rights check say not needed instead of missing. A right you still hold is kept."
+    },
+    {
+      "title": "Identity report without Exchange or Intune",
+      "text": "When Exchange or Intune refuses the engine, the identity report is still written. Only the mailbox type or device columns keep their last read values, with that date, for up to 7 days; after that they show as unknown."
+    },
+    {
+      "title": "Service-tag named locations",
+      "text": "The named-locations job reads Microsoft's published service-tag file again. When no service-tag source can be read, nothing is changed and the run says so with its own code."
+    }
+  ]
+}

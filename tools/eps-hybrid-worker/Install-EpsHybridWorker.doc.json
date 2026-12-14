@@ -68,6 +68,15 @@
     {
       "target": "the worker",
       "action": "create",
+      "object": "Windows Firewall rule 'Entra Policy Suite Hybrid Worker - metadata service block' (outbound, Azure VM only)",
+      "permission": "blocks the instance metadata service (169.254.169.254, TCP 80) for every account except SYSTEM and the gMSA; read back after writing; the hourly update applies it again and shows its state (applied, missing or failed) on the Hybrid worker page",
+      "scope": "the worker machine",
+      "why": "only the worker's own accounts get a token of the server's managed identity",
+      "undo": "-Remove"
+    },
+    {
+      "target": "the worker",
+      "action": "create",
       "object": "C:\\EntraPolicySuite\\system-logs (the update task's log, written as SYSTEM)",
       "permission": "as C:\\EntraPolicySuite (the gMSA cannot write it)",
       "scope": "the worker machine",
@@ -167,9 +176,10 @@
   "network": [
     "<server>.database.windows.net (the worker, every cycle)",
     "the domain controllers (LDAP, the worker)",
-    "https://invardia.com and the release download it names (the update check every hour, HTTPS outbound)"
+    "https://invardia.com and the release download it names (the update check every hour, HTTPS outbound)",
+    "https://invardia.com + https://github.com/KnudsenMorten/EntraPolicySuite (the published launcher: the signed release record, then the release download)"
   ],
   "whatIf": "Every step it would take; nothing is copied, granted or registered.",
-  "undo": "-Remove: both tasks, the group membership, the code and the worker's host.json marker; then Initialize-EpsHybridWorkerAd.ps1 -Remove and Grant-EpsHybridWorkerAccess.ps1 -Remove.",
+  "undo": "-Remove: both tasks, the metadata-service block rule, the group membership, the code and the worker's host.json marker; then Initialize-EpsHybridWorkerAd.ps1 -Remove and Grant-EpsHybridWorkerAccess.ps1 -Remove.",
   "docUrl": "https://invardia.com/docs/eps/scripts/Install-EpsHybridWorker"
 }

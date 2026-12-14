@@ -42,7 +42,7 @@ function Get-EpsJobDisplayName {
     param([Parameter(Mandatory)][string]$Job)
     $names = @{ UserTagging = 'User tagging'; DeviceTagging = 'Device tagging'; IdentityReport = 'Identity report'; NamedLocations = 'Named locations (Azure service tags)'
         TamperMonitor = 'Tamper monitor'; PolicyDeploy = 'Policy deploy'; CAPolicyAnalyzer = 'CA Policy Analyzer'; Config = 'Configuration changes'; Uplink = 'Invardia support link'
-        Update = 'Update check'; Backup = 'Backup'; CaOptions = 'Conditional Access options from Graph'; SignInMethods = 'Sign-in methods' }
+        Update = 'Update check'; Backup = 'Backup'; CaOptions = 'Conditional Access options from Graph'; SignInMethods = 'Sign-in methods'; TargetingSync = 'Targeting read' }
     if ($names.ContainsKey($Job)) { return $names[$Job] }
     $Job -creplace '([a-z])([A-Z])', '$1 $2'
 }
@@ -141,10 +141,16 @@ function Open-EpsSqlConnection {
     }
 }
 
+$script:EpsSqlAmbientTx = $null   # @{ ConnectionString; Tx } - set only by Invoke-EpsSupportChangeApply (EPS-SupportChange.ps1)
 function Invoke-EpsSql {
     # One statement with named parameters (@Name). -Scalar returns the first column of the first row; otherwise the
     # rows as objects. -Transaction runs it on an open transaction's connection.
     param([string]$ConnectionString, [Parameter(Mandatory)][string]$Query, [hashtable]$Parameters = @{}, [switch]$Scalar, [switch]$NonQuery, $Transaction, [int]$Timeout = 120)
+    # 2.1.121 SUPPORT-CHANGE-SIGNED-1 point 6(d): while the engine applies a signed support change, every statement on the SAME
+    # database joins that change's ONE transaction (Invoke-EpsSupportChangeApply sets it; the one-use row is in it). Rows are read
+    # to the end before they are handed on, so a caller that runs a statement per row never needs a second reader on it.
+    $amb = $false
+    if (-not $Transaction -and $script:EpsSqlAmbientTx -and "$ConnectionString" -ceq "$($script:EpsSqlAmbientTx.ConnectionString)") { $Transaction = $script:EpsSqlAmbientTx.Tx; $amb = $true }
     $own = -not $Transaction
     $conn = if ($own) { New-EpsSqlConnection -ConnectionString $ConnectionString } else { $Transaction.Connection }
     try {
@@ -162,13 +168,15 @@ function Invoke-EpsSql {
         if ($NonQuery) { $n = $cmd.ExecuteNonQuery(); if ($script:EpsWatchOn) { [EpsRunWatchdog]::Step() }; return $n }
         if ($Scalar) { $r = $cmd.ExecuteScalar(); if ($script:EpsWatchOn) { [EpsRunWatchdog]::Step() }; if ($r -is [DBNull]) { return $null }; return $r }
         $rd = $cmd.ExecuteReader()
+        $buf = if ($amb) { [System.Collections.Generic.List[object]]::new() } else { $null }
         try {
             while ($rd.Read()) {
                 $row = [ordered]@{}
                 for ($i = 0; $i -lt $rd.FieldCount; $i++) { $row[$rd.GetName($i)] = if ($rd.IsDBNull($i)) { $null } else { $rd.GetValue($i) } }
-                [pscustomobject]$row
+                if ($amb) { $buf.Add([pscustomobject]$row) } else { [pscustomobject]$row }
             }
         } finally { $rd.Dispose() }
+        if ($amb) { foreach ($o in $buf) { $o } }
         if ($script:EpsWatchOn) { [EpsRunWatchdog]::Step() }
     } finally { if ($own) { $conn.Dispose() } }
 }
@@ -412,4 +420,49 @@ function Get-EpsFailedRunReason {
     if (-not $t) { $t = $Fallback }
     if ($t.Length -gt 1000) { $t = $t.Substring(0, 997) + '...' }
     $t
+}
+
+# ---- 2.1.116 RUN-ITEMS-1 (owner 2026-12-09, internal's config run with 199 groups: "the kpi is wrong" / "why not have other
+# controls"): a run carries the ITEMS it handled - a count per kind and the names, capped - so a long run is read against its
+# work (time per item), not against its usual minutes. Kept on the run (eps.Run.SummaryJson.Items); the run record sends the
+# counts (Counts.items + one key per kind). The full set of controls waits on Invardia's answer.
+$script:EpsRunItemsMaxNames = 50      # names kept per run (the rest counted in More)
+$script:EpsRunItemsMaxKinds = 10      # kinds kept per run
+$script:EpsRunItems = $null
+
+function Reset-EpsRunItems {
+    # a new run's item list (the job's start)
+    $script:EpsRunItems = [ordered]@{ Total = 0; Kinds = [ordered]@{}; Names = [System.Collections.Generic.List[string]]::new(); More = 0 }
+}
+
+function Add-EpsRunItem {
+    # one or more items handled by this run: -Kind (camelCase: groupCreated, groupFailed, request ...), -Name the object's name
+    # or id (kept up to $script:EpsRunItemsMaxNames, 120 characters each). Never throws; no list started = started here.
+    param([Parameter(Mandatory)][string]$Kind, [string[]]$Name = @(), [int]$Count = 0)
+    try {
+        if (-not $script:EpsRunItems) { Reset-EpsRunItems }
+        if ($Kind -cnotmatch '^[a-z][A-Za-z0-9]{0,25}$') { return }
+        $ns = @($Name | Where-Object { "$_".Trim() })
+        $n = if ($Count -gt 0) { $Count } elseif ($ns.Count) { $ns.Count } else { 1 }
+        $k = $script:EpsRunItems.Kinds
+        if (-not $k.Contains($Kind)) { if ($k.Count -ge $script:EpsRunItemsMaxKinds) { $Kind = 'other' }; if (-not $k.Contains($Kind)) { $k[$Kind] = 0 } }
+        $k[$Kind] = [int]$k[$Kind] + $n; $script:EpsRunItems.Total += $n
+        foreach ($x in $ns) {
+            if ($script:EpsRunItems.Names.Count -ge $script:EpsRunItemsMaxNames) { $script:EpsRunItems.More++; continue }
+            $t = "$x".Trim(); if ($t.Length -gt 120) { $t = $t.Substring(0, 117) + '...' }
+            $script:EpsRunItems.Names.Add("${Kind}: $t")
+        }
+    } catch { }
+}
+
+function Get-EpsRunItemsJson {
+    # the run's items as JSON for eps.Run.SummaryJson.Items { total; kinds; names; more } - $null when the run handled none
+    param($Items = $script:EpsRunItems)
+    if (-not $Items -or -not [int]$Items.Total) { return $null }
+    ConvertTo-Json -Compress -Depth 4 -InputObject ([ordered]@{ total = [int]$Items.Total; kinds = $Items.Kinds; names = @($Items.Names); more = [int]$Items.More })
+}
+
+function Get-EpsRunItemsSetSql {
+    # the SET part that puts @it (the items JSON, or NULL = leave it) into eps.Run.SummaryJson.Items, keeping what is there
+    'SummaryJson = CASE WHEN @it IS NULL THEN SummaryJson WHEN SummaryJson IS NULL THEN JSON_MODIFY(N''{}'', ''$.Items'', JSON_QUERY(@it)) WHEN ISJSON(SummaryJson) = 1 THEN JSON_MODIFY(SummaryJson, ''$.Items'', JSON_QUERY(@it)) ELSE SummaryJson END'
 }

@@ -22,7 +22,13 @@
         }
         if ($null -eq $Context.EntraGroupMembers) { return @{ Met = $false; Unavailable = 'Entra group membership was not read' } }
         # a name the engine REFUSED (two groups with that name, or its pinned group is gone): its membership is unknown
-        if ($Context.EntraGroupsRefused -and $Context.EntraGroupsRefused.Contains($Target)) { return @{ Met = $false; Unavailable = "Entra group '$Target' was refused (not one unique group) - its membership is unknown" } }
+        # 2.1.96 (review A low) made a name with NO group refused too; 2.1.99 GROUP-MISSING-1 takes that back: a group that does
+        # not exist has no members (Get-EpsEntraGroupMembers gives it an empty set and warns by name). Refused = unknown stays
+        # for two groups with one name and a pinned group that is gone.
+        # 2.1.108 GROUP-MISSING-RULE-1: a pinned group that is gone (no group in the tenant) stays unknown, said as a group that
+        # does not exist - the run reports the rule (eps-rule-0105), never a source not read (eps-src-0101)
+        if ($Context.EntraGroupsRefused -and $Context.EntraGroupsRefused.Contains($Target) -and $Context.EntraGroupsGone -and $Context.EntraGroupsGone.Contains($Target)) { return @{ Met = $false; Unavailable = "Entra group '$Target' does not exist (its pinned group is gone) - its membership is unknown" } }
+        if ($Context.EntraGroupsRefused -and $Context.EntraGroupsRefused.Contains($Target)) { return @{ Met = $false; Unavailable = "Entra group '$Target' was refused (two groups have this name, or its pinned group is gone) - its membership is unknown" } }
         $set = $Context.EntraGroupMembers[$Target]
         $id  = [string](Get-EpsValue $Object 'id')
         $met = [bool]($set -and $id -and $set.Contains($id))

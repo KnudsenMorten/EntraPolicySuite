@@ -51,6 +51,12 @@
       "help": "the subscription to install in"
     },
     {
+      "name": "Edition",
+      "required": false,
+      "default": "",
+      "help": "passed to the installer: Community, Trial or Pro; empty = what this copy installs. Trial = the 60-day trial of Pro (take it first at invardia.com/trial); the license arrives by itself after the install"
+    },
+    {
       "name": "ConnectToInvardia",
       "required": false,
       "default": "",
@@ -61,6 +67,12 @@
       "required": false,
       "default": false,
       "help": "passed to the installer: the web app runs around the clock (24x7) instead of on demand (the default)"
+    },
+    {
+      "name": "SupportGrantsSubscription",
+      "required": false,
+      "default": false,
+      "help": "passed to the installer: an install through the Invardia Support app grants the Support app Contributor on this subscription for this run only (under your parent User Access Administrator), removed at the end"
     },
     {
       "name": "Location",

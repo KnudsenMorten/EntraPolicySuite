@@ -162,6 +162,14 @@ function Invoke-EpsOnboardChange {
     if (-not $plan.ok) { return @{ Result = 'refused'; Reason = $plan.reason; Items = @($plan.items) } }
     & $Log 'Info' "Get started: $Action ($($plan.summary)), requested by $Actor"
     $items = Invoke-EpsOnboardChangeItems -Plan $plan -Log $Log
+    # 2.1.131 BG-REUSE-1 (build (1) review A HIGH): a break-glass account Get started has just CREATED (and read back) has its id stored
+    # at once, its last known id and any answer dropped - a legitimate creation is never taken for a reused sign-in name
+    if ($Action -eq 'breakglass') {
+        foreach ($it in @($items | Where-Object { $_.result -eq 'done' -and $_.after -and "$($_.after.id)" })) {
+            try { [void](Set-EpsBreakGlassCreatedId -ConnectionString $ConnectionString -UserPrincipalName "$($it.name)" -ObjectId "$($it.after.id)" -By $Actor) }
+            catch { & $Log 'Warning' "  breakglass create $($it.name): the new account's id could not be stored ($((("$($_.Exception.Message)") -split "`n")[0])) - the next check asks whether it is the break-glass account" }
+        }
+    }
     $ent = switch ($Action) { 'strengths' { 'AuthenticationStrength' } 'breakglass' { 'User' } default { 'NamedLocation' } }
     foreach ($it in @($items | Where-Object { $_.result -eq 'done' })) {
         $p = New-EpsJournalParameters -Actor $Actor -Entity $ent -Key "$($it.name)" -Action $(if ($it.do -eq 'create') { 'Create' } else { 'Update' }) -Before $null -After ([ordered]@{ do = $it.do; detail = $it.detail; after = $it.after; reason = $Reason } | ConvertTo-Json -Compress -Depth 5)
@@ -250,32 +258,123 @@ function Invoke-EpsCaObjectRestore {
 $script:EpsServiceTagApi = '2022-05-01'   # v1's $apiVersion
 $script:EpsServiceTagPages = @('https://www.microsoft.com/en-us/download/details.aspx?id=56519', 'https://www.microsoft.com/en-us/download/confirmation.aspx?id=56519')
 
+# 2.1.106 (fix requests ef6bc60b / ac286129, SUP-2026-00961: the first NamedLocations run at a customer-like install failed - the
+# published file's bytes were read as "239 187 191 ..." and every tag was skipped, eps-run-0102 unclassified): the file is read
+# as text whatever its content type, the download page's link is found also when the page carries it JSON-escaped, and a run
+# that could read NO service-tag source is its own catalogue code (eps-src-0105, no-data-source, support) - it writes nothing.
+$script:EpsServiceTagUnreadCode = 'eps-src-0105'
+# 2.1.109 (fix requests ef6bc60b / ac286129, SUP-2026-00961): a service-tag named location Entra did not take is its own code,
+# never eps-run-0102 unclassified. Microsoft's limits for ONE named location (learn.microsoft.com, Conditional Access network
+# assignment): at most 2000 IP ranges, and only CIDR masks greater than /8. A tag over a limit is NOT sent (Entra refuses the
+# whole location) - the run names the tag, its count and the next step (a smaller, e.g. regional, tag); never split into
+# extra named locations (a policy that names the location would silently miss the rest)
+$script:EpsNamedLocationWriteCode = 'eps-rule-0106'
+$script:EpsNamedLocationMaxRanges = 2000
+$script:EpsNamedLocationMinMask = 9
+
+function Test-EpsNamedLocationLimit {
+    # PURE. -Prefixes (CIDR text) -> @{ Ok; Kind ('too-large' | 'too-wide' | ''); Reason }
+    param([string[]]$Prefixes = @())
+    $n = @($Prefixes).Count
+    if ($n -gt $script:EpsNamedLocationMaxRanges) { return @{ Ok = $false; Kind = 'too-large'; Reason = "$n IP ranges - one named location holds at most $($script:EpsNamedLocationMaxRanges)" } }
+    $wide = @($Prefixes | Where-Object { "$_" -match '/(\d{1,3})$' -and [int]$Matches[1] -lt $script:EpsNamedLocationMinMask })
+    if ($wide.Count) { return @{ Ok = $false; Kind = 'too-wide'; Reason = "$($wide.Count) range(s) wider than /8 ($($wide[0])) - a named location takes only masks greater than /8" } }
+    @{ Ok = $true; Kind = ''; Reason = '' }
+}
+
+function Get-EpsNamedLocationFailKind {
+    # PURE. The error text of a failed named-location write ("Graph PATCH ... -> 403: ...", "read back: ...") -> its kind
+    param([AllowEmptyString()][string]$Message)
+    $m = "$Message"
+    if ($m -match '->\s*(\d{3})\b') {
+        $s = [int]$Matches[1]
+        if ($s -in 401, 403) { return 'permission' }
+        if ($s -eq 429) { return 'throttled' }
+        if ($s -ge 500) { return 'upstream' }
+        return 'refused'
+    }
+    if ($m -match '^read back') { return 'readback' }
+    if ($m -match '(?i)time(d)? ?out') { return 'timeout' }
+    'other'
+}
+
+function Format-EpsNamedLocationFailReason {
+    <# PURE. The failed run's HeldReason: the code first (Get-EpsRunFallbackCode maps it), the count, each tag with its kind
+       and cause, at most 1000 characters. -Fails = @(@{ Tag; Kind; Text }) #>
+    param([object[]]$Fails = @())
+    $f = @($Fails | Where-Object { $_ })
+    $kinds = @($f | ForEach-Object { "$($_.Kind)" } | Sort-Object -Unique)
+    $t = "$($script:EpsNamedLocationWriteCode): $($f.Count) service-tag named location(s) could not be written [kinds: $($kinds -join ',')] - " + (@($f | ForEach-Object { "$($_.Tag): $($_.Text)" }) -join '; ')
+    if ($t.Length -gt 1000) { $t = $t.Substring(0, 997) + '...' }
+    $t
+}
+
+function ConvertFrom-EpsServiceTagJson {
+    <# PURE. A service-tag document (the ARM API's answer or Microsoft's published file) -> its 'values' (name, properties.
+       addressPrefixes). Takes text, bytes, a byte order mark, or bytes an older transport turned into "239 187 191 123 ..."
+       text. Throws "not a service-tag document" when it has no 'values' list (an HTML page, an error answer). #>
+    param($Body)
+    $s = if ($Body -is [byte[]]) { [Text.Encoding]::UTF8.GetString($Body) } else { "$Body" }
+    if ($s -match '^\s*\d{1,3}(\s+\d{1,3}){8,}\s*$') { $s = [Text.Encoding]::UTF8.GetString([byte[]]@($s.Trim() -split '\s+' | ForEach-Object { [byte][int]$_ })) }
+    $s = $s.TrimStart([char]0xFEFF).Trim()
+    if (-not $s.StartsWith('{')) { throw "not a service-tag document (it starts '$(($s -replace '\s+', ' ').Substring(0, [math]::Min(20, $s.Length)))')" }
+    $doc = $s | ConvertFrom-Json -Depth 20
+    if ($null -eq $doc.PSObject.Properties['values']) { throw 'not a service-tag document (no values list)' }
+    @($doc.values)
+}
+
+function Find-EpsServiceTagFileLink {
+    <# PURE. Microsoft's download page (details / confirmation, id 56519) -> the ServiceTags_Public_<n>.json link on
+       download.microsoft.com, or '' - also when the page carries it JSON-escaped (https:\/\/download.microsoft.com\/...) or
+       HTML-encoded; the NEWEST (highest <n>) when the page names several. #>
+    param([AllowNull()][AllowEmptyString()][string]$Html)
+    $t = "$Html" -replace '\\/', '/' -replace '\\u002[fF]', '/' -replace '&#x2[fF];', '/' -replace '&amp;', '&'
+    $links = @([regex]::Matches($t, 'https://download\.microsoft\.com/download/[^"''\s<>\\]+?ServiceTags_Public_(\d+)\.json') | Sort-Object { [int64]$_.Groups[1].Value } -Descending | ForEach-Object { $_.Value })
+    if ($links.Count) { $links[0] } else { '' }
+}
+
 function Get-EpsServiceTagSource {
     <#
       The service tags with their prefixes, as v1 reads them: first the ARM service-tag API for the region (the engine's
       subscription), then v1's fallback - Microsoft's published JSON (the download page's ServiceTags_Public_<n>.json).
       Returns @{ Api = @{ tag -> prefixes } or $null; Static = @{ ... } or $null; Notes }.
+      2.1.106: Microsoft's Azure service tags REST API stays the PRIMARY source (Invardia 2026-12-08: "Microsoft standard first"),
+      the download page only the fallback. A source that answers with NO service tags counts as not read ($null), never as
+      "the tag is not there". Each failure is said with its status and Azure's error code (a 403 names the read the engine lacks).
     #>
     param([Parameter(Mandatory)][string]$Region, [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [scriptblock]$Log = { param($l, $m) })
-    $toMap = { param($vals) $m = @{}; foreach ($v in @($vals)) { if ($v.name) { $m["$($v.name)".ToLowerInvariant()] = @($v.properties.addressPrefixes | ForEach-Object { "$_" }) } }; $m }
+    $toMap = { param($vals) $m = @{}; foreach ($v in @($vals)) { if ($v.name) { $m["$($v.name)".ToLowerInvariant()] = @($v.properties.addressPrefixes | ForEach-Object { "$_" }) } }; if ($m.Count) { $m } else { $null } }
+    $errCode = { param($b) try { $e = (ConvertTo-EpsHttpText $b | ConvertFrom-Json -Depth 5).error; if ($e.code) { " $($e.code)" } else { '' } } catch { '' } }
     $notes = [System.Collections.Generic.List[string]]::new(); $api = $null; $static = $null
     if ($SubscriptionId) {
         try {
             $r = Invoke-EpsHttpRead 'GET' "https://management.azure.com/subscriptions/$SubscriptionId/providers/Microsoft.Network/locations/$Region/serviceTags?api-version=$script:EpsServiceTagApi" @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://management.azure.com/')" } $null
-            if ($r.Status -lt 300) { $api = & $toMap (($r.Body | ConvertFrom-Json -Depth 20).values) } else { $notes.Add("the service-tag API answered $($r.Status) - v1's fallback (the published file) is used") }
-        } catch { $notes.Add("the service-tag API could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - v1's fallback is used") }
+            if ($r.Status -lt 300) {
+                $api = & $toMap (ConvertFrom-EpsServiceTagJson -Body $r.Body)
+                if ($api) { & $Log 'Info' "service-tag API (region $Region): $($api.Count) service tag(s)" } else { $notes.Add("the service-tag API (region $Region) answered $($r.Status) with no service tags - v1's fallback (the published file) is used") }
+            } elseif ([int]$r.Status -eq 403) {
+                $notes.Add("the service-tag API answered 403$(& $errCode $r.Body): the engine identity may not read the subscription's service tags (Microsoft.Network/locations/serviceTags/read) - v1's fallback (the published file) is used")
+            } else { $notes.Add("the service-tag API answered $($r.Status)$(& $errCode $r.Body) - v1's fallback (the published file) is used") }
+        } catch { $notes.Add("the service-tag API could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - v1's fallback (the published file) is used") }
     } else { $notes.Add('no subscription for the service-tag API - v1''s fallback (the published file) is used') }
-    $static = $null
+    # the published file is read as before (v1): a tag the API does not name is taken from it
     foreach ($page in $script:EpsServiceTagPages) {
         try {
             $h = Invoke-EpsHttpRead 'GET' $page @{} $null
-            $link = [regex]::Match("$($h.Body)", 'https://download\.microsoft\.com/download/[^"''\s<>]+?ServiceTags_Public_\d+\.json').Value
-            if (-not $link) { continue }
+            $text = ConvertTo-EpsHttpText $h.Body
+            if ([int]$h.Status -ge 300) { $notes.Add("the download page $page answered $($h.Status)"); continue }
+            # a page that IS the file (a redirect straight to it) is read as the file
+            if ($text.TrimStart().StartsWith('{')) { $static = & $toMap (ConvertFrom-EpsServiceTagJson -Body $text); if ($static) { break }; continue }
+            $link = Find-EpsServiceTagFileLink -Html $text
+            if (-not $link) { $notes.Add("no ServiceTags_Public_<n>.json link on $page"); continue }
             $j = Invoke-EpsHttpRead 'GET' $link @{} $null
-            if ($j.Status -lt 300) { $static = & $toMap (($j.Body | ConvertFrom-Json -Depth 20).values); break }
+            if ([int]$j.Status -ge 300) { $notes.Add("the published service-tag file answered $($j.Status) ($link)"); continue }
+            $static = & $toMap (ConvertFrom-EpsServiceTagJson -Body $j.Body)
+            if ($static) { & $Log 'Info' "published service-tag file: $($static.Count) service tag(s) ($(($link -split '/')[-1]))"; break }
+            $notes.Add("the published service-tag file held no service tags ($link)")
         } catch { $notes.Add("the published service-tag file could not be read from $page`: $((("$($_.Exception.Message)") -split "`n")[0])") }
     }
-    if (-not $api -and -not $static) { $notes.Add('neither the API nor the published file could be read - nothing is changed this run') }
+    if (-not $api -and -not $static) { $notes.Add("$($script:EpsServiceTagUnreadCode): neither the service-tag API nor the published file could be read - nothing is changed this run") }
     @{ Api = $api; Static = $static; Notes = @($notes) }
 }
 
@@ -288,7 +387,8 @@ function Invoke-EpsServiceTagJob {
       writes NO other named location. Returns @{ Tags; Written; Unchanged; Failed; Lines }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" }, [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID)
-    $out = @{ Tags = 0; Written = 0; Unchanged = 0; Failed = 0 }
+    $out = @{ Tags = 0; Written = 0; Unchanged = 0; Failed = 0; SourceUnread = $false; Codes = @(); Fails = @(); Reason = '' }
+    $fails = [System.Collections.Generic.List[object]]::new()
     $tags = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Tag FROM eps.ServiceTagLocation WHERE Enabled = 1 ORDER BY Tag' | ForEach-Object { "$($_.Tag)" })
     $out.Tags = $tags.Count
     if (-not $tags.Count) { & $Log 'Info' 'no service tag to keep (import v1''s EntraNamedLocations_AzureNetworkServiceTags.csv on the Import v1 page)'; return $out }
@@ -296,20 +396,44 @@ function Invoke-EpsServiceTagJob {
     & $Log 'Info' "service tags: $($tags.Count) ($($tags -join ', ')), region $region"
     $src = Get-EpsServiceTagSource -Region $region -SubscriptionId $SubscriptionId -Log $Log
     foreach ($n in $src.Notes) { & $Log 'Warning' "  $n" }
-    if (-not $src.Api -and -not $src.Static) { $out.Failed = $tags.Count; return $out }
+    # 2.1.106: no source read = nothing written, nothing deleted (as before), and the run names eps-src-0105 (not eps-run-0102)
+    if (-not $src.Api -and -not $src.Static) { $out.Failed = $tags.Count; $out.SourceUnread = $true; $out.Codes = @($script:EpsServiceTagUnreadCode); return $out }
     # inline GET (Test-EpsNoCaWrite: a Conditional Access URL stands only as the -Path of an Invoke-EpsGraph read)
     $locs = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All)
+    # 2.1.110 NL-ID-1 (owner 2026-12-09 "can you fix it", eps-rule-0106 name-taken): the id each location had when Entra Policy Suite
+    # last wrote or matched it - matched by id first, then by name; on a name clash the one a policy uses, else the oldest
+    $stored = @{}; try { foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Tag, LocationId FROM eps.NamedLocationId')) { $stored["$($r.Tag)".ToLowerInvariant()] = "$($r.LocationId)" } } catch { & $Log 'Warning' "the stored named-location ids could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - matched by name" }
+    $usedBy = $null   # id -> the policies that use it (read once, only when a name has more than one location)
+    $dupCount = 0
     foreach ($tag in $tags) {
         $name = "$script:EpsServiceTagPrefix$tag"
         $k = $tag.ToLowerInvariant()
         $found = if ($src.Api -and $src.Api.ContainsKey($k)) { $src.Api[$k] } elseif ($src.Static -and $src.Static.ContainsKey($k)) { & $Log 'Warning' "  $tag is not in the API - taken from the published file"; $src.Static[$k] } else { $null }
-        if ($null -eq $found) { & $Log 'Warning' "  $tag`: not in the API nor in the published file - skipped"; $out.Failed++; continue }
+        if ($null -eq $found) { & $Log 'Warning' "  $tag`: not in the API nor in the published file - skipped"; $out.Failed++; $fails.Add(@{ Tag = $tag; Kind = 'not-found'; Text = 'not in the service-tag API nor in the published file' }); continue }
         $cached = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $tag } -Query 'SELECT Prefix FROM eps.ServiceTagPrefix WHERE Tag = @t' | ForEach-Object { "$($_.Prefix)" })
         $cur = @($locs | Where-Object { "$($_.displayName)" -eq $name })
+        # 2.1.110 NL-ID-1: which ONE of them is Entra Policy Suite's (Select-EpsNamedLocationTarget); the others are duplicates - a
+        # warning and "Remove duplicate ..." on the Named locations page, never a failure of the run
+        if (($cur.Count -gt 1 -or ("$($stored[$k])" -and @($cur | Where-Object { "$($_.id)" -ine "$($stored[$k])" }).Count)) -and $null -eq $usedBy) {
+            $usedBy = try { Get-EpsNamedLocationUse -Policies @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies' -All) } catch { & $Log 'Warning' "  the Conditional Access policies could not be read to see which location they use ($((("$($_.Exception.Message)") -split "`n")[0]))"; 'unread' }
+        }
+        $sel = Select-EpsNamedLocationTarget -Name $name -Locations $locs -StoredId "$($stored[$k])" -UsedBy $(if ($usedBy -is [hashtable]) { $usedBy } else { @{} }) -UseUnread:($usedBy -eq 'unread')
+        if ($sel.Refused) { & $Log 'Warning' "  $name`: $($sel.Refused) - none is changed"; $out.Failed++; $fails.Add(@{ Tag = $tag; Kind = 'name-taken'; Text = "$($sel.Refused)" }); continue }
+        $cur = @(if ($sel.Pick) { $sel.Pick })
+        if (@($sel.Duplicates).Count) { $dupCount += @($sel.Duplicates).Count; & $Log 'Warning' "  $name`: $(@($sel.Duplicates).Count) other named location(s) have this name - Entra Policy Suite keeps $($sel.Pick.id) ($($sel.How)); remove the duplicate on the Named locations page" }
         $ch = Get-EpsServiceTagChange -Found $found -Cached $cached -LocationExists ([bool]$cur.Count)
-        if (-not $ch.Write) { & $Log 'Info' "  $name`: $($ch.Reason)"; $out.Unchanged++; continue }
-        if ($cur.Count -gt 1) { & $Log 'Warning' "  $name`: $($cur.Count) named locations have this name - none is changed"; $out.Failed++; continue }
-        if ($cur.Count -and "$($cur[0].'@odata.type')" -notmatch 'ipNamedLocation') { & $Log 'Warning' "  $name`: a named location of another kind has this name - not changed"; $out.Failed++; continue }
+        if (-not $ch.Write) {
+            & $Log 'Info' "  $name`: $($ch.Reason)"; $out.Unchanged++
+            if ($cur.Count) { Save-EpsNamedLocationId -ConnectionString $ConnectionString -Tag $tag -Name $name -LocationId "$($cur[0].id)" -How $sel.How -Duplicates @($sel.Duplicates) -Log $Log }
+            continue
+        }
+        if ($cur.Count -and "$($cur[0].'@odata.type')" -notmatch 'ipNamedLocation') { & $Log 'Warning' "  $name`: a named location of another kind has this name - not changed"; $out.Failed++; $fails.Add(@{ Tag = $tag; Kind = 'name-taken'; Text = "a named location of another kind is called $name" }); continue }
+        # 2.1.109: Entra's limits for one named location are checked BEFORE the write (a tag over them is never sent)
+        $lim = Test-EpsNamedLocationLimit -Prefixes @($ch.Prefixes)
+        if (-not $lim.Ok) {
+            & $Log 'Warning' "  $name`: NOT written ($($script:EpsNamedLocationWriteCode)) - $($lim.Reason). It keeps what it had; use a smaller service tag instead (for example a regional one) in the service-tag list on the Import v1 page."
+            $out.Failed++; $fails.Add(@{ Tag = $tag; Kind = $lim.Kind; Text = $lim.Reason }); continue
+        }
         $body = [ordered]@{ '@odata.type' = '#microsoft.graph.ipNamedLocation'; displayName = $name; isTrusted = $false; ipRanges = @($ch.Prefixes | ForEach-Object { ConvertTo-EpsIpRange $_ }) }
         try {
             if ($cur.Count) {
@@ -320,7 +444,13 @@ function Invoke-EpsServiceTagJob {
                 $l = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All | Where-Object { "$($_.displayName)" -eq $name })[0]
             }
             if (-not $l -or @($l.ipRanges).Count -ne $ch.Prefixes.Count) { throw "read back: $(if ($l) { "$(@($l.ipRanges).Count) range(s), $($ch.Prefixes.Count) sent" } else { 'not there' })" }
-        } catch { & $Log 'Warning' "  $name`: NOT written - $((("$($_.Exception.Message)") -split '->')[-1].Trim())"; $out.Failed++; continue }
+        } catch {
+            $em = "$((("$($_.Exception.Message)") -split "`n")[0])"
+            $kind = Get-EpsNamedLocationFailKind -Message $em
+            $short = (($em -split '->')[-1]).Trim(); if ($short.Length -gt 200) { $short = $short.Substring(0, 197) + '...' }
+            & $Log 'Warning' "  $name`: NOT written ($($script:EpsNamedLocationWriteCode), $kind) - $short"
+            $out.Failed++; $fails.Add(@{ Tag = $tag; Kind = $kind; Text = $short }); continue
+        }
         $p = @{ t = $tag; j = (ConvertTo-Json -InputObject @($ch.Prefixes) -Compress) } + (New-EpsJournalParameters -Actor 'NamedLocations job' -Entity 'NamedLocation' -Key $name -Action $(if ($cur.Count) { 'Update' } else { 'Create' }) -Before $(if ($cached.Count) { ConvertTo-Json -InputObject @{ prefixes = $cached.Count } -Compress }) -After (ConvertTo-Json -InputObject ([ordered]@{ id = "$($l.id)"; prefixes = $ch.Prefixes.Count; why = $ch.Reason }) -Compress))
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
 SET XACT_ABORT ON; BEGIN TRAN;
@@ -331,7 +461,65 @@ COMMIT;
 "@)
         & $Log 'Info' "  $name`: $(if ($cur.Count) { 'updated' } else { 'created' }) - $($ch.Reason)"
         $out.Written++
+        Save-EpsNamedLocationId -ConnectionString $ConnectionString -Tag $tag -Name $name -LocationId "$($l.id)" -How $(if ($cur.Count) { $sel.How } else { 'written' }) -Duplicates @($sel.Duplicates) -Log $Log
         if (-not $cur.Count) { $locs = @($locs) + @($l) }
     }
+    $out.Duplicates = $dupCount   # 2.1.110 NL-ID-1: a warning (the run still succeeds), listed on the Named locations page
+    $out.Fails = @($fails)
+    if ($fails.Count) { $out.Reason = Format-EpsNamedLocationFailReason -Fails @($fails); $out.Codes = @($script:EpsNamedLocationWriteCode) }
     $out
+}
+
+# ==== 2.1.110 NL-ID-1 (owner 2026-12-09 "can you fix it"): the id of each service-tag location, and "Remove duplicate ..." ==========
+function Save-EpsNamedLocationId {
+    # ENGINE (the service-tag job). The id Entra Policy Suite wrote or matched for -Tag, how, and the duplicates of its name
+    # (eps.NamedLocationId) - a failure here is a warning: the job matches by name again next time
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Tag, [Parameter(Mandatory)][string]$Name, [string]$LocationId, [string]$How, [object[]]$Duplicates = @(), [scriptblock]$Log = { param($l, $m) })
+    if ("$LocationId" -notmatch '^[0-9a-fA-F-]{36}$') { return }
+    try {
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ t = $Tag; n = $Name; i = "$LocationId"; h = $(if ($How) { $How.Substring(0, [math]::Min(40, $How.Length)) } else { [DBNull]::Value }); d = $(if (@($Duplicates).Count) { ConvertTo-Json -InputObject @($Duplicates) -Compress -Depth 4 } else { [DBNull]::Value }) } -Query @'
+UPDATE eps.NamedLocationId SET DisplayName = LEFT(@n, 256), LocationId = @i, HowMatched = @h, DuplicatesJson = @d, MatchedAtUtc = SYSUTCDATETIME() WHERE Tag = @t;
+IF @@ROWCOUNT = 0 INSERT INTO eps.NamedLocationId (Tag, DisplayName, LocationId, HowMatched, DuplicatesJson) VALUES (@t, LEFT(@n, 256), @i, @h, @d);
+'@)
+    } catch { & $Log 'Warning' "  $Name`: its id could not be stored ($((("$($_.Exception.Message)") -split "`n")[0])) - matched by name next run" }
+}
+
+function Remove-EpsNamedLocationDuplicate {
+    <# ENGINE (POST /api/namedlocations/remove-duplicate, a SuperAdmin's signed request; the CA rule: a person's click, the plan first, a
+       backup, a read back). The plan again (-Expected), then LIVE: the duplicate read by its id (still of that name), the location
+       Entra Policy Suite keeps still there (never the last one of the name), no Conditional Access policy includes or excludes the
+       duplicate NOW; its definition journaled FIRST (no backup, no delete), the DELETE, the read back (not found), the duplicate
+       taken off the list, journaled. The engine's right to write named locations (Policy.ReadWrite.ConditionalAccess) - no new right. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$LocationId, [Parameter(Mandatory)][string]$Expected, [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
+    if (-not "$Reason".Trim()) { $Reason = 'no reason given' }   # 2.1.111 NO-REASON-1 (owner 2026-12-09): a reason is never required; the audit stores "no reason given"
+    $pl = Get-EpsNamedLocationDuplicatePlan -ConnectionString $ConnectionString -LocationId $LocationId
+    if (-not $pl.Ok) { return @{ Result = 'refused'; Reason = (@($pl.Reasons) -join '; ') } }
+    if ("$Expected" -ne "$($pl.Expected)") { return @{ Result = 'changed'; Reason = 'the named locations are not as in your plan any more' } }
+    $it = @{ id = $pl.Id }
+    try {
+        $loc = $null
+        try { $loc = Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.id)" } catch { if ("$_" -match '(?i)404|ResourceNotFound|not found') { return @{ Result = 'refused'; Reason = 'the duplicate is not in the tenant any more - nothing to remove' } }; throw }
+        if ("$($loc.displayName)" -cne "$($pl.Name)") { return @{ Result = 'changed'; Reason = "it is named $($loc.displayName) in the tenant now - not removed" } }
+        $kept = $null; try { $kept = Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/namedLocations/$($pl.KeptId)" } catch { $kept = $null }
+        if (-not $kept) { return @{ Result = 'refused'; Reason = 'the location Entra Policy Suite keeps is not in the tenant now - run the named-locations job first; the duplicate is not removed' } }
+        $use = Get-EpsNamedLocationUse -Policies @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies' -All)
+        $now = @($use["$($it.id)".ToLowerInvariant()] | Where-Object { $_ })
+        if ($now.Count) { return @{ Result = 'refused'; Reason = "a Conditional Access policy uses it now: $($now -join ', ') - not removed" } }
+        $bk = New-EpsJournalParameters -Actor $Actor -Entity 'NamedLocation' -Key "$($pl.Name)" -Action 'Backup' -Before ($loc | ConvertTo-Json -Compress -Depth 8) -After ([ordered]@{ before = 'remove duplicate'; kept = "$($pl.KeptId)"; reason = $Reason } | ConvertTo-Json -Compress)
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $bk -Query (Get-EpsJournalSql))
+        & $Log 'Info' "remove the duplicate named location $($pl.Name) ($($it.id)), requested by $Actor"
+        [void](Invoke-EpsGraph -Method DELETE -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.id)")
+        $gone = $false
+        try { [void](Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.id)") } catch { if ("$_" -match '(?i)404|ResourceNotFound|not found') { $gone = $true } else { throw } }
+        if (-not $gone) { return @{ Result = 'failed'; Text = 'read back: the duplicate is still there'; Reason = 'read back: still there' } }
+        $rest = @(@(@(Get-EpsNamedLocationRows -ConnectionString $ConnectionString) | Where-Object { $_.tag -eq $pl.Tag })[0].duplicates | Where-Object { $_ -and "$($_.id)" -ine "$($it.id)" })
+        $p = @{ t = "$($pl.Tag)"; d = $(if ($rest.Count) { ConvertTo-Json -InputObject @($rest) -Compress -Depth 4 } else { [DBNull]::Value }) } + (New-EpsJournalParameters -Actor $Actor -Entity 'NamedLocation' -Key "$($pl.Name)" -Action 'Delete' -Before (@{ id = "$($it.id)" } | ConvertTo-Json -Compress) -After ([ordered]@{ deleted = $true; kept = "$($pl.KeptId)"; reason = $Reason } | ConvertTo-Json -Compress))
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
+SET XACT_ABORT ON; BEGIN TRAN;
+UPDATE eps.NamedLocationId SET DuplicatesJson = @d WHERE Tag = @t;
+$(Get-EpsJournalSql)
+COMMIT;
+"@)
+        @{ Result = 'ok'; Text = "Removed and read back: the duplicate $($pl.Name) ($($it.id)). Entra Policy Suite keeps $($pl.KeptId). Its definition is kept in the change journal."; Before = @{ id = "$($it.id)" }; After = @{ deleted = $true } }
+    } catch { $e = (("$($_.Exception.Message)") -split '->')[-1].Trim(); @{ Result = 'failed'; Text = "Not removed: $e"; Reason = $e } }
 }

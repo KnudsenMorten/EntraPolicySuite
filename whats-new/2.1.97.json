@@ -1,0 +1,25 @@
+{
+  "version": "2.1.97",
+  "date": "2026-12-06",
+  "type": "feature",
+  "summary": "Rules imported from v1 run in your CSV order again, and tagging runs stopped by the safety limit because of the old order clear by themselves.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Imported v1 rules back in CSV order",
+      "text": "Rules imported from v1 with 2.1.93 or older run in your CSV order again, top to bottom, first match wins. Rules made in the app or moved by hand keep their place."
+    },
+    {
+      "title": "Stopped tagging runs clear by themselves",
+      "text": "After the update, the next tagging run is a Preview that writes nothing. When it finds no mass change, the runs stopped by the safety limit are closed; a real mass change stays stopped."
+    },
+    {
+      "title": "Package roles apply everywhere",
+      "text": "Package roles and licence checks apply to every way a page's data is reached, including large exports and the Conditional Access steps of Get Started."
+    },
+    {
+      "title": "Clearer database setup reports",
+      "text": "When your SQL database refuses a step of the database setup, the report to Invardia support names the step and the SQL error."
+    }
+  ]
+}

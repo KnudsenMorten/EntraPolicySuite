@@ -1,0 +1,30 @@
+{
+  "version": "2.1.115",
+  "date": "2026-12-10",
+  "type": "feature",
+  "summary": "Safer sign-in evidence for changes, private installs that finish on their own, and your own root certificates with the shared Invardia wording.",
+  "new": [
+    {
+      "title": "Root certificates: same words everywhere",
+      "text": "The setup script, Settings, Home, the alerts and the network check use the same words for your own root certificates as every Invardia product."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Stronger proof of who asked",
+      "text": "How a change waiting to run proves who asked for it was strengthened. Requests waiting during the update must be asked again."
+    },
+    {
+      "title": "Private install: existing network link",
+      "text": "A private install uses an existing DNS zone link to its network, whatever its name, instead of stopping."
+    },
+    {
+      "title": "Private install: check image",
+      "text": "A private install imports its network check image by itself and leaves the registry as private as before."
+    },
+    {
+      "title": "Removing your root certificates",
+      "text": "Removing your root certificates now deletes them, and setting them up again restores and replaces them."
+    }
+  ]
+}

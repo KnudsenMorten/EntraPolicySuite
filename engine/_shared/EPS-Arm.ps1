@@ -4,6 +4,7 @@
 
 Set-StrictMode -Off
 $script:EpsArmRoot = 'https://management.azure.com'
+. (Join-Path $PSScriptRoot 'EPS-ArmList.ps1')   # 2.1.125: Get-EpsArmList - every page of an ARM list
 
 # UPDATE-NOW-FORCE-1 review round 5 S L3: a forced update run is alive by its PROGRESS - every long wait (an ARM operation, the
 # image build, the database setup job, the roll) gives a beat here; a forced run sets $script:EpsWaitBeat (throttled to one
@@ -31,6 +32,23 @@ function Test-EpsHttpTimeout {
     $false
 }
 
+# ACA-WRITE-API-1 (owner 2026-12-06 "fix that for the future", 2.1.103): a PUT / PATCH of a Container Apps job or app below
+# 2025-01-01 drops a scale rule's identity with no error (2024-03-01 neither returns nor keeps it). The minimum, and a PURE check
+# Invoke-EpsArm runs BEFORE any call; a POST action (start / stop / listSecrets) is not a write of the resource.
+$script:EpsAcaWriteMinApi = '2025-01-01'
+function Test-EpsAcaWriteApi {
+    <# PURE. $null = allowed; otherwise the reason the write is refused. #>
+    param([string]$Method, [string]$Path, [string]$ApiVersion)
+    if ("$Method".ToUpperInvariant() -notin 'PUT', 'PATCH') { return $null }
+    $p = ("$Path" -replace '\?.*$', '')
+    if ($p -notmatch '(?i)/providers/Microsoft\.App/(jobs|containerApps)/[^/]+/?$') { return $null }
+    $kind = if ("$($Matches[1])" -match '(?i)^jobs$') { 'job' } else { 'app' }
+    $min = if ("$script:EpsAcaWriteMinApi") { "$script:EpsAcaWriteMinApi" } else { '2025-01-01' }
+    $v = ("$ApiVersion" -replace '(?i)-preview$', '')
+    if ($v -match '^\d{4}-\d{2}-\d{2}$' -and [string]::CompareOrdinal($v, $min) -ge 0) { return $null }
+    "ACA-WRITE-API-1: a $($Method.ToUpperInvariant()) of a Container Apps $kind must use api-version $min or newer (asked '$ApiVersion') - an older version drops a scale rule's identity"
+}
+
 function Invoke-EpsArm {
     <#
     .SYNOPSIS
@@ -43,6 +61,8 @@ function Invoke-EpsArm {
           # 2.1.17: -TimeoutRetry 1 = a call that never answers is sent once more (idempotent methods only). Only the callers
           # that ask (the update roll) - a DELETE / PUT elsewhere re-sent after it took effect would read as a false 404 / 409
           [int]$TimeoutRetry = 0, [int]$ConflictWaitSeconds = 300)
+    $acaRefused = Test-EpsAcaWriteApi -Method $Method -Path $Path -ApiVersion $ApiVersion
+    if ($acaRefused) { throw $acaRefused }   # ACA-WRITE-API-1 point 2: refused before the call, the reason and the minimum named
     $uri = if ($Path -match '^https://') { $Path } else { "$script:EpsArmRoot/$($Path.TrimStart('/'))" }
     $uri += $(if ($uri -match '\?') { '&' } else { '?' }) + "api-version=$ApiVersion"
     $json = if ($null -ne $Body -and $Body -isnot [string]) { $Body | ConvertTo-Json -Depth 30 -Compress } else { $Body }
@@ -285,4 +305,29 @@ function New-EpsBuildContext {
     if ($LASTEXITCODE) { throw "tar failed ($LASTEXITCODE)" }
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     $OutFile
+}
+
+function Get-EpsSourceCommit {
+    <# PURE (reads one file). 2.1.131 HEARTBEAT-FIELDS v10: the build commit the release package names in its
+       changed-components.json (`commit`, written by the release tool) - passed to the image build as EPS_SOURCE_COMMIT, so the
+       image carries the OCI label org.opencontainers.image.revision. Only a full lower-case SHA of the SAME version; anything
+       else (no file, an older package, another version) = '' (the label stays empty, the heartbeat leaves commit out). #>
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Version)
+    try {
+        $p = Join-Path $Root 'changed-components.json'
+        if (-not (Test-Path -LiteralPath $p)) { return '' }
+        $j = Get-Content -LiteralPath $p -Raw | ConvertFrom-Json -ErrorAction Stop
+        if ("$($j.version)" -cne $Version) { return '' }
+        $c = "$($j.commit)".Trim()
+        if ($c -cmatch '^[0-9a-f]{40}$') { $c } else { '' }
+    } catch { '' }
+}
+
+function Get-EpsImageBuildArgs {
+    # PURE. The image build's arguments: EPS_CONTENT_HASH = the version (as before) + EPS_SOURCE_COMMIT when the package names it
+    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Version)
+    $a = @{ EPS_CONTENT_HASH = $Version }
+    $c = Get-EpsSourceCommit -Root $Root -Version $Version
+    if ($c) { $a.EPS_SOURCE_COMMIT = $c }
+    $a
 }

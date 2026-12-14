@@ -9,12 +9,14 @@ Set-StrictMode -Off
 $script:EpsAuditActions = @(
     'auth.request.refused'          # a request whose token did not verify (web)
     'support.read'                  # SUP-02 (2.0.101): Invardia's Support app asked for ONE named read in the install (or was refused)
+    'support.setting'               # 2.1.110 SUPPORT-SETTABLE-1: Invardia's Support app asked to set ONE setting of the closed list (or was refused)
     'access.grant', 'access.revoke' # the WebAccess table (SuperAdmin)
     'job.run.request'               # Run now / Preview / Apply from the GUI (a signed JobRequest)
     'job.test.request', 'job.golive.request'   # TAG-TEST (2.0.82): a tagging test run on the people picked (Test or Apply to that scope); Go live = ONE Apply on everyone with the tested rules (SuperAdmin)
     'config.request'                # a configuration change queued as a signed Config request (2.0.8; was missing from
                                     # this list until 2.0.10, so the queueing itself was not audited - the engine's apply was)
     'job.schedule.change'           # the schedule and on / off of a job, on the Jobs page (journaled)
+    'run.supersede'                 # 2.1.97 V1-ORDER-RESTORE: the engine closed a held tagging run as superseded - the dry run after the v1 order restore needs no mass change (nothing written)
     'run.ack'                       # 2.1.90 UX-A: an Admin marks a failed / held / stuck run as seen - it no longer counts as needing attention (the engine writes eps.Run.AckedBy)
     'queue.stage', 'queue.commit', 'queue.discard', 'queue.discard-all'   # the commit queue (owner 2026-10-31, PIM's setup)
     'mail.test.request'             # "Send a test mail" (the engine sends it as its own identity)
@@ -29,8 +31,11 @@ $script:EpsAuditActions = @(
     'ca.template.take'              # Template updates (TEMPLATE-UPDATES, 2.0.26): a newer library's persona changes taken / template changes marked seen - no policy is written
     'ca.persona.change', 'ca.persona.delete'   # the analyzer's personas (CA-PERSONA, 2.0.24): create / edit / rename, delete (journal: the ConfigChange table)
     'ca.policy.adopt', 'ca.policy.release'   # Conditional Access: the operator RECORDS that he adopts / releases a policy - nothing in the tenant changes
+    'ca.finding.accept'             # 2.1.110 BG-FINDING-EXEMPT-1: a SuperAdmin accepts ONE break-glass finding for 90 days with a reason (a record; it ends by itself when the policy changes)
     'identity.action.set'           # ID-ACTIONS (2.0.30): the follow-up fields set on users (EPS data only)
     'onboarding.check', 'breakglass.change'   # GET-STARTED (2.0.28): the engine checks the onboarding steps (reads only); the break-glass list edited (EPS data)
+    'breakglass.reuse.keep', 'breakglass.reuse.replace'   # 2.1.131 BG-REUSE-1: a break-glass sign-in name now used by another user - keep the stored account (Admin) / use the new one (SuperAdmin, no reason box, mailed); EPS data only
+    'breakglass.reuse.superseded'   # 2.1.131 BG-REUSE-1 (review A MEDIUM): the tamper monitor closes such a finding the account no longer matches (job)
     'onboarding.strengths', 'onboarding.deniedcountries', 'onboarding.trusted', 'onboarding.breakglass'   # GET-STARTED phase 2 (2.0.82, V1-PARITY P7-P9): a SuperAdmin's creates, the engine writes them (EPS-OnboardWrite.ps1)
     'ca.policy.stage'               # CA-LIFECYCLE (2.0.27): a SuperAdmin moves ONE adopted policy ONE stage - the engine's one Conditional Access write
     'ca.policy.edit', 'ca.policy.clone', 'ca.policy.edit.check'   # CA-EDIT (owner 2026-11-05): a SuperAdmin edits ONE adopted policy / clones it into a new one (created off, adopted)
@@ -42,7 +47,11 @@ $script:EpsAuditActions = @(
     'backup.ca.export'              # UNDO-BACKUP: a Conditional Access backup downloaded as v1's JSON files (a READ mark: every policy leaves the app)
     'ca.policy.remove', 'ca.policy.remove.check'   # CA-TEMPLATES left-over (v1's "REMOVE CA POLICIES"): a SuperAdmin deletes policies that are OFF, picked or by a name pattern (the engine writes it); the check (nothing written)
     'ca.object.restore', 'ca.object.restore.check' # UNDO-BACKUP left-over: a SuperAdmin puts named locations / authentication strengths back from a backup (the engine writes them, EPS-OnboardWrite.ps1); the check (nothing written)
+    'secret.value.set'              # 2.1.104 SECRETS-WRITE (framework 12.25, the SAME name in every product): a SuperAdmin set a secret write-only (web) / the update job stored it (job) - name / who / when, never the value
     'config.export', 'config.import.check'         # CONFIG-IO-1: the configuration exported as one file (a READ mark), an import file checked (nothing written; the changes go through their own routes)
+    'systemdoc.read'                # 2.1.104 ENV-REPORT-1: the System Documentation opened (a READ mark - a sensitive document)
+    'backup.pin'                    # 2.1.104 CONFIG-1.3: a backup pinned / unpinned (kept past the retention) - the engine writes it
+    'config.backup.prune'           # 2.1.104 CONFIG-1.3: the backup job removed sets older than Backup.RetentionDays (pinned sets kept)
     'ca.documentation.export'       # the Conditional Access documentation (CSV / xlsx), ids resolved to names
     'identity.run.request', 'identity.export', 'view.save', 'view.delete'   # the identity report (read only) and saved views (LIST-1)
     'tamper.event.accept.request'   # the GUI asks the engine to accept the change (a signed JobRequest, 2.1.33)
@@ -50,10 +59,15 @@ $script:EpsAuditActions = @(
     'tamper.event.restore.request'  # the GUI asks the engine to write the tag back (a signed JobRequest)
     'tamper.event.restore'          # the engine wrote it back (job)
     'audit.export', 'changes.export', 'runs.export'   # exports of audited data (AUDIT-1.2 item 4)
+    'rules.matched.export'          # 2.1.96 B-M4: who one tagging rule decided, downloaded as CSV
+    'export.request', 'export.download'   # 2.1.96 B-H1: a large export asked of the engine (it builds the file as the requester) / the file downloaded
     'web.request.refused'           # a signed-in caller refused: role, anti-forgery, validation (web)
     'guard.trip'                    # a guard held a change (GUARD-1), e.g. removing the last SuperAdmin
+    'guard.release', 'guard.strict.end'   # 2.1.104 GUARD-1.6: a SuperAdmin releases ONE held run's exact plan (plan hash); GUARD-STRICT pt 3: a SuperAdmin ends the stricter period early - both with a reason
     'support.state.change'          # Invardia's heartbeat answer changed the support state (SECAUDIT-1a) - recorded only, nothing granted (UPLINK-1)
     'support.session.refused'       # a support session above the customer's consent (framework SUPPORT ACCESS) - recorded as closed
+    'support.session.closecheck'    # 2.1.121: the support access job could not read whether a support session was closed (its access is kept; said each time)
+    'support.session.close'         # 2.1.121 SUPPORT-CHANGE-SIGNED-1: the Invardia Support app asked to END the open support session (it only reduces access)
     'v1import.plan', 'v1import.apply'   # Import v1 (SEC-08 row 8, 2.0.69): the uploaded files checked (the plan; nothing saved) / written by the engine from a SuperAdmin's signed request
     'support.access.change'         # caj-eps-support changed the Support app's database user (OPEN-01: none / read / admin during a session)
     # AUD-01 (framework alignment AUDIT-1: "read / change / sign-in marks", 2.0.70)
@@ -67,9 +81,19 @@ $script:EpsAuditActions = @(
     'pro.licenseopt.export', 'pro.licenseprice.change'   # EPS Pro licence optimisation: the priced list downloaded (a READ mark) / a price in Entra Policy Suite's own price table changed
     'pro.policycode.export', 'pro.policycode.push', 'pro.policycode.import'   # EPS Pro policy as code: the policies as a zip / pushed to the customer's Git / read from Git into a set to review (the tenant is changed only through the restore path)
     'worker.test.request', 'worker.retry'   # WORKER-GUI (2.0.82): an Admin tests the hybrid worker connection (a read-only package) / tries a failed AD tag change again (a new change + package)
+    'worker.remove', 'worker.package.handled'   # 2.1.99 WORKER-REMOVE-1 / WORKER-FAILED-CARD-1: an Admin removes a worker that no longer reports (its heartbeat row; journaled) / marks a failed AD tag change as handled
+    'worker.drain'                  # 2.1.120 (owner decision 1ae9f825): an Admin drains a hybrid worker before a patch (no new work, running jobs finish) or undrains it (journaled)
     # EPS PRO (2.0.86): an Admin sets a persona's passkey target / marks stale accounts keep or disable; a SuperAdmin approves
     # the disable or enables an account again (the engine writes them, pro/engine/EPS-ProStaleWrite.ps1)
     'pro.passkey.target', 'pro.stale.decide', 'pro.stale.approve', 'pro.stale.reenable'
+    # PASSKEY-SCOPE-1 (2.1.99): an Admin puts a persona in / out of the passkey rollout, or one person (with a reason); the
+    # per-person list downloaded (personal data: who is ready, how, last sign-in)
+    'pro.passkey.scope', 'pro.passkey.person', 'pro.passkey.export'
+    # REPORT-MAIL-1 (2.1.99): "Mail this" - a report subscription saved / removed (recipients, how often, the view, the alert
+    # kinds); the engine's mail of a report or an alert digest (job)
+    'report.mail.change', 'report.mail.delete', 'report.mail.send'
+    # 2.1.119 MAIL-2 point 2: a recipient's notifications changed (the page their mail button opens, types off, severity floor)
+    'mail.pref.change'
     # EPS PRO (2.0.90): the API for scripts - a USE mark (a person's script calls, one per person per hour; each change is
     # audited by its own route) - and every tool call of the MCP server
     'api.use', 'mcp.tool'
@@ -82,6 +106,23 @@ $script:EpsAuditActions = @(
     # 2.1.89 (framework PEOPLE-SEARCH-1 / WIZARD-1): an Admin asks the engine to look a typed name up in the tenant (one
     # validated request row; reads only) / the engine's daily "Get Started not completed" mail to the alert recipients
     'directory.lookup', 'mail.getstarted'
+    # 2.1.94 TARGETING PACKAGES (the GUI's routes): a sync / report run asked for (reads only), the exports (personal data:
+    # members), the READ marks of the "why in scope" trace and the change previews, and the operator actions (Principle 0:
+    # each a signed request the engine runs - switch, rollback, Intune link, Manual members, guidance override, proposals,
+    # stops, kill switch, package settings and access)
+    'targeting.sync.request', 'targeting.report.send', 'targeting.groups.export', 'targeting.members.export', 'targeting.ca.export', 'targeting.intune.export', 'targeting.report.export'
+    'targeting.trace.view', 'targeting.plan.view'
+    'targeting.ca.guidance', 'targeting.ca.switch', 'targeting.ca.rollback', 'targeting.intune.assign', 'targeting.intune.switch', 'targeting.intune.rollback', 'targeting.members'
+    'targeting.intune.grant'   # review M: a SuperAdmin records the Intune write grant of ONE prepared change
+    'targeting.proposal.new', 'targeting.proposal.approve', 'targeting.proposal.reject', 'targeting.stop.release', 'targeting.members.undo', 'targeting.killswitch', 'targeting.package.settings', 'targeting.package.access'
+    # 2.1.99 (owner 2026-12-07): the definitions editor, a group created in the tenant from a definition, a custom package
+    'targeting.definition.save', 'targeting.definition.remove', 'targeting.group.create', 'targeting.package.custom', 'targeting.package.remove'
+    # 2.1.103 GROUPS-MENU-1 (delete, pause / resume), TARGETING-PREFIX-MIGRATE (rename), MOVE-OFF-DYNAMIC-1 (the move's steps)
+    'targeting.group.delete', 'targeting.group.pause', 'targeting.group.rename', 'targeting.move.verify', 'targeting.move.accept', 'targeting.move.twins', 'targeting.move.migrate', 'targeting.move.rollback'
+    # 2.1.110 part C: the not-linked delete and its restore (TGT-UNUSED-DELETE-1), the standard name (TGT-USED-IS-MANAGED-1), a duplicate named location removed (NL-ID-1)
+    'targeting.group.deleteunlinked', 'targeting.group.restore', 'targeting.group.standardname', 'namedlocation.duplicate.remove'
+    # 2.1.111 part S: a policy / Intune object back on its Entra dynamic groups (CA-USE-EPS-GROUPS-1), the twins compared and exported (TGT-THREE-CONTROLS-1)
+    'targeting.move.back', 'targeting.compare.export'
 )
 
 function Get-EpsAuditActions { $script:EpsAuditActions }
@@ -105,7 +146,13 @@ function Write-EpsAuditEvent {
           [ValidateSet('ok', 'error', 'refused', 'held')][string]$Outcome = 'ok', [string]$OutcomeText, $Before, $After,
           $CorrelationId, $RunId, [switch]$WhatIf)
     if ($script:EpsAuditActions -notcontains $Action) { Write-Warning "[audit] '$Action' is not in the closed action list - NOT written"; return $false }
-    $json = { param($v) if ($null -eq $v) { $null } else { (Remove-EpsAuditSecrets $v) | ConvertTo-Json -Depth 8 -Compress } }
+    # 2.1.122: inside a signed support change's ONE transaction (Invoke-EpsSupportChangeApply) each audit row is also KEPT here, so
+    # a change that is rolled back (a 4xx, an error) still leaves its audit detail - written again after the rollback
+    if ($null -ne $script:EpsAuditDeferred -and $script:EpsSqlAmbientTx -and "$ConnectionString" -ceq "$($script:EpsSqlAmbientTx.ConnectionString)") {
+        $kept = @{}; foreach ($k in @($PSBoundParameters.Keys)) { $kept[$k] = $PSBoundParameters[$k] }
+        $script:EpsAuditDeferred.Add($kept)
+    }
+    $json ={ param($v) if ($null -eq $v) { $null } else { (Remove-EpsAuditSecrets $v) | ConvertTo-Json -Depth 8 -Compress } }
     $cut = { param($s, $n) if ($null -eq $s) { $null } elseif ("$s".Length -gt $n) { "$s".Substring(0, $n) } else { "$s" } }
     try {
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{
@@ -120,3 +167,4 @@ function Write-EpsAuditEvent {
     }
 }
 $script:EpsAuditWriteFailures = 0
+$script:EpsAuditDeferred = $null   # a List while Invoke-EpsSupportChangeApply runs a change (EPS-SupportChange.ps1), else $null

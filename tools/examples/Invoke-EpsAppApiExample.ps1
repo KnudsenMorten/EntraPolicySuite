@@ -1,4 +1,3 @@
-#Requires -Version 7.2
 <#
 .SYNOPSIS
     An example program for the Entra Policy Suite API for applications: it signs in as YOUR application with a certificate
@@ -28,6 +27,7 @@ param(
     [Parameter(Mandatory)][guid]$EpsAppId,
     [hashtable]$Preview
 )
+#Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 $b64u = { param([byte[]]$b) [Convert]::ToBase64String($b).TrimEnd('=').Replace('+', '-').Replace('/', '_') }
 

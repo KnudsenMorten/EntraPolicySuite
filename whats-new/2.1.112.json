@@ -1,0 +1,38 @@
+{
+  "version": "2.1.112",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "Switch each Conditional Access policy and Intune object between EPS groups and Entra dynamic groups, move Intune objects through pilot stages, and see exact member gaps.",
+  "new": [
+    {
+      "title": "Use EPS groups per policy",
+      "text": "Every Conditional Access policy and Intune object can switch to EPS groups and back to Entra dynamic groups from its own Actions menu, with a plan, one confirm, a backup and a read-back."
+    },
+    {
+      "title": "Intune pilot stages",
+      "text": "Move an Intune object to Pilot 1, 2, 3 or Production, unassign groups, or roll back the last change. The install intent and assignment filter are kept."
+    },
+    {
+      "title": "Targeting on the policy page",
+      "text": "Each policy page shows its groups, who fills them, members, expected members and the gap. The policy list has a Groups column and filter."
+    },
+    {
+      "title": "Exact member gaps",
+      "text": "The groups list shows expected, Entra dynamic and EPS group members with their gaps side by side. Compare twins lists who differs, with export."
+    },
+    {
+      "title": "Assigned filter in Intune",
+      "text": "Filter Intune objects by not assigned, assigned to EPS groups or to Entra dynamic groups. Every tile is a filter."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Match means no gap",
+      "text": "Match is shown only when the members are exactly as expected. A small difference is shown as such, never green."
+    },
+    {
+      "title": "No bulk migration",
+      "text": "Move to EPS groups no longer migrates or rolls back in bulk. A policy moves on its own, from its Actions menu."
+    }
+  ]
+}

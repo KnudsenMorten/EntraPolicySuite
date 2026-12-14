@@ -7,8 +7,10 @@
 #   2. converges ONE contained database user for the Support app (WITH SID = its client id), named invardia-support:
 #        none          -> no user (dropped - support withdrawn; Invardia 2026-12-04)
 #        read          -> the user in eps_support_read (SELECT on schema eps, nothing else) - never admin
-#        troubleshoot  -> read, plus db_owner ONLY while Invardia reports an open support session for it (2.1.89, Invardia
-#        setup            ruling: troubleshoot = Admin during an open session, like setup), at most 8 h ahead
+#        troubleshoot  -> read + EXECUTE on eps.SupportPerfStats (aggregate wait / query statistics only, owner decision 6ac8f69b), READ-ONLY - never db_owner
+#                         (2.1.110, SHARED-METHOD-1 pick 6; it was admin in an open session 2.1.89-2.1.109)
+#        setup         -> read + eps.SupportPerfStats, plus db_owner ONLY while Invardia reports an open support session,
+#                         at most 8 h ahead
 #   3. framework SECAUDIT-1a 4c / SUPPORT-SQL-JIT-1 (2.1.89): the admin right is JUST-IN-TIME and MARKED - every role the job
 #      adds is recorded in eps.SupportJitMarker in the SAME transaction as the add (role, added, expires, PreExisting, the
 #      grant id); a close (the session ended, the consent lowered) or an expiry removes ONLY roles a marker says the grant
@@ -70,7 +72,9 @@ function Get-EpsSupportConsentFromInvardia {
             $sess = @{ Until = [datetime]::SpecifyKind($u, 'Utc'); Ticket = "$($b.support.ticketNumber)"; OpenedBy = "$($b.support.openedBy)"; SessionId = $sk.SessionId; OpenedUtc = $sk.OpenedUtc }
         }
     }
-    @{ Ok = $true; Level = $level; AppId = $app; AppIdMissing = (-not $app); Session = $sess; Reason = "HTTP 200: $level" }
+    # 2.1.118 (PRIVATE-SUPPORT-READ-1 v2): the answer's environmentId (a GUID, else '') - the support query job's own scope value
+    $envId = "$($b.environmentId)".Trim().ToLowerInvariant(); if ($envId -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $envId = '' }
+    @{ Ok = $true; Level = $level; AppId = $app; AppIdMissing = (-not $app); Session = $sess; EnvironmentId = $envId; Reason = "HTTP 200: $level" }
 }
 
 function ConvertFrom-EpsSupportSessionKey {
@@ -99,7 +103,7 @@ function Get-EpsSupportAccessPlan {
       role and the secrets' DENY, in order - never a db_owner statement: the admin role goes only through the markers);
       Grant (open / extend a marked admin grant until AdminUntil); Close (close the open grants: only what they added is
       removed, then the sessions end); Lines (plain words); AdminUntil }.
-      Admin (2.1.89) with troubleshoot OR setup AND an open session that ends in the future and at most 8 h ahead (a longer
+      Admin with SETUP (2.1.110: troubleshoot is read-only, SHARED-METHOD-1 pick 6) AND an open session that ends in the future and at most 8 h ahead (a longer
       one is refused, said); read never gives admin; no Support app id = no user at all.
     #>
     param([string]$Level, [string]$AppId, [AllowNull()]$SessionUntil, [Parameter(Mandatory)]$Current, [datetime]$NowUtc = [datetime]::UtcNow,
@@ -167,8 +171,61 @@ function Get-EpsSupportAccessPlan {
     if ($replace) { $sql.Add("DROP USER [$u];"); $lines.Add("$u belonged to another Support app: replaced"); $cur = @{ Exists = $false } }
     if (-not $cur.Exists) { $sql.Add("CREATE USER [$u] WITH SID = $sid, TYPE = E;"); $lines.Add("$u created for the Support app $AppId") }
     if (-not $cur.InRead) { $sql.Add("ALTER ROLE [$role] ADD MEMBER [$u];"); $lines.Add("$u can read (role $role)") }
+    # 2.1.110 (owner decision 6ac8f69b "A) Yes"; Invardia's API security review of 2d04d5c18): the database performance view is
+    # ONLY the procedure eps.SupportPerfStats (EXECUTE AS OWNER, aggregates only: waits and per query_hash totals - no query
+    # text, no plan, no parameter value), EXECUTE granted at troubleshoot and setup, taken away again at read; read back
+    # (PerfView). The user itself never gets a server or database state permission. A database whose schema has no procedure
+    # yet (PerfProc false) gets nothing until it has (never a statement that changes nothing every run).
+    $perfGrant = "IF OBJECT_ID(N'eps.SupportPerfStats') IS NOT NULL GRANT EXECUTE ON OBJECT::eps.SupportPerfStats TO [$u];"
+    if (Test-EpsSupportLevelGetsPerfView $Level) { if (-not $cur.PerfView -and $cur.PerfProc -ne $false) { $sql.Add($perfGrant); $lines.Add("$u can read the database performance summary (level $Level)") } }
+    elseif ($cur.PerfView) { $sql.Add("IF OBJECT_ID(N'eps.SupportPerfStats') IS NOT NULL REVOKE EXECUTE ON OBJECT::eps.SupportPerfStats FROM [$u];"); $lines.Add("$u no longer reads the database performance summary (level $Level)") }
     if ($want -eq 'admin') { $lines.Add("$u is db_owner until $($adminUntil.ToString('u')) (an open support session, level $Level; marked, ends by itself)") }
     @{ Want = $want; Sql = @($sql); Lines = @($lines); AdminUntil = $adminUntil; Grant = ($want -eq 'admin'); Close = $close; SessionCap = $(if ($want -eq 'admin') { $sCap } else { $null }) }
+}
+
+function Test-EpsSupportSessionClosed {
+    <# 2.1.121 (Invardia ruling, SUPPORT-CHANGE-SIGNED-1: a support-session close is final per sessionId): does this sessionId
+       have a closed eps.SupportEvent? -Sql { param($q, $p) <scalar> } is the seam. No sessionId = $false. The table cannot be
+       read = $false (Invardia accepted, 2026-12-11: the session's access is kept) - and EACH time a log line (-Log) AND an audit
+       row support.session.closecheck naming the sessionId (Outcome error, 'unread: ...'), so a lasting read failure shows. #>
+    param([string]$ConnectionString, [string]$SessionId, [scriptblock]$Sql, [scriptblock]$Log)
+    $s = "$SessionId".Trim().ToLowerInvariant()
+    if ($s -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { return $false }
+    if (-not $Sql) { $Sql = { param($q, $p) Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters $p -Query $q }.GetNewClosure() }
+    try { [int]"0$(& $Sql "SELECT COUNT(*) FROM eps.SupportEvent WHERE SessionId = @s AND State = N'closed'" @{ s = $s })" -gt 0 }
+    catch {
+        $why = "unread: the closed-session record could not be read for support session $s - its access is kept until it can be read ($((("$($_.Exception.Message)") -split "`n")[0]))"
+        if ($Log) { & $Log "WARNING: $why" } else { Write-Host "  [support] WARNING: $why" }
+        [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'support.session.closecheck' -Actor 'caj-eps-support (support access job)' -ActorSource 'job' -Target "SupportEvent|$s" -Outcome 'error' -OutcomeText $why -After @{ sessionId = $s })
+        $false
+    }
+}
+
+function Get-EpsSupportStoredSessionId {
+    <# 2.1.121 (SUPPORT-CHANGE-SIGNED-1, the fallback): the sessionId of the session the install's OWN state holds, for when Invardia
+       cannot be read - the newest eps.SupportEvent that carries one (a close by the Support app writes its 'closed' row with the
+       session's id), else the newest grant marker's (eps.SupportJitMarker). Lower case; '' when none or unreadable (never a guess).
+       -Sql { param($q) <scalar> } is the seam. #>
+    param([string]$ConnectionString, [scriptblock]$Sql)
+    if (-not $Sql) { $Sql = { param($q) Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query $q }.GetNewClosure() }
+    $s = try { "$(& $Sql "SELECT COALESCE((SELECT TOP (1) LOWER(LTRIM(RTRIM(SessionId))) FROM eps.SupportEvent WHERE SessionId IS NOT NULL ORDER BY SupportEventId DESC), (SELECT TOP (1) LOWER(CONVERT(NVARCHAR(36), SessionId)) FROM eps.SupportJitMarker WHERE SessionId IS NOT NULL ORDER BY MarkerId DESC))")".Trim().ToLowerInvariant() } catch { '' }
+    if ($s -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $s } else { '' }
+}
+
+function Resolve-EpsSupportSessionUntil {
+    <# 2.1.121 (Invardia ruling, SUPPORT-CHANGE-SIGNED-1: a support-session close is FINAL per sessionId): the admin window's end
+       the support access job keeps, -> -Until, or $null when the session's sessionId has a closed support event. The sessionId:
+       Invardia's (-SessionId) when its answer was read (-FromInvardia); otherwise - Invardia not read, the stored state applies -
+       the STORED session's (Get-EpsSupportStoredSessionId), so a session the Support app closed keeps no window on the fallback
+       either. No sessionId = -Until (nothing to check); the close record unreadable = -Until (Test-EpsSupportSessionClosed says so). #>
+    param([string]$ConnectionString, $Until, [switch]$FromInvardia, [string]$SessionId, [scriptblock]$Log = { param($m) Write-Host "  [support] $m" })
+    if (-not $Until) { return $Until }
+    $sid = if ($FromInvardia) { "$SessionId" } else { Get-EpsSupportStoredSessionId -ConnectionString $ConnectionString }
+    if ($sid -and (Test-EpsSupportSessionClosed -ConnectionString $ConnectionString -SessionId $sid -Log $Log)) {
+        & $Log "support session $sid was closed - a closed session is final: it opens nothing again (only a new sessionId does)$(if (-not $FromInvardia) { ' (Invardia not read: the stored session was checked)' })"
+        return $null
+    }
+    $Until
 }
 
 function ConvertTo-EpsSupportJitText {
@@ -287,6 +344,8 @@ SELECT CONVERT(VARCHAR(100), dp.sid, 1) AS Sid, IS_ROLEMEMBER(N'$script:EpsSuppo
   (SELECT TOP (1) CONCAT(ISNULL(m.Ticket, N''), N'|', ISNULL(m.OpenedBy, N'')) FROM eps.SupportJitMarker m WHERE m.UserSid = dp.sid AND m.PreExisting = 0 AND m.RevokedUtc IS NOT NULL
      AND m.RevokedUtc >= DATEADD(HOUR, -$($script:EpsSupportMaxHours), SYSUTCDATETIME()) AND m.ExpiresUtc >= DATEADD(MINUTE, -1, DATEADD(HOUR, $($script:EpsSupportMaxHours), m.AddedUtc)) ORDER BY m.AddedUtc DESC) AS CappedKey,
   (SELECT COUNT(*) FROM eps.SupportJitMarker) AS MarkersEver,
+  (SELECT COUNT(*) FROM sys.database_permissions p WHERE p.grantee_principal_id = dp.principal_id AND p.class = 1 AND p.major_id = OBJECT_ID(N'eps.SupportPerfStats') AND p.state IN ('G', 'W') AND p.permission_name = 'EXECUTE') AS PerfView,
+  CASE WHEN OBJECT_ID(N'eps.SupportPerfStats') IS NULL THEN 0 ELSE 1 END AS PerfProc,
   (SELECT MIN(m.AddedUtc) FROM eps.SupportJitMarker m WHERE m.UserSid = dp.sid AND m.RoleName = N'db_owner' AND m.PreExisting = 0
      AND ISNULL(m.Ticket, N'') = ISNULL(@tk, N'') AND ISNULL(m.OpenedBy, N'') = ISNULL(@ob, N'') AND m.AddedUtc >= DATEADD(HOUR, -2 * $($script:EpsSupportMaxHours), SYSUTCDATETIME())) AS KeyFirstUtc,
   (SELECT TOP (1) CAST(m.PreExisting AS INT) FROM eps.SupportJitMarker m WHERE m.UserSid = dp.sid ORDER BY m.AddedUtc DESC, m.MarkerId DESC) AS NewestPre,
@@ -346,6 +405,10 @@ function ConvertTo-EpsSupportSessionsJson {
         $rs = "$($r.Reason)".Trim(); if ($rs -and $rs.Length -le 500 -and $rs -notmatch '[\u0000-\u001f\u007f]') { $o.reason = $rs }
         $tk = "$($r.Ticket)".Trim(); if ($tk -match '^[A-Za-z0-9#-]{1,40}$') { $o.ticket = $tk }
         $ob = "$($r.OpenedBy)".Trim(); if ($ob -and $ob.Length -le 254 -and $ob -notmatch '[\u0000-\u001f\u007f]') { $o.openedBy = $ob }
+        # 2.1.121 (Invardia 1.0.1798, SUPPORT-ACCESS-1 point 3, additive): the supportConsent.sessionId the session was opened for
+        # (the marker's SessionId), lower case; no stored id = no key (never a made-up value)
+        $si = if ($r.PSObject.Properties['SessionId'] -and $null -ne $r.SessionId -and $r.SessionId -isnot [DBNull]) { "$($r.SessionId)".Trim().ToLowerInvariant() } else { '' }
+        if ($si -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $o.sessionId = $si }
         $out.Add($o)
     }
     ConvertTo-Json -InputObject @($out) -Depth 4 -Compress
@@ -360,15 +423,94 @@ function Set-EpsSupportJitState {
     try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = 'support.jit'; v = $j } -Query 'MERGE eps.UplinkState AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);') } catch { }
 }
 
+# ---- 2.1.122 (Invardia telemetry fix request "report-failure: eps-run-0102 settings-unreachable in eps-supportaccess": ONE run at
+# one install, 2026-12-12 10:31Z, clean runs right after): this job talks to the database every 5 minutes, so it is the first to
+# meet a moment the database does not answer (an Azure SQL reconfiguration / failover, a dropped connection, a deadlock with
+# another sweeper). Such a moment heals by itself - BLOCKERS-VS-ANOMALIES: an anomaly, not a failure. The run tries once more
+# in the run; still no answer = exit 3, a plain line on the run ("did not answer this run - the next run tries again"), never
+# reported as a failure; $script:EpsSupportUnreachableRuns runs in a row = a real failure (class sql -> settings-unreachable).
+$script:EpsSupportUnreachableRuns = 3
+$script:EpsSupportUnreachableText = 'the settings database did not answer this run'
+# SQL Server / Azure SQL errors that say "not reachable for a moment": -2 timeout; 20, 53, 64, 121, 233, 10053, 10054, 10060
+# connection / transport; 1205 deadlock victim; 4060 / 4221 database not open yet; 10928 / 10929 resource limit; 40143, 40197,
+# 40501, 40540, 40613, 42108, 42109, 49918-49920 Azure SQL reconfiguration / busy / not available
+$script:EpsSqlTransientNumbers = @(-2, 20, 53, 64, 121, 233, 1205, 4060, 4221, 10053, 10054, 10060, 10928, 10929, 40143, 40197, 40501, 40540, 40613, 42108, 42109, 49918, 49919, 49920)
+function Test-EpsSqlTransientError {
+    <# PURE. Is this error (an ErrorRecord, an exception or its text) a moment the database did not answer - one a later try heals?
+       A SqlException anywhere in the chain is judged by its error number(s); else by the client's own words. A refused statement,
+       a missing object or a permission is never transient. #>
+    param([AllowNull()]$ErrorObject)
+    if ($null -eq $ErrorObject) { return $false }
+    $ex = if ($ErrorObject -is [System.Management.Automation.ErrorRecord]) { $ErrorObject.Exception } elseif ($ErrorObject -is [Exception]) { $ErrorObject } else { $null }
+    $msgs = [System.Collections.Generic.List[string]]::new()
+    for ($e = $ex; $e; $e = $e.InnerException) {
+        if ($e.GetType().Name -eq 'SqlException') {
+            $nums = @(try { @($e.Errors | ForEach-Object { [int]$_.Number }) } catch { @() }); if (-not $nums.Count) { $nums = @([int]$e.Number) }
+            return [bool](@($nums | Where-Object { $script:EpsSqlTransientNumbers -contains $_ }).Count)
+        }
+        $msgs.Add("$($e.Message)")
+    }
+    $t = if ($ex) { $msgs -join ' | ' } else { "$ErrorObject" }
+    [bool]($t -match '(?i)a network-related or instance-specific error|a transport-level error has occurred|connection timeout expired|execution timeout expired|is not currently available\.\s+please retry|was deadlocked on lock|the service is currently busy|error: 40 - could not open a connection|the connection is broken and recovery is not possible')
+}
+function Get-EpsFirstErrorLine {
+    # PURE. The first non-empty line of an error (an ErrorRecord, an exception or a text), trimmed, at most -Max characters
+    param([AllowNull()]$ErrorObject, [int]$Max = 300)
+    $t = if ($ErrorObject -is [System.Management.Automation.ErrorRecord]) { "$($ErrorObject.Exception.Message)" } elseif ($ErrorObject -is [Exception]) { "$($ErrorObject.Message)" } else { "$ErrorObject" }
+    $l = @("$t" -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ })[0]
+    if (-not $l) { return '' }
+    if ($l.Length -gt $Max) { $l = $l.Substring(0, $Max) }
+    $l
+}
+function Get-EpsSupportAccessRunRow {
+    <# PURE. The job's run row from its exit code: 0 = Succeeded; 1 = Failed "exit 1: <last line>"; 3 (the database did not answer
+       this run, after the try in the run) = Succeeded with that line - an anomaly, not reported as a failure - unless the previous
+       ($script:EpsSupportUnreachableRuns - 1) finished runs (-Previous, their texts newest first) did not reach it either: then
+       Failed, class sql (settings-unreachable). 2.1.122 review Q6: -PreviousReadFailed (the previous runs could not be read - a
+       full outage) = Failed too, never a Succeeded run nobody can tell from a good one. -> @{ Status; Text } #>
+    param([int]$ExitCode, [AllowEmptyString()][string]$Last = '', [AllowNull()][string[]]$Previous = @(), [switch]$PreviousReadFailed)
+    if ($ExitCode -eq 0) { return @{ Status = 'Succeeded'; Text = '' } }
+    if ($ExitCode -ne 3) { return @{ Status = 'Failed'; Text = "exit $ExitCode`: $Last" } }
+    if ($PreviousReadFailed) { return @{ Status = 'Failed'; Text = "exit 1: the settings database (SQL) did not answer, and its earlier runs could not be read: $("$Last" -replace ('^' + [regex]::Escape($script:EpsSupportUnreachableText) + ':?\s*'), '')" } }
+    $need = $script:EpsSupportUnreachableRuns - 1
+    $prev = @(@($Previous) | Select-Object -First $need)
+    $rx = '^(' + [regex]::Escape($script:EpsSupportUnreachableText) + '|exit 1: ' + [regex]::Escape('the settings database (SQL) did not answer ') + ')'
+    if ($prev.Count -ge $need -and -not @($prev | Where-Object { "$_" -notmatch $rx }).Count) {
+        $why = "$Last" -replace ('^' + [regex]::Escape($script:EpsSupportUnreachableText) + ':?\s*'), ''
+        return @{ Status = 'Failed'; Text = "exit 1: the settings database (SQL) did not answer $($script:EpsSupportUnreachableRuns) runs in a row: $why" }
+    }
+    @{ Status = 'Succeeded'; Text = "$Last" }
+}
+
 function Invoke-EpsSupportAccess {
     <#
-      The job's run. Returns the exit code (0 = applied and read back, 1 = failed). -Http / -Key: test seams.
+      The job's run: Invoke-EpsSupportAccessOnce, tried ONCE more in the run when the database did not answer (2.1.122,
+      -RetryDelaySeconds apart; the job converges from what it reads, so a second try is safe). Exit 0 / 1 as the run; 3 = the
+      database did not answer this run either time - one plain line, the next run tries again (Get-EpsSupportAccessRunRow).
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Log, [scriptblock]$Http, [AllowNull()][object]$Key = $null, [datetime]$NowUtc = [datetime]::UtcNow, [int]$RetryDelaySeconds = 20)
+    $fixedNow = $PSBoundParameters.ContainsKey('NowUtc')
+    for ($try = 1; $try -le 2; $try++) {
+        try { return (Invoke-EpsSupportAccessOnce -ConnectionString $ConnectionString -Log $Log -Http $Http -Key $Key -NowUtc $(if ($fixedNow) { $NowUtc } else { [datetime]::UtcNow }) -PassTransient) }
+        catch {
+            $line = Get-EpsFirstErrorLine $_
+            if ($try -eq 1) { & $Log "the settings database did not answer ($line) - tried once more in $RetryDelaySeconds s"; if ($RetryDelaySeconds -gt 0) { Start-Sleep -Seconds $RetryDelaySeconds } }
+            else { & $Log "$($script:EpsSupportUnreachableText): $line - the next run tries again"; return 3 }
+        }
+    }
+}
+
+function Invoke-EpsSupportAccessOnce {
+    <#
+      One try of the job's run. Returns the exit code (0 = applied and read back, 1 = failed). -Http / -Key: test seams.
+      -PassTransient (2.1.122): a moment the database did not answer (Test-EpsSqlTransientError) is thrown to the caller, which
+      tries once more - any other error is the run's failure, as before.
       Order: consent -> today -> (one-time adoption) -> CLOSE the open grants when admin is no longer wanted (only what they
       added; then the sessions end) -> the user / read role / DENY statements -> GRANT (marker + role in one transaction) ->
       the sweep (this job is a sweeper too) -> end the sessions of a revoke -> read back -> store -> audit.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Log, [scriptblock]$Http, [AllowNull()][object]$Key = $null, [datetime]$NowUtc = [datetime]::UtcNow)
-    $readCur = { $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsSupportCurrentSql -Parameters @{ tk = $(if ($ticket) { "$ticket" } else { $null }); ob = $(if ($by) { "$by" } else { $null }) })[0]; if ($r) { @{ Exists = $true; Sid = "$($r.Sid)"; InRead = ([int]"0$($r.InRead)" -eq 1); InOwner = ([int]"0$($r.InOwner)" -eq 1); SecretsDenied = ([int]"0$($r.Denied)" -ge [int]"0$($r.DenyWanted)"); OpenMarkers = [int]"0$($r.OpenMarkers)"; OpenAdded = [int]"0$($r.OpenAdded)"; MarkersEver = [int]"0$($r.MarkersEver)"; NewestPre = $(if ($r.PSObject.Properties['NewestPre'] -and $r.NewestPre -isnot [DBNull] -and $null -ne $r.NewestPre) { [int]"0$($r.NewestPre)" } else { -1 }); CoverMarkers = $(if ($r.PSObject.Properties['CoverMarkers']) { [int]"0$($r.CoverMarkers)" } else { 0 }); JitUntil = $(if ($r.JitUntil -is [datetime]) { [datetime]::SpecifyKind($r.JitUntil, 'Utc') }); JitAddedUtc = $(if ($r.PSObject.Properties['JitAddedUtc'] -and $r.JitAddedUtc -is [datetime]) { [datetime]::SpecifyKind($r.JitAddedUtc, 'Utc') }); KeyFirstUtc = $(if ($r.PSObject.Properties['KeyFirstUtc'] -and $r.KeyFirstUtc -is [datetime]) { [datetime]::SpecifyKind($r.KeyFirstUtc, 'Utc') }); CappedKey = $(if ($r.PSObject.Properties['CappedKey'] -and $r.CappedKey -isnot [DBNull]) { "$($r.CappedKey)" } else { '' }) } } else { @{ Exists = $false; Sid = ''; InRead = $false; InOwner = $false; OpenMarkers = 0; OpenAdded = 0; MarkersEver = 0 } } }
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Log, [scriptblock]$Http, [AllowNull()][object]$Key = $null, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$PassTransient)
+    $readCur = { $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsSupportCurrentSql -Parameters @{ tk = $(if ($ticket) { "$ticket" } else { $null }); ob = $(if ($by) { "$by" } else { $null }) })[0]; if ($r) { @{ Exists = $true; Sid = "$($r.Sid)"; InRead = ([int]"0$($r.InRead)" -eq 1); InOwner = ([int]"0$($r.InOwner)" -eq 1); PerfView = [bool]($r.PSObject.Properties['PerfView'] -and [int]"0$($r.PerfView)" -ge 1); PerfProc = [bool](-not $r.PSObject.Properties['PerfProc'] -or [int]"0$($r.PerfProc)" -ge 1); SecretsDenied = ([int]"0$($r.Denied)" -ge [int]"0$($r.DenyWanted)"); OpenMarkers = [int]"0$($r.OpenMarkers)"; OpenAdded = [int]"0$($r.OpenAdded)"; MarkersEver = [int]"0$($r.MarkersEver)"; NewestPre = $(if ($r.PSObject.Properties['NewestPre'] -and $r.NewestPre -isnot [DBNull] -and $null -ne $r.NewestPre) { [int]"0$($r.NewestPre)" } else { -1 }); CoverMarkers = $(if ($r.PSObject.Properties['CoverMarkers']) { [int]"0$($r.CoverMarkers)" } else { 0 }); JitUntil = $(if ($r.JitUntil -is [datetime]) { [datetime]::SpecifyKind($r.JitUntil, 'Utc') }); JitAddedUtc = $(if ($r.PSObject.Properties['JitAddedUtc'] -and $r.JitAddedUtc -is [datetime]) { [datetime]::SpecifyKind($r.JitAddedUtc, 'Utc') }); KeyFirstUtc = $(if ($r.PSObject.Properties['KeyFirstUtc'] -and $r.KeyFirstUtc -is [datetime]) { [datetime]::SpecifyKind($r.KeyFirstUtc, 'Utc') }); CappedKey = $(if ($r.PSObject.Properties['CappedKey'] -and $r.CappedKey -isnot [DBNull]) { "$($r.CappedKey)" } else { '' }) } } else { @{ Exists = $false; Sid = ''; InRead = $false; InOwner = $false; OpenMarkers = 0; OpenAdded = 0; MarkersEver = 0 } } }
     $sweep = { param($q) $row = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $q)[0]; if ($row -and $row.PSObject.Properties['Found']) { @{ Found = [int]"0$($row.Found)"; Revoked = [int]"0$($row.Revoked)"; Failed = [int]"0$($row.Failed)"; LastError = "$($row.LastError)" } } else { @{ Found = 0; Revoked = 0; Failed = 0; LastError = '' } } }
     try {
         $stored = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Level, AppId, SessionUntil, AdminNow FROM eps.SupportAccess WHERE Id = 1')[0]
@@ -380,6 +522,17 @@ function Invoke-EpsSupportAccess {
         if ($c.Ok) { $level = $c.Level; $app = $c.AppId; $until = if ($c.Session) { $c.Session.Until } else { $null }; if ($c.Session) { $ticket = ConvertTo-EpsSupportJitText $c.Session.Ticket 40; $by = ConvertTo-EpsSupportJitText $c.Session.OpenedBy 120; $sessId = "$($c.Session.SessionId)"; $sessOpened = $c.Session.OpenedUtc }; & $Log "consent from Invardia: $level$(if ($app) { " (Support app $app)" })$(if ($until) { "; an open session until $($until.ToString('u'))" })" }
         elseif ($stored) { $level = "$($stored.Level)"; $app = "$($stored.AppId)"; $until = if ($stored.SessionUntil -is [datetime]) { [datetime]::SpecifyKind($stored.SessionUntil, 'Utc') } else { $null }; & $Log "Invardia not read ($($c.Reason)): the last level ($level) keeps applying" }
         else { $level = 'none'; $app = ''; $until = $null; & $Log "Invardia not read ($($c.Reason)) and no level was ever stored: none" }
+        # 2.1.121 (Invardia ruling, SUPPORT-CHANGE-SIGNED-1): a support-session close is FINAL per sessionId - a session whose
+        # sessionId has a closed support event (the Support app closed it, or Invardia did) grants nothing again: no admin window.
+        # Invardia not read (the stored state applies): the STORED session's sessionId is checked the same way
+        $until = Resolve-EpsSupportSessionUntil -ConnectionString $ConnectionString -Until $until -FromInvardia:([bool]$c.Ok) -SessionId $sessId -Log $Log
+        # 2.1.119 (PRIVATE-SUPPORT-READ-1 v2 point 10): the support query job's own scope values, kept in eps.SupportQueryInstall
+        # (only this identity and the database setup job write it): the environment id Invardia names in its consent answer, and
+        # the install id Invardia binds a request to - the licence pull's GUID (eps.LicensePull, X-Invardia-Install-Id; NULL until
+        # the update job's first licence request made it - never guessed). Never fails the run
+        try {
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ e = $(if ($c.Ok -and $c.EnvironmentId) { "$($c.EnvironmentId)" } else { $null }) } -Query "IF OBJECT_ID(N'eps.SupportQueryInstall') IS NOT NULL AND OBJECT_ID(N'eps.LicensePull') IS NOT NULL BEGIN $($script:EpsSupportQueryInstallIdSql) MERGE eps.SupportQueryInstall AS t USING (SELECT 1 AS Id) AS s ON t.Id = s.Id WHEN MATCHED AND (ISNULL(t.EnvironmentId, N'') <> ISNULL(@e, ISNULL(t.EnvironmentId, N'')) OR ISNULL(t.InstallId, N'') <> ISNULL(@sq_iid, N'')) THEN UPDATE SET EnvironmentId = ISNULL(@e, t.EnvironmentId), InstallId = @sq_iid, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Id, EnvironmentId, InstallId) VALUES (1, @e, @sq_iid); END")
+        } catch { & $Log "the support query's install values could not be kept: $((("$($_.Exception.Message)") -split "`n")[0])" }
         $cur = & $readCur
         $jit = [System.Collections.Generic.List[string]]::new()
         # the one-time adoption (2.1.88 and older gave db_owner without a marker)
@@ -440,7 +593,7 @@ function Invoke-EpsSupportAccess {
         Set-EpsSupportJitState -ConnectionString $ConnectionString -Row $sRow -NowUtc $NowUtc
         # SUPPORT-ACCESS-1 point 3 (review I): the sessions this job opened, kept for the heartbeat's SupportSessions (never fails the job)
         try {
-            $ssRows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (20) AddedUtc, ExpiresUtc, ClosedUtc, SessionLevel, Reason, Ticket, OpenedBy FROM eps.SupportJitMarker WHERE PreExisting = 0 AND AddedUtc >= DATEADD(DAY, -30, SYSUTCDATETIME()) ORDER BY AddedUtc DESC")
+            $ssRows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (20) AddedUtc, ExpiresUtc, ClosedUtc, SessionLevel, Reason, Ticket, OpenedBy, SessionId FROM eps.SupportJitMarker WHERE PreExisting = 0 AND AddedUtc >= DATEADD(DAY, -30, SYSUTCDATETIME()) ORDER BY AddedUtc DESC")
             $ssJ = ConvertTo-EpsSupportSessionsJson -Rows $ssRows
             [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = 'support.sessions'; v = $ssJ } -Query 'MERGE eps.UplinkState AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);')
         } catch { }
@@ -451,10 +604,12 @@ function Invoke-EpsSupportAccess {
         $after = & $readCur
         # 4c: a db_owner no grant added (held before) is never removed - it does not fail the read-back of 'read'
         $preOwner = $after.InOwner -and -not $after.OpenAdded
+        # 2.1.110: EXECUTE on eps.SupportPerfStats is read back too - held at troubleshoot / setup (once the schema has it), not at read
+        $perfOk = [bool]$after.PerfView -eq [bool]((Test-EpsSupportLevelGetsPerfView $level) -and $after.PerfProc -ne $false)
         $ok = switch ($p.Want) {
             'none' { -not $after.Exists }
-            'read' { $after.Exists -and $after.InRead -and (-not $after.InOwner -or $preOwner) -and $after.SecretsDenied -and -not $failedRevoke }
-            'admin' { $after.Exists -and $after.InRead -and $after.InOwner -and $after.SecretsDenied -and ($after.OpenMarkers -gt 0) }
+            'read' { $after.Exists -and $after.InRead -and (-not $after.InOwner -or $preOwner) -and $after.SecretsDenied -and -not $failedRevoke -and $perfOk }
+            'admin' { $after.Exists -and $after.InRead -and $after.InOwner -and $after.SecretsDenied -and ($after.OpenMarkers -gt 0) -and $perfOk }
         }
         $allLines = @($p.Lines) + @($jit)
         $applied = "$($p.Want)$(if ($p.AdminUntil) { " until $($p.AdminUntil.ToString('u'))" }): $(if ($allLines.Count) { $allLines -join '; ' } else { 'no change' })"
@@ -476,5 +631,5 @@ WHEN NOT MATCHED THEN INSERT (Id, Level, AppId, SessionUntil, Applied, ReadUser,
         foreach ($w in @($jit | Where-Object { "$_" -like 'WARNING*' })) { & $Log $w }
         & $Log "applied: $applied; read back $(if ($ok) { 'ok' } else { 'NOT as wanted' })"
         return $(if ($ok) { 0 } else { 1 })
-    } catch { & $Log "failed: $($_.Exception.Message)"; return 1 }
+    } catch { if ($PassTransient -and (Test-EpsSqlTransientError $_)) { throw }; & $Log "failed: $($_.Exception.Message)"; return 1 }
 }

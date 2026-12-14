@@ -1,0 +1,42 @@
+{
+  "version": "2.1.111",
+  "date": "2026-12-09",
+  "type": "feature",
+  "summary": "Faster pages and fewer stops and clicks: groups nothing uses fill by themselves, no reason boxes, and several safety stops can be let through at once.",
+  "new": [
+    {
+      "title": "Pages load faster",
+      "text": "The web app answers several requests at once, and each page asks for its data only once."
+    },
+    {
+      "title": "Let several safety stops through",
+      "text": "On Safety stops, tick the stops you want and let them through together, with one preview and one click."
+    },
+    {
+      "title": "Why a run stopped, on the run",
+      "text": "A run stopped by a safety limit lists its stops on its own page, with \"Let it through once\" and \"Change the limit\"."
+    },
+    {
+      "title": "First-fill review can be switched off",
+      "text": "A new setting decides whether a group waits for a review the first time Entra Policy Suite fills it."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Unused groups are not held",
+      "text": "A group that no policy or Intune assignment uses fills without safety stops. Stops already open on such groups close by themselves."
+    },
+    {
+      "title": "No reason boxes",
+      "text": "Changes no longer ask for a reason. You still see the plan and confirm with one click."
+    },
+    {
+      "title": "Strict mode only warns",
+      "text": "After an update, strict mode no longer halves the limits. It marks runs that would have stopped instead."
+    },
+    {
+      "title": "Membership runs show the right mode",
+      "text": "Membership runs showed \"Preview only\" while Entra Policy Suite was filling groups. They now show what they did."
+    }
+  ]
+}

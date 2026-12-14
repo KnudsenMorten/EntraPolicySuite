@@ -83,37 +83,115 @@ function Read-EpsIdentitySources {
     # the Intune devices need DeviceManagementManagedDevices.Read.All: without it (403) the report runs without devices and
     # says so - the device counts, the smartphone views and the device gaps stay empty, nothing else is lost
     $devices = @(); $noIntune = $null
+    # 2.1.127 build (3) review B: an UNLICENSED tenant's Intune read usually answers 400 "Request not applicable to target tenant" -
+    # kept aside here and taken as absent ONLY when the licences below agree (Test-EpsSourceUnlicensed); otherwise thrown as before
+    $intuneNotApplicable = $null
     try { $devices = @(Invoke-EpsGraph -Path 'v1.0/deviceManagement/managedDevices?$top=999' -All) }
     catch {
-        if ("$_" -notmatch '-> (401|403)') { throw }
+        if ("$_" -match '-> 400' -and "$_" -match '(?i)not applicable to target tenant') { $intuneNotApplicable = $_ }
+        elseif ("$_" -notmatch '-> (401|403)') { throw }
         $why = "$_"; if ($why -match '"Message"\s*:\s*"([^"]+)"') { $why = $Matches[1] -replace ' - Operation ID.*$', '' } else { $why = $why -replace '^.*-> ', '' }
-        $noIntune = "the Intune devices could not be read ($why) - the engine needs DeviceManagementManagedDevices.Read.All (a new grant can take up to 24 h to reach the engine's token); the device counts and device gaps are empty this run"
+        $noIntune = "the Intune devices could not be read ($why) - the engine needs DeviceManagementManagedDevices.Read.All (a new grant can take up to 24 h to reach the engine's token)"
     }
     # TRUST-1 gap 5 (Invardia 2026-11-12): a 403 is "not applicable" ONLY when the Intune right is not in EPS's approved rights
     # list; it IS approved = a MISSING RIGHT (RIGHTS-LIVE-1 identity-rights-missing): the run is PARTIAL and the last complete
-    # report stays (Invoke-EpsIdentityReportJob writes nothing)
-    $intunePartial = if ($noIntune) { (Get-EpsIntuneReadVerdict -Approved (Test-EpsRightApproved -Right 'DeviceManagementManagedDevices.Read.All')).Partial }
+    # report stays (Invoke-EpsIdentityReportJob writes nothing) - 2.1.106 TRUST-1 pt 7: only the device part is held (kept from
+    # its last read), the rest of the report is written
+    # 2.1.127 build (2) review B (TRUST-1 v2 point 9): "absent by design" = the tenant has no Intune / Exchange Online service plan
+    # (subscribedSkus, read once here - the same read the licence columns use below). Both rights ARE approved, so without this
+    # an unlicensed source was always the missing-right path. A sku list that cannot be read = doubt = never absent.
+    $skuList = $null; try { $skuList = @(Invoke-EpsGraph -Path 'v1.0/subscribedSkus?$select=skuId,skuPartNumber,capabilityStatus,servicePlans' -All) } catch { $skuList = $null }
+    $planNow = Get-EpsTenantServicePlanNames -Skus $skuList
+    $intuneUnlicensed = [bool]($noIntune -and (Test-EpsSourceUnlicensed -Source intune -PlanNames $planNow))
+    if ($intuneNotApplicable -and -not $intuneUnlicensed) { throw $intuneNotApplicable }   # (licensed, or the licences unread: as before)
+    # build (3) review B: the unlicensed note says only what holds - no "the engine needs ..." grant sentence
+    if ($intuneUnlicensed) { $noIntune = 'the Intune devices could not be read: Intune is not licensed for this tenant (no Intune service plan)' }
+    $intunePartial = if ($noIntune -and -not $intuneUnlicensed) { (Get-EpsIntuneReadVerdict -Approved (Test-EpsRightApproved -Right 'DeviceManagementManagedDevices.Read.All')).Partial }
+    # 2.1.106 review: the note says what THIS case does - the approved right missing = the device part is kept from its last read
+    # (at most 7 days, then unknown); a right not on the approved list = the device columns are empty this run (not applicable)
+    # 2.1.127 TRUST-1 v2 point 9: not licensed = absent by design - the devices of the last read are HELD (not known - not checked since
+    # that read), never read as fixed; an install that never had them holds nothing. 2.1.128 (build (1) review B): not approved = not
+    # applicable: the device columns are empty this run (nothing held)
+    if ($noIntune) { $noIntune = "$noIntune; $(if ($intunePartial) { 'the device columns and the Devices list keep the values of their last read (with that date, at most 7 days, then listed as not checked since that read)' } elseif ($intuneUnlicensed) { 'the device columns and the Devices list are held from their last read (not known - not checked since that read), or empty when there was none; to read them again, license or switch on Intune for this tenant' } else { 'the device counts and device gaps are empty this run' })" }
+    if ($intuneUnlicensed) { $noIntune = $noIntune.Replace('(no Intune service plan); ', '(no Intune service plan) - ') }
     & $Log 'Info' "$($devices.Count) managed device(s); reading the Exchange recipients"
-    $recipients = Get-EpsExchangeRecipients -TenantId $TenantId
+    # 2.1.93: one log line per Exchange page; a failed read names its catalogue code (eps-src-0104) and still fails the run
+    # (an incomplete recipient list never decides anything - the last complete report stays)
+    # 2.1.105 (P1 SUP-2026-00958, 401 at two installs whose engine never got its Exchange right): a 401/403 is handled like
+    # the Intune read above - the run does not fail; it names eps-src-0104, the reason and the grant, and TRUST-1 decides
+    # partial (Get-EpsExchangeReadVerdict). ANY OTHER status still fails the run as before.
+    $recipients = $null; $noExchange = $null
+    try { $recipients = Get-EpsExchangeRecipients -TenantId $TenantId -Log $Log }
+    catch {
+        $xm = (("$($_.Exception.Message)") -split "`n")[0]
+        if ($xm -notmatch 'Exchange Get-Recipient -> (401|403)') { & $Log 'Error' "eps-src-0104: the Exchange recipients were not read ($xm) - the identity report stops; the last complete report stays"; throw }
+        $noExchange = "the Exchange recipients could not be read (Exchange Get-Recipient -> $($Matches[1])) - the engine needs Exchange.ManageAsApp and the Exchange Recipient Administrator role (a feature right: an update cannot grant it; an admin grants it with Grant-EpsEnginePermissions -Exchange)"
+    }
+    # (TRUST-1 v2 point 9: no Exchange Online service plan = absent by design. EPS has no Exchange switch of its own: the feature
+    # right is needed whenever the identity report runs (eps-rights.json: IdentityReport.Enabled), so "feature off" never applies here)
+    $exchangeUnlicensed = [bool]($noExchange -and (Test-EpsSourceUnlicensed -Source exchange -PlanNames $planNow))
+    # (build (3) review B: the code knows no Exchange answer for an unlicensed tenant other than 401 / 403 - no new code is guessed)
+    if ($exchangeUnlicensed) { $noExchange = 'the Exchange recipients could not be read: Exchange Online is not licensed for this tenant (no Exchange Online service plan)' }
+    $exchangePartial = if ($noExchange -and -not $exchangeUnlicensed) { (Get-EpsExchangeReadVerdict -Approved (Test-EpsRightApproved -Right 'Exchange.ManageAsApp (Office 365 Exchange Online app role)' -When 'always', 'feature')).Partial }
+    # 2.1.106 review: "kept" only where it is kept (the approved right missing); a right not approved = the column is empty this run
+    if ($noExchange) {
+        $noExchange = "$noExchange; $(if ($exchangePartial) { 'the mailbox type column keeps the values of its last read (with that date, at most 7 days, then listed as not checked since that read)' } elseif ($exchangeUnlicensed) { 'the mailbox type column is held from its last read (not known - not checked since that read), or empty when there was none; to read it again, license or switch on Exchange Online for this tenant' } else { 'the mailbox type column is empty this run' })"
+        if ($exchangeUnlicensed) { $noExchange = $noExchange.Replace('(no Exchange Online service plan); ', '(no Exchange Online service plan) - ') }
+        & $Log 'Warning' "eps-src-0104: $noExchange"
+    }
     # the service plans' names too (Pro licence optimisation: a plan switched off for every holder of a licence) - the same
     # read, the same right (Organization.Read.All)
     $skus = @{}; $planNames = @{}
-    foreach ($s in (Invoke-EpsGraph -Path 'v1.0/subscribedSkus?$select=skuId,skuPartNumber,servicePlans' -All)) {
+    # (2.1.127: the list read above for the licence facts; read again here only when that read failed - as before, a failure here fails the run)
+    foreach ($s in $(if ($null -ne $skuList) { $skuList } else { Invoke-EpsGraph -Path 'v1.0/subscribedSkus?$select=skuId,skuPartNumber,servicePlans' -All })) {
         $skus[[string]$s.skuId] = [string]$s.skuPartNumber
         foreach ($sp in @($s.servicePlans)) { if ($sp -and $sp.servicePlanId) { $planNames[[string]$sp.servicePlanId] = [string]$sp.servicePlanName } }
     }
     $admins = Get-EpsIdentityAdminMap -Log $Log
-    @{ Users = $users; Registration = $reg; Devices = $devices; Recipients = $recipients; Skus = $skus; PlanNames = $planNames; SkuNames = (Get-EpsLicenseDisplayNames -Log $Log); AdUsers = $AdUsers; Admins = $admins.Map; Unexpanded = @($admins.Unexpanded); IntunePartial = $(if ($intunePartial) { "$noIntune" }); Notes = @(@($noIntune) + @($admins.Note) | Where-Object { $_ }) }
+    @{ Users = $users; Registration = $reg; Devices = $devices; Recipients = $recipients; Skus = $skus; PlanNames = $planNames; SkuNames = (Get-EpsLicenseDisplayNames -Log $Log); AdUsers = $AdUsers; Admins = $admins.Map; Unexpanded = @($admins.Unexpanded); IntunePartial = $(if ($intunePartial) { "$noIntune" }); ExchangePartial = $(if ($exchangePartial) { "$noExchange" }); IntuneAbsent = $(if ($intuneUnlicensed) { "$noIntune" }); ExchangeAbsent = $(if ($exchangeUnlicensed) { "$noExchange" }); Notes = @(@($noIntune) + @($noExchange) + @($admins.Note) | Where-Object { $_ }) }
 }
 
 # the approved rights list, located when this file is dot-sourced (never from a parameter default)
 $script:EpsIdentityRightsPath = if ($PSScriptRoot) { Join-Path (Split-Path -Parent $PSScriptRoot) 'rights\eps-rights.json' } else { '' }
 
+function Get-EpsTenantServicePlanNames {
+    <# PURE. 2.1.127 (TRUST-1 v2 point 9; build (3) review A: a DENY-list that defaults to licensed): the service plan names the
+       tenant HAS - every plan of every subscribedSkus row, except a sku explicitly Deleted or a plan explicitly Disabled; any other
+       or unknown status (Error, PendingInput, Suspended, Warning, a future value) counts as had, so a doubt never hides a missing
+       right as "held". -Skus $null (the read failed) or no row at all = $null: unknown, never "none". #>
+    param([AllowNull()][object[]]$Skus)
+    if ($null -eq $Skus -or -not @($Skus | Where-Object { $_ }).Count) { return $null }   # (no sku row at all = doubt, never "nothing licensed")
+    $n = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($s in @($Skus)) {
+        if (-not $s) { continue }
+        if ("$($s.capabilityStatus)" -eq 'Deleted') { continue }
+        foreach ($p in @($s.servicePlans)) { if ($p -and "$($p.servicePlanName)" -and "$($p.provisioningStatus)" -ne 'Disabled') { [void]$n.Add("$($p.servicePlanName)") } }
+    }
+    , @($n)
+}
+
+function Test-EpsSourceUnlicensed {
+    <# PURE. 2.1.127 (TRUST-1 v2 point 9): is -Source (exchange | intune) ABSENT BY DESIGN - the tenant has no service plan for it?
+       Exchange Online: a plan named EXCHANGE_S_* / EXCHANGE_B_* / EXCHANGE_L_*; Intune: INTUNE_*. -PlanNames $null (not read) =
+       $false: doubt is never "absent" (the missing-right path stays). #>
+    param([Parameter(Mandatory)][ValidateSet('exchange', 'intune')][string]$Source, [AllowNull()][object[]]$PlanNames)
+    if ($null -eq $PlanNames) { return $false }
+    # (build (3) review A: + EXCHANGE_FOUNDATION_GOV and EOP_* - the safe direction: more names = licensed more often)
+    $rx = if ($Source -eq 'exchange') { '^(EXCHANGE_(S|B|L)_|EXCHANGE_FOUNDATION_GOV|EOP_)' } else { '^INTUNE_' }
+    -not @(@($PlanNames) | Where-Object { "$_" -match $rx }).Count
+}
+
 function Test-EpsRightApproved {
-    # Is -Right in EPS's approved rights list (engine/rights/eps-rights.json) for an identity, "when" always? Never throws ($false).
-    param([Parameter(Mandatory)][string]$Right, [string]$Path = $script:EpsIdentityRightsPath)   # $PSScriptRoot is empty in a parameter default (live 2026-11-10)
-    try { $j = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json -Depth 30 } catch { return $false }
-    $walk = { param($o) if ($o -is [System.Collections.IEnumerable] -and $o -isnot [string]) { foreach ($x in $o) { & $walk $x } } elseif ($o -is [pscustomobject]) { if ("$($o.right)" -eq $Right -and "$($o.when)" -eq 'always') { $script:__epsRightFound = $true }; foreach ($p in $o.PSObject.Properties) { & $walk $p.Value } } }
+    # Is -Right in EPS's approved rights list (engine/rights/eps-rights.json) for an identity, "when" always? Never throws; an unreadable list = $true (fail closed, 2.1.105).
+    # -When (2.1.105): the "when" values that count - 'feature' too for a feature right the caller's own feature needs (the
+    # identity report runs = the feature that needs Exchange is on)
+    param([Parameter(Mandatory)][string]$Right, [string]$Path = $script:EpsIdentityRightsPath, [string[]]$When = @('always'))   # $PSScriptRoot is empty in a parameter default (live 2026-11-10)
+    # 2.1.105 review (TRUST-1, fail closed): a rights list that cannot be read never turns a 401/403 into "not applicable" -
+    # unreadable = treated as APPROVED, so the run is partial (the image build checks the file is there: tools\eps-engine\Dockerfile)
+    $j = $null
+    try { if ("$Path".Trim()) { $j = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -Depth 30 } } catch { $j = $null }
+    if ($null -eq $j) { return $true }
+    $walk = { param($o) if ($o -is [System.Collections.IEnumerable] -and $o -isnot [string]) { foreach ($x in $o) { & $walk $x } } elseif ($o -is [pscustomobject]) { if ("$($o.right)" -eq $Right -and "$($o.when)" -in $When) { $script:__epsRightFound = $true }; foreach ($p in $o.PSObject.Properties) { & $walk $p.Value } } }
     $script:__epsRightFound = $false; & $walk $j; $f0 = [bool]$script:__epsRightFound; $script:__epsRightFound = $false
     $f0
 }
@@ -121,6 +199,14 @@ function Test-EpsRightApproved {
 function Get-EpsIntuneReadVerdict {
     # PURE. A 403 on the Intune devices: -Approved (the right is in the approved list) = a MISSING RIGHT, the run partial;
     # not approved = "not applicable" (the report runs without devices, said once).
+    param([bool]$Approved)
+    @{ Partial = $Approved; Kind = $(if ($Approved) { 'missing-right' } else { 'not-applicable' }) }
+}
+
+function Get-EpsExchangeReadVerdict {
+    # PURE (2.1.105, P1 SUP-2026-00958). A 401/403 on the Exchange recipients, the same TRUST-1 rule as the Intune read:
+    # -Approved (Exchange.ManageAsApp is on the approved list for the feature that runs) = a MISSING RIGHT, the run partial
+    # (the mailbox views would otherwise say "none" where the truth is unknown); not approved = not applicable.
     param([bool]$Approved)
     @{ Partial = $Approved; Kind = $(if ($Approved) { 'missing-right' } else { 'not-applicable' }) }
 }
@@ -542,10 +628,141 @@ function Get-EpsIdentityViewAssumptions {
     $out.ToArray()   # callers wrap it in @() - a leading comma here made it a list inside a list
 }
 
+# 2.1.106 TRUST-1 point 8 (review: "an UNKNOWN value must never count as none"): a user whose mailbox type or device columns are
+# UNKNOWN (the source was not read and no value within 7 days could be kept - <part>AsOfUtc 'unknown') is its own state: he is
+# LEFT OUT of every gap view whose filter reads that part (never treated as "no mailbox" / "no smartphone"), and the view says
+# how many were left out and since when the source was read. The lists (Users_ALL, Devices) keep every row.
+$script:EpsIdentityParts = [ordered]@{
+    exchange = @{ Flag = 'MailTypeAsOfUtc'; Match = '\bMailType\b|\bH\.isMailboxOnly\b'; Code = 'eps-src-0104'; Source = 'exchange-recipients'; What = 'mailbox type' }
+    intune   = @{ Flag = 'DevicesAsOfUtc'; Match = '\b(Device_\w+|DeviceCount_\w+)\b'; Code = 'eps-src-0103'; Source = 'intune-devices'; What = 'devices' }
+    # 2.1.106 review round 2: the Devices LIST (every Device-kind view rests on it) - its rows are kept or dropped, never unknown
+    devicelist = @{ Flag = 'DevicesAsOfUtc'; Match = ''; Code = 'eps-src-0103'; Source = 'intune-devices'; What = 'device list' }
+    # 2.1.125 TRUST-1 v2 point 9: the AD values of AD-synced users, when no fresh AD snapshot came (no hybrid worker, or none fresher
+    # than 36 h) - HELD from the last report that read AD, "not known since <date>", never read as fixed and never expired by
+    # point 8's 7 days; a user deleted in Entra is not in the report any more, so his held values go with him
+    ad       = @{ Flag = 'ADAsOfUtc'; Match = '\b(AD_(Enabled|LockedOut|CannotChangePassword|AccountExpirationDate|PasswordNeverExpires|LastSignInDateTime)|Description_AD)\b'; Code = 'eps-src-0102'; Source = 'ad-snapshot'; What = 'AD values' }
+}
+# the columns the AD snapshot fills (ConvertTo-EpsIdentityRows); AD_OnPremisesSyncEnabled and ADDN come from Entra and are always current
+$script:EpsIdentityAdColumns = @('Description_AD', 'AD_LastSignInDateTime', 'AD_Enabled', 'AD_LockedOut', 'AD_CannotChangePassword', 'AD_AccountExpirationDate', 'AD_PasswordNeverExpires')
+function Get-EpsIdentityViewParts {
+    # PURE. The held parts a view's answer rests on (derived from the fields its filter reads, as the assumptions). 2.1.106 review
+    # round 2: every DEVICE view (the Devices list and the device gap views) rests on the device list; a user list on none
+    param([Parameter(Mandatory)]$View)
+    if ("$($View.Kind)" -eq 'Device') { return @('devicelist') }
+    if ("$($View.Kind)" -ne 'User' -or "$($View.Group)" -eq 'Lists') { return @() }
+    @(foreach ($k in $script:EpsIdentityParts.Keys) { $mt = "$($script:EpsIdentityParts[$k].Match)"; if ($mt -and "$($View.Test)" -match $mt) { $k } })
+}
+function Test-EpsIdentityPartUnknown {
+    # PURE. Is this row's -Part unknown (not read, nothing kept)? 'unknown' or 'unknown:<the last read>' (2.1.106 review round 2)
+    param($Row, [Parameter(Mandatory)][string]$Part)
+    $p = $Row.PSObject.Properties[$script:EpsIdentityParts[$Part].Flag]
+    [bool]($p -and ("$($p.Value)" -eq 'unknown' -or "$($p.Value)" -like 'unknown:*'))
+}
+function Test-EpsIdentityViewUnread {
+    # PURE. A device view whose device list was not read and has nothing kept: its answer is UNKNOWN - never a plain 0
+    param([Parameter(Mandatory)]$View, $State = @{})
+    $s = $State['devicelist']
+    [bool]("$($View.Kind)" -eq 'Device' -and $s -and ([int]$s.Kept + [int]$s.Stale) -le 0)
+}
+function Get-EpsIdentityPartState {
+    <# PURE. The held parts of a snapshot, from its coded notes (Set-EpsIdentityCarriedParts writes them): part -> @{ Kept;
+       Unknown; CarriedFrom (the oldest kept read, yyyy-MM-dd or ''); LastRead (yyyy-MM-dd, or '' = not in the stored reports) }.
+       None = @{}. #>
+    param([AllowNull()][AllowEmptyString()][string]$NotesJson)
+    $out = [ordered]@{}
+    if (-not $NotesJson) { return $out }
+    $notes = try { @($NotesJson | ConvertFrom-Json) } catch { @() }
+    foreach ($n in $notes) {
+        $m = [regex]::Match("$n", '^(eps-src-010[234]) part (exchange|intune|devicelist|ad): kept for (\d+) (?:user|device)\(s\)(?: \(the oldest read (\d{4}-\d\d-\d\d)\))?, unknown for (\d+) (?:user|device)\(s\) \(source last read (\d{4}-\d\d-\d\d|never in the stored reports|an earlier read, date not known)\)')
+        if (-not $m.Success) { continue }
+        $st = [regex]::Match("$n", ', stale for (\d+) (?:user|device)\(s\) \(not checked since (\d{4}-\d\d-\d\d), ')
+        # 2.1.127 TRUST-1 v2 points 8 / 9: Stale = rows past 7 days, LISTED as not checked since StaleSince; Held = the source is
+        # switched off by design and the rows are held ("not known - not checked since" LastRead)
+        $out[$m.Groups[2].Value] = @{ Kept = [int]$m.Groups[3].Value; CarriedFrom = $m.Groups[4].Value; Unknown = [int]$m.Groups[5].Value; LastRead = $(if ($m.Groups[6].Value -match '^\d') { $m.Groups[6].Value } else { '' })
+                                      Stale = $(if ($st.Success) { [int]$st.Groups[1].Value } else { 0 }); StaleSince = $(if ($st.Success) { $st.Groups[2].Value } else { '' }); Held = [bool]("$n" -match ' not known - not checked since ') }
+    }
+    $out
+}
+function Get-EpsIdentityViewUnknownText {
+    # PURE. The line a view shows when users were left out of it for an unknown part ($null = none)
+    param([Parameter(Mandatory)]$View, $State = @{})
+    $t = @(foreach ($p in @(Get-EpsIdentityViewParts -View $View)) {
+        $s = $State[$p]
+        if ($p -eq 'devicelist') {
+            # 2.1.106 review round 2 (TRUST-1 points 2 + 8): a device view says where its devices come from - kept ones with
+            # their report's date, none kept = UNKNOWN with the last read (never a plain 0)
+            if (-not $s) { continue }
+            $lr = if ($s.LastRead) { $s.LastRead } elseif ($State['intune'] -and $State['intune'].LastRead) { $State['intune'].LastRead } else { '' }
+            # 2.1.127 TRUST-1 v2 point 9: Intune switched off by design - the devices of the last read are HELD, said once per view
+            if ($s.Held) { "devices not known - not checked since $(if ($lr) { $lr } else { 'an earlier read' }): Intune is not licensed for this tenant, so this view shows the devices of that read (never read as fixed)"; continue }
+            $dl = @()
+            if ([int]$s.Kept -gt 0) { $dl += "devices from the report of $($s.CarriedFrom) (the device list was not read this run)" }
+            # 2.1.127 TRUST-1 v2 point 8: devices past 7 days stay LISTED as not checked since their last read
+            if ([int]$s.Stale -gt 0) { $dl += "$($s.Stale) device(s) not checked since $($s.StaleSince): listed with the values of that read, never read as fixed" }
+            if (-not $dl.Count) { $dl += "the device list was not read since $(if ($lr) { $lr } else { 'before the stored reports' }) - result unknown" }
+            $dl -join '; '
+            continue
+        }
+        if ($p -eq 'ad') {
+            # 2.1.125 TRUST-1 v2 point 9: held AD values are SHOWN, said once per view - never a silent "none"
+            if (-not $s) { continue }
+            $since = if ($s.LastRead) { $s.LastRead } else { 'before the stored reports' }
+            "AD values not known since $($since): no fresh read of AD this run, so this view shows the AD values of that read$(if ([int]$s.Kept -gt 0) { " ($($s.Kept) user(s))" })$(if ([int]$s.Unknown -gt 0) { "; $($s.Unknown) user(s) with no earlier AD read are left out" })"
+            continue
+        }
+        if (-not $s) { continue }
+        $what = $script:EpsIdentityParts[$p].What
+        # 2.1.127 TRUST-1 v2 point 9: the source switched off by design - its findings HELD from the last read, said once per view
+        if ($s.Held) { "$what not known - not checked since $(if ($s.LastRead) { $s.LastRead } else { 'an earlier read' }): the source is not licensed for this tenant, so this view shows the findings of that read$(if ([int]$s.Kept -gt 0) { " ($($s.Kept) user(s))" }) - never read as fixed$(if ([int]$s.Unknown -gt 0) { "; $($s.Unknown) user(s) with no earlier read are left out" })"; continue }
+        $pl = @()
+        # 2.1.127 TRUST-1 v2 point 8: a part past 7 days is unknown, but its findings stay LISTED with the values of that read
+        if ([int]$s.Stale -gt 0) { $pl += "$($s.Stale) user(s) with $what not checked since $($s.StaleSince): listed with the values of that read, never read as fixed" }
+        if ([int]$s.Unknown -gt 0) { $pl += "$($s.Unknown) user(s) with unknown $what are left out of this view (source not read since $(if ($s.LastRead) { $s.LastRead } else { 'before the stored reports' }))" }
+        if ($pl.Count) { $pl -join '; ' }
+    })
+    if ($t.Count) { $t -join '; ' } else { $null }
+}
+
+function Get-EpsIdentityViewNotChecked {
+    # PURE. 2.1.127 (build (1) review B): the oldest "not checked since" date ('' = none) of the held / stale Exchange / Intune parts a
+    # view rests on (-State: Get-EpsIdentityPartState) - the Home gap tile says its count includes such findings
+    param([Parameter(Mandatory)]$View, $State = @{})
+    $d = @(@(foreach ($p in @(Get-EpsIdentityViewParts -View $View | Where-Object { $_ -in 'exchange', 'intune', 'devicelist' })) {
+        $s = $State[$p]; if (-not $s) { continue }
+        if ($s.Held -and "$($s.LastRead)") { "$($s.LastRead)" }
+        if ([int]$s.Stale -gt 0 -and "$($s.StaleSince)") { "$($s.StaleSince)" }
+    }) | Where-Object { $_ } | Sort-Object)   # (an outer @(): one date alone stays a list, never a string indexed by character)
+    if ($d.Count) { "$($d[0])" } else { '' }
+}
+
+function Get-EpsIdentityViewNotCheckedHeld {
+    # PURE. 2.1.127 build (3) review B: is the oldest "not checked since" date of a view (Get-EpsIdentityViewNotChecked) a HELD part's
+    # (not licensed) - $true - or a stale one's (a right is missing) - $false
+    param([Parameter(Mandatory)]$View, $State = @{})
+    $d = Get-EpsIdentityViewNotChecked -View $View -State $State
+    if (-not $d) { return $false }
+    [bool]@(foreach ($p in @(Get-EpsIdentityViewParts -View $View | Where-Object { $_ -in 'exchange', 'intune', 'devicelist' })) { $s = $State[$p]; if ($s -and $s.Held -and "$($s.LastRead)" -eq $d) { $p } }).Count
+}
+
+function Get-EpsIdentityExportUnknownRow {
+    # PURE. 2.1.107 (TRUST-1 point 8, "never shown as resolved"): the export of a device view whose device list was not read (nothing
+    # kept) starts with ONE row saying the result is unknown since the list's last read - never an empty file that reads as
+    # "none found". -Columns: the file's columns (the first one carries the line). $null when the view was read.
+    param([Parameter(Mandatory)]$View, $State = @{}, [string[]]$Columns = @('c0'))
+    if (-not (Test-EpsIdentityViewUnread -View $View -State $State)) { return $null }
+    $s = $State['devicelist']
+    $lr = if ($s -and $s.LastRead) { $s.LastRead } elseif ($State['intune'] -and $State['intune'].LastRead) { $State['intune'].LastRead } else { '' }
+    if (-not $Columns -or -not $Columns.Count) { $Columns = @('c0') }
+    $row = [ordered]@{}; foreach ($c in $Columns) { $row[$c] = '' }
+    $row[$Columns[0]] = "Result unknown: the device list was not read since $(if ($lr) { $lr } else { 'before the stored reports' }) - this view's answer is not known (it is not 'none found')."
+    $row
+}
+
 function Get-EpsIdentityViews {
     <#
     .SYNOPSIS
-        Every view of the catalog (pure): name -> rows, in catalog order. v1's views 1:1 except B7 / B8.
+        Every view of the catalog (pure): name -> rows, in catalog order. v1's views 1:1 except B7 / B8. 2.1.106: a user whose
+        held part is unknown is left out of the gap views that read that part (Get-EpsIdentityViewParts).
     #>
     param([Parameter(Mandatory)][hashtable]$Report, [Parameter(Mandatory)]$Config, [datetime]$NowUtc = [datetime]::UtcNow)
     $C = @{ Now = $NowUtc; Config = $Config; H = (Get-EpsIdentityViewHelpers) }
@@ -553,6 +770,8 @@ function Get-EpsIdentityViews {
     foreach ($d in Get-EpsIdentityViewCatalog) {
         $src = if ($d.Kind -eq 'Device') { @($Report.Devices) } else { @($Report.Users) }
         $t = $d.Test
+        $parts = @(Get-EpsIdentityViewParts -View $d)
+        if ($parts.Count) { $src = @($src | Where-Object { $r0 = $_; -not @($parts | Where-Object { Test-EpsIdentityPartUnknown -Row $r0 -Part $_ }).Count }) }
         $v[$d.Name] = @($src | Where-Object { & $t $_ $C })   # full rows (the snapshot keeps the ids); the workbook cuts v1's five-column sheet
     }
     $v
@@ -591,84 +810,183 @@ function Get-EpsIdentityPivot {
     }
 }
 
+function ConvertTo-EpsIdentityAsOfText {
+    # PURE. 2.1.127 (build (1) review B): an Exchange / Intune as-of value in plain words for a person - 'held:<t>' = "not known - not
+    # checked since <yyyy-MM-dd>", 'stale:<t>' = "not checked since <yyyy-MM-dd>"; anything else as it is
+    param($Value)
+    $s = "$Value"
+    if ($s -match '^held:(\d{4}-\d\d-\d\d)') { return "not known - not checked since $($Matches[1])" }
+    if ($s -match '^stale:(\d{4}-\d\d-\d\d)') { return "not checked since $($Matches[1])" }
+    $Value
+}
+
+function Get-EpsIdentityMailWhatToDo {
+    <# PURE. 2.1.127 (build (1) review B): the identity report mail's "what to do" - where the views are, then each held part said as AD
+       is (2.1.125): -AdHeld (the job's AD hold), -Carried (Set-EpsIdentityCarriedParts' answer), -HeldParts (exchange / intune
+       absent by design this run). A held part = "not known - not checked since <date>"; a stale part = "not checked since <date>". #>
+    param($AdHeld, $Carried, [string[]]$HeldParts = @())
+    $lines = [System.Collections.Generic.List[string]]::new()
+    $lines.Add('Every view, filter and pivot is on the Identity page of the web app.')
+    if ($AdHeld) { $lines.Add("AD values not known since $(if ($AdHeld.LastRead) { "$($AdHeld.LastRead)".Substring(0, 10) } else { 'an earlier read' }): this report shows the values of the last AD read (column AD as of in the workbook).") }
+    $say = @{ exchange = @{ What = 'mailbox types (Exchange)'; Src = 'Exchange Online'; Col = 'Mailbox type as of' }; intune = @{ What = 'devices (Intune)'; Src = 'Intune'; Col = 'Devices as of' } }
+    foreach ($p in 'exchange', 'intune') {
+        if (-not $Carried) { break }
+        $lr = if ($Carried.LastRead -and "$($Carried.LastRead[$p])") { "$($Carried.LastRead[$p])".Substring(0, 10) } else { 'an earlier read' }
+        $ss = if ($Carried.StaleSince -and "$($Carried.StaleSince[$p])") { "$($Carried.StaleSince[$p])".Substring(0, 10) } else { '' }
+        if ($HeldParts -contains $p -and $Carried.Carried -and $Carried.Carried.Contains($p)) { $lines.Add("$($say[$p].What) not known - not checked since $($lr): $($say[$p].Src) is not licensed for this tenant, so this report shows the findings of that read (column $($say[$p].Col) in the workbook) - never read as fixed. To read it again, license or switch on $($say[$p].Src) for this tenant.") }
+        elseif ($ss) { $lines.Add("$($say[$p].What) not checked since $($ss): the right to read $($say[$p].Src) is missing, so this report lists the findings of that read (column $($say[$p].Col) in the workbook) - never read as fixed. Grant the missing right named in the report.") }
+    }
+    $lines -join ' '
+}
+
 function Rename-EpsIdentityTagColumns {
     # the exported sheets / CSV name a tag column with its attribute, e.g. UserClassification_ext6 (as v1)
+    # 2.1.125 walk-through: the held-AD date column carries the page's label "AD as of" (the mail names that column)
     param([object[]]$Rows, $Config)
-    $map = @{}; foreach ($t in $Config.Tags) { $map[$t.Column] = $t.ExportColumn }
+    # 2.1.127 (build (1) review B): + the Exchange / Intune as-of columns, their held: / stale: values in plain words
+    $map = @{ ADAsOfUtc = 'AD as of'; MailTypeAsOfUtc = 'Mailbox type as of'; DevicesAsOfUtc = 'Devices as of' }; foreach ($t in $Config.Tags) { $map[$t.Column] = $t.ExportColumn }
     foreach ($r in $Rows) {
-        $o = [ordered]@{}; foreach ($p in $r.PSObject.Properties) { $o[$(if ($map.ContainsKey($p.Name)) { $map[$p.Name] } else { $p.Name })] = $p.Value }
+        $o = [ordered]@{}; foreach ($p in $r.PSObject.Properties) { $o[$(if ($map.ContainsKey($p.Name)) { $map[$p.Name] } else { $p.Name })] = $(if ($p.Name -cin 'MailTypeAsOfUtc', 'DevicesAsOfUtc') { ConvertTo-EpsIdentityAsOfText $p.Value } else { $p.Value }) }
         [pscustomobject]$o
     }
+}
+
+$script:EpsXlsxContentType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+$script:EpsXlsxCtl = [char[]]@(@(0..8) + @(11, 12) + @(14..31) | ForEach-Object { [char]$_ })   # the control characters XML 1.0 refuses (tab, LF, CR stay)
+$script:EpsXlsxNum = [regex]::new('^-?(0|[1-9][0-9]{0,14})(\.[0-9]{1,10})?$', 'Compiled')
+$script:EpsXlsxIso = [regex]::new('^[0-9]{4}-[0-9]{2}-[0-9]{2}([T ][0-9]{2}:[0-9]{2}(:[0-9]{2}(\.[0-9]{1,7})?)?(Z|[+-][0-9]{2}:[0-9]{2})?)?$', 'Compiled')
+function New-EpsXlsxSheet {
+    <#
+    .SYNOPSIS
+        EXPORT-XLSX-1 (2.1.99): one sheet for ConvertTo-EpsXlsx given as the CSV export's own -Rows / -Columns / -Header
+        (the same rows and columns as the CSV; -Header names positional columns, e.g. the identity export's c0..cN).
+    #>
+    # -TypeText: the values are text from JSON (e.g. JSON_VALUE): true / false, a plain number and an ISO time become a
+    # boolean, a number and a date cell; anything else stays text (a leading zero, a long digit string - ids, phone numbers)
+    param($Rows, [string[]]$Columns, [string[]]$Header, [switch]$TypeText)
+    $o = [pscustomobject]@{ Rows = @($Rows); Columns = @($Columns); Header = @($Header); TypeText = [bool]$TypeText }
+    $o.PSObject.TypeNames.Insert(0, 'EpsXlsxSheet')
+    $o
 }
 
 function ConvertTo-EpsXlsx {
     <#
     .SYNOPSIS
-        A workbook from -Sheets (ordered name -> rows), .NET only (no ImportExcel). Each sheet: a bold, frozen header row
-        and an AutoFilter; booleans as booleans, numbers as numbers, dates as yyyy-MM-dd HH:mm:ss text. An empty view still
-        gets its sheet (header-less), so the workbook always has every view. Returns the bytes.
+        A workbook from -Sheets (ordered name -> rows, or name -> New-EpsXlsxSheet), .NET only (no ImportExcel, no library:
+        System.IO.Compression.ZipArchive + Open XML written here). Returns the bytes (one byte[]).
+        Each sheet: a bold, frozen header row, an AutoFilter over the data, column widths from the values; booleans as
+        booleans, numbers as numbers, dates as real dates (yyyy-mm-dd hh:mm:ss, UTC as stored); text as inline strings.
+        EXPORT-XLSX-1 cell safety (as ConvertTo-EpsCsv): a text that starts with = + - @ tab or CR is a STRING cell with
+        the quote prefix - never a formula (no cell is ever written with <f>). An empty view still gets its sheet.
+        2.1.99: plain loops, no script block per cell (the web app's one request thread builds up to 20,000 rows).
     #>
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Sheets)
-    $esc = { param($s) $t = [System.Security.SecurityElement]::Escape([string]$s); [regex]::Replace($t, '[\x00-\x08\x0B\x0C\x0E-\x1F]', '') }
-    $col = { param([int]$i) $n = ''; $i++; while ($i -gt 0) { $m = ($i - 1) % 26; $n = [char](65 + $m) + $n; $i = [int](($i - $m) / 26) }; $n }
     $inv = [Globalization.CultureInfo]::InvariantCulture
+    $ctl = $script:EpsXlsxCtl
     $ms = [IO.MemoryStream]::new()
     $zip = [IO.Compression.ZipArchive]::new($ms, [IO.Compression.ZipArchiveMode]::Create, $true)
-    $put = { param($name, $text) $e = $zip.CreateEntry($name, [IO.Compression.CompressionLevel]::Optimal); $w = [IO.StreamWriter]::new($e.Open(), [Text.UTF8Encoding]::new($false)); $w.Write($text); $w.Dispose() }
+    $enc = [Text.UTF8Encoding]::new($false)
     $names = [System.Collections.Generic.List[string]]::new(); $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($k in $Sheets.Keys) {
-        $n = ([string]$k -replace '[\[\]\*\?/\\:]', '_'); if ($n.Length -gt 31) { $n = $n.Substring(0, 31) }
+        $n = ([string]$k -replace '[\[\]\*\?/\\:]', '_' -replace "[\x00-\x1F']", ''); if (-not $n) { $n = 'Sheet' }; if ($n.Length -gt 31) { $n = $n.Substring(0, 31) }
         $b = $n; $i = 2; while (-not $seen.Add($n)) { $n = $b.Substring(0, [math]::Min($b.Length, 28)) + "~$i"; $i++ }
         $names.Add($n)
     }
+    $refs = [System.Collections.Generic.List[string]]::new()
     $idx = 0
     foreach ($k in $Sheets.Keys) {
-        $idx++; $rows = @($Sheets[$k]); $sb = [Text.StringBuilder]::new()
-        [void]$sb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">')
-        $cols = @(if ($rows.Count) { $rows[0].PSObject.Properties.Name })
-        if ($cols.Count) { [void]$sb.Append('<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>') }
-        [void]$sb.Append('<sheetData>')
-        if ($cols.Count) {
-            [void]$sb.Append('<row r="1">')
-            for ($c = 0; $c -lt $cols.Count; $c++) { [void]$sb.Append("<c r=`"$(& $col $c)1`" t=`"inlineStr`" s=`"1`"><is><t>$(& $esc $cols[$c])</t></is></c>") }
-            [void]$sb.Append('</row>')
+        $idx++; $spec = $Sheets[$k]
+        $typeText = $false
+        if ($spec -and $spec.PSObject.TypeNames -contains 'EpsXlsxSheet') { $rows = @($spec.Rows); $keys = @($spec.Columns); $head = if (@($spec.Header).Count -eq $keys.Count -and $keys.Count) { @($spec.Header) } else { $keys }; $typeText = [bool]$spec.TypeText }
+        else {
+            $rows = @($spec); $first = $null; foreach ($q in $rows) { if ($null -ne $q) { $first = $q; break } }
+            $keys = @(if ($null -ne $first) { if ($first -is [System.Collections.IDictionary]) { $first.Keys } else { $first.PSObject.Properties.Name } })
+            $head = $keys
+        }
+        $nc = $keys.Count
+        $letters = [string[]]::new([math]::Max(1, $nc))
+        for ($c = 0; $c -lt $nc; $c++) { $x = $c + 1; $l = ''; while ($x -gt 0) { $m = ($x - 1) % 26; $l = [string][char](65 + $m) + $l; $x = [int](($x - $m) / 26) }; $letters[$c] = $l }
+        $width = [int[]]::new([math]::Max(1, $nc))
+        $sd = [Text.StringBuilder]::new(65536)
+        if ($nc) {
+            [void]$sd.Append('<row r="1">')
+            for ($c = 0; $c -lt $nc; $c++) {
+                $t = [string]$head[$c]; if ($t.IndexOfAny($ctl) -ge 0) { $t = [regex]::Replace($t, '[\x00-\x08\x0B\x0C\x0E-\x1F]', '') }
+                $width[$c] = $t.Length
+                [void]$sd.Append('<c r="').Append($letters[$c]).Append('1" t="inlineStr" s="1"><is><t>').Append([System.Security.SecurityElement]::Escape($t)).Append('</t></is></c>')
+            }
+            [void]$sd.Append('</row>')
             $r = 1
             foreach ($row in $rows) {
-                $r++; [void]$sb.Append("<row r=`"$r`">")
-                for ($c = 0; $c -lt $cols.Count; $c++) {
-                    $v = $row.($cols[$c]); if ($null -eq $v -or "$v" -eq '') { continue }
-                    $ref = "$(& $col $c)$r"
-                    if ($v -is [bool]) { [void]$sb.Append("<c r=`"$ref`" t=`"b`"><v>$([int]$v)</v></c>") }
-                    elseif ($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) { [void]$sb.Append("<c r=`"$ref`"><v>$(([double]$v).ToString('R', $inv))</v></c>") }
-                    else {
-                        $t = if ($v -is [datetime]) { $v.ToString('yyyy-MM-dd HH:mm:ss', $inv) } else { [string](ConvertTo-EpsCellText $v) }
-                        if ($t.Length -gt 32767) { $t = $t.Substring(0, 32767) }
-                        [void]$sb.Append("<c r=`"$ref`" t=`"inlineStr`"><is><t xml:space=`"preserve`">$(& $esc $t)</t></is></c>")
+                if ($null -eq $row) { continue }
+                $r++; [void]$sd.Append('<row r="').Append($r).Append('">')
+                $isDict = $row -is [System.Collections.IDictionary]
+                for ($c = 0; $c -lt $nc; $c++) {
+                    $v = if ($isDict) { $row[$keys[$c]] } else { $p = $row.PSObject.Properties[$keys[$c]]; if ($p) { $p.Value } else { $null } }
+                    if ($null -eq $v -or $v -is [System.DBNull]) { continue }
+                    if ($typeText -and $v -is [string] -and $v.Length -and $v.Length -le 40) {
+                        if ($v -eq 'true') { $v = $true } elseif ($v -eq 'false') { $v = $false }
+                        elseif ($script:EpsXlsxNum.IsMatch($v)) { $v = [double]::Parse($v, $inv) }
+                        elseif ($script:EpsXlsxIso.IsMatch($v)) { $dt = [datetime]::MinValue; if ([datetime]::TryParse($v, $inv, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$dt)) { $v = $dt } }
                     }
+                    if ($v -is [bool]) { [void]$sd.Append('<c r="').Append($letters[$c]).Append($r).Append('" t="b"><v>').Append([int]$v).Append('</v></c>'); if ($width[$c] -lt 5) { $width[$c] = 5 }; continue }
+                    if ($v -is [int] -or $v -is [long] -or $v -is [decimal] -or $v -is [short] -or $v -is [byte] -or $v -is [uint32] -or $v -is [uint64] -or (($v -is [double] -or $v -is [single]) -and -not [double]::IsNaN($v) -and -not [double]::IsInfinity($v))) {
+                        $s = ([double]$v).ToString('R', $inv)
+                        [void]$sd.Append('<c r="').Append($letters[$c]).Append($r).Append('"><v>').Append($s).Append('</v></c>'); if ($width[$c] -lt $s.Length) { $width[$c] = $s.Length }; continue
+                    }
+                    if ($v -is [datetimeoffset]) { $v = $v.UtcDateTime }
+                    if ($v -is [datetime]) {
+                        if ($v.Year -ge 1900) { [void]$sd.Append('<c r="').Append($letters[$c]).Append($r).Append('" s="2"><v>').Append($v.ToOADate().ToString('R', $inv)).Append('</v></c>'); if ($width[$c] -lt 19) { $width[$c] = 19 }; continue }
+                        $t = $v.ToString('yyyy-MM-dd HH:mm:ss', $inv)
+                    } else { $t = if ($v -is [string]) { $v } else { [string](ConvertTo-EpsCellText $v) } }
+                    if (-not $t.Length) { continue }
+                    if ($t.IndexOfAny($ctl) -ge 0) { $t = [regex]::Replace($t, '[\x00-\x08\x0B\x0C\x0E-\x1F]', '') }
+                    if ($t.Length -gt 32767) { $t = $t.Substring(0, 32767) }
+                    $c0 = $t[0]; $st = if ($c0 -eq '=' -or $c0 -eq '+' -or $c0 -eq '-' -or $c0 -eq '@' -or $c0 -eq "`t" -or $c0 -eq "`r") { ' s="3"' } else { '' }
+                    [void]$sd.Append('<c r="').Append($letters[$c]).Append($r).Append('" t="inlineStr"').Append($st).Append('><is><t xml:space="preserve">').Append([System.Security.SecurityElement]::Escape($t)).Append('</t></is></c>')
+                    if ($width[$c] -lt $t.Length) { $width[$c] = $t.Length }
                 }
-                [void]$sb.Append('</row>')
+                [void]$sd.Append('</row>')
             }
         }
-        [void]$sb.Append('</sheetData>')
-        if ($cols.Count) { [void]$sb.Append("<autoFilter ref=`"A1:$(& $col ($cols.Count - 1))$([math]::Max(1, $rows.Count + 1))`"/>") }
+        $sb = [Text.StringBuilder]::new($sd.Length + 1024)
+        [void]$sb.Append('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">')
+        $last = if ($nc) { "$($letters[$nc - 1])$([math]::Max(1, $r))" } else { 'A1' }
+        if ($nc) {
+            [void]$sb.Append('<dimension ref="A1:').Append($last).Append('"/>')
+            [void]$sb.Append('<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>')
+            [void]$sb.Append('<cols>')
+            for ($c = 0; $c -lt $nc; $c++) { $w = [math]::Min(80, [math]::Max(8, $width[$c] + 3)); [void]$sb.Append('<col min="').Append($c + 1).Append('" max="').Append($c + 1).Append('" width="').Append($w).Append('" customWidth="1"/>') }
+            [void]$sb.Append('</cols>')
+        }
+        [void]$sb.Append('<sheetData>').Append($sd.ToString()).Append('</sheetData>')
+        if ($nc) { [void]$sb.Append('<autoFilter ref="A1:').Append($last).Append('"/>') }
         [void]$sb.Append('</worksheet>')
-        & $put "xl/worksheets/sheet$idx.xml" $sb.ToString()
+        $refs.Add($(if ($nc) { '$A$1:$' + $letters[$nc - 1] + '$' + [math]::Max(1, $r) } else { '' }))
+        $e = $zip.CreateEntry("xl/worksheets/sheet$idx.xml", [IO.Compression.CompressionLevel]::Fastest); $w = [IO.StreamWriter]::new($e.Open(), $enc); $w.Write($sb.ToString()); $w.Dispose()
     }
-    $ct = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
-    $wb = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
-    $rels = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-    $dn = '<definedNames>'
+    $ct = [Text.StringBuilder]::new('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>')
+    $wb = [Text.StringBuilder]::new('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>')
+    $rels = [Text.StringBuilder]::new('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">')
+    $dn = [Text.StringBuilder]::new()
     for ($i = 1; $i -le $names.Count; $i++) {
-        $ct += "<Override PartName=`"/xl/worksheets/sheet$i.xml`" ContentType=`"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml`"/>"
-        $wb += "<sheet name=`"$(& $esc $names[$i - 1])`" sheetId=`"$i`" r:id=`"rId$i`"/>"
-        $rels += "<Relationship Id=`"rId$i`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"worksheets/sheet$i.xml`"/>"
+        [void]$ct.Append("<Override PartName=`"/xl/worksheets/sheet$i.xml`" ContentType=`"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml`"/>")
+        [void]$wb.Append("<sheet name=`"$([System.Security.SecurityElement]::Escape($names[$i - 1]))`" sheetId=`"$i`" r:id=`"rId$i`"/>")
+        [void]$rels.Append("<Relationship Id=`"rId$i`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"worksheets/sheet$i.xml`"/>")
+        # the filter's range, as Excel itself writes it (a hidden name per sheet) - the filter buttons work in every reader
+        if ($refs[$i - 1]) { [void]$dn.Append("<definedName name=`"_xlnm._FilterDatabase`" localSheetId=`"$($i - 1)`" hidden=`"1`">'$([System.Security.SecurityElement]::Escape($names[$i - 1]))'!$($refs[$i - 1])</definedName>") }
     }
-    $rels += "<Relationship Id=`"rId$($names.Count + 1)`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles`" Target=`"styles.xml`"/></Relationships>"
-    & $put '[Content_Types].xml' ($ct + '</Types>')
-    & $put '_rels/.rels' '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
-    & $put 'xl/workbook.xml' ($wb + '</sheets></workbook>')
-    & $put 'xl/_rels/workbook.xml.rels' $rels
-    & $put 'xl/styles.xml' '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/></cellXfs></styleSheet>'
+    [void]$rels.Append("<Relationship Id=`"rId$($names.Count + 1)`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles`" Target=`"styles.xml`"/></Relationships>")
+    [void]$wb.Append('</sheets>'); if ($dn.Length) { [void]$wb.Append('<definedNames>').Append($dn.ToString()).Append('</definedNames>') }; [void]$wb.Append('</workbook>')
+    $put = [ordered]@{
+        '[Content_Types].xml'        = $ct.Append('</Types>').ToString()
+        '_rels/.rels'                = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+        'xl/workbook.xml'            = $wb.ToString()
+        'xl/_rels/workbook.xml.rels' = $rels.ToString()
+        # styles: 0 plain, 1 bold header, 2 a date (yyyy-mm-dd hh:mm:ss), 3 text with the quote prefix (a formula-looking value stays text)
+        'xl/styles.xml'              = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy\-mm\-dd\ hh:mm:ss"/></numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="4"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" quotePrefix="1"/></cellXfs></styleSheet>'
+    }
+    foreach ($p in $put.GetEnumerator()) { $e = $zip.CreateEntry($p.Key, [IO.Compression.CompressionLevel]::Fastest); $w = [IO.StreamWriter]::new($e.Open(), $enc); $w.Write($p.Value); $w.Dispose() }
     $zip.Dispose()
     , $ms.ToArray()   # one byte[] (a bare return would enumerate it into object[])
 }
@@ -693,7 +1011,8 @@ function New-EpsIdentityWorkbook {
     foreach ($d in @($v1 | ForEach-Object { $n = $_; $cat | Where-Object Name -eq $n }) + @($cat | Where-Object { -not $_.V1 })) {
         $rows = @($Views[$d.Name])
         if ($d.Name -eq 'IncompliantUsers_LicenseMissing') { $rows = @($rows | Select-Object DisplayName, UserPrincipalName, HasMinimumNeededLicense, MinimumPlanNeeded, UserLicenseList) }
-        $sheets[$d.Name] = @(if ($d.Kind -eq 'User') { Rename-EpsIdentityTagColumns -Rows $rows -Config $Config } else { $rows })
+        # (2.1.127 build (2) review B: a device sheet's DevicesAsOfUtc as 'Devices as of', its held: / stale: value in plain words)
+        $sheets[$d.Name] = @(if ($d.Kind -eq 'User') { Rename-EpsIdentityTagColumns -Rows $rows -Config $Config } else { foreach ($dr in $rows) { if ($dr -and $dr.PSObject.Properties['DevicesAsOfUtc']) { $o = [ordered]@{}; foreach ($pp in $dr.PSObject.Properties) { if ($pp.Name -ceq 'DevicesAsOfUtc') { $o['Devices as of'] = ConvertTo-EpsIdentityAsOfText $pp.Value } else { $o[$pp.Name] = $pp.Value } }; [pscustomobject]$o } else { $dr } } })
     }
     , (ConvertTo-EpsXlsx -Sheets $sheets)
 }
@@ -719,6 +1038,10 @@ function Write-EpsIdentitySnapshot {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$RunId, [Parameter(Mandatory)][hashtable]$Report,
           [Parameter(Mandatory)][System.Collections.IDictionary]$Views, [object[]]$Pivots = @(), $Config, [int]$Keep = 7)
     $counts = [ordered]@{}; foreach ($k in $Views.Keys) { $counts[$k] = @($Views[$k]).Count }
+    # 2.1.107 (TRUST-1 point 8, 2.1.106 review: "never shown as resolved"): a device view whose device list was not read (nothing
+    # kept) stores NULL - unknown, never 0 - so the next complete run never shows a red "+N since the previous snapshot"
+    $ps = Get-EpsIdentityPartState -NotesJson (ConvertTo-Json -InputObject @($Report.Notes) -Compress)
+    if ($ps.Count) { foreach ($v in @(Get-EpsIdentityViewCatalog)) { if ($counts.Contains("$($v.Name)") -and (Test-EpsIdentityViewUnread -View $v -State $ps)) { $counts["$($v.Name)"] = $null } } }
     $cfgJson = if ($Config) { $Config | Select-Object * -ExcludeProperty LicenseRules, Tags | ConvertTo-Json -Compress -Depth 4 }
     Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $RunId; u = @($Report.Users).Count; d = @($Report.Devices).Count
         v = ($counts | ConvertTo-Json -Compress); p = (ConvertTo-Json -InputObject @($Pivots) -Depth 6 -Compress); n = (ConvertTo-Json -InputObject @($Report.Notes) -Compress); c = $cfgJson } `
@@ -746,7 +1069,9 @@ function Write-EpsIdentitySnapshot {
         throw
     }
     # keep the newest -Keep snapshots (the rows and members go with them: ON DELETE CASCADE)
-    Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ k = [math]::Max(1, $Keep) } -Query 'DELETE FROM eps.IdentitySnapshot WHERE RunId IN (SELECT RunId FROM eps.IdentitySnapshot ORDER BY CreatedAtUtc DESC OFFSET @k ROWS)' | Out-Null
+    # 2.1.106 (review: a partial run's snapshot takes a slot - 7 partial runs would push the last COMPLETE report out): the newest
+    # snapshot of a run that ended Succeeded is NEVER deleted here, whatever its place (TRUST-1 point 2: the last complete report stays)
+    Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ k = [math]::Max(1, $Keep) } -Query "DELETE FROM eps.IdentitySnapshot WHERE RunId IN (SELECT RunId FROM eps.IdentitySnapshot ORDER BY CreatedAtUtc DESC OFFSET @k ROWS) AND RunId NOT IN (SELECT TOP (1) s.RunId FROM eps.IdentitySnapshot s JOIN eps.Run r ON r.RunId = s.RunId WHERE r.Status = N'Succeeded' ORDER BY s.CreatedAtUtc DESC)" | Out-Null
     @{ Rows = $rows.Rows.Count; Members = $mem.Rows.Count; Counts = $counts }
 }
 
@@ -805,6 +1130,286 @@ function Add-EpsIdentitySignInMethods {
     & $Log 'Info' "per-user sign-in methods: $n of $($users.Count) user(s) read so far (the SignInMethods job reads the rest, admins first; a user not read yet is unknown)"
 }
 
+# ---- 2.1.106 TRUST-1 point 7 / 8: the part of the report a failed source feeds, kept from the last report that read it ----------
+$script:EpsIdentityCarryMaxDays = 7   # TRUST-1 point 8: a carried part is carried for at most 7 days, then it is UNKNOWN
+# 2.1.127 TRUST-1 v2 point 8: the stable code of a part carried past 7 days (<JOB>-SOURCE-STALE) - on the coded note, the run log and
+# the views; the run record's catalogue code (one fix request per part and last-read date) stays eps-src-0106
+$script:EpsIdentityStaleStableCode = 'IDENTITYREPORT-SOURCE-STALE'
+$script:EpsIdentityDeviceColumns = @(foreach ($p in $script:EpsIdPlatforms) { foreach ($o in 'Corp', 'Personal') { "DeviceCount_${p}_$o" } }) + @('Device_SmartPhoneActive', 'Device_SmartPhoneActive_CorpOnly')
+
+function Read-EpsIdentityCarrySource {
+    <# The newest stored identity report (eps.IdentitySnapshot) - what a partial run keeps its held part from: @{ AsOfUtc (that
+       report's time); Users = @{ objectId -> its row }; Devices = its Device rows (only with -Devices) }. No report yet, or a
+       read that fails = $null (the held part is then UNKNOWN, never guessed). Read only.
+       2.1.125 fix round 3 (TRUST-1 v2 point 9): -AdFallback - when the newest report cannot be read, the newest OLDER stored report
+       that holds AD values (it read AD itself, or a row carries a dated ADAsOfUtc) is the carry source instead (FallbackFrom = its
+       time), so the AD values and their dates carry on; none = $null as before. Values are only ever taken as stored. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [switch]$Devices, [switch]$AdFallback)
+    $readOne = {
+        param($snap)
+        $users = @{}; $devs = [System.Collections.Generic.List[object]]::new()
+        foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = [guid]$snap.RunId; d = [bool]$Devices } -Query "SELECT Kind, ObjectId, Data FROM eps.IdentityRow WHERE RunId = @r AND (Kind = 'User' OR (@d = 1 AND Kind = 'Device'))")) {
+            if (-not $r -or $r.Data -is [DBNull]) { continue }
+            $o = try { "$($r.Data)" | ConvertFrom-Json -ErrorAction Stop } catch { $null }
+            if ($null -eq $o) { continue }
+            if ("$($r.Kind)" -eq 'User') { $users["$($r.ObjectId)".ToLowerInvariant()] = $o } else { $devs.Add($o) }
+        }
+        # 2.1.125: did that report READ AD itself? (a report without a fresh AD snapshot carries the note 'no AD snapshot ...';
+        # its rows then hold AD values only where they were held, each with its ADAsOfUtc)
+        $nj0 = "$(if ($snap.NotesJson -isnot [DBNull]) { $snap.NotesJson })"
+        $adRead = $nj0 -notmatch 'no AD snapshot'
+        # 2.1.127 (TRUST-1 v2 point 9): did that report READ Exchange / Intune itself? (a report that could not read one carries its
+        # plain note "the Exchange recipients could not be read" / "the Intune devices could not be read")
+        $exRead = $nj0 -notmatch 'the Exchange recipients could not be read'
+        $inRead = $nj0 -notmatch 'the Intune devices could not be read'
+        @{ AsOfUtc = [datetime]::SpecifyKind([datetime]$snap.CreatedAtUtc, [DateTimeKind]::Utc); Users = $users; Devices = $devs.ToArray(); AdRead = $adRead; ExchangeRead = $exRead; IntuneRead = $inRead }
+    }
+    $snaps = $null
+    try {
+        $snaps = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP ($(if ($AdFallback) { 8 } else { 1 })) RunId, CreatedAtUtc, NotesJson FROM eps.IdentitySnapshot ORDER BY CreatedAtUtc DESC")
+        if (-not $snaps.Count -or -not $snaps[0]) { return $null }
+        return (& $readOne $snaps[0])
+    } catch {
+        if (-not $AdFallback -or -not $snaps -or $snaps.Count -lt 2) { return $null }
+    }
+    foreach ($sn in @($snaps | Select-Object -Skip 1)) {
+        try {
+            $c = & $readOne $sn
+            $held = $c.AdRead -or @(@($c.Users.Values) | Where-Object { $_ -and $_.PSObject.Properties['ADAsOfUtc'] -and "$($_.ADAsOfUtc)" -notlike 'unknown*' -and (ConvertTo-EpsIdentityAsOf $_.ADAsOfUtc) } | Select-Object -First 1).Count
+            if ($held) { $c.FallbackFrom = $c.AsOfUtc; return $c }
+        } catch { }
+    }
+    $null
+}
+
+function Test-EpsIdentityAdEverStored {
+    <# 2.1.125 review (PERF): did the stored reports EVER read AD? One read of the newest snapshot's notes: a report that read AD
+       itself has no 'no AD snapshot' note; one that held AD values carries the coded 'part ad:' note. Neither = never read (an
+       install without a hybrid worker): nothing to hold, so the caller skips reading the snapshot's rows. No snapshot = $false;
+       a read that fails = $true (the rows are read as before - never a held value lost on a doubt). #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    [bool](Get-EpsIdentityAdStoredState -ConnectionString $ConnectionString).Ever
+}
+
+function Test-EpsIdentityPartEverStored {
+    <# 2.1.127 TRUST-1 v2 point 9 (PERF, as Test-EpsIdentityAdEverStored): did the stored reports EVER have -Part (exchange | intune)?
+       One read of the newest snapshot's notes: it read the source itself (no "could not be read" note for it), or it holds the part
+       (its coded 'part <part>:' note). Neither = never had it: nothing to hold, the rows are not read. No snapshot = $false; a read
+       that fails = $true (the rows are read - never a held finding lost on a doubt). #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('exchange', 'intune')][string]$Part)
+    try {
+        $snap = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP (1) NotesJson FROM eps.IdentitySnapshot ORDER BY CreatedAtUtc DESC')[0]
+        if (-not $snap) { return $false }
+        $nj = "$(if ($snap.NotesJson -isnot [DBNull]) { $snap.NotesJson })"
+        $fail = if ($Part -eq 'exchange') { 'the Exchange recipients could not be read' } else { 'the Intune devices could not be read' }
+        if ($nj -notmatch [regex]::Escape($fail)) { return $true }
+        # (build (3) review B: a part that was all stale - "stale for N>0" - was had too)
+        [bool]($nj -match " part $($Part): [^`"]*?(kept|stale) for [1-9]" -or ($Part -eq 'intune' -and $nj -match ' part devicelist: [^"]*?(kept|stale) for [1-9]'))
+    } catch { $true }
+}
+
+function Get-EpsIdentityAdStoredState {
+    <# 2.1.125 fix round 2 (B): Test-EpsIdentityAdEverStored's read with the last AD read it names - @{ Ever; LastRead (UTC date or
+       $null) }: the newest snapshot read AD itself = its time; else its coded 'part ad:' note's "source last read <date>". No
+       snapshot = Ever $false; a read that fails = Ever $true, LastRead $null, Failed $true (as before: the rows are read - but a failed
+       read never makes the AD part be written: fix round 4, review A). A 'part ad:' note that says "never in the stored reports" is
+       NOT read once (Ever $false: a stuck unknown state from such a run clears itself); "an earlier read, date not known" is. #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        $snap = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP (1) CreatedAtUtc, NotesJson FROM eps.IdentitySnapshot ORDER BY CreatedAtUtc DESC')[0]
+        if (-not $snap) { return @{ Ever = $false; LastRead = $null; Failed = $false } }
+        $nj = "$(if ($snap.NotesJson -isnot [DBNull]) { $snap.NotesJson })"
+        if ($nj -notmatch 'no AD snapshot') { return @{ Ever = $true; LastRead = [datetime]::SpecifyKind([datetime]$snap.CreatedAtUtc, [DateTimeKind]::Utc); Failed = $false } }
+        $m = [regex]::Match($nj, ' part ad: kept for [^"]*?\(source last read (\d{4}-\d\d-\d\d)\)')
+        if ($m.Success) { return @{ Ever = $true; LastRead = (ConvertTo-EpsIdentityAsOf $m.Groups[1].Value); Failed = $false } }
+        @{ Ever = [bool]($nj -match ' part ad: kept for [^"]*?\(source last read an earlier read, date not known\)'); LastRead = $null; Failed = $false }
+    } catch { @{ Ever = $true; LastRead = $null; Failed = $true } }
+}
+
+function ConvertTo-EpsIdentityAsOf {
+    # PURE. A row's '<part>AsOfUtc' (text or a date ConvertFrom-Json made) -> a UTC date, or $null ('unknown', empty, not a date)
+    param($Value)
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    $s = "$Value".Trim(); if (-not $s -or $s -eq 'unknown') { return $null }
+    # 2.1.106 review round 2: 'unknown:<the last read>' keeps the real last read through every later partial run
+    if ($s -like 'unknown:*') { $s = $s.Substring(8) }
+    # 2.1.127 TRUST-1 v2 points 8 / 9: 'stale:<the last read>' (carried past 7 days - listed, not checked since that read) and
+    # 'held:<the last read>' (the source switched off by design - held, not checked since that read) keep the last read too
+    elseif ($s -like 'stale:*') { $s = $s.Substring(6) }
+    elseif ($s -like 'held:*') { $s = $s.Substring(5) }
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParse($s, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { return $d }
+    $null
+}
+
+function Set-EpsIdentityCarriedParts {
+    <#
+      PURE. TRUST-1 point 7: the part a failed source feeds is taken from -Carry (Read-EpsIdentityCarrySource), flagged with the
+      date it was last READ: -Exchange = the mailbox type column (MailType -> MailTypeAsOfUtc), -Intune = the device columns
+      ($script:EpsIdentityDeviceColumns -> DevicesAsOfUtc) and the Devices list. A value that was itself carried keeps its first
+      date. Older than -MaxDays (point 8), no earlier report, or a user the earlier report did not have = UNKNOWN: the column is
+      empty and its AsOfUtc says 'unknown' (never "no mailbox" / "no device"). Every other column is left exactly as read now.
+      Returns @{ Notes; Parts; Carried; Unknown } (counts per part).
+    #>
+    <#
+      2.1.125 -Ad (TRUST-1 v2 point 9): no fresh AD snapshot this run -> the AD columns ($script:EpsIdentityAdColumns) of every
+      AD-synced user are HELD from the last report that read AD (ADAsOfUtc = that read), with NO 7-day limit (a source absent by
+      design never resolves its findings; they retire with the user, or when AD is read again). A user that report did not have,
+      or did not read in AD, is UNKNOWN (left out of the AD views, said). Cloud-only users have no AD values: untouched. When the
+      stored reports never read AD at all (an install without a hybrid worker), nothing is held - the AD columns stay empty and
+      no AD note is written (absent = complete, empty, no alarm).
+    #>
+    param([Parameter(Mandatory)][hashtable]$Report, $Carry, [switch]$Exchange, [switch]$Intune, [switch]$Ad, [datetime]$NowUtc = [datetime]::UtcNow, [int]$MaxDays = $script:EpsIdentityCarryMaxDays,
+          # 2.1.125 fix round 2 (B): the stored reports DID read AD but the carry source could not be read (-Carry $null) - the AD part
+          # is written UNKNOWN since that last read ('unknown:<date>' on every AD-synced user, the coded 'part ad:' note), so the
+          # next run still treats AD as read once and keeps holding; the values themselves are not guessed
+          [AllowNull()][object]$AdCarryFailedSince = $null,
+          # fix round 3 (item 7): the stored reports read AD (Get-EpsIdentityAdStoredState) - the AD part is ALWAYS written (held, or
+          # unknown - with the last read when one is known, else 'unknown' with no date), so the coded 'part ad:' note never drops
+          [switch]$AdEverStored,
+          # 2.1.127 TRUST-1 v2 point 9: the source is ABSENT BY DESIGN this run (switched off, not licensed, its right not in the
+          # approved list) - the part the install had is HELD from the last read ("not known - not checked since <date>", no 7-day
+          # limit, never read as fixed); an install that never had it holds nothing
+          [switch]$ExchangeAbsent, [switch]$IntuneAbsent)
+    $limit = $NowUtc.ToUniversalTime().AddDays(-$MaxDays)
+    $iso = { param($d) $d.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    $notes = [System.Collections.Generic.List[string]]::new(); $parts = [System.Collections.Generic.List[string]]::new()
+    $out = @{ Carried = @{}; Unknown = @{} }
+    $out.LastRead = @{}; $out.StaleSince = @{}; $out.Stale = @{}
+    $one = {
+        # 2.1.127 -Hold 'absent' (TRUST-1 v2 point 9): the source is switched off / not licensed at this install - every value HELD
+        # from the last read, no 7-day limit, flagged 'held:<that read>'; 'ad' = the AD hold of 2.1.125 (a plain date, as before)
+        param([string]$Part, [string[]]$Columns, [string]$Flag, [string]$What, [scriptblock]$Only = $null, [bool]$NoLimit = $false, [bool]$PriorRead = $true, [AllowNull()][object]$UnknownSince = $null, [string]$NoDateText = 'never in the stored reports', [string]$Hold = '')
+        $kept = 0; $unk = 0; $stale = 0; $oldest = $null; $newest = $null; $staleAt = $null
+        $lim = if ($NoLimit) { [datetime]::MinValue } else { $limit }
+        foreach ($u in @($Report.Users)) {
+            if ($Only -and -not (& $Only $u)) { continue }
+            $prior = if ($Carry -and $Carry.Users) { $Carry.Users["$($u.Id)".ToLowerInvariant()] }
+            $asOf = $null; $wasUnknown = $false
+            if ($prior) {
+                $pf = $prior.PSObject.Properties[$Flag]
+                $wasUnknown = [bool]($pf -and "$($pf.Value)" -like 'unknown*')
+                # no flag = the value was read by that report itself - only when that report read the source (-PriorRead)
+                $asOf = if ($pf -and "$($pf.Value)".Trim()) { ConvertTo-EpsIdentityAsOf $pf.Value } elseif ($PriorRead) { $Carry.AsOfUtc } else { $null }
+            }
+            if ($asOf -and (-not $newest -or $asOf -gt $newest)) { $newest = $asOf }
+            $copy = { foreach ($c in $Columns) { $pv = $prior.PSObject.Properties[$c]; $u | Add-Member -NotePropertyName $c -NotePropertyValue $(if ($pv) { if ($pv.Value -is [datetime] -and $pv.Value.Kind -eq 'Local') { $pv.Value.ToUniversalTime() } else { $pv.Value } }) -Force } }
+            # a value already unknown has nothing to keep - only its last-read date goes on
+            if ($asOf -and $asOf -ge $lim -and -not $wasUnknown) {
+                # (2.1.125: a date read back from the stored JSON as local time goes back to UTC, as the read wrote it)
+                . $copy
+                $u | Add-Member -NotePropertyName $Flag -NotePropertyValue $(if ($Hold -eq 'absent') { "held:$(& $iso $asOf)" } else { (& $iso $asOf) }) -Force
+                $kept++; if (-not $oldest -or $asOf -lt $oldest) { $oldest = $asOf }
+            } elseif ($asOf -and -not $wasUnknown -and -not $NoLimit) {
+                # 2.1.127 TRUST-1 v2 point 8: carried past 7 days = the part is UNKNOWN (IDENTITYREPORT-SOURCE-STALE), but its findings
+                # stay LISTED with the values of that last read, flagged 'stale:<that read>' - never dropped, never read as fixed,
+                # never offered for an action (Get-EpsIdentityActionHeldRefusal)
+                . $copy
+                $u | Add-Member -NotePropertyName $Flag -NotePropertyValue "stale:$(& $iso $asOf)" -Force
+                $stale++; if (-not $staleAt -or $asOf -gt $staleAt) { $staleAt = $asOf }
+            } else {
+                # (build (1) review A LOW: a part already stale before 2.1.127 - its rows 'unknown:<date>' past the limit - keeps its
+                # StaleSince, so the stable code and the one fix request still follow it)
+                if (-not $NoLimit -and $asOf -and $wasUnknown -and $asOf -lt $lim -and (-not $staleAt -or $asOf -gt $staleAt)) { $staleAt = $asOf }
+                foreach ($c in $Columns) { $u | Add-Member -NotePropertyName $c -NotePropertyValue $null -Force }
+                # 2.1.106 review round 2: the last real read travels with the marker ('unknown:<date>'), so a later partial run
+                # (whose carry source holds only markers) still says - and registers - the same date
+                # (fix round 2, B: no earlier row to read, but the part WAS read once - unknown since that read)
+                if (-not $asOf -and $UnknownSince) { $asOf = $UnknownSince; if (-not $newest -or $asOf -gt $newest) { $newest = $asOf } }
+                $u | Add-Member -NotePropertyName $Flag -NotePropertyValue $(if ($asOf) { "unknown:$(& $iso $asOf)" } else { 'unknown' }) -Force
+                $unk++
+            }
+        }
+        $out.Carried[$Part] = $kept; $out.Unknown[$Part] = $unk; $out.Stale[$Part] = $stale
+        $out.LastRead[$Part] = $(if ($newest) { (& $iso $newest) } else { '' })
+        $out.StaleSince[$Part] = $(if ($staleAt) { (& $iso $staleAt) } else { '' })
+        # the CODED note (Get-EpsIdentityPartState reads it back for the page, the views and the export): one per part
+        $head = "$($script:EpsIdentityParts[$Part].Code) part $($Part): kept for $kept user(s)$(if ($oldest) { " (the oldest read $((& $iso $oldest).Substring(0, 10)))" }), unknown for $unk user(s) (source last read $(if ($newest) { (& $iso $newest).Substring(0, 10) } else { $NoDateText }))"
+        if ($stale -or $staleAt) { $head += ", stale for $stale user(s) (not checked since $((& $iso $staleAt).Substring(0, 10)), $($script:EpsIdentityStaleStableCode))" }
+        $since = if ($newest) { (& $iso $newest).Substring(0, 10) } else { 'an earlier read' }
+        # 2.1.128 (2.1.127 build (4) review minor): the note names the column as the page labels it - AD as of, never the raw ADAsOfUtc
+        $colLabel = if ($Part -eq 'exchange') { 'Mailbox type as of' } elseif ($Part -eq 'intune') { 'Devices as of' } elseif ($Part -eq 'ad') { 'AD as of' } else { $Flag }
+        # 2.1.130 (2.1.127-129 review minor): the page text (after the coded head) short and plain; the stable code stays in the head
+        # and in the run log, never in the page text
+        $srcName = if ($Part -eq 'exchange') { 'Exchange Online' } else { 'Intune' }
+        $short = if ($Part -eq 'exchange') { 'Mailbox type' } elseif ($Part -eq 'intune') { 'Device columns' } else { $What }
+        if ($Hold -eq 'absent') { $notes.Add("$head - $short not known - not checked since $($since): $srcName is not licensed, so the last read's findings are held (column $colLabel). To read it again, license or switch on $srcName.") }
+        elseif ($NoLimit) { $notes.Add("$head - $What not known since $($since): no fresh read this run, so the values of the last report that read them are shown (see the column $colLabel) - never read as fixed; a user with no earlier read is left out of the views that depend on them") }
+        else { $notes.Add("$head - $What not read this run, kept from the last report that read it for at most $MaxDays days (see the column $colLabel)$(if ($stale) { "; past $MaxDays days the part is unknown and its findings stay listed as not checked since $((& $iso $staleAt).Substring(0, 10)) - never read as fixed, never offered for an action" }); a user with an unknown $What is left out of the views that depend on it") }
+        $parts.Add("$What kept for $kept user(s), unknown for $unk$(if ($stale) { ", not checked since $((& $iso $staleAt).Substring(0, 10)) for $stale" })")
+    }
+    # 2.1.127: a held part counts as read once only when the stored reports had it - an install that never had the source holds nothing
+    # (absent = complete, empty, no alarm: TRUST-1 points 7 / 9)
+    $hadPart = { param([string]$Flag, [bool]$ReadFlag) [bool]($Carry -and ($ReadFlag -or @(@(if ($Carry.Users) { $Carry.Users.Values }) | Where-Object { $_ -and $_.PSObject.Properties[$Flag] -and (ConvertTo-EpsIdentityAsOf $_.PSObject.Properties[$Flag].Value) } | Select-Object -First 1).Count)) }
+    if ($Exchange) { & $one 'exchange' @('MailType') 'MailTypeAsOfUtc' 'the mailbox types (Exchange)' }
+    elseif ($ExchangeAbsent -and (& $hadPart 'MailTypeAsOfUtc' ([bool]$Carry.ExchangeRead))) { & $one 'exchange' @('MailType') 'MailTypeAsOfUtc' 'the mailbox types (Exchange)' $null $true ([bool]$Carry.ExchangeRead) $null 'never in the stored reports' 'absent' }
+    $intuneHold = if ($Intune) { 'carry' } elseif ($IntuneAbsent -and ((& $hadPart 'DevicesAsOfUtc' ([bool]$Carry.IntuneRead)) -or @(if ($Carry) { $Carry.Devices }).Count)) { 'absent' } else { '' }
+    if ($intuneHold) {
+        if ($intuneHold -eq 'absent') { & $one 'intune' $script:EpsIdentityDeviceColumns 'DevicesAsOfUtc' 'the device columns (Intune)' $null $true ([bool]$Carry.IntuneRead) $null 'never in the stored reports' 'absent' }
+        else { & $one 'intune' $script:EpsIdentityDeviceColumns 'DevicesAsOfUtc' 'the device columns (Intune)' }
+        # the Devices list: the last report's rows, each with the date it was read - past the limit LISTED as not checked since that
+        # read (2.1.127 point 8, flagged 'stale:'), or all HELD when Intune is switched off by design (point 9, flagged 'held:')
+        $dl = [System.Collections.Generic.List[object]]::new(); $dOld = $null; $dNew = $null; $dStale = 0; $dStaleAt = $null
+        foreach ($d in @(if ($Carry) { $Carry.Devices })) {
+            if (-not $d) { continue }
+            $pf = $d.PSObject.Properties['DevicesAsOfUtc']
+            $dWasUnknown = [bool]($pf -and "$($pf.Value)" -like 'unknown*')
+            $asOf = if ($pf -and "$($pf.Value)".Trim()) { ConvertTo-EpsIdentityAsOf $pf.Value } else { $Carry.AsOfUtc }
+            if ($asOf -and (-not $dNew -or $asOf -gt $dNew)) { $dNew = $asOf }
+            if (-not $asOf -or $dWasUnknown) { continue }
+            if ($intuneHold -eq 'absent') { $d | Add-Member -NotePropertyName DevicesAsOfUtc -NotePropertyValue "held:$(& $iso $asOf)" -Force; $dl.Add($d); if (-not $dOld -or $asOf -lt $dOld) { $dOld = $asOf }; continue }
+            if ($asOf -lt $limit) { $d | Add-Member -NotePropertyName DevicesAsOfUtc -NotePropertyValue "stale:$(& $iso $asOf)" -Force; $dl.Add($d); $dStale++; if (-not $dStaleAt -or $asOf -gt $dStaleAt) { $dStaleAt = $asOf }; continue }
+            $d | Add-Member -NotePropertyName DevicesAsOfUtc -NotePropertyValue (& $iso $asOf) -Force
+            $dl.Add($d); if (-not $dOld -or $asOf -lt $dOld) { $dOld = $asOf }
+        }
+        $Report.Devices = $dl.ToArray()
+        $dKept = $dl.Count - $dStale
+        $out.Stale['devicelist'] = $dStale
+        if ($dStaleAt -and (-not $out.StaleSince['intune'] -or (ConvertTo-EpsIdentityAsOf $out.StaleSince['intune']) -lt $dStaleAt)) { $out.StaleSince['intune'] = (& $iso $dStaleAt) }
+        # the list's last read: its own newest row, else the device columns' last read (kept through 'unknown:<date>')
+        $lrD = if ($dNew) { (& $iso $dNew).Substring(0, 10) } elseif ($out.LastRead['intune']) { "$($out.LastRead['intune'])".Substring(0, 10) } else { 'never in the stored reports' }
+        $dHead = "eps-src-0103 part devicelist: kept for $dKept device(s)$(if ($dOld) { " (the oldest read $((& $iso $dOld).Substring(0, 10)))" }), unknown for 0 device(s) (source last read $lrD)$(if ($dStale) { ", stale for $dStale device(s) (not checked since $((& $iso $dStaleAt).Substring(0, 10)), $($script:EpsIdentityStaleStableCode))" })"
+        if ($intuneHold -eq 'absent') { $notes.Add("$dHead - Devices list not known - not checked since $($lrD): Intune is not licensed, so the last read's devices are held. To read it again, license or switch on Intune.") }
+        else { $notes.Add("$dHead - the Devices list was not read this run: the devices kept from the last report that read them (at most $MaxDays days old)$(if ($dStale) { "; $dStale older device(s) stay listed as not checked since $((& $iso $dStaleAt).Substring(0, 10)) - never read as fixed" }); none kept = the device views' result is unknown") }
+    }
+    if ($Ad) {
+        # only when the stored reports EVER read AD: that report itself, or a held value (a dated ADAsOfUtc) on any of its rows
+        # (fix round 2, B: a row 'unknown:<date>' - the part was read once, then not - counts as read once too)
+        $everRead = [bool]($Carry -and ($Carry.AdRead -or @(@(if ($Carry.Users) { $Carry.Users.Values }) | Where-Object { $_ -and $_.PSObject.Properties['ADAsOfUtc'] -and (ConvertTo-EpsIdentityAsOf $_.ADAsOfUtc) } | Select-Object -First 1).Count))
+        $failedSince = if (-not $Carry -and $AdCarryFailedSince) { ConvertTo-EpsIdentityAsOf $AdCarryFailedSince } else { $null }
+        if ($everRead -or $failedSince -or $AdEverStored) {
+            # an AD-synced user (Entra says so) - a cloud-only user has no AD values to hold
+            # (fix round 4, item 4: AD read once but its date not known = its own phrase, never "never in the stored reports" - that one means AD
+            # was never read and does not count as read once: Get-EpsIdentityAdStoredState)
+            & $one 'ad' $script:EpsIdentityAdColumns 'ADAsOfUtc' 'the AD values' { param($u) $u.AD_OnPremisesSyncEnabled -eq $true } $true ([bool]($Carry -and $Carry.AdRead)) $failedSince $(if ($AdEverStored) { 'an earlier read, date not known' } else { 'never in the stored reports' })
+            # 2.1.125 walk-through: EVERY user row carries ADAsOfUtc (empty = $null for a row with no held AD value, e.g. a
+            # cloud-only user), so a workbook sheet (its columns come from its first row) and the page's column list (read from
+            # sample rows) always have the column whenever any AD value is held. $null, never '': the column stays a date.
+            foreach ($u in @($Report.Users)) { if ($u -and -not $u.PSObject.Properties['ADAsOfUtc']) { $u | Add-Member -NotePropertyName ADAsOfUtc -NotePropertyValue $null -Force } }
+        }
+    }
+    @{ Notes = $notes.ToArray(); Parts = $parts.ToArray(); Carried = $out.Carried; Unknown = $out.Unknown; LastRead = $out.LastRead; StaleSince = $out.StaleSince; Stale = $out.Stale }
+}
+
+# ---- 2.1.106 TRUST-1 point 8 ("ONE fix request opens for the part (it has failed for a week)"): a held part that went past 7
+# days is reported ONCE - the run where it BECOMES stale carries eps-src-0106 with the part as its missing name; the same stale
+# part (the same last-read date) is never reported again (eps.UplinkState 'identity.stale.<part>' = that date). PIM's pattern
+# (Register-PimTrustStaleReport, AA-SOURCE-STALE: id = job | part | since, registered once), on EPS's run record.
+$script:EpsIdentityStaleCode = 'eps-src-0106'
+function Register-EpsIdentityStalePart {
+    <# -> $true when THIS run is the first to report -Part stale since -SinceUtc (the caller adds eps-src-0106); $false when it
+       was reported already, or when the register cannot be read / written (never a second report on a doubt: a write that
+       failed is retried by the next run). Never throws. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('exchange', 'intune')][string]$Part, [Parameter(Mandatory)][string]$SinceUtc, [scriptblock]$Log = { param($l, $m) })
+    $name = "identity.stale.$Part"
+    try {
+        $was = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $name } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')".Trim()
+        if ($was -ceq $SinceUtc) { return $false }
+        Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $name; v = $SinceUtc } -Query 'MERGE eps.UplinkState AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);' | Out-Null
+        $true
+    } catch { & $Log 'Warning' "the stale $Part part could not be registered ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again"; $false }
+}
+
 function Invoke-EpsIdentityReportJob {
     <#
     .SYNOPSIS
@@ -816,15 +1421,77 @@ function Invoke-EpsIdentityReportJob {
     $settings = @{}; foreach ($s in Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Name, Value FROM eps.Setting WHERE Name LIKE 'IdentityReport.%'") { $settings[[string]$s.Name] = [string]$s.Value }
     $cfg = Get-EpsIdentityReportConfig -Settings $settings -TagTypes @((Read-EpsTagTypes -ConnectionString $ConnectionString).Values | ForEach-Object { [pscustomobject]$_ })
     $ad = Read-EpsAdUserSnapshotForReport -ConnectionString $ConnectionString -NowUtc $NowUtc
-    & $Log 'Info' $(if ($null -eq $ad) { 'no fresh AD snapshot yet (the hybrid worker reads AD on its next cycle) - the AD columns stay empty this run' } else { "AD snapshot: $($ad.Count) user(s)" })
+    & $Log 'Info' $(if ($null -eq $ad) { 'no fresh AD snapshot yet (the hybrid worker reads AD on its next cycle) - the AD values are held from the last report that read AD (empty when none did)' } else { "AD snapshot: $($ad.Count) user(s)" })
     $src = if ($Sources) { $Sources.AdUsers = $ad; $Sources } else { Read-EpsIdentitySources -TenantId $TenantId -AdUsers $ad -Log $Log }   # -Sources: a test's data
+    # 2.1.106 TRUST-1 point 7 ("holding is per workload / surface: hold only what that unread workload feeds ... keep the readable
+    # surfaces' rows, the missing ones flagged with their last good date"): a failed Exchange read (eps-src-0104) holds ONLY the
+    # mailbox type column, a failed Intune read (eps-src-0103) ONLY the device columns and the Devices list. The rest of the report
+    # is written as read now; the held part is KEPT from the last report that read it, with that date, for at most 7 days (point 8),
+    # then UNKNOWN (empty, said, never "none"). The run stays PARTIAL (the source failed THIS time - its right is approved), and
+    # it sends no workbook mail and no Log Analytics rows (point 1); the Pro passkey tracker still counts it (it reads only the
+    # registration report, read whole); the heartbeat's Published stays the last complete run.
+    $why = [System.Collections.Generic.List[string]]::new(); $codes = [System.Collections.Generic.List[string]]::new(); $srcs = [System.Collections.Generic.List[string]]::new()
+    $partial = [bool]($src.IntunePartial -or $src.ExchangePartial)
     if ($src.IntunePartial) {
-        & $Log 'Warning' "eps-src-0103: partial run - $($src.IntunePartial). The last complete identity report stays as it is (nothing written, nothing mailed); grant the right and the next run is complete"
-        return [pscustomobject]@{ Users = @($src.Users).Count; Devices = 0; Gaps = 0; Counts = @{}; Mail = $null; Notes = @(); LogAnalytics = $null
-            Partial = $true; PartialWhy = "the Intune devices could not be read (403): the approved right DeviceManagementManagedDevices.Read.All is missing - the last complete report stays"
-            Codes = @('eps-src-0103'); Sources = @('intune-devices') }
+        & $Log 'Warning' "eps-src-0103: partial run - $($src.IntunePartial). Only the device columns and the Devices list are held: they are kept from the last report that read them (at most 7 days), everything else is current; this run sends no workbook mail and no Log Analytics rows; grant the right and the next run is complete"
+        $why.Add('the Intune devices could not be read (403): the approved right DeviceManagementManagedDevices.Read.All is missing'); $codes.Add('eps-src-0103'); $srcs.Add('intune-devices')
+    }
+    if ($src.ExchangePartial) {
+        & $Log 'Warning' "eps-src-0104: partial run - $($src.ExchangePartial). Only the mailbox type column is held: it is kept from the last report that read it (at most 7 days), everything else is current; this run sends no workbook mail and no Log Analytics rows; grant the Exchange right and the next run is complete"
+        $why.Add('the Exchange recipients could not be read (401/403): Exchange.ManageAsApp and the Exchange Recipient Administrator role are missing - grant them with Grant-EpsEnginePermissions -Exchange'); $codes.Add('eps-src-0104'); $srcs.Add('exchange-recipients')
     }
     $rep = ConvertTo-EpsIdentityRows -Sources $src -Config $cfg -NowUtc $NowUtc
+    $carried = $null; $adHeld = $null
+    # 2.1.125 TRUST-1 v2 point 9: no fresh AD snapshot = the AD values HELD from the last report that read AD ("not known since
+    # <date>"); the run stays complete (AD absent by design is never partial) - only the held values and the note change
+    $noAd = $null -eq $src.AdUsers
+    # 2.1.125 review (PERF): an install with no hybrid worker never read AD - one cheap read of the newest snapshot's notes says so,
+    # before every User row of it is read and parsed (Test-EpsIdentityAdEverStored; a failed read = read the rows as before)
+    $adSt = if ($noAd) { Get-EpsIdentityAdStoredState -ConnectionString $ConnectionString } else { @{ Ever = $false; LastRead = $null } }
+    $holdAd = $noAd -and ($partial -or $adSt.Ever)   # (Test-EpsIdentityAdEverStored's read, with its last read date: Get-EpsIdentityAdStoredState)
+    # 2.1.127 TRUST-1 v2 point 9: Exchange / Intune ABSENT BY DESIGN this run (no service plan for it in the tenant: not licensed) - the
+    # run stays complete; the findings the install had are HELD from the last read - 2.1.130: the note's page text reads "Mailbox type /
+    # Device columns / Devices list not known - not checked since <date>: <source> is not licensed, so the last read's findings are
+    # held (column ...). To read it again, license or switch on <source>."; the stable code stays in the coded head and the run log
+    # (PERF, as the AD check of 2.1.125: one cheap read of the newest snapshot's notes - an install that never had the source never
+    # reads the previous rows for it, every run)
+    $absentX = [bool]$src.ExchangeAbsent -and (Test-EpsIdentityPartEverStored -ConnectionString $ConnectionString -Part exchange)
+    $absentI = [bool]$src.IntuneAbsent -and (Test-EpsIdentityPartEverStored -ConnectionString $ConnectionString -Part intune)
+    if ($partial -or $holdAd -or $absentX -or $absentI) {
+        # fix round 3 (item 3): the newest report cannot be read = the newest older one that holds AD values is the carry source
+        $carry = Read-EpsIdentityCarrySource -ConnectionString $ConnectionString -Devices:([bool]($src.IntunePartial -or $absentI)) -AdFallback:$holdAd
+        if ($carry -and $carry.FallbackFrom) { & $Log 'Warning' "the previous identity report could not be read - the held values are taken from the report of $($carry.FallbackFrom.ToString('yyyy-MM-dd HH:mm'))Z (the newest that holds AD values), each with its own date" }
+        # fix round 2 (B) + round 3 (items 4 / 7): no carry source at all while the stored reports read AD = the AD part UNKNOWN since
+        # the last read (no date known = 'unknown', never guessed) - the coded note is still written, so the next run still holds
+        $adLost = $holdAd -and $null -eq $carry -and [bool]$adSt.Ever -and -not $adSt.Failed   # (fix round 4: a failed state read never writes the AD part)
+        $adFailed = if ($adLost -and $adSt.LastRead) { $adSt.LastRead } else { $null }
+        if ($adLost) { & $Log 'Warning' "the previous identity report could not be read - the AD values are not known since $(if ($adFailed) { $adFailed.ToString('yyyy-MM-dd') } else { 'an earlier read' }) for this run (unknown, never shown as fixed); the next run holds them again" }
+        $carried = Set-EpsIdentityCarriedParts -Report $rep -Carry $carry -Exchange:([bool]$src.ExchangePartial) -Intune:([bool]$src.IntunePartial) -Ad:$holdAd -NowUtc $NowUtc -AdCarryFailedSince $adFailed -AdEverStored:($holdAd -and [bool]$adSt.Ever -and -not $adSt.Failed) -ExchangeAbsent:$absentX -IntuneAbsent:$absentI
+        foreach ($hp in 'exchange', 'intune') {
+            if (-not (($hp -eq 'exchange' -and $absentX) -or ($hp -eq 'intune' -and $absentI)) -or -not $carried.Carried.Contains($hp)) { continue }
+            & $Log 'Info' "$($script:EpsIdentityParts[$hp].What) not known - not checked since $(if ($carried.LastRead[$hp]) { "$($carried.LastRead[$hp])".Substring(0, 10) } else { 'an earlier read' }): the source is not licensed for this tenant - $([int]$carried.Carried[$hp]) user(s) keep the findings of that read (held, never read as fixed); the run stays complete"
+        }
+        if ($carried.Carried.Contains('ad')) {
+            $adHeld = @{ Kept = [int]$carried.Carried['ad']; Unknown = [int]$carried.Unknown['ad']; LastRead = "$($carried.LastRead['ad'])" }
+            $adSince = if ($adHeld.LastRead) { $adHeld.LastRead.Substring(0, 10) } else { 'an earlier read' }
+            # the plain note keeps its words 'no AD snapshot' (the next run reads them: this report did not read AD itself)
+            $rep.Notes = @(@($rep.Notes) | ForEach-Object { if ("$_" -like 'no AD snapshot*') { "no AD snapshot (no hybrid worker, or none fresher than 36 h): the AD values are not known since $adSince - held from the last report that read AD, never shown as fixed" } else { $_ } })
+            & $Log 'Info' "AD values not known since $($adSince): held from the last report that read AD for $($adHeld.Kept) user(s); $($adHeld.Unknown) AD-synced user(s) with no earlier AD read are left out of the AD views"
+        }
+        $rep.Notes = @(@($rep.Notes) + @($carried.Notes))
+        if (-not $partial -and -not $carried.Notes.Count) { $carried = $null }   # no AD / Exchange / Intune read ever: nothing held, nothing said (as before)
+    }
+    # TRUST-1 point 8: a part past 7 days = eps-src-0106 ONCE (its missing name the part's source)
+    $staleParts = [System.Collections.Generic.List[string]]::new()
+    if ($carried) {
+        foreach ($p in @($carried.StaleSince.Keys)) {
+            $since = "$($carried.StaleSince[$p])"; if (-not $since) { continue }
+            # 2.1.127 TRUST-1 v2 point 8: the part is UNKNOWN with its stable code; its findings stay LISTED as not checked since that
+            # read (never dropped, never mailed as resolved, never offered for an action); ONE fix request per part (eps-src-0106)
+            & $Log 'Warning' "$($script:EpsIdentityStaleStableCode) ($($script:EpsIdentityStaleCode)): the identity report's $($script:EpsIdentityParts[$p].What) part has not been read for more than $script:EpsIdentityCarryMaxDays days - unknown; its findings stay listed as not checked since $($since.Substring(0, [Math]::Min(10, $since.Length))), never read as fixed and never offered for an action"
+            if (Register-EpsIdentityStalePart -ConnectionString $ConnectionString -Part $p -SinceUtc $since -Log $Log) { $staleParts.Add($script:EpsIdentityParts[$p].Source) }
+        }
+    }
     foreach ($n in $rep.Notes) { & $Log 'Warn' $n }
     Add-EpsIdentitySignInMethods -ConnectionString $ConnectionString -Report $rep -Registration @($src.Registration) -Log $Log
     $views = Get-EpsIdentityViews -Report $rep -Config $cfg -NowUtc $NowUtc
@@ -838,9 +1505,12 @@ function Invoke-EpsIdentityReportJob {
     & $Log 'Info' "snapshot: $(@($rep.Users).Count) user(s), $(@($rep.Devices).Count) device(s), $($gaps.Count) open High / Medium gap view(s)"
     # V1-PARITY P11: the users to Log Analytics (EntraUsersMetadata_CL) + v1's exposure lists - when switched on; never
     # fails the run (the engine loads EPS-LogAnalytics.ps1; nothing else runs this)
-    $la = if (Get-Command Invoke-EpsIdentityLogAnalytics -ErrorAction SilentlyContinue) { Invoke-EpsIdentityLogAnalytics -ConnectionString $ConnectionString -RunId $RunId -Users @($rep.Users) -Config $cfg -NowUtc $NowUtc -Log $Log }
+    # 2.1.106 TRUST-1 point 1 / 7: a partial run's data never goes out (no Log Analytics rows, no workbook mail) - said once
+    # (exact, 2.1.106 review: the Pro passkey tracker still counts this run - it reads only the registration report, which was read whole)
+    if ($partial) { & $Log 'Info' 'partial run: the report is written with the held part kept from its last read; this run sends no Log Analytics rows and no workbook mail (the next complete run does). The Pro passkey tracker still counts it: it reads only the registration report, which was read whole.' }
+    $la = if (-not $partial -and (Get-Command Invoke-EpsIdentityLogAnalytics -ErrorAction SilentlyContinue)) { Invoke-EpsIdentityLogAnalytics -ConnectionString $ConnectionString -RunId $RunId -Users @($rep.Users) -Config $cfg -NowUtc $NowUtc -Log $Log }
     $mail = $null
-    if ("$($settings['IdentityReport.MailWorkbook'])" -eq 'true') {
+    if (-not $partial -and "$($settings['IdentityReport.MailWorkbook'])" -eq 'true') {
         $bytes = New-EpsIdentityWorkbook -Views $views -Config $cfg
         $mc = Get-EpsMailConfig -ConnectionString $ConnectionString
         # V1-PARITY P12: the report's own recipients (v1's Mail_Identity_Maintenance_TO); none = the alert recipients
@@ -849,7 +1519,7 @@ function Invoke-EpsIdentityReportJob {
         # MAIL-3 subject + the MAIL-2 body (BRAND-2 header, the button to the Identity page, the footer) - was hand-made HTML
         $rows = @($gaps | ForEach-Object { [pscustomobject]@{ Severity = $_.Severity; 'Open gap' = $_.Title; Count = $w.Counts[$_.Name] } })
         $html = New-EpsMailBody -Summary "The identity report of $($mc.Environment), $($NowUtc.ToString('yyyy-MM-dd HH:mm')) UTC: $(@($rep.Users).Count) users, $(@($rep.Devices).Count) devices, $($gaps.Count) open High / Medium gap view(s). The workbook is attached." `
-            -Rows $rows -Columns 'Severity', 'Open gap', 'Count' -WhatToDo 'Every view, filter and pivot is on the Identity page of the web app.' `
+            -Rows $rows -Columns 'Severity', 'Open gap', 'Count' -WhatToDo $(Get-EpsIdentityMailWhatToDo -AdHeld $adHeld -Carried $carried -HeldParts @(@(if ($absentX) { 'exchange' }) + @(if ($absentI) { 'intune' }))) `
             -ButtonText 'Open the identity report' -ButtonPage 'identity' -Footer @{ Environment = $mc.Environment; TenantName = $mc.TenantName; TenantId = $mc.TenantId; Version = $Version }
         $mail = Send-EpsMail -Config $mc -Subject (New-EpsMailSubject -Environment $mc.Environment -What 'Identity report') -Html $html -Attachments @(@{ Name = "Users-$($NowUtc.ToString('yyyyMMdd')).xlsx"; Bytes = $bytes; ContentType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
         & $Log $(if ($mail.Sent) { 'Info' } else { 'Warn' }) "workbook mail: $($mail.Reason)"
@@ -863,8 +1533,17 @@ function Invoke-EpsIdentityReportJob {
     # TRUST-1 point 3 (2.1.15): an enrichment that could not be read (a role group not expanded) = its value UNKNOWN, named
     # in the notes, the run whole - with its catalogue code for the run record (eps-src-0102, MissingName role-group-members)
     $unx = @($src.Unexpanded | Where-Object { $_ })
-    [pscustomobject]@{ Users = @($rep.Users).Count; Devices = @($rep.Devices).Count; Gaps = $gaps.Count; Counts = $w.Counts; Mail = $mail; Notes = $rep.Notes; LogAnalytics = $la
-        Codes = @(if ($unx.Count) { 'eps-src-0102' }); Sources = @(if ($unx.Count) { 'role-group-members' }) }
+    if ($unx.Count) { $codes.Add('eps-src-0102'); $srcs.Add('role-group-members') }
+    if ($staleParts.Count) { $codes.Add($script:EpsIdentityStaleCode) }
+    $res = [pscustomobject]@{ Users = @($rep.Users).Count; Devices = @($rep.Devices).Count; Gaps = $gaps.Count; Counts = $w.Counts; Mail = $mail; Notes = $rep.Notes; LogAnalytics = $la
+        Codes = @($codes); Sources = @($srcs); StaleParts = @($staleParts); AdHeld = $adHeld
+        StaleCode = $(if ($carried -and @($carried.StaleSince.Values | Where-Object { "$_" }).Count) { $script:EpsIdentityStaleStableCode } else { '' }) }
+    if ($partial) {
+        $res | Add-Member -NotePropertyName Partial -NotePropertyValue $true
+        $res | Add-Member -NotePropertyName PartialWhy -NotePropertyValue "$($why -join '; ') - the report was written with only that part held ($(@($carried.Parts) -join '; ')); everything else is current; no workbook mail and no Log Analytics rows were sent"
+        $res | Add-Member -NotePropertyName Carried -NotePropertyValue $carried
+    }
+    $res
 }
 
 # ---- ID-ACTIONS: an action per user (owner 2026-11-03: "we need a way to add 4 fields per user: notes + action
@@ -894,6 +1573,75 @@ function Test-EpsIdentityActionSet {
     }
     if (-not $out.Count) { return @{ Ok = $false; Error = 'set: nothing to change' } }
     @{ Ok = $true; Set = $out }
+}
+
+function Test-EpsIdentityActionNeedsAd {
+    <# PURE. 2.1.125 correctness review (TRUST-1 v2 point 9, "never offered for an action"): does this follow-up change set an Action
+       or an Action status (a value - clearing is always allowed) from a view whose answer rests on AD values? -ViewName empty = not
+       known: treated as such a view (never an action on held AD values on a doubt). #>
+    param([Parameter(Mandatory)]$Set, [string]$ViewName = '')
+    if (-not ($Set.Contains('Action') -and "$($Set.Action)") -and -not ($Set.Contains('ActionStatus') -and "$($Set.ActionStatus)")) { return $false }
+    if (-not "$ViewName".Trim()) { return $true }
+    $v = @(Get-EpsIdentityViewCatalog | Where-Object { "$($_.Name)" -eq "$ViewName" })[0]
+    if (-not $v) { return $true }
+    [bool](@(Get-EpsIdentityViewParts -View $v) -contains 'ad')
+}
+
+function Find-EpsIdentityAdHeldUsers {
+    <# 2.1.125 correctness review: the users of -ObjectIds whose AD values in the latest snapshot are HELD from an earlier AD read
+       (ADAsOfUtc a date): @{ Count; Since (the oldest held read, yyyy-MM-dd) }. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string[]]$ObjectIds)
+    $run = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP 1 RunId FROM eps.IdentitySnapshot ORDER BY CreatedAtUtc DESC')[0]
+    if (-not $run) { return @{ Count = 0; Since = '' } }
+    $idj = ConvertTo-Json -InputObject @($ObjectIds | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique) -Compress
+    $h = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = [guid]$run.RunId; j = $idj } -Query "SELECT JSON_VALUE(r.Data, '`$.ADAsOfUtc') AS A FROM eps.IdentityRow r JOIN OPENJSON(@j) AS x ON LOWER(r.ObjectId) = x.[value] WHERE r.RunId = @r AND r.Kind = 'User' AND ISNULL(JSON_VALUE(r.Data, '`$.ADAsOfUtc'), '') <> '' AND JSON_VALUE(r.Data, '`$.ADAsOfUtc') NOT LIKE 'unknown%'")
+    $dates = @($h | ForEach-Object { ConvertTo-EpsIdentityAsOf "$($_.A)" } | Where-Object { $_ } | Sort-Object)
+    @{ Count = $h.Count; Since = $(if ($dates.Count) { $dates[0].ToString('yyyy-MM-dd') } else { '' }) }
+}
+
+function Get-EpsIdentityActionAdRefusal {
+    <# 2.1.125 (TRUST-1 v2 point 9; fix round 3, the owner's decision): the 409 text of POST /api/identity/actions, or '' = allowed.
+       An Action / Action status value from a view that rests on AD (an empty or unknown view counts as one) for users whose AD
+       values are held from an earlier AD read. Any other view, notes, who, or a cleared field = allowed. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Set, [string]$ViewName = '', [Parameter(Mandatory)][string[]]$ObjectIds)
+    if (Test-EpsIdentityActionNeedsAd -Set $Set -ViewName $ViewName) {
+        $held = Find-EpsIdentityAdHeldUsers -ConnectionString $ConnectionString -ObjectIds $ObjectIds
+        if ($held.Count) { return "AD values not known since $(if ($held.Since) { $held.Since } else { 'the last AD read' }) for $($held.Count) user(s) - read AD again first (notes and who can still be set)" }
+    }
+    # 2.1.127 TRUST-1 v2 points 8 / 9 ("never offered for an action"): the same for a view that rests on the mailbox type (Exchange)
+    # or the device columns (Intune) - users whose values there are carried past 7 days ('stale:') or held because the source is
+    # switched off ('held:') are not checked since that read
+    foreach ($p in @(Get-EpsIdentityActionHeldParts -Set $Set -ViewName $ViewName)) {
+        $h = Find-EpsIdentityPartHeldUsers -ConnectionString $ConnectionString -ObjectIds $ObjectIds -Part $p
+        if ($h.Count) { return "$($script:EpsIdentityParts[$p].What) $(if ($h.Held -and -not $h.Stale) { 'not known - not checked since' } else { 'not checked since' }) $(if ($h.Since) { $h.Since } else { 'an earlier read' }) for $($h.Count) user(s) - $(if ($h.Held -and -not $h.Stale) { "license or switch on $(if ($p -eq 'exchange') { 'Exchange Online' } else { 'Intune' }) for this tenant" } else { 'grant the missing right named in the report' }) first (notes and who can still be set)" }
+    }
+    ''
+}
+
+function Get-EpsIdentityActionHeldParts {
+    <# PURE. 2.1.127 (TRUST-1 v2 points 8 / 9): the parts (exchange, intune) whose not-checked values an Action / Action status set
+       from -ViewName rests on. Only a set that puts a VALUE in Action / Action status counts (clearing is always allowed); an empty or
+       unknown view = both (never an action on not-checked values on a doubt). #>
+    param([Parameter(Mandatory)]$Set, [string]$ViewName = '')
+    if (-not ($Set.Contains('Action') -and "$($Set.Action)") -and -not ($Set.Contains('ActionStatus') -and "$($Set.ActionStatus)")) { return @() }
+    if (-not "$ViewName".Trim()) { return @('exchange', 'intune') }
+    $v = @(Get-EpsIdentityViewCatalog | Where-Object { "$($_.Name)" -eq "$ViewName" })[0]
+    if (-not $v) { return @('exchange', 'intune') }
+    @(@(Get-EpsIdentityViewParts -View $v) | Where-Object { $_ -in 'exchange', 'intune' })
+}
+
+function Find-EpsIdentityPartHeldUsers {
+    <# 2.1.127 (TRUST-1 v2 points 8 / 9): the users of -ObjectIds whose -Part values in the latest snapshot are not checked since an
+       earlier read - flagged 'stale:<date>' (carried past 7 days) or 'held:<date>' (the source switched off): @{ Count; Since (the
+       oldest such read, yyyy-MM-dd) }. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string[]]$ObjectIds, [Parameter(Mandatory)][ValidateSet('exchange', 'intune')][string]$Part)
+    $flag = $script:EpsIdentityParts[$Part].Flag
+    $run = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP 1 RunId FROM eps.IdentitySnapshot ORDER BY CreatedAtUtc DESC')[0]
+    if (-not $run) { return @{ Count = 0; Since = '' } }
+    $idj = ConvertTo-Json -InputObject @($ObjectIds | ForEach-Object { "$_".Trim().ToLowerInvariant() } | Where-Object { $_ } | Select-Object -Unique) -Compress
+    $h = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = [guid]$run.RunId; j = $idj } -Query "SELECT JSON_VALUE(r.Data, '`$.$flag') AS A FROM eps.IdentityRow r JOIN OPENJSON(@j) AS x ON LOWER(r.ObjectId) = x.[value] WHERE r.RunId = @r AND r.Kind = 'User' AND (JSON_VALUE(r.Data, '`$.$flag') LIKE 'stale:%' OR JSON_VALUE(r.Data, '`$.$flag') LIKE 'held:%')")
+    $dates = @($h | ForEach-Object { ConvertTo-EpsIdentityAsOf "$($_.A)" } | Where-Object { $_ } | Sort-Object)
+    @{ Count = $h.Count; Since = $(if ($dates.Count) { $dates[0].ToString('yyyy-MM-dd') } else { '' }); Held = @($h | Where-Object { "$($_.A)" -like 'held:*' }).Count; Stale = @($h | Where-Object { "$($_.A)" -like 'stale:*' }).Count }
 }
 
 function Save-EpsIdentityActions {
@@ -1012,8 +1760,18 @@ function ConvertTo-EpsLaRecords {
     $ct = $CollectionTime.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
     @(foreach ($r in @($Rows)) {
         if (-not $r) { continue }
+        # 2.1.125 security review (TRUST-1 v2 point 9): a row whose AD values are HELD from an earlier AD read (ADAsOfUtc set:
+        # a date, or 'unknown...') never sends them as current - the AD columns go empty; the schema is unchanged. A row read
+        # from a fresh AD snapshot carries no ADAsOfUtc and sends its AD values as before. AD_OnPremisesSyncEnabled is Entra's.
+        $adHeldRow = [bool]($r.PSObject.Properties['ADAsOfUtc'] -and "$($r.ADAsOfUtc)".Trim())
+        # 2.1.127 TRUST-1 v2 points 8 / 9: the same for a mailbox type / device columns not checked since an earlier read (held: or
+        # stale:) - never sent as current
+        $mtHeldRow = [bool]($r.PSObject.Properties['MailTypeAsOfUtc'] -and "$($r.MailTypeAsOfUtc)" -match '^(held|stale):')
+        $dvHeldRow = [bool]($r.PSObject.Properties['DevicesAsOfUtc'] -and "$($r.DevicesAsOfUtc)" -match '^(held|stale):')
         $o = [ordered]@{}
         foreach ($k in $Columns.Keys) {
+            if ($adHeldRow -and ($script:EpsIdentityAdColumns -ccontains $k -or ($k -clike 'AD_*' -and $k -cne 'AD_OnPremisesSyncEnabled'))) { $o[$k] = $null; continue }
+            if (($mtHeldRow -and $k -ceq 'MailType') -or ($dvHeldRow -and $script:EpsIdentityDeviceColumns -ccontains $k)) { $o[$k] = $null; continue }
             $v = switch ($k) {
                 'CollectionTime' { $ct }
                 'Computer' { $Computer }

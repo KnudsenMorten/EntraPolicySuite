@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Gives the hybrid worker's MANAGED IDENTITY access to the Entra Policy Suite database (or takes it away with -Remove).
@@ -54,13 +52,15 @@ param(
     [switch]$RemoveDnsLink,
     [switch]$Remove
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Grant-EpsHybridWorkerAccess'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-InstallNetwork') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false
 $user = 'eps-hybrid-worker'
-$sql = if ($Remove) { "IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$user') DROP USER [$user];" } else { ((Get-EpsGrantScript -GrantList (Get-EpsGrantList -SolutionRoot $sol)), (Get-EpsSqlUserScript -Name $user -ClientId "$WorkerClientId" -Role 'eps_worker')) -join "`n" }
+$sql = if ($Remove) { Get-EpsSqlDropUserScript -Name $user -ClientId "$WorkerClientId" } else { ((Get-EpsGrantScript -GrantList (Get-EpsGrantList -SolutionRoot $sol)), (Get-EpsSqlUserScript -Name $user -ClientId "$WorkerClientId" -Role 'eps_worker')) -join "`n" }
 [void](Connect-EpsSetupSignIn -TenantId "$TenantId")   # INSTALL-HANDOFF check 2 (2.1.89): a handed-over APP token only from the recorded Invardia Support app
 # framework §5.5 (OPEN-30): rg-eps for an install made since 2.0.55, rg-entrapolicysuite for an older one; the names as the install made them
 if (-not $ResourceGroup) { $rgPick = Resolve-EpsResourceGroup -SubscriptionId "$SubscriptionId"; if (-not $rgPick.Ok) { throw $rgPick.Reason }; $ResourceGroup = $rgPick.Name }
@@ -74,14 +74,14 @@ if (@($SqlAllowedPublicIp | Where-Object { "$_".Trim() }).Count -or ($Remove -an
     if (-not $WorkerName) { throw '-SqlAllowedPublicIp needs -WorkerName <the worker server''s name> (the rules are named after it)' }
     $srv = Invoke-EpsArm -Path $srvPath -ApiVersion $script:EpsApi.sql
     if ("$($srv.properties.publicNetworkAccess)" -eq 'Disabled' -and -not $Remove) { Write-Warning "$($names.SqlServer) has public network access OFF (a private install): a firewall rule does not apply - use -PrivateDnsLinkVnetId and a VPN / ExpressRoute path instead" }
-    $have = @((Invoke-EpsArm -Path "$srvPath/firewallRules" -ApiVersion $script:EpsApi.sql).value)
+    $have = @(@(Get-EpsArmList -Path "$srvPath/firewallRules" -ApiVersion $script:EpsApi.sql))
     $fp = Get-EpsWorkerSqlRulePlan -WorkerName $WorkerName -Ip $SqlAllowedPublicIp -Existing $have -Remove:$Remove
     foreach ($k in $fp.Keep) { Write-Host "  SQL firewall $k (already)" }
     foreach ($p in $fp.Put) { if ($what) { Write-Host "  WhatIf: SQL firewall rule $($p.Name) = $($p.Ip)" } else { [void](Invoke-EpsArm -Method PUT -Path "$srvPath/firewallRules/$($p.Name)" -ApiVersion $script:EpsApi.sql -Body @{ properties = @{ startIpAddress = $p.Ip; endIpAddress = $p.Ip } }); Write-Host "  SQL firewall rule $($p.Name) = $($p.Ip)" } }
     foreach ($d in $fp.Delete) { if ($what) { Write-Host "  WhatIf: delete the SQL firewall rule $d" } else { [void](Invoke-EpsArm -Method DELETE -Path "$srvPath/firewallRules/$d" -ApiVersion $script:EpsApi.sql -AllowNotFound); Write-Host "  deleted the SQL firewall rule $d" } }
     if (-not $what) {
         # read back: the worker's rules are exactly the plan
-        $after = @((Invoke-EpsArm -Path "$srvPath/firewallRules" -ApiVersion $script:EpsApi.sql).value)
+        $after = @(@(Get-EpsArmList -Path "$srvPath/firewallRules" -ApiVersion $script:EpsApi.sql))
         $chk = Get-EpsWorkerSqlRulePlan -WorkerName $WorkerName -Ip $SqlAllowedPublicIp -Existing $after -Remove:$Remove
         if (@($chk.Put).Count -or @($chk.Delete).Count) { throw "the SQL firewall rules of $WorkerName did not read back as planned (still to set: $(@($chk.Put | ForEach-Object { $_.Name }) -join ', '); still there: $(@($chk.Delete) -join ', '))" }
         Write-Host "  read back: the SQL firewall rules of $WorkerName are $(if (@($chk.Keep).Count) { @($chk.Keep) -join ', ' } else { 'none' })" -ForegroundColor Green
@@ -94,7 +94,7 @@ if (@($PrivateDnsLinkVnetId | Where-Object { "$_".Trim() }).Count -and -not ($Re
     $zoneId = Get-EpsWorkerSqlZoneId -ZoneId $PrivateSqlDnsZoneId -SubscriptionId "$SubscriptionId" -ResourceGroup $ResourceGroup
     $zone = Invoke-EpsArm -Path $zoneId -ApiVersion $script:EpsNetApi.dns -AllowNotFound
     if (-not $zone) { throw "the private DNS zone $zoneId does not exist - a private install with central zones: give the zone it uses (-PrivateSqlDnsZoneId)" }
-    $links = @((Invoke-EpsArm -Path "$zoneId/virtualNetworkLinks" -ApiVersion $script:EpsNetApi.dns).value)
+    $links = @(@(Get-EpsArmList -Path "$zoneId/virtualNetworkLinks" -ApiVersion $script:EpsNetApi.dns))
     foreach ($v in @($PrivateDnsLinkVnetId | ForEach-Object { "$_".Trim().TrimEnd('/') } | Where-Object { $_ } | Select-Object -Unique)) {
         if ($v -notmatch '^/subscriptions/[^/]+/resourceGroups/[^/]+/providers/Microsoft\.Network/virtualNetworks/[^/]+$') { throw "-PrivateDnsLinkVnetId is not a virtual network id: '$v'" }
         $ln = Get-EpsWorkerZoneLinkName -VnetId $v
@@ -127,8 +127,8 @@ if ($what) { Write-Host "`nWhatIf: nothing was run." -ForegroundColor Cyan; retu
 # pipeline run (-Steps grants); removing a user waits for the full setup between runs
 $dbJob = Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$($names.DbInitJob)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
 if ($dbJob) {
-    $r = Invoke-EpsDbInitJob -Ctx @{ TenantId = "$TenantId"; SubscriptionId = "$SubscriptionId"; Names = $names; SolutionRoot = $sol } -Worker $(if ($Remove) { 'remove' } else { "$WorkerClientId" }) -UseExisting -Steps $(if ($Remove) { '' } else { 'grants' })
-    Write-Host "`n$(if ($Remove) { "Removed the database user $user" } else { "The worker's identity ($WorkerClientId) is the database user $user (role eps_worker)" }) - done by the database setup job ($($r.Execution)), read back." -ForegroundColor Green
+    $r = Invoke-EpsDbInitJob -Ctx @{ TenantId = "$TenantId"; SubscriptionId = "$SubscriptionId"; Names = $names; SolutionRoot = $sol } -Worker $(if ($Remove) { "remove:$WorkerClientId" } else { "$WorkerClientId" }) -UseExisting -Steps $(if ($Remove) { '' } else { 'grants' })
+    Write-Host "`n$(if ($Remove) { "Removed the database user $user" } else { "The worker's identity ($WorkerClientId) is the database user $user (role eps_worker) - or, when a database user with its identity already existed under another name, that existing user (role eps_worker; the setup job's log names it)" }) - done by the database setup job ($($r.Execution)), read back." -ForegroundColor Green
     return
 }
 Invoke-EpsSetupSql -Ctx @{ TenantId = "$TenantId"; SubscriptionId = "$SubscriptionId"; Names = $names; SolutionRoot = $sol } -Script $sql

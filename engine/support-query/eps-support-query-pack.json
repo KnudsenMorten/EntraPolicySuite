@@ -1,0 +1,302 @@
+{
+  "schema": "invardia.support-query-pack/1",
+  "product": "eps",
+  "packVersion": "1.0.0",
+  "viewSchema": "epssupportread",
+  "queries": [
+    {
+      "name": "runs.recent",
+      "view": "v_runs",
+      "viewSha256": "caafd14f8b007d84dad9299d62ab7a2d54dae158a93a020863d06cbd599158ee",
+      "consent": "metadata",
+      "columns": [
+        "RunId",
+        "Job",
+        "Mode",
+        "Status",
+        "StartedAtUtc",
+        "EndedAtUtc",
+        "HeldReason",
+        "Objects",
+        "Planned",
+        "Overwrites",
+        "Applied",
+        "Failed",
+        "Skipped",
+        "UndoOfRunId"
+      ],
+      "params": {
+        "since": {
+          "type": "datetime"
+        },
+        "job": {
+          "type": "string",
+          "maxLength": 60,
+          "pattern": "[A-Za-z]{1,60}"
+        }
+      },
+      "where": [
+        {
+          "column": "StartedAtUtc",
+          "op": ">=",
+          "param": "since"
+        },
+        {
+          "column": "Job",
+          "op": "=",
+          "param": "job"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "StartedAtUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "jobs.schedule",
+      "view": "v_jobs",
+      "viewSha256": "daff492b094521ace0dc4dd1feaba2ec6086572eee82b898d5da1b98ba6df10d",
+      "consent": "metadata",
+      "columns": [
+        "Job",
+        "Schedule",
+        "AcaJobName",
+        "Enabled",
+        "LastStartedUtc",
+        "LastStartResult",
+        "UpdatedAtUtc"
+      ],
+      "orderBy": [
+        {
+          "column": "Job"
+        }
+      ]
+    },
+    {
+      "name": "config.summary",
+      "view": "v_settings",
+      "viewSha256": "e1ddc741eef759870f533e252d6477ae6bd7f1afdc3fd04535f9d1d3d68e814b",
+      "consent": "metadata",
+      "columns": [
+        "Name",
+        "Feature",
+        "Value",
+        "UpdatedAtUtc"
+      ],
+      "params": {
+        "namePrefix": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "[A-Za-z0-9.:-]{1,100}"
+        }
+      },
+      "where": [
+        {
+          "column": "Name",
+          "op": "prefix",
+          "param": "namePrefix"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "Name"
+        }
+      ]
+    },
+    {
+      "name": "setup.onboarding",
+      "view": "v_onboarding",
+      "viewSha256": "f84428f3a797431aac3121c7f12176fd5ea2e9ca02f9d3732ff4c3a0c2db9bd3",
+      "consent": "metadata",
+      "columns": [
+        "CheckId",
+        "Step",
+        "Item",
+        "Title",
+        "State",
+        "CheckedAtUtc"
+      ],
+      "orderBy": [
+        {
+          "column": "CheckId"
+        }
+      ]
+    },
+    {
+      "name": "licence.state",
+      "view": "v_licence",
+      "viewSha256": "5433a7ac95f48cb349a28e3c6728f99f80f9588d35e1cd5b1b8b457fbbc68051",
+      "consent": "metadata",
+      "columns": [
+        "ClaimAction",
+        "ClaimMessage",
+        "ClaimAtUtc",
+        "RequestStatus",
+        "RequestMessage",
+        "RequestAtUtc",
+        "NextPollUtc",
+        "SupersededBy",
+        "UsersInScope",
+        "UsageState",
+        "SetAtUtc"
+      ]
+    },
+    {
+      "name": "worker.heartbeat",
+      "view": "v_workers",
+      "viewSha256": "d15b27e59a13caf03063a651aad140efa81c2a3b02a6d3e10b445e820ba2f513",
+      "consent": "metadata",
+      "columns": [
+        "WorkerName",
+        "Machine",
+        "Version",
+        "LastSeenUtc",
+        "LastResult",
+        "UpdateResult",
+        "UpdateAtUtc"
+      ],
+      "orderBy": [
+        {
+          "column": "LastSeenUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "runLog.levels",
+      "view": "v_run_log_counts",
+      "viewSha256": "7a37e966198fe010c5583559bfb0a4cad20da8379263a1016245fa5ed07b4282",
+      "consent": "metadata",
+      "columns": [
+        "RunId",
+        "Level",
+        "Lines",
+        "FirstAtUtc",
+        "LastAtUtc"
+      ],
+      "params": {
+        "runId": {
+          "type": "guid",
+          "required": true
+        }
+      },
+      "where": [
+        {
+          "column": "RunId",
+          "op": "=",
+          "param": "runId"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "Level"
+        }
+      ]
+    },
+    {
+      "name": "audit.recent",
+      "view": "v_audit",
+      "viewSha256": "ec953424e83dd06486fa692deef2125a256dae620509273ef64eab7a6136e5ff",
+      "consent": "metadata",
+      "columns": [
+        "Id",
+        "TsUtc",
+        "Action",
+        "ActorSource",
+        "ActorHash",
+        "TargetHash",
+        "Outcome",
+        "WhatIf",
+        "CorrelationId",
+        "RunId"
+      ],
+      "params": {
+        "since": {
+          "type": "datetime"
+        },
+        "action": {
+          "type": "string",
+          "maxLength": 100,
+          "pattern": "[a-z][a-z0-9.-]{0,99}"
+        }
+      },
+      "where": [
+        {
+          "column": "TsUtc",
+          "op": ">=",
+          "param": "since"
+        },
+        {
+          "column": "Action",
+          "op": "prefix",
+          "param": "action"
+        }
+      ],
+      "orderBy": [
+        {
+          "column": "TsUtc",
+          "desc": true
+        }
+      ]
+    },
+    {
+      "name": "uplink.state",
+      "view": "v_uplink_state",
+      "viewSha256": "40887f9a11ece55ca6ef0fae8e25ff4706901df38d2f3717897cee6d67b0c3a0",
+      "consent": "metadata",
+      "columns": [
+        "Name",
+        "Value",
+        "UpdatedAtUtc"
+      ],
+      "orderBy": [
+        {
+          "column": "Name"
+        }
+      ]
+    },
+    {
+      "name": "targeting.sync",
+      "view": "v_targeting_sync",
+      "viewSha256": "24ca0a11b4eb842f15586f2dfc59569d63037a80a325603170eeb503174d2342",
+      "consent": "metadata",
+      "columns": [
+        "Part",
+        "LastRunUtc",
+        "Result",
+        "Reason",
+        "Items",
+        "RunId"
+      ],
+      "orderBy": [
+        {
+          "column": "Part"
+        }
+      ]
+    },
+    {
+      "name": "targeting.groups",
+      "view": "v_managed_groups",
+      "viewSha256": "5550fed99975fe589d33f046b67c326ec58e8759af2ba31563a09101a764d642",
+      "consent": "metadata",
+      "columns": [
+        "Name",
+        "ObjectId",
+        "Found",
+        "Dynamic",
+        "Processing",
+        "Members",
+        "Error",
+        "CheckedAtUtc"
+      ],
+      "orderBy": [
+        {
+          "column": "CheckedAtUtc",
+          "desc": true
+        }
+      ]
+    }
+  ]
+}

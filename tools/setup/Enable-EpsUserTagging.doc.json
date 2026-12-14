@@ -4,7 +4,7 @@
   "version": "2.0.0",
   "title": "Let Entra Policy Suite write to users",
   "purpose": "Gives the engine identity only what user tagging, the tamper monitor's restore and the stale account clean-up's disable action needs: User.ReadWrite.All. Nothing else is granted. The grant is read back.",
-  "whenToRun": "When you turn on user tagging, the tamper monitor's restore and the stale account clean-up's disable action, and Administration > Optional components shows the right as missing.",
+  "whenToRun": "When you turn on user tagging, the tamper monitor's restore and the stale account clean-up's disable action, and Administration > Settings > Optional components shows the right as missing.",
   "runAs": [
     {
       "kind": "entraRole",

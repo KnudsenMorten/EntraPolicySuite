@@ -25,7 +25,7 @@ function Resolve-EpsCaStageIds {
         foreach ($v in @($x.values)) {
             if ($v -in $script:EpsCaUserKeywords) { $ids.Add($v); continue }
             if ($x.kind -eq 'group') {
-                $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=displayName eq '$("$v".Replace("'", "''"))'&`$select=id,displayName,membershipRule" -All)
+                $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$v".Replace("'", "''"))'"))&`$select=id,displayName,membershipRule" -All)   # 2.1.96: the name URL-encoded (& # + in a name)
                 if ($g.Count -ne 1) { return @{ Ok = $false; Reason = $(if (-not $g.Count) { "the group $v is not in the tenant (v1's Initial_Setup creates it) - create it first" } else { "$($g.Count) groups are named $v - the move needs exactly one" }) } }
                 $ids.Add([string]$g[0].id); $names["group|$("$($g[0].id)".ToLowerInvariant())"] = @{ Kind = 'group'; Name = [string]$g[0].displayName; Detail = $(if ($g[0].membershipRule) { [string]$g[0].membershipRule }) }
             } elseif ($x.kind -eq 'user') {
@@ -96,18 +96,33 @@ function Invoke-EpsCaStageMove {
     if (-not $bk.Ok) { return @{ Result = 'refused'; Reason = $bk.Reason; Plan = $plan } }
     # CA-GROUPS P3 (V1-PARITY, CAnnn.ps1 with Dynamic_Using_Tags): the dynamic pilot group takes the stage's rule FIRST, as
     # v1 does - refused (the policy untouched) when it cannot (EPS-GroupWrite.ps1)
+    # 2.1.94 (TARGETING-ADJUSTMENTS item 13 B): ONE call site for the pilot group, so the same step can put the rule back
+    # when the policy's PATCH fails (the compensation below)
+    $pg = $null
+    $setPilot = { param($stage) Set-EpsPilotGroupForStage -ConnectionString $ConnectionString -TemplateId "$($review.templateId)" -To $stage -Actor $Actor -Reason $Reason -Log $Log }
     if (Get-Command Set-EpsPilotGroupForStage -ErrorAction SilentlyContinue) {
-        $pg = Set-EpsPilotGroupForStage -ConnectionString $ConnectionString -TemplateId "$($review.templateId)" -To $To -Actor $Actor -Reason $Reason -Log $Log
+        $pg = & $setPilot $To
         if ($pg.Result -in 'refused', 'failed') { return @{ Result = 'refused'; Reason = "the pilot group: $($pg.Reason)"; Plan = $plan } }
     }
     & $Log 'Info' "CA stage move: $($plan.displayNameBefore) $($plan.from) -> $To, requested by $Actor"
     # THE write (the only Conditional Access write in EntraPolicySuite)
     try { [void](Invoke-EpsGraph -Method 'PATCH' -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" -Body $patch) }
-    catch { return @{ Result = 'failed'; Reason = "the tenant refused the change: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"; Plan = $plan } }
+    catch {
+        $why = "the tenant refused the change: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"
+        # item 13 B: the pilot group's rule was changed FIRST - put it back, so a refused policy change leaves nothing half done
+        $undo = Undo-EpsCaStagePilotGroup -PilotResult $pg -SetPilot $setPilot -From "$($plan.from)" -Log $Log
+        return @{ Result = 'failed'; Reason = "$why$(if ($undo.Text) { " - $($undo.Text)" })"; Plan = $plan; PilotGroup = $undo }
+    }
     # read back and compare with the plan - 2.1.70: a lagging read still shows the policy as it was, so it is read again
     # (up to a minute) until its state and name are the planned ones; what then still differs is recorded as before
     $now = Wait-EpsCaLivePolicy -PolicyId $PolicyId -Want there -Until { param($p) "$($p.state)" -eq $plan.stateAfter -and "$($p.displayName)" -ceq $plan.displayNameAfter }
-    if (-not $now) { return @{ Result = 'failed'; Reason = 'the change was sent, but the policy could not be read back within a minute - read the policy list again'; Plan = $plan } }
+    if (-not $now) {
+        # 2.1.96 review A-M1: the PATCH may have landed - recorded "sent, not confirmed" with the backup id (a rollback can start
+        # from it); the pilot group's rule is put back on this path too (the policy is not confirmed in its new stage)
+        $undo = Undo-EpsCaStagePilotGroup -PilotResult $pg -SetPilot $setPilot -From "$($plan.from)" -Log $Log
+        $rec = Save-EpsCaSentUnconfirmed -ConnectionString $ConnectionString -PolicyId $PolicyId -DisplayName "$($plan.displayNameBefore)" -From "$($plan.from)" -To $To -Live $live -BackupId $bk.BackupId -Actor $Actor -Reason $Reason -Why 'the policy could not be read back within a minute' -Log $Log
+        return @{ Result = 'failed'; Unconfirmed = $true; BackupId = $bk.BackupId; Reason = "the change was sent, but the policy could not be read back within a minute - SENT, NOT CONFIRMED (backup $($bk.BackupId)$(if ($rec) { ", recorded" })); read the policy list again$(if ($undo.Text) { " - $($undo.Text)" })"; Plan = $plan; PilotGroup = $undo }
+    }
     $off = [System.Collections.Generic.List[string]]::new()
     if ("$($now.state)" -ne $plan.stateAfter) { $off.Add("state is $($now.state)") }
     if ("$($now.displayName)" -cne $plan.displayNameAfter) { $off.Add("name is $($now.displayName)") }
@@ -126,7 +141,8 @@ function Invoke-EpsCaStageMove {
             f = $plan.from; t = $To; bj = ($live | ConvertTo-Json -Compress -Depth 20); res = $(if ($off.Count) { 'applied, differs' } else { 'applied' }); rt = ($off -join '; '); by = $Actor; rs = $Reason
             nj = $(if ($nameRows.Count) { ConvertTo-Json -InputObject @($nameRows) -Compress -Depth 4 } else { '[]' }) } +
          (New-EpsJournalParameters -Actor $Actor -Entity 'CaPolicy' -Key "$PolicyId" -Action 'Update' -Before ($before | ConvertTo-Json -Compress) -After ($afterRec | ConvertTo-Json -Compress -Depth 6))
-    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
+    try {
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
 SET XACT_ABORT ON; BEGIN TRAN;
 DELETE FROM eps.CaPolicy WHERE PolicyId = @p;
 INSERT INTO eps.CaPolicy (PolicyId, DisplayName, State, ModifiedAtUtc, BodyJson, ReviewJson) VALUES (@p, @n, @s, @m, @b, @r);
@@ -137,8 +153,36 @@ INSERT INTO eps.CaStageMove (PolicyId, DisplayName, FromStage, ToStage, BeforeJs
 $(Get-EpsJournalSql)
 COMMIT;
 "@)
+    } catch {
+        # 2.1.96 review A-M1: the policy WAS changed (read back above) but EPS could not record it - "sent, not confirmed" with the
+        # backup id, so the history shows it and a rollback can start from it
+        $why = "the change landed, but its record could not be written: $((("$($_.Exception.Message)") -split "`n")[0])"
+        $rec = Save-EpsCaSentUnconfirmed -ConnectionString $ConnectionString -PolicyId $PolicyId -DisplayName "$($now.displayName)" -From "$($plan.from)" -To $To -Live $live -BackupId $bk.BackupId -Actor $Actor -Reason $Reason -Why $why -Log $Log
+        return @{ Result = 'failed'; Unconfirmed = $true; BackupId = $bk.BackupId; Reason = "$why - SENT, NOT CONFIRMED (backup $($bk.BackupId)$(if ($rec) { ', recorded' }))"; Plan = $plan; Before = $before; After = $afterRec }
+    }
     if ($off.Count) { & $Log 'Warning' "  applied, but the policy as read back differs from the plan: $($off -join '; ')" }
     @{ Result = 'ok'; Plan = $plan; Before = $before; After = $afterRec; Verified = (-not $off.Count); Differs = @($off) }
+}
+
+function Save-EpsCaSentUnconfirmed {
+    <#
+      2.1.96 review A-M1: a CA PATCH was SENT but EPS cannot confirm it (no read back, or the record transaction failed). ONE
+      history row (eps.CaStageMove, Result 'sent, not confirmed') with the backup id taken before the write, so the history
+      shows it and a rollback / restore can start from that backup. Never throws. Returns $true when the row was written.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$PolicyId, [string]$DisplayName, [string]$From, [string]$To, $Live, $BackupId,
+          [string]$Actor, [string]$Reason, [string]$Why, [scriptblock]$Log = { param($l, $m) })
+    $txt = "sent, not confirmed: $Why. The policy as it was is in backup $BackupId - restore from it, or read the policy list again"
+    try { & $Log 'Warning' "  $txt" } catch { }
+    try {
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ p = $PolicyId; n = $(if ($DisplayName) { $DisplayName.Substring(0, [math]::Min(256, $DisplayName.Length)) } else { "$PolicyId" })
+                f = $(if ($From) { $From.Substring(0, [math]::Min(20, $From.Length)) } else { '?' }); t = $(if ($To) { $To.Substring(0, [math]::Min(20, $To.Length)) } else { '?' })
+                bj = $(if ($null -ne $Live) { $Live | ConvertTo-Json -Compress -Depth 30 } else { '{}' }); aj = (@{ backupId = "$BackupId"; unconfirmed = $true } | ConvertTo-Json -Compress)
+                rt = $txt.Substring(0, [math]::Min(2000, $txt.Length)); by = $(if ($Actor) { $Actor } else { 'engine' }); rs = $Reason } -Query @'
+INSERT INTO eps.CaStageMove (PolicyId, DisplayName, FromStage, ToStage, BeforeJson, AfterJson, Result, ResultText, RequestedBy, Reason) VALUES (@p, @n, @f, @t, @bj, @aj, N'sent, not confirmed', @rt, @by, @rs);
+'@)
+        $true
+    } catch { try { & $Log 'Error' "  the 'sent, not confirmed' record could not be written either: $((("$($_.Exception.Message)") -split "`n")[0])" } catch { }; $false }
 }
 
 # ---- CA-EDIT (owner 2026-11-05: "where is the option to modify or/and clone a policy" -> "Edit + clone, any field";
@@ -155,7 +199,7 @@ function Get-EpsCaEditLookup {
         $esc = "$v".Replace("'", "''")
         switch ($kind) {
             'group' {
-                $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=displayName eq '$esc'&`$select=id,displayName,membershipRule" -All)
+                $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$esc'"))&`$select=id,displayName,membershipRule" -All)   # 2.1.96: URL-encoded
                 if ($g.Count -ne 1) { return @{ Reason = $(if (-not $g.Count) { "the group '$v' is not in the tenant" } else { "$($g.Count) groups are named '$v' - give its id instead" }) } }
                 return @{ Id = [string]$g[0].id; Name = [string]$g[0].displayName; Detail = $(if ($g[0].membershipRule) { [string]$g[0].membershipRule }) }
             }
@@ -165,7 +209,7 @@ function Get-EpsCaEditLookup {
                 return @{ Id = [string]$u.id; Name = "$($u.userPrincipalName)"; Detail = "$($u.userPrincipalName)".ToLowerInvariant() }
             }
             'role' {
-                $r = @(Invoke-EpsGraph -Path "v1.0/roleManagement/directory/roleDefinitions?`$filter=displayName eq '$esc'&`$select=id,displayName,templateId" -All | Where-Object { "$($_.displayName)" -ieq "$v" })
+                $r = @(Invoke-EpsGraph -Path "v1.0/roleManagement/directory/roleDefinitions?`$filter=$([uri]::EscapeDataString("displayName eq '$esc'"))&`$select=id,displayName,templateId" -All | Where-Object { "$($_.displayName)" -ieq "$v" })
                 if ($r.Count -ne 1) { return @{ Reason = "the directory role '$v' is not known - give its id instead" } }
                 return @{ Id = $(if ($r[0].templateId) { [string]$r[0].templateId } else { [string]$r[0].id }); Name = [string]$r[0].displayName }
             }
@@ -235,7 +279,11 @@ function Invoke-EpsCaPolicyEdit {
     catch { return @{ Result = 'failed'; Reason = "the tenant refused the change: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"; Plan = $plan } }
     # 2.1.70: a lagging read still shows the policy as it was - read again (up to a minute) until it reads as planned
     $now = Wait-EpsCaLivePolicy -PolicyId $PolicyId -Want there -Until { param($p) -not @(Get-EpsCaEditReadBack -Now $p -Plan $plan -Parts @($plan.patch.Keys)).Count }
-    if (-not $now) { return @{ Result = 'failed'; Reason = 'the change was sent, but the policy could not be read back within a minute - read the policy list again'; Plan = $plan } }
+    if (-not $now) {
+        # 2.1.96 review A-M1: the PATCH may have landed - "sent, not confirmed" with the backup id (a rollback can start from it)
+        $rec = Save-EpsCaSentUnconfirmed -ConnectionString $ConnectionString -PolicyId $PolicyId -DisplayName "$($plan.displayNameBefore)" -From "$($x.Review.stage)" -To 'Edited' -Live $live -BackupId $bk.BackupId -Actor $Actor -Reason $Reason -Why 'the policy could not be read back within a minute' -Log $Log
+        return @{ Result = 'failed'; Unconfirmed = $true; BackupId = $bk.BackupId; Reason = "the change was sent, but the policy could not be read back within a minute - SENT, NOT CONFIRMED (backup $($bk.BackupId)$(if ($rec) { ', recorded' })); read the policy list again"; Plan = $plan }
+    }
     $off = @(Get-EpsCaEditReadBack -Now $now -Plan $plan -Parts @($plan.patch.Keys))
     $nowReview = Get-EpsCaReview -Policy $now -Names $x.Names -Ctx $x.Ctx -Catalog $x.Catalog
     $nowHash = Get-EpsCaBodyHash $now
@@ -249,7 +297,8 @@ function Invoke-EpsCaPolicyEdit {
             rt = $(if ($off.Count) { $off -join '; ' } else { "changed: $(@($plan.patch.Keys) -join ', ')" }); by = $Actor; rs = $Reason
             nj = $(if ($nameRows.Count) { ConvertTo-Json -InputObject @($nameRows) -Compress -Depth 4 } else { '[]' }) } +
          (New-EpsJournalParameters -Actor $Actor -Entity 'CaPolicy' -Key "$PolicyId" -Action 'Update' -Before ($before | ConvertTo-Json -Compress) -After ($afterRec | ConvertTo-Json -Compress -Depth 6))
-    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
+    try {
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
 SET XACT_ABORT ON; BEGIN TRAN;
 DELETE FROM eps.CaPolicy WHERE PolicyId = @p;
 INSERT INTO eps.CaPolicy (PolicyId, DisplayName, State, ModifiedAtUtc, BodyJson, ReviewJson) VALUES (@p, @n, @s, @m, @b, @r);
@@ -260,6 +309,12 @@ INSERT INTO eps.CaStageMove (PolicyId, DisplayName, FromStage, ToStage, BeforeJs
 $(Get-EpsJournalSql)
 COMMIT;
 "@)
+    } catch {
+        # 2.1.96 review A-M1: the policy WAS changed (read back above) but EPS could not record it - "sent, not confirmed"
+        $why = "the change landed, but its record could not be written: $((("$($_.Exception.Message)") -split "`n")[0])"
+        $rec = Save-EpsCaSentUnconfirmed -ConnectionString $ConnectionString -PolicyId $PolicyId -DisplayName "$($now.displayName)" -From "$($x.Review.stage)" -To 'Edited' -Live $live -BackupId $bk.BackupId -Actor $Actor -Reason $Reason -Why $why -Log $Log
+        return @{ Result = 'failed'; Unconfirmed = $true; BackupId = $bk.BackupId; Reason = "$why - SENT, NOT CONFIRMED (backup $($bk.BackupId)$(if ($rec) { ', recorded' }))"; Plan = $plan; Before = $before; After = $afterRec }
+    }
     if ($off.Count) { & $Log 'Warning' "  applied, but the policy as read back differs from the plan: $($off -join '; ')" }
     @{ Result = 'ok'; Plan = $plan; Before = $before; After = $afterRec; Verified = (-not $off.Count); Differs = @($off) }
 }
@@ -298,7 +353,7 @@ function Invoke-EpsCaPolicyClone {
     if (-not $bk.Ok) { return @{ Result = 'refused'; Reason = $bk.Reason; Plan = $plan } }
     & $Log 'Info' "CA clone: $($plan.displayNameBefore) -> $($plan.displayNameAfter) (off), requested by $Actor"
     # THE write: ONE POST that creates the copy, off
-    $new = try { Invoke-EpsGraph -Method 'POST' -Path 'v1.0/identity/conditionalAccess/policies' -Body ($create | ConvertTo-Json -Depth 30 -Compress) }
+    $new = try { Invoke-EpsGraph -Method 'POST' -Path 'v1.0/identity/conditionalAccess/policies' -Body ($create | ConvertTo-Json -Depth 30 -Compress) -Lookup { Get-EpsCaPolicyByName -DisplayName "$($create.displayName)" } }   # 2.1.96 A-M2: a 503 / 504 looks the copy up by its new name first
            catch { return @{ Result = 'failed'; Reason = "the tenant refused the copy: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"; Plan = $plan } }
     $newId = "$($new.id)"
     if ($newId -notmatch $script:EpsCaGuidRx) { return @{ Result = 'failed'; Reason = 'the tenant created the copy but did not return its id - read the policy list again'; Plan = $plan } }
@@ -444,7 +499,8 @@ function Invoke-EpsCaTemplateDeploy {
     if (-not $t) { return @{ Result = 'invalid'; Reason = "$TemplateId is not in the template library" } }
     # the tenant's policies, as they are now
     $existing = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies?$select=id,displayName' -All | ForEach-Object { $nm = Get-EpsCaNameMatch -DisplayName "$($_.displayName)" -Catalog $cat; @{ id = "$($_.id)"; displayName = "$($_.displayName)"; templateId = $nm.TemplateId; versionCopy = $nm.VersionCopy } })
-    $ctx0 = Get-EpsCaContext -ConnectionString $ConnectionString -Names @{} -NoGraph -Catalog $cat
+    # 2.1.128 BG-ID-STORE-1 v2 (review A BLOCKER): the engine builds the exclusions from the LIVE break-glass ids, never the stored ones
+    $ctx0 = Get-EpsCaContext -ConnectionString $ConnectionString -Names @{} -Catalog $cat
     $plan = Get-EpsCaDeployPlan -Template $t -Stage $Stage -Ctx $ctx0 -Catalog $cat -Existing $existing -VersionCopy:([bool]$VersionOf)
     if (-not $plan.ok) { return @{ Result = 'refused'; Reason = $plan.reason; Plan = $plan } }
     # the groups it names: in the tenant, or created first as v1 does
@@ -488,7 +544,7 @@ function Invoke-EpsCaTemplateDeploy {
     }
     & $Log 'Info' "CA $(if ($VersionOf) { "test of $($t.id) $($t.version) next to $($oldLive.displayName)" } else { "deploy of $($t.id) $($t.version)" }): $($plan.displayName) ($Stage), requested by $Actor"
     # THE write: ONE POST that creates the policy
-    $new = try { Invoke-EpsGraph -Method 'POST' -Path 'v1.0/identity/conditionalAccess/policies' -Body ($create | ConvertTo-Json -Depth 30 -Compress) }
+    $new = try { Invoke-EpsGraph -Method 'POST' -Path 'v1.0/identity/conditionalAccess/policies' -Body ($create | ConvertTo-Json -Depth 30 -Compress) -Lookup { Get-EpsCaPolicyByName -DisplayName "$($create.displayName)" } }   # 2.1.96 A-M2: a 503 / 504 looks the new policy up by its name first
            catch { return @{ Result = 'failed'; Reason = "the tenant refused the new policy: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"; Plan = $plan; Groups = $created } }
     $newId = "$($new.id)"
     if ($newId -notmatch $script:EpsCaGuidRx) { return @{ Result = 'failed'; Reason = 'the tenant created the policy but did not return its id - read the policy list again'; Plan = $plan; Groups = $created } }
@@ -729,7 +785,7 @@ function Set-EpsCaPolicyFromBackup {
 function New-EpsCaPolicyFromBackup {
     # the POST that creates ONE policy again from a stored body, OFF - its only caller is Invoke-EpsCaRestore
     param([Parameter(Mandatory)]$Create)
-    Invoke-EpsGraph -Method 'POST' -Path 'v1.0/identity/conditionalAccess/policies' -Body ($Create | ConvertTo-Json -Depth 30 -Compress)
+    Invoke-EpsGraph -Method 'POST' -Path 'v1.0/identity/conditionalAccess/policies' -Body ($Create | ConvertTo-Json -Depth 30 -Compress) -Lookup { Get-EpsCaPolicyByName -DisplayName "$($Create.displayName)" }   # 2.1.96 A-M2
 }
 
 function Invoke-EpsCaRestore {
@@ -798,4 +854,54 @@ function Invoke-EpsCaRestore {
     $bad = @($out | Where-Object { "$($_.result)" -notlike 'applied*' -and $_.result -ne 'same' }).Count
     @{ Result = $(if ($bad -and $done) { 'partial' } elseif ($bad) { 'refused' } else { 'ok' }); Items = @($out); Done = $done
        Text = "$done put back, $(@($out | Where-Object result -eq 'same').Count) already as stored, $bad not changed$(if ($bad) { ': ' + (@($out | Where-Object { "$($_.result)" -notlike 'applied*' -and $_.result -ne 'same' } | ForEach-Object { "$($_.displayName) ($($_.text))" }) -join '; ') })" }
+}
+
+# ---- 2.1.94 Targeting (TARGETING-ADJUSTMENTS item 13) ---------------------------------------------------------------------
+function Undo-EpsCaStagePilotGroup {
+    <#
+      item 13 B: the stage move rewrote the dynamic pilot group's rule FIRST; when the policy's PATCH then fails, the rule
+      is put back through the SAME step (-SetPilot: the stage move's one call of Set-EpsPilotGroupForStage) for the stage
+      the policy is still in (-From), and read back against the rule as it was. A From that is not a pilot stage cannot be
+      set by stage: the result says what the rule was, for the operator. Never throws.
+      Returns @{ Result = none | putback | differs | failed; Text }.
+    #>
+    param($PilotResult, [scriptblock]$SetPilot, [string]$From, [scriptblock]$Log = { param($l, $m) })
+    if (-not $PilotResult -or "$($PilotResult.Result)" -ne 'ok') { return @{ Result = 'none'; Text = '' } }
+    $was = "$($PilotResult.Before.membershipRule)"; $wasP = "$($PilotResult.Before.membershipRuleProcessingState)"
+    if ($From -notin 'Pilot1', 'Pilot2', 'Pilot3', 'Prod') { & $Log 'Warning' "  the pilot group keeps the new rule: the policy's stage $From has no pilot rule to go back to"; return @{ Result = 'failed'; Text = "the pilot group keeps its new rule - set it back on Groups to: $was ($wasP)" } }
+    try {
+        $back = & $SetPilot $From
+        if ("$($back.Result)" -notin 'ok', 'unchanged') { return @{ Result = 'failed'; Text = "the pilot group's rule could not be put back ($($back.Reason)) - set it back on Groups to: $was ($wasP)" } }
+        $norm = { param($r) if (Get-Command ConvertTo-EpsGroupRuleText -ErrorAction SilentlyContinue) { ConvertTo-EpsGroupRuleText "$r" } else { "$r".Trim() } }
+        $now = $back.After
+        if ($now -and ((& $norm $now.membershipRule) -ne (& $norm $was) -or "$($now.membershipRuleProcessingState)" -ne $wasP)) { return @{ Result = 'differs'; Text = "the pilot group's rule was set back for $From, but it reads $($now.membershipRule) ($($now.membershipRuleProcessingState)) - it was $was ($wasP)" } }
+        & $Log 'Info' "  the pilot group's rule is put back for $From"
+        @{ Result = 'putback'; Text = "the pilot group's rule is put back as it was" }
+    } catch { @{ Result = 'failed'; Text = "the pilot group's rule could not be put back ($($_.Exception.Message)) - set it back on Groups to: $was ($wasP)" } }
+}
+
+function Invoke-EpsTgtCaSlotSwap {
+    <#
+      Targeting switch / rollback (Principle 0: ONLY from an operator's signed request, run by Invoke-EpsTgtSwitch): in ONE
+      adopted policy, the group -FromGroupId in the -Slot (include / exclude) groups is replaced by -ToGroupId - nothing
+      else. It goes through the CA edit (Invoke-EpsCaPolicyEdit): read live, refused unless it is the policy the operator
+      looked at (-Expected), the break-glass check on the RESULT, the backup, ONE PATCH, read back, recorded and journaled.
+      Refused before that when the slot no longer holds the group, or already holds the new one.
+      Returns Invoke-EpsCaPolicyEdit's answer + Before / After (the slot's group lists).
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$PolicyId, [Parameter(Mandatory)][ValidateSet('include', 'exclude')][string]$Slot,
+          [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId, [string]$Expected, [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
+    $raw = try { Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return @{ Result = 'missing'; Reason = 'the policy is no longer in the tenant' } }; throw }
+    $live = $raw | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable -Depth 30
+    if (-not $Expected -or $Expected -ne (Get-EpsCaBodyHash $live)) { return @{ Result = 'changed'; Reason = 'the policy in the tenant is not the one you looked at (it changed since the last read) - read the list again and look again' } }
+    $key = "$($Slot)Groups"
+    $cur = @($live.conditions.users[$key] | ForEach-Object { "$_" })
+    if (-not @($cur | Where-Object { $_ -ieq $FromGroupId }).Count) { return @{ Result = 'refused'; Reason = "the policy's $Slot groups no longer hold the group being replaced" } }
+    if (@($cur | Where-Object { $_ -ieq $ToGroupId }).Count) { return @{ Result = 'refused'; Reason = "the policy's $Slot groups already hold the new group" } }
+    $new = @($cur | ForEach-Object { if ($_ -ieq $FromGroupId) { $ToGroupId } else { $_ } })
+    $cond = $live.conditions | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable -Depth 30
+    $cond.users[$key] = @($new)
+    $r = Invoke-EpsCaPolicyEdit -ConnectionString $ConnectionString -PolicyId $PolicyId -Policy @{ conditions = $cond } -Expected $Expected -Actor $Actor -Reason "Targeting: $Slot $FromGroupId -> $ToGroupId. $Reason" -Log $Log
+    $r.SlotBefore = @{ $key = $cur }; $r.SlotAfter = @{ $key = $new }
+    $r
 }

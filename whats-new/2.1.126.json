@@ -1,0 +1,18 @@
+{
+  "version": "2.1.126",
+  "date": "2026-12-13",
+  "type": "feature",
+  "summary": "Invardia sees which installations wait for the support query's one-time permission, and one doc line is more precise.",
+  "new": [
+    {
+      "title": "Support query state sent to Invardia",
+      "text": "After the next update check that installs nothing, the hourly status report says whether the support query job is in place, waits for its one-time permission, or is off at support level none. Invardia can give that permission unasked."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Identity report doc more precise",
+      "text": "The identity report doc says how held AD values are marked when the date of the last read is not known."
+    }
+  ]
+}

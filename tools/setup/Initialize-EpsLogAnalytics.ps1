@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Sets up Entra Policy Suite's Log Analytics integration (v1: EPSIntegration): the identity report's users go to the
@@ -36,6 +34,8 @@ param(
     [string[]]$TagColumn = @(),
     [string]$ResourceGroup = ''
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Initialize-EpsLogAnalytics'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)

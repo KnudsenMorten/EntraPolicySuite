@@ -7,11 +7,13 @@
   "whenToRun": "When the permission check shows a missing right (the install ran as an account that could not grant it, or an approver granted it later), when a feature that needs a right is switched on, or with -Remove when a feature no longer needs it.",
   "runAs": [
     { "kind": "entraRole", "name": "Privileged Role Administrator (or Global Administrator)", "scope": "the tenant", "why": "grants application permissions and the Exchange Recipient Administrator role to a managed identity" },
-    { "kind": "azureRbac", "name": "Reader", "scope": "the Entra Policy Suite resource group", "why": "finds the engine identity" }
+    { "kind": "azureRbac", "name": "Reader", "scope": "the Entra Policy Suite resource group", "why": "finds the engine identity" },
+    { "kind": "azureRbac", "name": "Owner or User Access Administrator", "scope": "the Entra Policy Suite resource group, with -JobQueues only", "why": "gives the job identities their rights on a work job's queue" }
   ],
   "changes": [
     { "target": "Entra", "action": "create", "object": "app role assignments on the engine identity", "permission": "the Graph permissions asked for (from the declared list); Exchange.ManageAsApp with -Exchange", "scope": "the tenant", "why": "the engine's features read and tag users and devices, read Conditional Access and the sign-in logs, move an adopted Conditional Access policy to the stage a SuperAdmin approved, and read Exchange recipients for the recipient conditions", "undo": "run again with -Remove and the same permissions" },
-    { "target": "Entra", "action": "create", "object": "directory role assignment Exchange Recipient Administrator (with -Exchange)", "scope": "the tenant", "why": "the recipient conditions read Exchange recipients", "undo": "run again with -Exchange -Remove" }
+    { "target": "Entra", "action": "create", "object": "directory role assignment Exchange Recipient Administrator (with -Exchange)", "scope": "the tenant", "why": "the recipient conditions read Exchange recipients", "undo": "run again with -Exchange -Remove" },
+    { "target": "Azure", "action": "create", "object": "role assignments on each work job queue (with -JobQueues)", "permission": "Storage Queue Data Message Sender (the scheduler; the web app on the wake queue), Storage Queue Data Message Processor + Storage Queue Data Reader (the engine; on the update job's queue the update identity)", "scope": "each job queue of the install's storage account", "why": "a job a new version adds starts from its queue; the update job cannot give these rights itself", "undo": "remove the role assignments on the queue in the Azure portal" }
   ],
   "parameters": [
     { "name": "TenantId", "required": true, "default": null, "help": "your Entra tenant" },
@@ -19,7 +21,8 @@
     { "name": "ResourceGroup", "required": false, "default": "rg-eps", "help": "the install's resource group (an install made before 2.0.55: rg-entrapolicysuite, found by itself when it is there)" },
     { "name": "GraphPermission", "required": false, "default": [], "help": "the Graph permissions to grant or remove; none given: every Graph permission the engine needs" },
     { "name": "Exchange", "required": false, "default": false, "help": "the Exchange right of the recipient conditions (Exchange.ManageAsApp + Exchange Recipient Administrator)" },
-    { "name": "Remove", "required": false, "default": false, "help": "take the named rights away instead (it never removes everything at once)" }
+    { "name": "Remove", "required": false, "default": false, "help": "take the named rights away instead (it never removes everything at once)" },
+    { "name": "JobQueues", "required": false, "default": false, "help": "the one-time grant a new work job waits for after an update: the install's rights on each job queue, nothing else" }
   ],
   "readsOnly": [ "Azure: the engine identity's object id", "Graph: the engine identity's app role and directory role assignments" ],
   "network": [ "login.microsoftonline.com", "management.azure.com", "graph.microsoft.com" ],

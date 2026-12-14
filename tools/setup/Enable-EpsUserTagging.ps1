@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Gives the Entra Policy Suite engine the one right that writing to users needs: User.ReadWrite.All. Nothing else.
@@ -23,6 +21,8 @@ param(
     [Parameter(Mandatory)][guid]$SubscriptionId,
     [string]$ResourceGroup = ''
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Enable-EpsUserTagging'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 & (Join-Path $PSScriptRoot 'Grant-EpsEnginePermissions.ps1') -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -GraphPermission 'User.ReadWrite.All' -WhatIf:$WhatIfPreference

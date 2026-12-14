@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Delegates the Entra Policy Suite hybrid worker in Active Directory: the right to write EXACTLY the tag attributes
@@ -50,6 +48,8 @@ param(
     [switch]$Apply,
     [switch]$Remove
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Initialize-EpsHybridWorkerAd'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 . (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-AdDelegation.ps1')

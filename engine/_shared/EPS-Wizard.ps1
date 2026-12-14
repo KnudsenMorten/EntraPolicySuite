@@ -24,7 +24,8 @@ $script:EpsWizardSteps = @(
     [ordered]@{ key = 'tenant';     title = 'Tenant and rights';                        required = $true
                 what = 'This install''s names and time zone, and the engine''s rights in your tenant (read by "Check the tenant").'; settings = @('Platform.EnvironmentName', 'Platform.TenantName', 'Platform.TimeZone'); checks = @('rights') }
     [ordered]@{ key = 'mail';       title = 'Mail sender and alert recipients';         required = $true
-                what = 'Who the alert mails come from and who gets them.'; settings = @('Mail.Mode', 'Mail.Sender', 'Mail.ProbeMailbox', 'Mail.Recipients', 'Mail.SmtpServer', 'Mail.SmtpPort', 'Mail.SmtpUseTls', 'Mail.SmtpUser', 'Mail.SmtpCredentialSecret'); checks = @('mail') }
+                what = 'Who the alert mails come from and who gets them.'; settings = @('Mail.Mode', 'Mail.Sender', 'Mail.ProbeMailbox', 'Mail.Recipients', 'Mail.SmtpServer', 'Mail.SmtpPort', 'Mail.SmtpUseTls', 'Mail.SmtpUser', 'Mail.SmtpCredentialSecret'); checks = @('mail')
+                fills = [ordered]@{ sender = 'Mail.Sender'; recipients = 'Mail.Recipients' } }
     [ordered]@{ key = 'breakglass'; title = 'Break-glass accounts';                     required = $true
                 what = 'The emergency accounts every Conditional Access policy must leave out.'; settings = @(); checks = @('breakglass') }
     [ordered]@{ key = 'auth';       title = 'Authentication methods and strengths';     required = $true
@@ -38,14 +39,19 @@ $script:EpsWizardSteps = @(
     [ordered]@{ key = 'v1import';   title = 'Import v1';                                required = $false; introduced = '2.1.92'
                 what = 'Coming from v1? Upload its files, see the plan and import it here. No v1? Say so and the step is done.'; settings = @('GetStarted.ImportNotNeeded'); checks = @() }
     [ordered]@{ key = 'tags';       title = 'Tag attributes and rules';                 required = $true
-                what = 'Which extension attribute holds which tag, the tagging rules, and the accounts tagging leaves alone.'; settings = @('UserTagging.ExcludeObjects', 'DeviceTagging.ExcludeObjects'); checks = @('tags') }
+                what = 'Which extension attribute holds which tag, the tagging rules, and the accounts tagging leaves alone.'; settings = @('UserTagging.ExcludeObjects', 'DeviceTagging.ExcludeObjects', 'TamperMonitor.AutoRestore'); checks = @('tags')
+                fills = [ordered]@{ syncaccount = 'UserTagging.ExcludeObjects' }
+                # 2.1.103 DEFAULTS-ON-1 at existing installs (Invardia 2026-12-07): the automatic restore writes in the tenant, so an
+                # install that existed before 2.1.103 keeps it off; the card recommends it while it is off - a person switches it on
+                recommend = [ordered]@{ 'TamperMonitor.AutoRestore' = 'true' } }
     [ordered]@{ key = 'tagmode';    title = 'Tagging mode';                             required = $true; introduced = '2.1.92'; decide = @('UserTagging.Enabled', 'DeviceTagging.Enabled')
                 what = 'Off, Preview (computes the changes, writes nothing) or Live (writes the tags), for users and for devices.'; settings = @('UserTagging.Enabled', 'UserTagging.Mode', 'DeviceTagging.Enabled', 'DeviceTagging.Mode')
                 pairs = @('UserTagging.Enabled|UserTagging.Mode', 'DeviceTagging.Enabled|DeviceTagging.Mode'); checks = @() }
     [ordered]@{ key = 'hybrid';     title = 'Hybrid AD worker';                         required = $false
                 what = 'The worker that writes the tags of AD-synced users. Not needed in a cloud-only tenant.'; settings = @('HybridWorker.EnvironmentByUpnSuffix', 'HybridWorker.StaleMinutes'); checks = @('hybrid') }
     [ordered]@{ key = 'reports';    title = 'Identity report and its AD OUs';           required = $false; decide = @('IdentityReport.Enabled')
-                what = 'The identity report, who gets it, and the OU patterns it checks AD-synced accounts against.'; settings = @('IdentityReport.Enabled', 'IdentityReport.MailRecipients', 'IdentityReport.ExcludeObjects', 'IdentityReport.AdOu.User', 'IdentityReport.AdOu.ServiceAccount', 'IdentityReport.AdOu.SharedUser', 'IdentityReport.AdOu.SharedMailbox'); checks = @('reports') }
+                what = 'The identity report, who gets it, and the OU patterns it checks AD-synced accounts against.'; settings = @('IdentityReport.Enabled', 'IdentityReport.MailRecipients', 'IdentityReport.ExcludeObjects', 'IdentityReport.AdOu.User', 'IdentityReport.AdOu.ServiceAccount', 'IdentityReport.AdOu.SharedUser', 'IdentityReport.AdOu.SharedMailbox'); checks = @('reports')
+                fills = [ordered]@{ 'adou:User' = 'IdentityReport.AdOu.User'; 'adou:ServiceAccount' = 'IdentityReport.AdOu.ServiceAccount'; 'adou:SharedUser' = 'IdentityReport.AdOu.SharedUser'; 'adou:SharedMailbox' = 'IdentityReport.AdOu.SharedMailbox' } }
     [ordered]@{ key = 'templates';  title = 'Templates that need an input';             required = $false
                 what = 'Templates that ship without a value only you can give.'; settings = @(); checks = @('templates') }
     [ordered]@{ key = 'support';    title = 'Invardia support level';                   required = $false; introduced = '2.1.92'
@@ -147,7 +153,12 @@ function Get-EpsWizardSteps {
         }
         [ordered]@{ key = $st.key; n = $n; title = $st.title; what = $st.what; required = [bool]$st.required
             state = $(if ($na) { 'na' } elseif ($done) { 'done' } else { 'open' }); done = [bool]$done; why = $why
-            settings = @($st.settings); checks = @($st.checks); decide = @($st.decide | Where-Object { $_ }); introduced = "$($st.introduced)"; pairs = @($st.pairs | Where-Object { $_ }) }
+            settings = @($st.settings); checks = @($st.checks); decide = @($st.decide | Where-Object { $_ }); introduced = "$($st.introduced)"; pairs = @($st.pairs | Where-Object { $_ })
+            # GETSTARTED-WIZARD-1: a tenant-check finding (by its item id, or its prefix) -> the setting of THIS step's card
+            # its fix fills (the page never names a setting key itself)
+            fills = $(if ($st.fills) { $st.fills } else { [ordered]@{} })
+            # 2.1.103: a setting -> the value Entra Policy Suite recommends; the card marks it while the value differs
+            recommend = $(if ($st.recommend) { $st.recommend } else { [ordered]@{} }) }
     }
 }
 
@@ -177,6 +188,45 @@ function Get-EpsWizardFacts {
        HeartbeatUtc = $(if ($hb) { "$hb" })
        SupportLevel = $lvl; SupportLevelAtUtc = $(if ($sup) { $sup.TsUtc })
        SupportSession = $(if ($ses) { [ordered]@{ state = "$($ses.State)"; level = $(if ($ses.AccessLevel -is [DBNull]) { '' } else { "$($ses.AccessLevel)" }); active = [bool]$ses.Active; untilUtc = $(if ($ses.MaxUntilUtc -is [datetime]) { [datetime]::SpecifyKind($ses.MaxUntilUtc, 'Utc').ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }) } }) }
+}
+
+# ---- 2.1.122 PRIVATE-NO-TLS-INSPECT-1 point 1: a PRIVATE install's Get Started page names, per source subnet, the hosts to
+# reach without TLS inspection and the DNS it needs - the SAME lines the installer printed first and the hand-off list carries
+# (Get-EpsTlsExemptPlanLines, EPS-TlsExempt.ps1 - one source). A public install shows nothing.
+. (Join-Path $PSScriptRoot 'EPS-TlsExempt.ps1')
+$script:EpsPrivateAddressRx = '^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)'   # RFC 1918 + 100.64.0.0/10
+$script:EpsGetStartedNetworkHeading = 'This installation runs in your private network. Give this to your network team (firewall and DNS):'
+
+function Get-EpsGetStartedNetwork {
+    <#
+      PURE. The Get Started page's network part. -SqlAddresses = what this install's database name resolves to where the web app
+      runs (a private install: only private addresses - its private endpoint); -DnsSuffix = the Container Apps environment's
+      DNS suffix (<id>.<region>.azurecontainerapps.io - the region); -StorageAccount = the install's storage account (steps<s>;
+      the registry is acreps<s>, the same install suffix). Private = at least one address and every one private. Public, or
+      nothing resolved = @{ private = $false; lines = @() } - nothing is shown. -> [ordered]@{ private; lines }
+    #>
+    param([string[]]$SqlAddresses = @(), [string]$DnsSuffix = '', [string]$StorageAccount = '')
+    $a = @($SqlAddresses | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+    $priv = $a.Count -gt 0 -and -not @($a | Where-Object { $_ -notmatch $script:EpsPrivateAddressRx }).Count
+    if (-not $priv) { return [ordered]@{ private = $false; lines = @() } }
+    $loc = if ("$DnsSuffix" -match '(?i)\.([a-z0-9]+)\.azurecontainerapps\.io\.?$') { $Matches[1].ToLowerInvariant() } else { '' }
+    $reg = if ("$StorageAccount" -cmatch '^steps([0-9a-f]{6,12})$') { "acreps$($Matches[1])" } else { '' }
+    [ordered]@{ private = $true; lines = @(Get-EpsTlsExemptPlanLines -Ctx @{ Location = $loc; Names = @{ Registry = $reg }; Network = @{} } -Heading $script:EpsGetStartedNetworkHeading) }
+}
+
+function Resolve-EpsWebSqlAddresses {
+    # the addresses the database name in -ConnectionString resolves to from here (2 s at most, kept 10 minutes per worker);
+    # nothing on any failure (the page then shows no network part). 2.1.122 review Q7: a timeout, an error or no address is
+    # kept for at most -FailMinutes (1) - never 10 minutes of a missing network panel because one lookup was slow
+    param([string]$ConnectionString, [double]$FailMinutes = 1, [scriptblock]$Resolve)
+    $sqlHost = if ("$ConnectionString" -match '(?i)(?:^|;)\s*(?:Server|Data Source)\s*=\s*(?:tcp:)?([A-Za-z0-9.-]+)') { $Matches[1].ToLowerInvariant() } else { '' }
+    if (-not $sqlHost) { return @() }
+    $k = $script:EpsWebSqlAddressCache
+    if ($k -and $k.Host -eq $sqlHost -and ([datetime]::UtcNow - $k.At).TotalMinutes -lt $(if (@($k.Addresses).Count) { 10 } else { $FailMinutes })) { return @($k.Addresses) }
+    if (-not $Resolve) { $Resolve = { param($h) $t = [System.Net.Dns]::GetHostAddressesAsync($h); if ($t.Wait(2000)) { @($t.Result | ForEach-Object { "$_" }) } } }
+    $got = @(try { & $Resolve $sqlHost } catch { })
+    $script:EpsWebSqlAddressCache = @{ Host = $sqlHost; At = [datetime]::UtcNow; Addresses = $got }
+    $got
 }
 
 function Get-EpsWizardSummary {
@@ -323,11 +373,23 @@ function Add-EpsDirectoryLookup {
     if ($mine -ge $L.PerRequester10Min) { return @{ Result = 'rate'; Text = "at most $($L.PerRequester10Min) lookups per person in 10 minutes - wait a little" } }
     $all = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT COUNT(*) FROM eps.DirectoryLookup WHERE RequestedAtUtc > DATEADD(HOUR, -1, SYSUTCDATETIME())')
     if ($all -ge $L.PerStoreHour) { return @{ Result = 'rate'; Text = "at most $($L.PerStoreHour) lookups an hour for this install - wait a little" } }
+    # 2.1.111 PERF-PARALLEL-WEB-1: the web app's workers share ONE minute window (the web host's table, under its lock) - never
+    # 60 a minute per worker; without the web host's table (the engine, tests) this script's own
     $w = $script:EpsDirectoryWebWindow
-    if (($NowUtc - $w.At).TotalSeconds -ge 60) { $w.At = $NowUtc; $w.N = 0 }
-    if ($w.N -ge $L.PerProcessMinute) { return @{ Result = 'rate'; Text = 'too many lookups this minute - wait a little' } }
-    $w.N++
-    $id = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ k = $key.Kind; kt = $key.KeyType; key = $key.Key; by = $RequestedBy } -Query 'INSERT INTO eps.DirectoryLookup (Kind, KeyType, KeyText, RequestedBy) OUTPUT INSERTED.LookupId VALUES (@k, @kt, @key, @by)'
+    if ($global:EpsWebShared -is [System.Collections.IDictionary]) { if ($global:EpsWebShared['DirectoryWindow'] -isnot [System.Collections.IDictionary]) { [System.Threading.Monitor]::Enter($global:EpsWebShared); try { if ($global:EpsWebShared['DirectoryWindow'] -isnot [System.Collections.IDictionary]) { $global:EpsWebShared['DirectoryWindow'] = @{ At = [datetime]::MinValue; N = 0 } } } finally { [System.Threading.Monitor]::Exit($global:EpsWebShared) } }; $w = $global:EpsWebShared['DirectoryWindow'] }
+    $over = $false
+    [System.Threading.Monitor]::Enter($w)
+    try {
+        if (($NowUtc - [datetime]$w.At).TotalSeconds -ge 60) { $w.At = $NowUtc; $w.N = 0 }
+        if ([int]$w.N -ge $L.PerProcessMinute) { $over = $true } else { $w.N = [int]$w.N + 1 }
+    } finally { [System.Threading.Monitor]::Exit($w) }
+    if ($over) { return @{ Result = 'rate'; Text = 'too many lookups this minute - wait a little' } }
+    # ONE statement: the row is written only while no lookup of the same key is pending (two requests at the same moment = one row)
+    $id = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ k = $key.Kind; kt = $key.KeyType; key = $key.Key; by = $RequestedBy } -Query "INSERT INTO eps.DirectoryLookup (Kind, KeyType, KeyText, RequestedBy) OUTPUT INSERTED.LookupId SELECT @k, @kt, @key, @by WHERE NOT EXISTS (SELECT 1 FROM eps.DirectoryLookup WITH (UPDLOCK, HOLDLOCK) WHERE Kind = @k AND KeyType = @kt AND KeyText = @key AND Status = N'Pending')"
+    if ($null -eq $id) {
+        $pend = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ k = $key.Kind; kt = $key.KeyType; key = $key.Key } -Query "SELECT TOP (1) LookupId FROM eps.DirectoryLookup WHERE Kind = @k AND KeyType = @kt AND KeyText = @key AND Status = N'Pending' ORDER BY LookupId DESC"
+        return @{ Result = 'pending'; LookupId = $(if ($null -ne $pend) { [long]$pend }); Text = 'already being looked up - about a minute' }
+    }
     @{ Result = 'queued'; LookupId = [long]$id; Kind = $key.Kind; KeyType = $key.KeyType; Key = $key.Key; Text = 'looking this up - about a minute' }
 }
 

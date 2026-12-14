@@ -1,0 +1,17 @@
+{
+  "version": "2.1.98",
+  "date": "2026-12-07",
+  "type": "fix-only",
+  "summary": "The docs describe the Rules and Tag values pages as they work now.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Rules and Tag values pages in the docs",
+      "text": "The docs describe the one-row-per-rule view of the Rules page and the Tag values page with users and devices apart and the overview of extension attributes."
+    },
+    {
+      "title": "Time zone and update checks in the docs",
+      "text": "The docs say the time zone is picked from a list, and that a busy update check waits for the next scheduled check."
+    }
+  ]
+}

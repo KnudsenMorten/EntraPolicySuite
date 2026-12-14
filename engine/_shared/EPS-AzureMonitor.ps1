@@ -9,6 +9,7 @@
 # The builder is pure (settings in, ARM bodies out); Invoke-EpsAzureMonitorDeploy applies a plan over ARM.
 
 Set-StrictMode -Off
+. (Join-Path $PSScriptRoot 'EPS-ArmList.ps1')   # 2.1.125: Get-EpsArmList - every page of an ARM list
 
 function Read-EpsAlarmInputFile {
     <#
@@ -145,7 +146,7 @@ function Get-EpsAzureMonitorPlan {
           [Parameter(Mandatory)][object[]]$Rules, [string[]]$Email = @(), [string[]]$Sms = @())
     $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
     $steps = [System.Collections.Generic.List[object]]::new()
-    $diag = @((Invoke-EpsArm -Path '/providers/microsoft.aadiam/diagnosticSettings' -ApiVersion $script:EpsDiagApi -AllowNotFound).value | Where-Object { $_ })
+    $diag = @(@(Get-EpsArmList -Path '/providers/microsoft.aadiam/diagnosticSettings' -ApiVersion $script:EpsDiagApi -AllowNotFound) | Where-Object { $_ })
     $useWs = $WorkspaceId
     $existing = $diag | Where-Object { $_.properties.workspaceId -and @($_.properties.logs | Where-Object { $_.category -eq 'AuditLogs' -and $_.enabled }).Count } | Select-Object -First 1
     if ($existing) { $useWs = [string]$existing.properties.workspaceId; $steps.Add(@{ Action = 'exists'; What = "Entra diagnostic setting '$($existing.name)' already sends AuditLogs to $useWs - the rules use that workspace" }) }
@@ -153,7 +154,7 @@ function Get-EpsAzureMonitorPlan {
     $agId = "$rg/providers/Microsoft.Insights/actionGroups/ag-eps-alarm"
     $ag = Invoke-EpsArm -Path $agId -ApiVersion $script:EpsAgApi -AllowNotFound
     $steps.Add(@{ Action = $(if ($ag) { 'update' } else { 'create' }); What = "action group ag-eps-alarm: $(@($Email).Count) mail, $(@($Sms).Count) SMS"; Do = 'ag' })
-    $have = @((Invoke-EpsArm -Path "$rg/providers/Microsoft.Insights/scheduledQueryRules" -ApiVersion $script:EpsSqrApi -AllowNotFound).value | Where-Object { $_.name -like 'eps-*' } | ForEach-Object { $_.name })
+    $have = @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Insights/scheduledQueryRules" -ApiVersion $script:EpsSqrApi -AllowNotFound) | Where-Object { $_.name -like 'eps-*' } | ForEach-Object { $_.name })
     foreach ($r in $Rules) { $steps.Add(@{ Action = $(if ($have -contains $r.Name) { 'update' } else { 'create' }); What = "rule $($r.Name): $($r.DisplayName) (every $($r.Frequency))"; Do = 'rule'; Rule = $r }) }
     foreach ($old in $have | Where-Object { $_ -notin @($Rules | ForEach-Object Name) }) { $steps.Add(@{ Action = 'remove'; What = "rule $old (no longer wanted - e.g. its account left the break-glass module)"; Do = 'remove'; Name = $old }) }
     @{ Steps = @($steps); WorkspaceId = $useWs; ActionGroupId = $agId; ResourceGroup = $rg; Location = $Location; Email = $Email; Sms = $Sms }

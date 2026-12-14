@@ -1,0 +1,25 @@
+{
+  "version": "2.1.129",
+  "date": "2026-12-13",
+  "type": "security",
+  "summary": "Break-glass accounts keep the tag that excludes them from every Conditional Access policy, whatever changes around them.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Break-glass accounts keep their tags",
+      "text": "Tagging gives a break-glass account its break-glass tag and otherwise never changes or removes its tags, also after the account is renamed. While a break-glass account cannot be found in Entra, tagging removes the break-glass tag from no one."
+    },
+    {
+      "title": "Alert when a break-glass account loses its tag",
+      "text": "A break-glass account losing its Break_Glass_Account value is always a High tamper alert, even when Entra Policy Suite made the change. Restoring that alert puts the value back."
+    },
+    {
+      "title": "Group rules keep break-glass accounts in",
+      "text": "Conditional Access > Groups: a new rule for the break-glass group that a break-glass account would not match, or for an exclusion group that would take a break-glass account out, is refused."
+    },
+    {
+      "title": "Stale accounts: break-glass accounts protected",
+      "text": "Pro, stale identities: an account is never disabled or enabled when it is a break-glass account, also under another name. When the break-glass accounts cannot be checked, nothing is changed."
+    }
+  ]
+}

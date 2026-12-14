@@ -1,0 +1,34 @@
+{
+  "version": "2.1.108",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "Home opens with fact tiles, and every alert and report mail has a link that opens the result.",
+  "new": [
+    {
+      "title": "Fact tiles on Home",
+      "text": "Home now starts with tiles for tagging, identity gaps, Conditional Access, guard holds, job health and the version with its update ring. Each tile opens its page. A fact that could not be read says unknown."
+    },
+    {
+      "title": "Open the result from the mail",
+      "text": "Each alert and report mail now carries a link, Open in the web app, that opens the result directly. The CA Policy Analyzer mail opens the analysis itself."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Missing group named in a tagging rule",
+      "text": "A tagging rule that names an Entra group that does not exist now tells you which rule and group to fix, instead of a source that could not be read."
+    },
+    {
+      "title": "Rollback is installed",
+      "text": "If Invardia releases an older version as a rollback, your install now takes it."
+    },
+    {
+      "title": "Old images cleaned up",
+      "text": "The update job's clean-up of old images also removes a locked image: it unlocks it first, then deletes it, and says so in the update log."
+    },
+    {
+      "title": "Web app restarts reported",
+      "text": "Invardia now sees when your web app restarts or fails its health check, so a restart loop is noticed early."
+    }
+  ]
+}

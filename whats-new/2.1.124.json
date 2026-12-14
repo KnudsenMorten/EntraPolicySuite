@@ -1,0 +1,13 @@
+{
+  "version": "2.1.124",
+  "date": "2026-12-13",
+  "type": "fix-only",
+  "summary": "The image-update job runs the code your installation runs.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Image-update job follows each update",
+      "text": "The image-update job now runs the code your installation runs, so each update also updates the image-update job itself."
+    }
+  ]
+}

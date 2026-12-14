@@ -5,6 +5,7 @@
   "title": "Install Entra Policy Suite 2.1 in your own Azure subscription",
   "purpose": "Creates Entra Policy Suite in one resource group of your subscription - managed identities, Log Analytics, a container registry with the engine image built in it, Azure SQL (Entra-only), a Container Apps environment and the jobs - and grants each identity the rights in engine/rights/eps-rights.json. Every feature that changes your directory is off afterwards and tagging only previews until you switch it to Apply; the nightly backup and the monthly read of the policy options (both read only), the nightly update check and the Invardia support link (sent only with the key Invardia issues) are on.",
   "whenToRun": "Once, to install. Again with the same parameters to resume an install that stopped.",
+  "standalone": false,
   "runAs": [
     {
       "kind": "azureRbac",
@@ -23,7 +24,7 @@
     {
       "target": "Azure",
       "action": "create",
-      "object": "resource group (default rg-eps) with: 5 user-assigned managed identities (id-eps-engine - also the scheduler, id-eps-web, id-eps-dbinit - the database setup job, id-eps-updater - the update job's apply, id-eps-support - the support read job), Log Analytics workspace log-eps, container registry acreps<suffix> (Basic), Azure SQL server sql-eps-<suffix> (Entra-only, the group grp-eps-sql-admins as admin) + database eps (S1, 250 GB), Container Apps environment cae-eps, jobs caj-eps-engine (every 5 min) + one job per work job, each started from its own queue (caj-eps-usertag, caj-eps-devicetag, ..., caj-eps-uplink - the Invardia support link every 4 h), and the database setup job caj-eps-dbinit (started by the install only)",
+      "object": "resource group (default rg-eps) with: 5 user-assigned managed identities (id-eps-engine - also the scheduler, id-eps-web, id-eps-dbinit - the database setup job, id-eps-updater - the update job's apply, id-eps-support-read - the support query job), Log Analytics workspace log-eps, container registry acreps<suffix> (Basic), Azure SQL server sql-eps-<suffix> (Entra-only, the group grp-eps-sql-admins as admin) + database eps (S1, 250 GB), Container Apps environment cae-eps, jobs caj-eps-engine (every 5 min) + one job per work job, each started from its own queue (caj-eps-usertag, caj-eps-devicetag, ..., caj-eps-uplink - the Invardia support link every 4 h), and the database setup job caj-eps-dbinit (started by the install only)",
       "scope": "the resource group",
       "why": "where Entra Policy Suite runs",
       "undo": "delete the resource group"
@@ -131,15 +132,24 @@
       "action": "grant",
       "object": "id-eps-engine",
       "permission": "Storage Queue Data Message Processor + Storage Queue Data Reader",
-      "scope": "each job queue",
+      "scope": "each job queue except the update job's queue",
       "why": "a job takes and deletes its message; the queue trigger counts the messages as the engine identity",
+      "undo": "remove the role assignments"
+    },
+    {
+      "target": "Azure",
+      "action": "grant",
+      "object": "id-eps-updater",
+      "permission": "Storage Queue Data Message Processor + Storage Queue Data Reader",
+      "scope": "the update job's queue eps-update only",
+      "why": "the update job takes and deletes its own start message, and its queue trigger counts the messages as the update identity",
       "undo": "remove the role assignments"
     },
     {
       "target": "Entra",
       "action": "grant",
       "object": "id-eps-engine",
-      "permission": "Microsoft Graph application: User.Read.All and Device.Read.All (read only); User.ReadWrite.All only while user tagging, the tamper monitor or the stale identity clean-up's disable action is on, Device.ReadWrite.All once device tagging is on (kept when a feature is switched off - a right is never removed by itself); GroupMember.Read.All, Organization.Read.All, AuditLog.Read.All, Policy.Read.All (read only), RoleManagement.Read.Directory (read only), DeviceManagementManagedDevices.Read.All (read only: the identity report's Intune devices), Application.Read.All (read only), Policy.ReadWrite.ConditionalAccess (on a SuperAdmin's request only), Group.ReadWrite.All and AdministrativeUnit.ReadWrite.All (the groups the Conditional Access policies use, on a SuperAdmin's request only), Policy.ReadWrite.AuthenticationMethod (the two authentication strengths v1 creates, on a SuperAdmin's request only), PrivilegedEligibilitySchedule.Read.AzureADGroup and PrivilegedAssignmentSchedule.Read.AzureADGroup (read only: admins through PIM for Groups in the identity report), UserAuthenticationMethod.Read.All (read only: the per-user sign-in methods, cached per user)",
+      "permission": "Microsoft Graph application: User.Read.All and Device.Read.All (read only); User.ReadWrite.All only while user tagging, the tamper monitor or the stale identity clean-up's disable action is on, Device.ReadWrite.All once device tagging is on (kept when a feature is switched off - a right is never removed by itself); GroupMember.Read.All, Organization.Read.All, AuditLog.Read.All, Policy.Read.All (read only), RoleManagement.Read.Directory (read only), DeviceManagementManagedDevices.Read.All (read only: the identity report's Intune devices), Application.Read.All (read only), Policy.ReadWrite.ConditionalAccess (on a SuperAdmin's request only), Group.ReadWrite.All and AdministrativeUnit.ReadWrite.All (the groups the Conditional Access policies use, on a SuperAdmin's request only), Policy.ReadWrite.AuthenticationMethod (the two authentication strengths v1 creates, on a SuperAdmin's request only), PrivilegedEligibilitySchedule.Read.AzureADGroup and PrivilegedAssignmentSchedule.Read.AzureADGroup (read only: admins through PIM for Groups in the identity report), UserAuthenticationMethod.Read.All (read only: the per-user sign-in methods, cached per user), DeviceManagementConfiguration.Read.All, DeviceManagementApps.Read.All, DeviceManagementServiceConfig.Read.All and DeviceManagementScripts.Read.All (read only: the Targeting pages' Intune policies, apps, scripts, profiles and their assignments)",
       "scope": "the tenant",
       "why": "write the tags on users and devices, read group members and licences for the rules, read the audit log to say who changed a watched tag (the tamper monitor), read application names for the CA documentation (Application.Read.All), and write a Conditional Access policy only when a SuperAdmin asks for it, after seeing the change, with a reason - deploy a template, save an edit or a copy, move a stage, promote or roll back a version, put a policy back from a backup, delete policies that are off (Policy.ReadWrite.ConditionalAccess; leave it out with -ExcludeGraphRole Policy.ReadWrite.ConditionalAccess and these changes are refused by the tenant)",
       "undo": "remove the app role assignments of id-eps-engine"
@@ -247,7 +257,7 @@
     {
       "target": "SQL",
       "action": "create",
-      "object": "by the database setup job caj-eps-dbinit (as id-eps-dbinit, every principal read back): the eps schema; the roles eps_engine, eps_schedule, eps_web, eps_worker, eps_supportread with object-level grants from sql/eps-grants.json (no db_datareader / db_datawriter); the database users id-eps-engine (roles eps_engine and eps_schedule - it is also the scheduler) and id-eps-web (eps_web)",
+      "object": "by the database setup job caj-eps-dbinit (as id-eps-dbinit, every principal read back): the eps schema; the roles eps_engine, eps_schedule, eps_web, eps_worker with object-level grants; the support query's views and journal and the exact rights of id-eps-support-read from sql/eps-grants.json (no db_datareader / db_datawriter); the database users id-eps-engine (roles eps_engine and eps_schedule - it is also the scheduler) and id-eps-web (eps_web)",
       "permission": "per role: SELECT / INSERT / UPDATE / DELETE on named tables only (the audit trail INSERT + SELECT only)",
       "scope": "the database eps",
       "why": "each part reads and writes only its own data (least privilege)",
@@ -268,6 +278,12 @@
       "help": "the subscription to install in"
     },
     {
+      "name": "Edition",
+      "required": false,
+      "default": "",
+      "help": "Community, Trial or Pro; empty = what the downloaded copy installs (GitHub: Community, invardia.com: Pro). Trial = the 60-day trial of Pro, installed as Pro: the update job asks Invardia for the license on its first run and the trial arrives by itself; after it the Pro features switch off and nothing is deleted. A re-run keeps the edition the install has"
+    },
+    {
       "name": "ConnectToInvardia",
       "required": false,
       "default": "",
@@ -278,6 +294,12 @@
       "required": false,
       "default": false,
       "help": "the web app runs around the clock (24x7) instead of on demand (the default); written as the setting Platform.WebAppAlwaysOn, which the update job applies from then on. A re-run without it keeps the web app's size, replicas and tags"
+    },
+    {
+      "name": "SupportGrantsSubscription",
+      "required": false,
+      "default": false,
+      "help": "only for an install run through the Invardia Support app, when you gave the Support app User Access Administrator at a parent scope and support level setup: it grants itself Contributor on this subscription for this run only and removes it again at the end (succeeded or stopped), read back; shown in your audit log and the deploy report. Without that parent right the install stops before any change"
     },
     {
       "name": "Location",
@@ -379,7 +401,7 @@
       "name": "ConfirmedFromInside",
       "required": false,
       "default": false,
-      "help": "you checked a private install's web app from inside your network yourself"
+      "help": "the inside check job could not run, and you checked a private install's web app from inside your network yourself"
     },
     {
       "name": "SupportAppId",
@@ -398,6 +420,30 @@
       "required": false,
       "default": false,
       "help": "continue an interrupted install with the same values (finished steps are skipped); refused when there is none"
+    },
+    {
+      "name": "MailboxName",
+      "required": false,
+      "default": "eps-alerts",
+      "help": "a new install only (no alert mail set up yet): the local part of the shared mailbox the alerts are sent from; the install creates it with Initialize-EpsMailSender.ps1 (Exchange admin rights needed)"
+    },
+    {
+      "name": "MailboxDomain",
+      "required": false,
+      "default": "the domain of your own sign-in",
+      "help": "a verified domain of your tenant for that shared mailbox"
+    },
+    {
+      "name": "AlertRecipients",
+      "required": false,
+      "default": "you",
+      "help": "who receives the alert mails"
+    },
+    {
+      "name": "SkipMailSender",
+      "required": false,
+      "default": false,
+      "help": "do not set up the alert mail sender now - run Initialize-EpsMailSender.ps1 later"
     }
   ],
   "readsOnly": [
@@ -410,7 +456,7 @@
     "graph.microsoft.com",
     "<server>.database.windows.net",
     "ca-eps-web.<environment>.<region>.azurecontainerapps.io (the verify step)",
-    "private install: <registry>.azurecr.io and <registry>.<region>.data.azurecr.io, <server>.database.windows.net through their private endpoints - run it from a machine inside your network"
+    "private install: no private name - the DNS check and the database steps run inside your network as one-time jobs, started and read back through management.azure.com; the build context goes to the upload address the registry hands out"
   ],
   "whatIf": "Every step, what exists and what it would create - nothing is created, registered or granted.",
   "undo": "Delete the resource group, and the engine identity's app role and Exchange role assignments (they go with the identity when the resource group is deleted).",

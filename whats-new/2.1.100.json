@@ -1,0 +1,17 @@
+{
+  "version": "2.1.100",
+  "date": "2026-12-07",
+  "type": "fix-only",
+  "summary": "An install in a private network finishes from anywhere: its checks and database setup run inside the network.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Private network installs",
+      "text": "In a private network the DNS check and the database setup run inside the network, started through Azure. The machine running the installer no longer needs to reach the private addresses, and a re-run continues from the first missing step."
+    },
+    {
+      "title": "What the network blocks",
+      "text": "At the end the installer lists each destination the network blocked, with source, destination and port, and says when the network's DNS servers cannot resolve a public name."
+    }
+  ]
+}

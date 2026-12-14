@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Sets up Entra Policy Suite's mail (framework MAIL-1, ONE-SENDER-1): the ONE sender mailbox the engine sends its alerts
@@ -19,6 +17,10 @@
     -SmtpRelay: mail through your SMTP relay instead - no Exchange step (the relay decides who may send); the sender is
     still this one -Sender, the relay's sign-in user name (when it needs one) is -SmtpUser, its password a Key Vault secret.
     You sign in in a browser (no module). -WhatIf: the plan, nothing changed.
+    Your company names the mailbox: -MailboxName + -MailboxDomain (or the whole address as -Sender) and -MailboxDisplayName
+    for a new shared mailbox (default 'Entra Policy Suite'); the scope and the right are named after the mailbox.
+.EXAMPLE
+    ./Initialize-EpsMailSender.ps1 -TenantId <tenant> -SubscriptionId <sub> -MailboxName sec-alerts -MailboxDomain contoso.com -MailboxDisplayName 'Security alerts' -Recipients soc@contoso.com
 .EXAMPLE
     ./Initialize-EpsMailSender.ps1 -TenantId <tenant> -SubscriptionId <sub> -Sender eps-alerts@contoso.com -Recipients soc@contoso.com -WhatIf
 .EXAMPLE
@@ -36,7 +38,10 @@
 param(
     [Parameter(Mandatory)][guid]$TenantId,
     [Parameter(Mandatory)][guid]$SubscriptionId,
-    [Parameter(Mandatory)][string]$Sender,
+    # the sender address - or, MAIL-1 (owner 2026-10-09 "the name of the shared mailbox ... as parameter"), its parts:
+    # -MailboxName (the local part) + -MailboxDomain (a verified domain); -MailboxDisplayName names a NEW shared mailbox
+    [string]$Sender = '',
+    [string]$MailboxName = '', [string]$MailboxDomain = '', [string]$MailboxDisplayName = 'Entra Policy Suite',
     [Parameter(Mandatory)][string[]]$Recipients,
     [string]$ResourceGroup = '',
     [string]$EnvironmentName,
@@ -48,12 +53,16 @@ param(
     [string]$SmtpRelay = '', [ValidateRange(1, 65535)][int]$SmtpPort = 25, [bool]$SmtpUseTls = $true,
     [string]$SmtpUser = '', [string]$SmtpCredentialSecret = ''
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Initialize-EpsMailSender'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Exchange', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-MailSender') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false
 $mailRx = '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+# 2.1.104 MAIL-1: -MailboxName + -MailboxDomain build the address (the GUI's step 1 prints them); -Sender is the same in one
+$Sender = Resolve-EpsMailSenderAddress -Sender $Sender -MailboxName $MailboxName -MailboxDomain $MailboxDomain
 if ($Sender -notmatch $mailRx) { throw "-Sender '$Sender' is not a mail address" }
 foreach ($r in $Recipients) { if ($r -notmatch $mailRx) { throw "recipient '$r' is not a mail address" } }
 if ($SmtpRelay -and $SmtpRelay -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]{0,251}$') { throw "-SmtpRelay '$SmtpRelay' is not a host name" }
@@ -112,7 +121,7 @@ $probeImg = Test-EpsEngineMailProbeImage -Image "$(if ($tickJob) { @($tickJob.pr
 if (-not $probeImg.Ok) { throw "the sender was NOT changed: $($probeImg.Reason)" }
 
 $state = Get-EpsMailSenderState -TenantId "$TenantId" -Sender $Sender -AppId $appId -ObjectId $oid
-$plan = Get-EpsMailSenderPlan -Sender $Sender -AppId $appId -ObjectId $oid -DisplayName $names.EngineIdentity -State $state
+$plan = Get-EpsMailSenderPlan -Sender $Sender -AppId $appId -ObjectId $oid -DisplayName $names.EngineIdentity -State $state -MailboxDisplayName $MailboxDisplayName
 # A#3: a change that removes the tenant-wide Graph Mail.Send - the engine's token can still carry it for up to 24 hours
 $graphRemoved = [bool]@($plan.Steps | Where-Object { $_.Cmdlet -eq 'Graph:RemoveMailSend' }).Count
 Write-Host "Sender $Sender for $($names.EngineIdentity) ($appId), scope $($plan.ScopeName)$(if ($ProbeMailbox) { ", probe $ProbeMailbox" })" -ForegroundColor Cyan

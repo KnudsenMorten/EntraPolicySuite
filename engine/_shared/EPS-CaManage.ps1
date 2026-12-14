@@ -263,13 +263,60 @@ function Compare-EpsCaPolicyToTemplate {
 # final round A #3: a policy that is off or report-only blocks no sign-in, so the break-glass check refuses a write only when
 # the result is enforced (any other state, or none, counts as enforced) - CA095 under Manual_Assignment_Simple deploys at Initial
 $script:EpsCaNoBlockStates = @('disabled', 'enabledForReportingButNotEnforced')
+# BREAKGLASS-FIX-1 (owner 2026-12-07: "ca096-099 should not have bga exclusions - othe must"): the policies aimed AT the
+# break-glass accounts, by the CA number their name starts with. THE one place this rule lives: the break-glass check
+# (Test-EpsCaBreakGlassExclusion), the edit guard (Get-EpsCaEditPlan), the tenant check (EPS-Onboarding.ps1), the Get started
+# list and the fix plan (Get-EpsCaBreakGlassFixPlan) all read it from here
+# owner 2026-12-07 (decision 6c1a68f3, answered in the Invardia session: "ageed"): CA095 follows CA095-CA099
+$script:EpsBreakGlassTargetPolicyPrefixes = @('CA095', 'CA096', 'CA097', 'CA098', 'CA099')
+function Test-EpsCaBreakGlassTargetName {
+    # $true when the policy's name starts with one of the prefixes (CA097-..., CA097 alone; never CA0970)
+    param([string]$DisplayName)
+    $n = "$DisplayName".Trim()
+    foreach ($p in $script:EpsBreakGlassTargetPolicyPrefixes) { if ($n -match "^(?i)$p(?![0-9])") { return $true } }
+    $false
+}
+function Get-EpsCaBreakGlassTargetSql {
+    # the same rule as a SQL condition: the row is NOT one of the CA095-CA099 policies (a fixed text, no input)
+    param([string]$Column = 'DisplayName')
+    '(' + (@($script:EpsBreakGlassTargetPolicyPrefixes | ForEach-Object { "$Column NOT LIKE '$_[^0-9]%' AND $Column <> '$_'" }) -join ' AND ') + ')'
+}
 function Test-EpsCaBreakGlassExclusion {
     <#
       -BreakGlass @{ GroupIds (the break-glass group(s)); RelatedGroupIds (every break-glass group, the break-glass
       policy targets one); Accounts @{ Upn; Method; Id } }. A policy passes when it excludes a break-glass group, or
       excludes EVERY break-glass account. The break-glass policy (it targets the accounts) is exempt. Nothing configured =
-      the check cannot run, and it says so (never a silent pass). Returns @{ Ok ($true / $false / $null); Exempt; Text; Missing }.
+      the check cannot run, and it says so (never a silent pass). Returns @{ Ok ($true / $false / $null); Exempt; Text; Missing; ShouldNot }.
+      BREAKGLASS-FIX-1 (owner 2026-12-07: "ca096-099 should not have bga exclusions - othe must"): a CA095-CA099 policy that
+      leaves a break-glass group or account OUT carries ShouldNot = $true - an ADDED finding. The lock-out verdict (Ok) is
+      NEVER changed by it (2.1.102 review A #1, BLOCKING: an early "Ok" return let a broad CA097 that excludes ONE account
+      past every write guard - framework GUARD-1.6, the break-glass exclusion is never releasable).
     #>
+    param([Parameter(Mandatory)]$Policy, $BreakGlass = @{}, [bool]$IsBreakGlassPolicy)
+    $r = Test-EpsCaBreakGlassExclusionCore -Policy $Policy -BreakGlass $BreakGlass -IsBreakGlassPolicy $IsBreakGlassPolicy
+    $r.ShouldNot = $false
+    # owner decision 0e38f108 (2026-12-07, by mail): "Rule applies at production only; pilot keeps the exclusion" - a
+    # CA095-CA099 policy is at PRODUCTION when it is on (state enabled) and targets none of the break-glass templates' pilot
+    # groups; report-only, off or aimed at a pilot group = a pilot stage, which keeps the template's exclusion (not flagged)
+    $low0 = { param($a) @(@($a) | Where-Object { $null -ne $_ -and "$_" -ne '' } | ForEach-Object { "$_".ToLowerInvariant() }) }
+    $pilots = & $low0 (@($BreakGlass.PilotGroupIds) + @($BreakGlass.BlockPilotGroupIds) + @($BreakGlass.StrengthPilotGroupIds))
+    $isProd = "$(Get-EpsCaV $Policy 'state')" -eq 'enabled' -and -not @(& $low0 (Get-EpsCaList $Policy 'conditions.users.includeGroups') | Where-Object { $pilots -contains $_ }).Count
+    if ($isProd -and (Test-EpsCaBreakGlassTargetName "$(Get-EpsCaV $Policy 'displayName')")) {
+        $low = { param($a) @(@($a) | Where-Object { $null -ne $_ -and "$_" -ne '' } | ForEach-Object { "$_".ToLowerInvariant() }) }
+        $rel = & $low (@($BreakGlass.RelatedGroupIds) + @($BreakGlass.GroupIds)); $aids = & $low (@($BreakGlass.Accounts | Where-Object { $_.Id }) | ForEach-Object { $_.Id })
+        $xg0 = & $low (Get-EpsCaList $Policy 'conditions.users.excludeGroups'); $xu0 = & $low (Get-EpsCaList $Policy 'conditions.users.excludeUsers')
+        if (@(@($xg0 | Where-Object { $rel -contains $_ }) + @($xu0 | Where-Object { $aids -contains $_ })).Count) {
+            $r.ShouldNot = $true
+            $r.ShouldNotText = 'should NOT leave out the break-glass accounts: CA095-CA099 are aimed at them - take the break-glass group / accounts out of its Exclude'
+            # the lock-out verdict stands; only a policy that is otherwise fine reads as the "should not" finding
+            if ($r.Ok -eq $true) { $r.Text = $r.ShouldNotText }
+        }
+    }
+    $r
+}
+
+function Test-EpsCaBreakGlassExclusionCore {
+    # the lock-out check itself (unchanged by BREAKGLASS-FIX-1) - called only through Test-EpsCaBreakGlassExclusion
     param([Parameter(Mandatory)]$Policy, $BreakGlass = @{}, [bool]$IsBreakGlassPolicy)
     $low = { param($a) @(@($a) | Where-Object { $null -ne $_ -and "$_" -ne '' } | ForEach-Object { "$_".ToLowerInvariant() }) }
     $gids = & $low $BreakGlass.GroupIds; $rel = & $low (@($BreakGlass.RelatedGroupIds) + @($BreakGlass.GroupIds)); $acc = @($BreakGlass.Accounts | Where-Object { $_.Id })
@@ -331,7 +378,24 @@ function Test-EpsCaBreakGlassExclusion {
     # unresolved ones are (Ok $false); only when every resolved account is excluded and some are unresolved is the answer
     # unknown (Ok $null) - "excludes every account" is never judged on a subset
     $noId = @(@($BreakGlass.Accounts) | Where-Object { $_ -and -not $_.Id } | ForEach-Object { "$($_.Upn)" })
-    $unresolved = "the break-glass account(s) $($noId -join ', ') could not be resolved to an id (deleted, or not readable) - the check cannot run this time; check the break-glass accounts in Settings"
+    $unresolved = "the break-glass account(s) $($noId -join ', ') could not be resolved to an id (deleted, or not readable) - the check cannot run this time; check the break-glass accounts in Get Started > Break-glass accounts"
+    # 2.1.128 BG-ID-STORE-1 v2: in the web app's plan (-NoGraph) an account with no stored id - the text says what the targeting read
+    # job's last lookup found (FillState) and whether that job runs (FillJobOff); not found = the "could not be resolved" text above;
+    # nothing recorded yet = the wait, and what it means when it stays. Always fail closed (Ok $null: the confirm stays greyed out)
+    $noIdAcc = @(@($BreakGlass.Accounts) | Where-Object { $_ -and -not $_.Id })
+    if ($noIdAcc.Count -and -not @($noIdAcc | Where-Object { -not $_.Pending -or "$($_.FillState)" -eq 'notfound' }).Count) {
+        $who = "the break-glass account(s) $($noId -join ', '): the id is not resolved yet - the engine fills it"
+        # (build (2) review B: the job off says how to go on; a last lookup that failed for a moment says where to look)
+        # build (3) review B: the job off has three causes, each with its own way out
+        $offAcc = @($noIdAcc | Where-Object { $_.FillJobOff })[0]
+        $offWhere = if ($offAcc) { "$($offAcc.FillJobOffWhere)" } else { '' }
+        $unresolved = if ($offAcc -and $offWhere -eq 'master') { "$who when the targeting read job runs, but all jobs are switched off - switch on `"$(if ($offAcc.FillSetting -and $offAcc.FillSetting.MasterLabel) { $offAcc.FillSetting.MasterLabel } else { 'Jobs run (master switch)' })`" in Settings > General, then open this again after its next run" }
+                      elseif ($offAcc -and $offWhere -eq 'setting') { "$who when the targeting read job runs, but that job is switched off - switch on `"$(if ($offAcc.FillSetting) { $offAcc.FillSetting.Label } else { 'Read the targeting groups, Conditional Access and Intune assignments' })`" in Settings > $(if ($offAcc.FillSetting) { $offAcc.FillSetting.Group } else { 'EPS-assigned groups: read' }), then open this again after its next run" }
+                      elseif ($offAcc) { "$who when the targeting read job runs, but that job is switched off - switch it on in Jobs & schedule, then open this again after its next run" }
+                      elseif (@($noIdAcc | Where-Object { "$($_.FillState)" -eq 'error' }).Count) { "$who on its next run (within about an hour), but its last lookup could not read the account; open this again then. If this still shows after that, open the targeting read job's last run (Jobs & schedule) for why" }
+                      elseif (@($noIdAcc | Where-Object { -not "$($_.FillState)" }).Count) { "$who on its next run (within about an hour); open this again then. If this still shows after that, the account is deleted or not readable - check the break-glass accounts in Get Started > Break-glass accounts" }
+                      else { "$who on its next run (within about an hour); open this again then. If this still shows after that, open the targeting read job's last run (Jobs & schedule) for why" }
+    }
     if (-not $gids.Count -and -not $aids.Count) {
         if ($noId.Count) { return @{ Ok = $null; Exempt = $false; Text = $unresolved; Missing = @() } }
         return @{ Ok = $null; Exempt = $false; Text = 'no break-glass group or account is known (import the v1 configuration, or set the accounts up) - the check cannot run'; Missing = @() }
@@ -341,8 +405,118 @@ function Test-EpsCaBreakGlassExclusion {
     $miss = @($acc | Where-Object { $xu -notcontains "$($_.Id)".ToLowerInvariant() } | ForEach-Object { $_.Upn })
     if (-not $miss.Count -and $noId.Count) { return @{ Ok = $null; Exempt = $false; Text = $unresolved; Missing = @() } }
     if ($aids.Count -and -not $miss.Count) { return @{ Ok = $true; Exempt = $false; Text = 'excludes every break-glass account'; Missing = @() } }
+    # BG-FINDING-EXEMPT-1 (owner 2026-12-09: "how can i ignore or excempt findings like this" / "yes C"): a policy that CANNOT
+    # reach the break-glass accounts is no lock-out risk, so no finding - judged on what it targets, never on its name
+    $un = Get-EpsCaBreakGlassUnreachable -Policy $Policy -BreakGlass $BreakGlass -AccountIds $aids -RelatedGroupIds $rel -Unresolved $noId.Count
+    if ($un) { return @{ Ok = $true; Exempt = $false; Unreachable = $true; Text = $un; Missing = @() } }
     @{ Ok = $false; Exempt = $false; Missing = @($miss)
        Text = "does NOT exclude the break-glass group$(if ($miss.Count) { ", nor $($miss.Count) break-glass account(s): $($miss -join ', ')" }) - a lock-out risk" }
+}
+
+function Get-EpsCaBreakGlassUnreachable {
+    <# PURE. BG-FINDING-EXEMPT-1 (owner 2026-12-09, "yes C" part A): why a policy that does not exclude the break-glass accounts
+       still cannot lock them out - a short text - or '' when it may reach them. Two cases only:
+         (ii) it blocks ONLY device code flow and / or authentication transfer (grant = block and nothing else, the transfer
+              methods set and nothing but those two) - every other sign-in of the break-glass accounts is untouched;
+         (i)  it includes ONLY named users and / or groups: no user is a break-glass account, no group is a break-glass group,
+              and every group is one whose members EPS knows completely and that holds none of them (-BreakGlass.ClearGroupIds,
+              Get-EpsCaBreakGlassClearGroups). Never for All users, guests, a directory role, a group EPS cannot resolve, a
+              policy that targets nobody, or while a break-glass account could not be resolved to an id (-Unresolved); never
+              without a known break-glass account id, or while a break-glass group's members are not known completely
+              (-BreakGlass.GroupMembers). #>
+    param([Parameter(Mandatory)]$Policy, $BreakGlass = @{}, [string[]]$AccountIds = @(), [string[]]$RelatedGroupIds = @(), [int]$Unresolved = 0)
+    $low = { param($a) @(@($a) | Where-Object { $null -ne $_ -and "$_" -ne '' } | ForEach-Object { "$_".Trim().ToLowerInvariant() }) }
+    # (Get-EpsCaList returns its list wrapped: assigned first, then counted)
+    # (2.1.110 gate round 3: every & $low result is wrapped in @() - one value comes back as a bare string, and 'block'[0] is
+    #  'b', so case (ii) never matched; case (ii) is judged first and on its own, whatever the users are)
+    $cl = Get-EpsCaList $Policy 'grantControls.builtInControls'; $controls = @(& $low $cl)
+    $tou = Get-EpsCaList $Policy 'grantControls.termsOfUse'; $caf = Get-EpsCaList $Policy 'grantControls.customAuthenticationFactors'
+    $onlyBlock = $controls.Count -eq 1 -and "$($controls[0])" -eq 'block' -and $null -eq (Get-EpsCaV $Policy 'grantControls.authenticationStrength') -and -not @($tou).Count -and -not @($caf).Count
+    $tm = @(& $low (@(Get-EpsCaV $Policy 'conditions.authenticationFlows.transferMethods') | ForEach-Object { "$_" -split ',' }))
+    if ($onlyBlock -and $tm.Count -and -not @($tm | Where-Object { $_ -notin 'devicecodeflow', 'authenticationtransfer' }).Count) {
+        $what = @($tm | Select-Object -Unique | ForEach-Object { if ($_ -eq 'devicecodeflow') { 'device code flow' } else { 'authentication transfer' } }) -join ' and '
+        return "cannot lock the break-glass accounts out: it blocks only $what - their other sign-ins are not touched"
+    }
+    if ($Unresolved -gt 0) { return '' }
+    $iu = @(& $low (Get-EpsCaList $Policy 'conditions.users.includeUsers')); $ig = @(& $low (Get-EpsCaList $Policy 'conditions.users.includeGroups'))
+    $ir = Get-EpsCaList $Policy 'conditions.users.includeRoles'
+    if (@($ir).Count -or $null -ne (Get-EpsCaV $Policy 'conditions.users.includeGuestsOrExternalUsers')) { return '' }
+    if (-not ($iu.Count -or $ig.Count)) { return '' }
+    if (@($iu | Where-Object { $_ -in 'all', 'guestsorexternalusers' }).Count) { return '' }
+    $aids = @(& $low $AccountIds); $rel = @(& $low $RelatedGroupIds); $clear = @(& $low $BreakGlass.ClearGroupIds)
+    $users = @($iu | Where-Object { $_ -ne 'none' })
+    # 2.1.110 review round 1 (HIGH 1): "not a break-glass account" is judged only when (a) at least one break-glass account id is
+    # known AND (b) EPS knows the members of EVERY break-glass group completely (-BreakGlass.GroupMembers, Get-EpsCaKnownGroupMembers:
+    # the same rule as the included groups) and none of the named users is one of them. A group-only setup (no account ids), or a
+    # break-glass group EPS does not know completely, gives no relief - the finding stays.
+    if (-not $aids.Count) { return '' }
+    # gate round 4 (reviewer A, LOW 3): a configured break-glass group that could not be read = its members are unknown = no relief
+    if (@(@($BreakGlass.UnreadGroups) | Where-Object { "$_" }).Count) { return '' }
+    if (@($users | Where-Object { $aids -contains $_ }).Count) { return '' }
+    $gm = $BreakGlass.GroupMembers
+    foreach ($bg in $rel) {
+        $known = $gm -is [System.Collections.IDictionary] -and $gm.Contains($bg)
+        if (-not $known) { return '' }
+        $mem = @(& $low $gm[$bg])
+        if (@($users | Where-Object { $mem -contains $_ }).Count) { return '' }
+    }
+    foreach ($g in $ig) { if ($rel -contains $g -or $clear -notcontains $g) { return '' } }
+    $parts = @(if ($users.Count) { "$($users.Count) named user(s) that are not break-glass accounts" }; if ($ig.Count) { "$($ig.Count) group(s) whose members Entra Policy Suite knows and that hold none of them" })
+    if (-not $parts.Count) { return 'cannot reach the break-glass accounts: it includes nobody' }
+    "cannot reach the break-glass accounts: it includes only $($parts -join ' and ')"
+}
+
+$script:EpsCaKnownGroupHours = 6
+function Get-EpsCaKnownGroupSql {
+    <# the SQL condition "EPS knows the members of this group (alias -G, eps.TgtGroupSnap) COMPLETELY" - the one rule for the
+       included groups and the break-glass groups (2.1.110 review round 1, LOW 9): the snapshot is at most 6 hours old, the
+       group is not Dynamic (no rule: its membership changes by itself), no nested group is among its members, and as many
+       members are listed as Entra counted (a partial or failed list never counts) #>
+    param([string]$G = 'g')
+    "$G.MemberCount IS NOT NULL AND $G.SeenAtUtc >= DATEADD(hour, -$($script:EpsCaKnownGroupHours), SYSUTCDATETIME()) AND ISNULL($G.GroupType, N'') <> N'Dynamic' AND $G.MembershipRule IS NULL AND $G.MemberCount = (SELECT COUNT(*) FROM eps.TgtMemberSnap m0 WHERE m0.GroupObjectId = $G.ObjectId) AND NOT EXISTS (SELECT 1 FROM eps.TgtMemberSnap m1 WHERE m1.GroupObjectId = $G.ObjectId AND m1.MemberType = N'group')"
+}
+
+function Get-EpsCaBreakGlassClearGroups {
+    <# SQL READ. BG-FINDING-EXEMPT-1: the groups whose members EPS knows COMPLETELY (Get-EpsCaKnownGroupSql) and that hold
+       none of the break-glass accounts (-AccountIds, plus the known members of the break-glass groups the caller adds) - from
+       the targeting sync's snapshot (eps.TgtGroupSnap / eps.TgtMemberSnap). Any other group is "not known" and the
+       break-glass check stays a finding (conservative). No account with an id = no group is clear. Never throws: unreadable = none. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$AccountIds = @())
+    $ids = @($AccountIds | Where-Object { "$_" -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+    if (-not $ids.Count) { return , @() }
+    try {
+        $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ a = (ConvertTo-Json -InputObject @($ids) -Compress) } -Query @"
+SELECT CONVERT(NVARCHAR(36), g.ObjectId) AS GroupId FROM eps.TgtGroupSnap g
+WHERE $(Get-EpsCaKnownGroupSql -G 'g')
+  AND NOT EXISTS (SELECT 1 FROM eps.TgtMemberSnap m WHERE m.GroupObjectId = g.ObjectId AND m.MemberId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@a)))
+"@)
+        , @($rows | ForEach-Object { "$($_.GroupId)".ToLowerInvariant() } | Where-Object { $_ -match '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' })
+    } catch { , @() }
+}
+
+function Get-EpsCaKnownGroupMembers {
+    <# SQL READ. 2.1.110 review round 1 (HIGH 1): the members of each of -GroupIds that EPS knows COMPLETELY (Get-EpsCaKnownGroupSql)
+       -> @{ "<group id>" = @(member ids, lower case) }. A group not in the result is NOT known (the caller then gives no relief).
+       Never throws: unreadable = an empty table. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$GroupIds = @())
+    $out = @{}
+    $ids = @($GroupIds | Where-Object { "$_" -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+    if (-not $ids.Count) { return $out }
+    try {
+        $known = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ a = (ConvertTo-Json -InputObject @($ids) -Compress) } -Query @"
+SELECT CONVERT(NVARCHAR(36), g.ObjectId) AS GroupId FROM eps.TgtGroupSnap g
+WHERE g.ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@a)) AND $(Get-EpsCaKnownGroupSql -G 'g')
+"@)
+        foreach ($k in $known) { $out["$($k.GroupId)".ToLowerInvariant()] = [System.Collections.Generic.List[string]]::new() }
+        if (-not $out.Count) { return $out }
+        $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ a = (ConvertTo-Json -InputObject @($out.Keys) -Compress) } -Query @'
+SELECT CONVERT(NVARCHAR(36), m.GroupObjectId) AS GroupId, CONVERT(NVARCHAR(36), m.MemberId) AS MemberId FROM eps.TgtMemberSnap m
+WHERE m.GroupObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@a))
+'@)
+        foreach ($r in $rows) { $g = "$($r.GroupId)".ToLowerInvariant(); if ($out.ContainsKey($g)) { $out[$g].Add("$($r.MemberId)".ToLowerInvariant()) } }
+        $res = @{}; foreach ($k in @($out.Keys)) { $res[$k] = @($out[$k]) }
+        $res
+    } catch { @{} }
 }
 
 # ---- the drift baseline: the policy's body, canonical ------------------------------------------------------------------
@@ -443,9 +617,81 @@ function Get-EpsCaReview {
         matches = [bool]($t -and -not @($diff).Count); diffCount = @($diff).Count; diff = @($diff)
         # 2.1.74 (two-agent LOW A1): enforced = the policy can block a sign-in now (on, not report-only) - an off or
         # report-only one is shown "off or report-only", never MISSING, and is no finding; the write that would turn it on is refused
-        breakGlass = [ordered]@{ ok = $bg.Ok; exempt = [bool]$bg.Exempt; text = $bg.Text; missing = @($bg.Missing); enforced = ("$(Get-EpsCaV $Policy 'state')" -notin $script:EpsCaNoBlockStates) }
+        breakGlass = [ordered]@{ ok = $bg.Ok; exempt = [bool]$bg.Exempt; text = $bg.Text; missing = @($bg.Missing); enforced = ("$(Get-EpsCaV $Policy 'state')" -notin $script:EpsCaNoBlockStates)
+            shouldNot = [bool]$bg.ShouldNot; unreachable = [bool]$bg.Unreachable }   # BG-FINDING-EXEMPT-1: it cannot reach the break-glass accounts   # BREAKGLASS-FIX-1: a CA095-CA099 policy that leaves the break-glass accounts out
         hash = (Get-EpsCaBodyHash $Policy); notes = @($notes)
     }
+}
+
+function Get-EpsCaTemplateFixBody {
+    <# PURE. TEMPLATE-DIFF-VIEW-1 (owner 2026-12-09: "where is the view button to show the differences and what to fix"): the
+       policy as it would be "like the template" - each difference of the engine's review (-Diff: path / expected / actual /
+       missing / extra, names) applied to a COPY of the policy's body, the ids looked up in -Names (the names EPS stores:
+       "kind|id" -> @{ Name; Detail }). NOTHING is written here: the page opens the policy's own Edit with this body (the plan,
+       the backup, the confirmation, the engine's write, the read back - the CA rule). A value that cannot be put in (a name
+       whose id EPS does not know, a value the template could not resolve) is left as it is and named in Unresolved: the person
+       adds it in the form. The state is never changed here (the stage move does that).
+       -> @{ Body; Filled (paths); Unresolved (texts); Names (id -> name of each id put in) } #>
+    param([Parameter(Mandatory)]$Policy, [object[]]$Diff = @(), [hashtable]$Names = @{}, [string]$Stage)
+    $b = ConvertTo-Json -InputObject $Policy -Depth 30 -Compress | ConvertFrom-Json -AsHashtable -Depth 30
+    $filled = [System.Collections.Generic.List[string]]::new(); $un = [System.Collections.Generic.List[string]]::new(); $added = [ordered]@{}
+    $kw = @('all', 'none', 'guestsorexternalusers', 'alltrusted')
+    $bad = '\((not resolvable|unknown target group|no break-glass account)'
+    $idOf = { param($kind, $name)
+        $t = "$name".Trim()
+        if ($t.ToLowerInvariant() -in $kw) { return $t }   # a keyword stands as it is
+        foreach ($k in @($Names.Keys)) {
+            if ("$k" -notlike "$kind|*") { continue }
+            $n = $Names[$k]
+            if ("$($n.Name)" -ieq $t -or ($kind -eq 'user' -and "$($n.Detail)" -ieq $t)) { $id = ("$k" -split '\|', 2)[1]; $added[$id] = $t; return $id }
+        }
+        $null }
+    $nameOf = { param($kind, $v) $n = $Names["$kind|$("$v".ToLowerInvariant())"]; if (-not $n) { "$v" } elseif ($kind -eq 'user' -and $n.Detail) { "$($n.Detail)".ToLowerInvariant() } else { "$($n.Name)" } }
+    $set = { param([string]$path, $value)
+        $parts = $path -split '\.'; $o = $b
+        for ($i = 0; $i -lt $parts.Count - 1; $i++) { if ($o[$parts[$i]] -isnot [System.Collections.IDictionary]) { $o[$parts[$i]] = @{} }; $o = $o[$parts[$i]] }
+        $o[$parts[-1]] = $value }
+    foreach ($d in @($Diff)) {
+        if (-not $d) { continue }
+        $path = "$($d.path)"; $kind = $script:EpsCaComparePaths[$path]
+        if ($path -eq 'displayName') {
+            $want = "$($d.expected)"
+            if ($want -match '<stage>') {
+                if ($Stage -notin $script:EpsCaStageOrder) { $un.Add("Name: set it yourself to $($d.expected) (the stage it is at is not one of the template's)"); continue }
+                $want = $want.Replace('<stage>', $Stage)
+            }
+            $b['displayName'] = $want; $filled.Add($path); continue
+        }
+        if (-not $kind) { $un.Add("$($path): change it yourself to $($d.expected)"); continue }
+        if ($kind -in 'scalar', 'bool', 'operator') {
+            $e = "$($d.expected)"
+            if ($e -match $bad) { $un.Add("$($path): the template's value could not be worked out ($e) - set it yourself"); continue }
+            if ($path -eq 'grantControls.authenticationStrength.displayName') {
+                if (-not $e) { if ($b['grantControls'] -is [System.Collections.IDictionary]) { $b['grantControls'].Remove('authenticationStrength') } }
+                else { $sid = & $idOf 'authStrength' $e; if (-not $sid) { $un.Add("$($path): pick the authentication strength '$e' yourself (its id is not known)"); continue }; & $set 'grantControls.authenticationStrength' @{ id = $sid } }
+                $filled.Add($path); continue
+            }
+            $v = if ($kind -eq 'bool') { $e -ieq 'true' } elseif ($e -eq '') { $null } elseif ($e -match '^\d+$') { [int]$e } else { $e }
+            & $set $path $v; $filled.Add($path); continue
+        }
+        # a list: the extra values out, the missing ones in (an id by the name EPS stores for it)
+        $isId = $kind -in 'user', 'group', 'role', 'location'
+        $cl = Get-EpsCaList $b $path; $cur = @($cl)
+        $extra = [System.Collections.Generic.List[string]]::new(); foreach ($x in @($d.extra)) { if ("$x" -ne '') { $extra.Add("$x") } }
+        $keep = @(foreach ($v in $cur) {
+            $shown = if ($isId) { & $nameOf $kind $v } else { "$v" }
+            $hit = -1; for ($i = 0; $i -lt $extra.Count; $i++) { if ($extra[$i] -ieq $shown -or $extra[$i] -ieq "$v") { $hit = $i; break } }
+            if ($hit -ge 0) { $extra.RemoveAt($hit) } else { $v } })
+        $add = @(foreach ($m in @($d.missing)) {
+            if ("$m" -eq '') { continue }
+            $got = $null
+            foreach ($a in @("$m" -split ' or ')) { $a = $a.Trim(); if (-not $a -or $a -match $bad) { continue }; $got = if ($isId) { & $idOf $kind $a } else { $a }; if ($got) { break } }
+            if ($got) { $got } else { $un.Add("$($path): add $m yourself (Entra Policy Suite does not know its id yet - search it in the form)") } })
+        $new = @(@($keep) + @($add))
+        if ($kind -eq 'clientAppTypes' -and -not $new.Count) { $new = @('all') }
+        & $set $path $new; $filled.Add($path)
+    }
+    @{ Body = $b; Filled = @($filled); Unresolved = @($un); Names = $added }
 }
 
 # ---- CA-LIFECYCLE: move ONE adopted policy to any stage (owner 2026-11-03, was one stage) - the PLAN (pure; owner 2026-11-03 "in ca policy i need buttons to
@@ -671,8 +917,11 @@ function Get-EpsCaEditPlan {
         if (-not $plan.patch.Count) { return & $refuse 'nothing to change - the policy is already like this' }
     }
     $bg = Test-EpsCaBreakGlassExclusion -Policy $after -BreakGlass $BreakGlass -IsBreakGlassPolicy $IsBreakGlassPolicy
-    $plan.breakGlass = [ordered]@{ ok = $bg.Ok; exempt = [bool]$bg.Exempt; text = $bg.Text; missing = @($bg.Missing) }
+    $plan.breakGlass = [ordered]@{ ok = $bg.Ok; exempt = [bool]$bg.Exempt; text = $bg.Text; missing = @($bg.Missing); shouldNot = [bool]$bg.ShouldNot }
     if ($Mode -eq 'Edit' -and "$($plan.stateAfter)" -notin $script:EpsCaNoBlockStates -and $bg.Ok -ne $true) { return & $refuse "the break-glass check refuses it: $($bg.Text)" }
+    # BREAKGLASS-FIX-1 (owner 2026-12-07: "ca096-099 should not have bga exclusions - othe must"): an edit never PUTS a
+    # break-glass exclusion into a CA095-CA099 policy (one that has it already can still be edited - and the exclusion taken out)
+    if ($Mode -eq 'Edit' -and $bg.ShouldNot -and -not (Test-EpsCaBreakGlassExclusion -Policy $live -BreakGlass $BreakGlass -IsBreakGlassPolicy $IsBreakGlassPolicy).ShouldNot) { return & $refuse "$($plan.displayNameAfter) is aimed at the break-glass accounts (CA095-CA099): it must not leave them out - take the break-glass group / accounts out of the Exclude" }
     if ($Mode -eq 'Clone' -and $bg.Ok -eq $false) { return & $refuse "the break-glass check refuses it: the copy $($bg.Text)" }
     $plan
 }
@@ -701,6 +950,90 @@ function Get-EpsCaEditPlanFromStore {
     if ($plan.ok -and -not $adopted) { $plan.ok = $false; $plan.reason = "only an adopted policy is $(if ($Mode -eq 'Clone') { 'copied' } else { 'edited' }) from here - adopt it first" }
     $plan.Remove('after'); $plan.Remove('patch')
     $plan
+}
+
+# ---- BREAKGLASS-FIX-1 (owner 2026-12-07, on Get started step "Break-glass accounts": "where is the fix button" / "it is too
+# noicy"; "ca096-099 should not have bga exclusions - othe must"): ONE action over the policies the break-glass check names.
+# The hard CA rule holds (owner 2026-10-30, DESIGN §5.1a: 100% operator-controlled): this is a PLAN only - read only, from
+# the last read. The page sends each row as the policy page's OWN edit (POST /api/capolicies/policies/{id}/edit), one by
+# one after the person's click: the engine reads the policy again, checks it (break-glass included), takes the backup
+# first, writes ONE PATCH and reads it back. No new Conditional Access write path.
+function Get-EpsCaBreakGlassFixEdit {
+    <#
+      PURE. The Edit body of ONE row: the policy's conditions with ONLY the user exclusions changed.
+      -Action Add: the break-glass group (-Target.kind 'group', its id) - or, with no group known, every break-glass
+      account not excluded yet - put in conditions.users.exclude*. -Action Remove (a CA095-CA099 policy): every break-glass
+      group (-BreakGlass.GroupIds + RelatedGroupIds) and account taken out. Returns @{ Edit; GroupsBefore; GroupsAfter;
+      UsersBefore; UsersAfter } (ids).
+    #>
+    param([Parameter(Mandatory)]$Live, [Parameter(Mandatory)][ValidateSet('Add', 'Remove')][string]$Action, $Target, $BreakGlass = @{})
+    $low = { param($a) @(@($a) | Where-Object { $null -ne $_ -and "$_" -ne '' } | ForEach-Object { "$_" }) }
+    $cond = ConvertTo-Json -InputObject $Live.conditions -Depth 30 -Compress | ConvertFrom-Json -AsHashtable -Depth 30
+    if ($cond -isnot [System.Collections.IDictionary]) { $cond = [ordered]@{} }
+    if ($cond.users -isnot [System.Collections.IDictionary]) { $cond.users = [ordered]@{} }
+    $gb = & $low $cond.users.excludeGroups; $ub = & $low $cond.users.excludeUsers
+    $ga = @($gb); $ua = @($ub)
+    if ($Action -eq 'Add') {
+        if ("$($Target.kind)" -eq 'group') { foreach ($i in @($Target.ids)) { if (-not @($ga | Where-Object { $_ -ieq "$i" }).Count) { $ga += "$i" } } }
+        else { foreach ($i in @($Target.ids)) { if (-not @($ua | Where-Object { $_ -ieq "$i" }).Count) { $ua += "$i" } } }
+    } else {
+        $gOut = @(& $low (@($BreakGlass.GroupIds) + @($BreakGlass.RelatedGroupIds))); $uOut = @(& $low ($BreakGlass.Accounts | ForEach-Object { $_.Id }))
+        $ga = @($ga | Where-Object { $x = $_; -not @($gOut | Where-Object { $_ -ieq $x }).Count })
+        $ua = @($ua | Where-Object { $x = $_; -not @($uOut | Where-Object { $_ -ieq $x }).Count })
+    }
+    $cond.users.excludeGroups = @($ga); $cond.users.excludeUsers = @($ua)
+    @{ Edit = [ordered]@{ conditions = $cond }; GroupsBefore = @($gb); GroupsAfter = @($ga); UsersBefore = @($ub); UsersAfter = @($ua) }
+}
+
+function Get-EpsCaBreakGlassFixPlan {
+    <#
+      READ ONLY (the web app, Admin+ to view): the plan of the one action, from the last read (eps.CaPolicy) - no Graph.
+      Rows: 'add' = an enforced policy the break-glass check names as NOT excluding the break-glass accounts (never a
+      CA095-CA099 policy); 'remove' = a CA095-CA099 policy that leaves them out. Each row is checked by the SAME plan as the
+      policy page's Edit (Get-EpsCaEditPlanFromStore: adopted, the break-glass check on the result, the CA095-CA099 rule)
+      and carries what the edit route takes (policy, expected). A row that is only refused because the policy is not
+      adopted says adoptFirst: the page then offers "Adopt and add" through the existing adopt route (a record in Entra
+      Policy Suite only - nothing in the tenant). A Microsoft-managed policy is named as such: Microsoft lets its user and
+      group exclusions be changed, and the row changes nothing else.
+      Returns @{ ok; reason; target @{ kind (group | accounts); ids; names }; rows; addCount; removeCount }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $names = Get-EpsCaNameMap -ConnectionString $ConnectionString
+    $ctx = Get-EpsCaContext -ConnectionString $ConnectionString -Names $names -NoGraph
+    $bg = $ctx.BreakGlass
+    $nm = { param($kind, $id) $n = $names["$kind|$("$id".ToLowerInvariant())"]; if ($n -and "$($n.Name)") { "$($n.Name)" } else { "$id" } }
+    $gid = @(@($bg.GroupIds) | Where-Object { $_ })[0]
+    $acc = @(@($bg.Accounts) | Where-Object { $_ -and $_.Id })
+    $target = if ($gid) { [ordered]@{ kind = 'group'; ids = @("$gid"); names = @(& $nm 'group' $gid) } }
+              elseif ($acc.Count) { [ordered]@{ kind = 'accounts'; ids = @($acc | ForEach-Object { "$($_.Id)" }); names = @($acc | ForEach-Object { "$($_.Upn)" }) } }
+    $out = [ordered]@{ ok = [bool]$target; reason = $null; target = $target; rows = @(); addCount = 0; removeCount = 0 }
+    if (-not $target) { $out.reason = 'no break-glass group or account is known from the last read - set the break-glass accounts up in this step, then Check the tenant and read the policy list again'; return $out }
+    $fmt = { param($g, $u) $p = @(); if (@($g).Count) { $p += "groups: $(@($g | ForEach-Object { & $nm 'group' $_ }) -join ', ')" }; if (@($u).Count) { $p += "users: $(@($u | ForEach-Object { & $nm 'user' $_ }) -join ', ')" }; if ($p.Count) { $p -join '; ' } else { '(none)' } }
+    $ns = Get-EpsCaBreakGlassTargetSql
+    $cand = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (50) PolicyId, DisplayName, BodyJson, 'Add' AS Act FROM eps.CaPolicy WHERE JSON_VALUE(ReviewJson, '$.breakGlass.ok') = 'false' AND ISNULL(JSON_VALUE(ReviewJson, '$.breakGlass.enforced'), 'true') <> 'false' AND $ns ORDER BY DisplayName") +
+             @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (50) PolicyId, DisplayName, BodyJson, 'Remove' AS Act FROM eps.CaPolicy WHERE NOT $ns ORDER BY DisplayName")
+    $rows = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in $cand) {
+        if (-not $r.BodyJson -or $r.BodyJson -is [DBNull]) { continue }
+        $live = "$($r.BodyJson)" | ConvertFrom-Json -AsHashtable -Depth 30
+        # a CA095-CA099 policy is a row only when it DOES leave the break-glass accounts out
+        if ($r.Act -eq 'Remove' -and -not (Test-EpsCaBreakGlassExclusion -Policy $live -BreakGlass $bg).ShouldNot) { continue }
+        $fx = Get-EpsCaBreakGlassFixEdit -Live $live -Action $r.Act -Target $target -BreakGlass $bg
+        $p = Get-EpsCaEditPlanFromStore -ConnectionString $ConnectionString -PolicyId ([guid]"$($r.PolicyId)") -Edit $fx.Edit -Mode Edit
+        $adoptFirst = [bool]($p -and -not $p.ok -and -not $p.adopted -and "$($p.reason)" -like 'only an adopted policy*')
+        $can = [bool]($p -and ($p.ok -or $adoptFirst))
+        $mm = "$($r.DisplayName)" -match '^(?i)Microsoft[- ]managed'
+        $rows.Add([ordered]@{ policyId = "$($r.PolicyId)"; displayName = "$($r.DisplayName)"; action = "$($r.Act)".ToLowerInvariant(); state = "$($live.state)"
+            adopted = [bool]($p -and $p.adopted); adoptFirst = $adoptFirst; microsoftManaged = [bool]$mm
+            excludeBefore = (& $fmt $fx.GroupsBefore $fx.UsersBefore); excludeAfter = (& $fmt $fx.GroupsAfter $fx.UsersAfter)
+            canApply = $can
+            reason = $(if (-not $p) { 'not in the last read of the policy list' } elseif (-not $can) { "$($p.reason)" } elseif ($adoptFirst) { 'not adopted yet: "Adopt and add" records it in Entra Policy Suite first (nothing in the tenant), then makes the change' } else { $null })
+            note = $(if ($mm) { 'Microsoft-managed: Microsoft lets you change its user and group exclusions - only that is changed' })
+            expected = $(if ($p) { $p.expected }); policy = $fx.Edit })
+    }
+    $out.rows = @($rows)
+    $out.addCount = @($rows | Where-Object { $_.action -eq 'add' }).Count; $out.removeCount = @($rows | Where-Object { $_.action -eq 'remove' }).Count
+    $out
 }
 
 # ---- CA-TEMPLATES (owner 2026-11-05: Templates "Side-by-side only"; "fully manageable in the gui"; "always 100% operator
@@ -796,7 +1129,7 @@ function Get-EpsCaDeployPlan {
     $plan.groups = @($gs)
     $miss = @($gs | Where-Object { $_.inTenant -eq 'missing' })
     if ($miss.Count) { $plan.notes.Add("$($miss.Count) group(s) are not in the tenant: they are created first, as v1's Initial_Setup does ($(@($miss | ForEach-Object name) -join ', ')).") }
-    if (@($gs | Where-Object { $_.inTenant -eq 'unknown' }).Count) { $plan.notes.Add('Some groups were not read yet (Conditional Access > Groups > Read the groups): the engine reads them before it deploys and creates any that are missing.') }
+    if (@($gs | Where-Object { $_.inTenant -eq 'unknown' }).Count) { $plan.notes.Add('Some groups were not read yet (Conditional Access > Groups > Create groups > Read the groups): the engine reads them before it deploys and creates any that are missing.') }
     # the break-glass check, by NAME (the engine checks it again by id on the result)
     $bgNames = @(Get-EpsCaRoleGroupNames -Role $Catalog.breakGlassGroupRole -Ctx $Ctx -Catalog $Catalog | ForEach-Object { "$_".ToLowerInvariant() })
     $acc = @($Ctx.BreakGlass.Accounts | Where-Object { $_ } | ForEach-Object { "$($_.Upn)".ToLowerInvariant() })
@@ -1034,7 +1367,8 @@ function Get-EpsCaOverview {
     # the Conditional Access page: every policy as last read with the engine's review, the adoption record, open findings
     param([Parameter(Mandatory)][string]$ConnectionString)
     $adopt = @{}; foreach ($a in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT PolicyId, Status, TemplateId, StageAtAdopt, AdoptedBy, AdoptedAtUtc, ReleasedBy, ReleasedAtUtc FROM eps.CaAdoption')) { $adopt["$($a.PolicyId)".ToLowerInvariant()] = $a }
-    $open = @{}; foreach ($f in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT PolicyId, Kind FROM eps.CaFinding WHERE Status = 'Open'")) { $k = "$($f.PolicyId)".ToLowerInvariant(); $open[$k] = @($open[$k]) + @([string]$f.Kind) | Where-Object { $_ } }
+    # BG-FINDING-EXEMPT-1 (B): an accepted finding is not an open one on the list (it shows under the "accepted" filter)
+    $open = @{}; foreach ($f in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT f.PolicyId, f.Kind FROM eps.CaFinding f WHERE f.Status = 'Open' AND NOT $(Get-EpsCaAcceptedSql 'f')")) { $k = "$($f.PolicyId)".ToLowerInvariant(); $open[$k] = @($open[$k]) + @([string]$f.Kind) | Where-Object { $_ } }
     $pol = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT PolicyId, DisplayName, State, ModifiedAtUtc, SeenAtUtc, ReviewJson FROM eps.CaPolicy ORDER BY DisplayName')
     # the MANAGED personas that take each policy now (CA-LIMITS fix 3; none = "no persona") - eps.CaPersona, never the templates
     $inPer = Get-EpsCaPolicyPersonaMap -ConnectionString $ConnectionString -Policies @($pol | ForEach-Object { [pscustomobject]@{ id = "$($_.PolicyId)".ToLowerInvariant(); displayName = "$($_.DisplayName)" } })
@@ -1045,12 +1379,20 @@ function Get-EpsCaOverview {
             PolicyId = "$($r.PolicyId)"; DisplayName = [string]$r.DisplayName; State = [string]$r.State; ModifiedAtUtc = $r.ModifiedAtUtc; SeenAtUtc = $r.SeenAtUtc
             TemplateId = $rv.templateId; Persona = $(if ($inPer[$k]) { @($inPer[$k]) -join ', ' } else { 'no persona' }); TemplateVersion = $rv.templateVersion; InLibrary = [bool]$rv.inLibrary; NameStage = $rv.nameStage; Stage = $rv.stage; StageNote = $rv.stageNote
             StageMismatch = [bool]$rv.stageMismatch; Matches = $(if ($rv.inLibrary) { [bool]$rv.matches } else { $null }); DiffCount = [int]$rv.diffCount
-            BreakGlass = $(if ($null -eq $rv.breakGlass) { 'unknown' } elseif ($rv.breakGlass.exempt) { 'exempt' } elseif ($rv.breakGlass.ok -eq $true) { 'excluded' } elseif ($rv.breakGlass.ok -eq $false -and $rv.breakGlass.enforced -eq $false) { 'off or report-only' } elseif ($rv.breakGlass.ok -eq $false) { 'MISSING' } else { 'unknown' })
+            BreakGlass = $(if ($null -eq $rv.breakGlass) { 'unknown' } elseif ($rv.breakGlass.exempt) { 'exempt' } elseif ($rv.breakGlass.ok -eq $true -and $rv.breakGlass.unreachable) { 'cannot reach them' } elseif ($rv.breakGlass.ok -eq $true) { 'excluded' } elseif ($rv.breakGlass.ok -eq $false -and $rv.breakGlass.enforced -eq $false) { 'off or report-only' } elseif ($rv.breakGlass.ok -eq $false) { 'MISSING' } else { 'unknown' })
             BreakGlassText = $(if ($rv.breakGlass) { $rv.breakGlass.text }); Hash = $rv.hash
             Adoption = $(if ($a) { [string]$a.Status } else { 'Not adopted' }); AdoptedBy = $(if ($a -and $a.Status -eq 'Adopted') { [string]$a.AdoptedBy }); AdoptedAtUtc = $(if ($a -and $a.Status -eq 'Adopted') { $a.AdoptedAtUtc })
             Findings = (@($open[$k]) | Where-Object { $_ }) -join ', '
         } })
-    $findings = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT FindingId, PolicyId, DisplayName, Kind, Detail, Status, FirstSeenUtc, LastSeenUtc, ClearedAtUtc, AlertedAtUtc FROM eps.CaFinding WHERE Status = 'Open' OR ClearedAtUtc >= DATEADD(day, -30, SYSUTCDATETIME()) ORDER BY Status DESC, LastSeenUtc DESC")
+    # BG-FINDING-EXEMPT-1 (B): each finding with the accept that holds for it now (who, until when, why) - none = not accepted
+    $findings = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query @"
+SELECT f.FindingId, f.PolicyId, f.DisplayName, f.Kind, f.Detail, f.Status, f.FirstSeenUtc, f.LastSeenUtc, f.ClearedAtUtc, f.AlertedAtUtc,
+       acc.AcceptedBy, acc.AcceptedAtUtc, acc.ExpiresAtUtc AS AcceptedUntilUtc, acc.Reason AS AcceptReason
+FROM eps.CaFinding f
+OUTER APPLY (SELECT TOP (1) a.AcceptedBy, a.AcceptedAtUtc, a.ExpiresAtUtc, a.Reason FROM eps.CaFindingAccept a JOIN eps.CaPolicy cp ON cp.PolicyId = a.PolicyId
+             WHERE $(Get-EpsCaAcceptValidSql -Accept 'a' -Policy 'cp') AND a.PolicyId = f.PolicyId AND a.Kind = f.Kind AND f.Status = 'Open' ORDER BY a.AcceptedAtUtc DESC) acc
+WHERE f.Status = 'Open' OR f.ClearedAtUtc >= DATEADD(day, -30, SYSUTCDATETIME()) ORDER BY f.Status DESC, f.LastSeenUtc DESC
+"@)
     @{ Rows = $rows; Findings = $findings }
 }
 
@@ -1182,10 +1524,258 @@ function Get-EpsCaStoredContext {
        AuthStrength = @{ FIDO = (& $set 'CA.AuthStrengthFidoName'); WHfB = (& $set 'CA.AuthStrengthWhfbName') }; NamedLocation = @{ DeniedCountries = (& $set 'CA.DeniedCountriesLocationName') } }
 }
 
+# 2.1.128 BG-ID-STORE-1 (owner hit it live 2026-12-13: "Use EPS groups" stopped on "the break-glass account(s) ... could not be
+# resolved to an id"): nothing stored eps.BreakGlassAccount.ObjectId, and the web app's plan (Get-EpsCaContext -NoGraph) reads only
+# the stored id. The stored id serves ONLY that plan (the web role has no Graph).
+# BG-ID-STORE-1 v2 (2.1.128 build (1) review A BLOCKER - a stored id must never win over the tenant): EVERY engine path reads the id
+# LIVE from Graph (Resolve-EpsBreakGlassAccountLive): an empty stored id is filled; a DIFFERENT live id (2.1.131 BG-REUSE-1) means the
+# sign-in name now belongs to another user - the stored id stays the break-glass account and a High finding is raised, until a person
+# answers it (keep, or a SuperAdmin uses the new account); a
+# 404 = no id (fail closed) and the stored id cleared; any other error = no id (fail closed), the stored id left as it is. The
+# targeting read job (TargetingSync, schedule 'every 1h', finish-based - Get-EpsDefaultJobSchedule) checks every enabled Entra
+# account each run (Update-EpsBreakGlassAccountIds) and records the last result per account (eps.UplinkState 'breakglass.idfill',
+# keyed by a hash of the user principal name - never the name), which the plan's text reads. The "within N minutes" names that
+# job's interval: keep the two in step (Test-EpsCaManage checks it).
+$script:EpsBreakGlassIdFillMinutes = 60
+$script:EpsBreakGlassFillStateName = 'breakglass.idfill'
+function Save-EpsBreakGlassAccountId {
+    # ENGINE only (its identity has UPDATE on eps.BreakGlassAccount). Stores the Entra object id Graph returned for ONE break-glass
+    # account; a row that already holds that id is not written again. Returns $true when a row changed. Not a guid = nothing written.
+    # 2.1.131 build (2) review A LOW: -OnlyIfEmpty (the live read's fill path, no stored id) writes ONLY into an empty id (WHERE ObjectId
+    # IS NULL) - an id stored meanwhile by someone else is never overwritten; other callers keep the old condition
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$UserPrincipalName, [AllowEmptyString()][string]$ObjectId, [switch]$OnlyIfEmpty)
+    $g = [guid]::Empty
+    if (-not "$UserPrincipalName".Trim() -or -not [guid]::TryParse("$ObjectId".Trim(), [ref]$g) -or $g -eq [guid]::Empty) { return $false }
+    $cond = if ($OnlyIfEmpty) { 'ObjectId IS NULL' } else { '(ObjectId IS NULL OR ObjectId <> TRY_CONVERT(UNIQUEIDENTIFIER, @id))' }
+    $n = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $g.ToString(); u = "$UserPrincipalName".Trim() } -Query @"
+UPDATE eps.BreakGlassAccount SET ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @id)
+WHERE UserPrincipalName = @u AND Directory = 'Entra' AND $cond;
+"@
+    [int]$n -gt 0
+}
+
+function Clear-EpsBreakGlassAccountId {
+    # ENGINE only. Graph answered 404 for the account: its stored id is cleared (a dead id is worse than none). Returns $true when a row changed.
+    # 2.1.131 build (3) review A LOW: only the id the caller read (-StoredId) is cleared - an id stored meanwhile is left; no id passed = nothing
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$UserPrincipalName, [AllowEmptyString()][string]$StoredId = '')
+    $sg = [guid]::Empty
+    if (-not "$UserPrincipalName".Trim() -or -not [guid]::TryParse("$StoredId".Trim(), [ref]$sg) -or $sg -eq [guid]::Empty) { return $false }
+    $n = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ u = "$UserPrincipalName".Trim(); s = $sg.ToString() } -Query @"
+UPDATE eps.BreakGlassAccount SET ObjectId = NULL
+WHERE UserPrincipalName = @u AND Directory = 'Entra' AND ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @s);
+"@
+    [int]$n -gt 0
+}
+
+function Resolve-EpsBreakGlassAccountLive {
+    <# ENGINE only (BG-ID-STORE-1 v2). ONE break-glass account's id read LIVE (GET users/<upn>?$select=id), compared with -StoredId:
+         ok       - the live id is used; when none is stored it is stored (Save-EpsBreakGlassAccountId)
+         reused   - 2.1.131 BG-REUSE-1: a stored id and a DIFFERENT live id - the stored id is used (Id) and kept, the live one is
+                    returned as NewId only; nothing is written. kept = the same, already answered with "Keep the stored account"
+         notfound - Graph answered 404 (Request_ResourceNotFound): NO id (fail closed), the stored id cleared (Clear-EpsBreakGlassAccountId)
+                    after it is kept as the account's last known id - a later DIFFERENT id is then 'reused', the same id 'ok'
+         error    - any other failure: NO id (fail closed), the stored id left as it is
+       A failed store / clear never changes the answer. Returns @{ Id; State; Changed; Message } (reused / kept: also NewId). #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$UserPrincipalName, [AllowEmptyString()][string]$StoredId = '')
+    $upn = "$UserPrincipalName".Trim()
+    # (the message never carries the account's name - Graph's error names the URL it called)
+    $first = { param($e) ((("$($e.Exception.Message)") -split "`n")[0]).Replace([uri]::EscapeDataString($upn), '<account>').Replace($upn, '<account>') }
+    $x = $null
+    try { $x = Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString($upn))?`$select=id" }
+    catch {
+        $m = & $first $_
+        # 2.1.131 (2.1.130 review low): Graph's error code field first (Test-EpsGraphNotFound), the message text only as the fallback
+        $nf = if (Get-Command Test-EpsGraphNotFound -ErrorAction SilentlyContinue) { Test-EpsGraphNotFound -ErrorRecord $_ } else { $m -match '-> 404\b' -or $m -match 'Request_ResourceNotFound' }
+        if ($nf) {
+            # 2.1.131 build (1) review A HIGH: the id cleared on a 404 is kept as the account's LAST KNOWN id ('breakglass.reuse' <upn-key>.last)
+            # BEFORE it is cleared - a later fill with a DIFFERENT id is then 'reused' (the finding), never a silent new break-glass account.
+            # Not recorded = not cleared (the id is never lost)
+            $ch = $false; $sg0 = [guid]::Empty
+            $keepOk = $true
+            if ("$StoredId".Trim() -and [guid]::TryParse("$StoredId".Trim(), [ref]$sg0) -and $sg0 -ne [guid]::Empty) {
+                try { Set-EpsBreakGlassReuseEntry -ConnectionString $ConnectionString -Key (Get-EpsBreakGlassUpnKey $upn) -Set @{ last = $sg0.ToString(); at = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') } }
+                catch { $keepOk = $false; $m = "$m; the last known id could not be recorded, so the stored id is kept ($(& $first $_))" }
+            }
+            if ($keepOk) { try { $ch = Clear-EpsBreakGlassAccountId -ConnectionString $ConnectionString -UserPrincipalName $upn -StoredId "$StoredId".Trim() } catch { $m = "$m; the stored id could not be cleared ($(& $first $_))" } }
+            return @{ Id = $null; State = 'notfound'; Changed = [bool]$ch; Message = $m }
+        }
+        return @{ Id = $null; State = 'error'; Changed = $false; Message = $m }
+    }
+    $g = [guid]::Empty
+    if (-not [guid]::TryParse("$($x.id)", [ref]$g) -or $g -eq [guid]::Empty) { return @{ Id = $null; State = 'error'; Changed = $false; Message = 'Graph answered without an id' } }
+    $id = $g.ToString(); $ch = $false; $msg = $null
+    # 2.1.131 BG-REUSE-1 (design agreed with Invardia): the STORED id is the break-glass account. A sign-in name that now answers with
+    # ANOTHER id was reused (or the account deleted and made again): the stored id stays the break-glass account ('reused' - it is
+    # never overwritten here), the new user gets nothing, and the tamper monitor raises a High finding (Invoke-EpsBreakGlassReuseCheck).
+    # 'kept' = the same mismatch a person already answered with "Keep the stored account" (eps.UplinkState 'breakglass.reuse').
+    # Only "Use the new account instead" (a SuperAdmin, Save-EpsBreakGlassReuseDecision) replaces the stored id.
+    # 2.1.131 build (1) review A HIGH: no stored id (cleared on a 404) = the account's LAST KNOWN id stands in for it; a state that
+    # cannot be read while nothing is stored = no id (fail closed: 'error'), never a silent fill
+    $key = Get-EpsBreakGlassUpnKey $upn
+    $st0 = "$StoredId".Trim(); $fromLast = $false; $ent = $null
+    # build (2) review A LOW: the state is needed unless the stored id IS the live one - when it is needed and cannot be read the answer
+    # is 'error' (no id used, held; never 'reused' and never a second finding)
+    $sgx = [guid]::Empty; $same = $st0 -and [guid]::TryParse($st0, [ref]$sgx) -and $sgx.ToString() -eq $id
+    if (-not $same) {
+        try { $ent = (Get-EpsBreakGlassReuseState -ConnectionString $ConnectionString)[$key] } catch { return @{ Id = $null; State = 'error'; Changed = $false; Message = "the break-glass answers could not be read ($(& $first $_))" } }
+    }
+    if (-not $st0 -and $ent -and "$($ent.last)") { $st0 = "$($ent.last)"; $fromLast = $true }
+    $sg = [guid]::Empty
+    if ($st0 -and [guid]::TryParse($st0, [ref]$sg) -and $sg -ne [guid]::Empty -and $sg.ToString() -ne $id) {
+        $sid = $sg.ToString()
+        $ack = [bool]($ent -and "$($ent.stored)" -eq $sid -and "$($ent.live)" -eq $id -and $ent.ack)
+        return @{ Id = $sid; NewId = $id; State = $(if ($ack) { 'kept' } else { 'reused' }); Changed = $false; FromLast = $fromLast; Message = $(if ($ack) { $null } else { 'its sign-in name now belongs to another user - the stored account stays the break-glass account' }) }
+    }
+    if ("$StoredId".Trim() -ine $id) { try { $ch = Save-EpsBreakGlassAccountId -ConnectionString $ConnectionString -UserPrincipalName $upn -ObjectId $id -OnlyIfEmpty } catch { $msg = "the id could not be stored ($(& $first $_))" } }
+    # the same id came back after a 404: stored again, the last known id is no longer needed
+    if ($fromLast -and $ch) { try { Set-EpsBreakGlassReuseEntry -ConnectionString $ConnectionString -Key $key -Clear 'last' } catch { } }
+    @{ Id = $id; State = 'ok'; Changed = [bool]$ch; Message = $msg }
+}
+
+# ---- 2.1.131 BG-REUSE-1: a break-glass account's sign-in name that now belongs to another user ----------------------------------
+# The answers people gave are kept in eps.UplinkState 'breakglass.reuse' (JSON: upn-key -> { stored; live; ack; at; last } - the key is
+# Get-EpsBreakGlassUpnKey, never the name; who answered is in the audit trail). No new table or column. "Keep the stored account" writes ack = true for exactly that
+# stored id AND that new id: a THIRD id later raises the finding again.
+$script:EpsBreakGlassReuseStateName = 'breakglass.reuse'
+function Get-EpsBreakGlassReuseState {
+    # SQL READ (engine and web). -> @{ <upn-key> = @{ stored; live; ack; at; last } } (last = the id cleared on a 404, review A HIGH). A read that fails THROWS (the caller decides).
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $out = @{}
+    $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsBreakGlassReuseStateName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n'
+    if ($v -and $v -isnot [DBNull]) { $o = "$v" | ConvertFrom-Json -AsHashtable; foreach ($k in @($o.Keys)) { $out[$k] = $o[$k] } }
+    $out
+}
+
+function Set-EpsBreakGlassReuseEntry {
+    <# ENGINE only. Changes ONE account's entry in 'breakglass.reuse' (upn-key -> { stored; live; ack; at; last }): -Set the fields
+       given (only those five names), -Clear fields, -Remove the whole entry. 2.1.131 build (1) review A LOW: the read and the write are
+       ONE transaction (the row read WITH (UPDLOCK, HOLDLOCK), changed with JSON_MODIFY, written by the MERGE) - two engine jobs never
+       lose each other's change. The key must be an upn-key (16 hex). #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Key, [hashtable]$Set = @{}, [string[]]$Clear = @(), [switch]$Remove)
+    if ($Key -cnotmatch '^[0-9a-f]{16}$') { throw 'not an account key' }
+    $p = @{ n = $script:EpsBreakGlassReuseStateName; pk = ('$."' + $Key + '"') }
+    $sb = [Text.StringBuilder]::new()
+    foreach ($f in 'stored', 'live', 'at', 'last') { if ($Set.ContainsKey($f)) { $p["v_$f"] = "$($Set[$f])"; [void]$sb.AppendLine("SET @ent = JSON_MODIFY(@ent, '$.$f', @v_$f);") } }
+    if ($Set.ContainsKey('ack')) { $p.v_ack = [bool]$Set.ack; [void]$sb.AppendLine("SET @ent = JSON_MODIFY(@ent, '$.ack', CAST(@v_ack AS BIT));") }
+    foreach ($f in @($Clear)) { if ($f -cin 'stored', 'live', 'ack', 'at', 'last') { [void]$sb.AppendLine("SET @ent = JSON_MODIFY(@ent, '$.$f', NULL);") } }
+    $put = if ($Remove) { 'SET @cur = JSON_MODIFY(@cur, @pk, NULL);' } else { "$($sb.ToString())SET @cur = JSON_MODIFY(@cur, @pk, JSON_QUERY(@ent));" }
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
+SET XACT_ABORT ON; BEGIN TRAN;
+DECLARE @cur NVARCHAR(MAX) = (SELECT Value FROM eps.UplinkState WITH (UPDLOCK, HOLDLOCK) WHERE Name = @n);
+IF @cur IS NULL OR ISJSON(@cur) = 0 SET @cur = N'{}';
+DECLARE @ent NVARCHAR(MAX) = ISNULL(JSON_QUERY(@cur, @pk), N'{}');
+$put
+MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT @n AS Name) AS s ON t.Name = s.Name
+WHEN MATCHED THEN UPDATE SET Value = @cur, UpdatedAtUtc = SYSUTCDATETIME()
+WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @cur);
+COMMIT;
+"@)
+}
+
+function Set-EpsBreakGlassCreatedId {
+    <# ENGINE only. 2.1.131 build (1) review A HIGH: the Get Started create flow (EPS-OnboardWrite) stores the id of the break-glass account
+       it has just CREATED and read back, at once - and drops the account's last known id and any answer, so a legitimate creation is
+       never a "reused sign-in name". Returns $true when the stored id changed.
+       build (3) review A LOW: when it REPLACES a different stored or last known id, the alert recipients get the same mail as "Use the new
+       account instead" (Send-EpsBreakGlassReuseMail; -By = who asked for the create). #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$UserPrincipalName, [Parameter(Mandatory)][string]$ObjectId, [string]$By = '')
+    $g = [guid]::Empty
+    if (-not [guid]::TryParse("$ObjectId".Trim(), [ref]$g) -or $g -eq [guid]::Empty) { return $false }
+    $key = Get-EpsBreakGlassUpnKey $UserPrincipalName
+    $prev = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ u = "$UserPrincipalName".Trim() } -Query "SELECT CONVERT(NVARCHAR(40), ObjectId) FROM eps.BreakGlassAccount WHERE UserPrincipalName = @u AND Directory = 'Entra'")".Trim().ToLowerInvariant()
+    if (-not $prev) { try { $e0 = (Get-EpsBreakGlassReuseState -ConnectionString $ConnectionString)[$key]; if ($e0 -and "$($e0.last)") { $prev = "$($e0.last)".ToLowerInvariant() } } catch { } }
+    $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $g.ToString(); u = "$UserPrincipalName".Trim() } -Query "UPDATE eps.BreakGlassAccount SET ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @id) WHERE UserPrincipalName = @u AND Directory = 'Entra' AND (ObjectId IS NULL OR ObjectId <> TRY_CONVERT(UNIQUEIDENTIFIER, @id))")
+    Set-EpsBreakGlassReuseEntry -ConnectionString $ConnectionString -Key $key -Remove
+    if ($prev -and $prev -ne $g.ToString() -and (Get-Command Send-EpsBreakGlassReuseMail -ErrorAction SilentlyContinue)) { [void](Send-EpsBreakGlassReuseMail -ConnectionString $ConnectionString -Upn "$UserPrincipalName".Trim() -OldId $prev -NewId $g.ToString() -By $(if ("$By".Trim()) { "$By".Trim() } else { 'Get Started (create)' }) -Reason '') }
+    $n -gt 0
+}
+
+function Get-EpsBreakGlassUpnKey {
+    # PURE. The key of an account in the 'breakglass.idfill' state: the first 16 hex of SHA-256 over the lower-case user principal name
+    param([string]$UserPrincipalName)
+    $b = [Text.Encoding]::UTF8.GetBytes("$UserPrincipalName".Trim().ToLowerInvariant())
+    (-join ([Security.Cryptography.SHA256]::HashData($b) | ForEach-Object { $_.ToString('x2') })).Substring(0, 16)
+}
+
+function Set-EpsBreakGlassFillState {
+    # ENGINE only. Records the last lookup result per account (-Results: upn-key -> ok | notfound | error) in eps.UplinkState
+    # 'breakglass.idfill' (JSON, merged with what is there; -Replace = this run's list only). At most 60 accounts kept.
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][hashtable]$Results, [switch]$Replace)
+    $cur = @{}
+    if (-not $Replace) {
+        $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsBreakGlassFillStateName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n'
+        if ($v -and $v -isnot [DBNull]) { try { $o = "$v" | ConvertFrom-Json -AsHashtable; foreach ($k in $o.Keys) { $cur[$k] = $o[$k] } } catch { $cur = @{} } }
+    }
+    $at = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    foreach ($k in $Results.Keys) { $cur[$k] = @{ s = "$($Results[$k])"; at = $at } }
+    $keep = [ordered]@{}; foreach ($k in @($cur.Keys | Sort-Object { "$($cur[$_].at)" } -Descending | Select-Object -First 60)) { $keep[$k] = $cur[$k] }
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsBreakGlassFillStateName; v = (ConvertTo-Json -InputObject $keep -Compress -Depth 3) } -Query @"
+MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT @n AS Name) AS s ON t.Name = s.Name
+WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME()
+WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);
+"@)
+}
+
+function Get-EpsBreakGlassFillView {
+    <# SQL READ (the web app's plan): what the plan says about an account with no stored id - the last lookup result per account
+       ('breakglass.idfill': upn-key -> @{ s; at }) and whether the targeting read job that fills them is switched off (the master
+       switch Platform.JobsEnabled, the job's own TargetingSync.Enabled - on by default - or its schedule row). A read that fails = nothing
+       known (the plan stays closed either way). Returns @{ States = @{ key = state }; JobOff; JobOffWhere = master | setting | schedule | '';
+       SettingLabel; SettingGroup } - build (3) review B: each cause its own way out (the setting's label and group from the catalog). #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $st = @{}; $off = $false; $where = ''
+    try {
+        $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsBreakGlassFillStateName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n'
+        if ($v -and $v -isnot [DBNull]) { $o = "$v" | ConvertFrom-Json -AsHashtable; foreach ($k in $o.Keys) { $st[$k] = "$($o[$k].s)" } }
+    } catch { $st = @{} }
+    try {
+        $master = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.JobsEnabled' -Default 'true')".Trim() -ne 'true'
+        $own = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'TargetingSync.Enabled' -Default 'true')".Trim() -ne 'true'
+        $row = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT CAST(Enabled AS INT) FROM eps.JobSchedule WHERE Job = N'TargetingSync'"
+        $where = if ($master) { 'master' } elseif ($own) { 'setting' } elseif ($null -ne $row -and $row -isnot [DBNull] -and [int]$row -eq 0) { 'schedule' } else { '' }
+        $off = [bool]$where
+    } catch { $off = $false; $where = '' }
+    $label = 'Read the targeting groups, Conditional Access and Intune assignments'; $group = 'EPS-assigned groups: read'; $master = 'Jobs run (master switch)'
+    try { $cat = Get-EpsSettingsCatalog; $e = $cat.ByKey['TargetingSync.Enabled']; if ($e -and "$($e.label)") { $label = "$($e.label)" }; $g = @($cat.Catalog.groups | Where-Object { "$($_.id)" -eq "$($e.group)" })[0]; if ($g -and "$($g.label)") { $group = "$($g.label)" }; $me = $cat.ByKey['Platform.JobsEnabled']; if ($me -and "$($me.label)") { $master = "$($me.label)" } } catch { }
+    @{ States = $st; JobOff = $off; JobOffWhere = $where; SettingLabel = $label; SettingGroup = $group; MasterLabel = $master }
+}
+
+function Update-EpsBreakGlassAccountIds {
+    <# ENGINE (the targeting read job, every run - BG-ID-STORE-1 v2, review A HIGH): EVERY enabled Entra break-glass account is read
+       live (Resolve-EpsBreakGlassAccountLive, one GET each): an empty id is set, a 404 clears it, a transient error leaves it; a
+       DIFFERENT live id is NOT stored (2.1.131 BG-REUSE-1: the sign-in name now belongs to another user - the stored id stays the
+       break-glass account; the tamper monitor raises the finding). The result per account is recorded for the plan's text (Set-EpsBreakGlassFillState -Replace).
+       Returns @{ Filled (set); Cleared; Failed (UPNs not found); Errors (UPNs with a transient error); Reused (UPNs whose name now answers with another user) }. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) })
+    $filled = 0; $cleared = 0; $failed = [System.Collections.Generic.List[string]]::new(); $errs = [System.Collections.Generic.List[string]]::new(); $reused = [System.Collections.Generic.List[string]]::new(); $res = @{}
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT UserPrincipalName, CONVERT(NVARCHAR(40), ObjectId) AS ObjectId FROM eps.BreakGlassAccount WHERE Enabled = 1 AND Directory = 'Entra'")) {
+        $upn = "$($r.UserPrincipalName)".Trim()
+        if (-not $upn) { continue }
+        $x = Resolve-EpsBreakGlassAccountLive -ConnectionString $ConnectionString -UserPrincipalName $upn -StoredId $(if ($r.ObjectId -is [string]) { "$($r.ObjectId)" } else { '' })
+        $res[(Get-EpsBreakGlassUpnKey $upn)] = $x.State
+        if ($x.State -eq 'ok') { if ($x.Changed) { $filled++ } }
+        elseif ($x.State -eq 'kept') { }   # 2.1.131 BG-REUSE-1: answered with "Keep the stored account" - the stored id is used
+        elseif ($x.State -eq 'reused') { $reused.Add($upn); & $Log 'Warning' "break-glass account (key $(Get-EpsBreakGlassUpnKey $upn)): its sign-in name now belongs to another user - the stored account stays the break-glass account, the new user gets nothing; answer it on Tamper Detection" }
+        elseif ($x.State -eq 'notfound') { $failed.Add($upn); if ($x.Changed) { $cleared++ }; & $Log 'Warning' 'a break-glass account was not found in Entra (deleted, or renamed) - its stored id is cleared; the plans that check break-glass stay stopped until it is fixed in Get Started > Break-glass accounts' }
+        else { $errs.Add($upn); & $Log 'Warning' "a break-glass account could not be read ($($x.Message)) - its stored id is left as it is; tried again next run" }
+    }
+    try { Set-EpsBreakGlassFillState -ConnectionString $ConnectionString -Results $res -Replace } catch { & $Log 'Warning' "the break-glass lookup results could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    # 2.1.131 build (3) review B BLOCKER (GUI rule 4): the reused-name finding is raised here too (hourly, the targeting read job) - also
+    # when the tamper monitor is switched off, so the hold always points to a finding that exists. The tamper run raises it as well; an
+    # open finding for the same new user is never raised twice (Invoke-EpsBreakGlassReuseCheck's own check)
+    $found = @()
+    if (Get-Command Invoke-EpsBreakGlassReuseCheck -ErrorAction SilentlyContinue) {
+        try { $rc = Invoke-EpsBreakGlassReuseCheck -ConnectionString $ConnectionString -RunId $null -FoundBy 'targetingRead'; $found = @($rc.Events); foreach ($n0 in @($rc.Notes)) { & $Log 'Info' $n0 } }
+        catch { & $Log 'Warning' "the break-glass sign-in names could not be checked for a finding ($((("$($_.Exception.Message)") -split "`n")[0])) - checked again next run" }
+    }
+    @{ Filled = $filled; Cleared = $cleared; Failed = @($failed); Errors = @($errs); Reused = @($reused); Findings = @($found) }
+}
+
 function Get-EpsCaContext {
     # the inputs the templates name, as the customer set them (Get-EpsCaStoredContext), with the break-glass group(s) and
     # accounts resolved to ids by GET. -Names gets the break-glass group(s) too. Returns @{ Method; TargetGroups; BreakGlass; AuthStrength; NamedLocation }.
-    # -NoGraph (the web app's stage plan): no lookup - the accounts' stored ids only, no break-glass group id.
+    # -NoGraph (the web app's plan ONLY - the web role has no Graph): no lookup - the accounts' stored ids only, no break-glass group id.
+    # Every engine path calls it WITHOUT -NoGraph: the accounts' ids are read live (BG-ID-STORE-1 v2).
     param([Parameter(Mandatory)][string]$ConnectionString, [hashtable]$Names = @{}, [System.Collections.Generic.List[string]]$Notes, $Catalog = (Get-EpsCaTemplateCatalog), [switch]$NoGraph)
     $note = { param($m) if ($null -ne $Notes) { $Notes.Add($m) } }
     $s = Get-EpsCaStoredContext -ConnectionString $ConnectionString
@@ -1198,6 +1788,8 @@ function Get-EpsCaContext {
         $g = if ($tg[$role]) { $tg[$role] } else { $Catalog.groupRoles[$role] }
         foreach ($n in @($g.Dynamic, $g.Assigned) | Where-Object { $_ }) { $relNames[$n] = 1; if ($role -eq $Catalog.breakGlassGroupRole) { $bgNames[$n] = 1 }; if ($role -like '*_MFA_*') { $mfaNames[$n] = 1 }; if ($role -like '*_FIDO_*') { $fidoNames[$n] = 1 } }
     }
+    # 2.1.110 gate round 4 (reviewer A, LOW 3): a configured break-glass group whose read FAILED is named here - BG-FINDING-EXEMPT-1 case (i) then gives no relief
+    $unreadBg = [System.Collections.Generic.List[string]]::new()
     $gids = [System.Collections.Generic.List[string]]::new(); $rel = [System.Collections.Generic.List[string]]::new(); $mfa = [System.Collections.Generic.List[string]]::new(); $fido = [System.Collections.Generic.List[string]]::new()
     foreach ($n in @($relNames.Keys)) {
         if ($NoGraph) {
@@ -1210,14 +1802,28 @@ function Get-EpsCaContext {
                 $Names["group|$("$($g.id)".ToLowerInvariant())"] = @{ Kind = 'group'; Name = [string]$g.displayName; Detail = $(if ($g.membershipRule) { [string]$g.membershipRule }) }
                 $rel.Add([string]$g.id); if ($bgNames.ContainsKey($n)) { $gids.Add([string]$g.id) }; if ($mfaNames.ContainsKey($n)) { $mfa.Add([string]$g.id) }; if ($fidoNames.ContainsKey($n)) { $fido.Add([string]$g.id) }
             }
-        } catch { & $note "break-glass group '$n' could not be read: $($_.Exception.Message)" }
+        } catch { $unreadBg.Add($n); & $note "break-glass group '$n' could not be read: $($_.Exception.Message)" }
     }
     $acc = [System.Collections.Generic.List[object]]::new()
+    # 2.1.128 BG-ID-STORE-1 v2 (review A BLOCKER): the web app's plan (-NoGraph) uses the stored id and says, for an account without
+    # one, what the last lookup found (Get-EpsBreakGlassFillView); EVERY engine path reads the id LIVE (Resolve-EpsBreakGlassAccountLive)
+    # - a 404 or an error = NO id (fail closed). 2.1.131 BG-REUSE-1: a sign-in name that now answers with ANOTHER id keeps the STORED id
+    # (the break-glass account) - the new user is never used until a SuperAdmin picks "Use the new account instead"
+    $fill = if ($NoGraph -and @($s.Accounts | Where-Object { -not $_.Id }).Count) { Get-EpsBreakGlassFillView -ConnectionString $ConnectionString } else { $null }
     foreach ($a in @($s.Accounts)) {
-        $id = $a.Id
-        if (-not $id -and -not $NoGraph) { try { $id = [string](Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString([string]$a.Upn))?`$select=id").id } catch { & $note "break-glass account $($a.Upn) could not be read: $($_.Exception.Message)" } }
+        $id = $a.Id; $fs = ''
+        if (-not $NoGraph) {
+            $lv = Resolve-EpsBreakGlassAccountLive -ConnectionString $ConnectionString -UserPrincipalName ([string]$a.Upn) -StoredId "$($a.Id)"
+            $id = $lv.Id; $fs = $lv.State
+            # (build (2) review A LOW: these notes reach the run log - the account by its key, never its name)
+            $bgKey = "<account $(Get-EpsBreakGlassUpnKey ([string]$a.Upn))>"
+            if ($lv.State -eq 'notfound') { & $note "break-glass account $bgKey was not found in Entra (deleted, or renamed): no id - the break-glass check cannot pass for it$(if ($a.Id) { '; its stored id is cleared' })" }
+            elseif ($lv.State -eq 'error') { & $note "break-glass account $bgKey could not be read: $($lv.Message)" }
+            elseif ($lv.Message) { & $note "break-glass account ${bgKey}: $($lv.Message)" }
+        } elseif (-not $id -and $fill) { $fs = "$($fill.States[(Get-EpsBreakGlassUpnKey ([string]$a.Upn))])" }
         if ($id) { $Names["user|$($id.ToLowerInvariant())"] = @{ Kind = 'user'; Name = [string]$a.Upn; Detail = [string]$a.Upn } }
-        $acc.Add(@{ Upn = $a.Upn; Method = $a.Method; Id = $id })
+        # Pending = the plan (-NoGraph) has no stored id for it; FillState = the last lookup (ok | notfound | error | '' = none recorded)
+        $acc.Add(@{ Upn = $a.Upn; Method = $a.Method; Id = $id; Pending = [bool]($NoGraph -and -not $id); FillState = $fs; FillJobOff = [bool]($fill -and $fill.JobOff); FillJobOffWhere = $(if ($fill) { "$($fill.JobOffWhere)" } else { '' }); FillSetting = $(if ($fill) { @{ Label = $fill.SettingLabel; Group = $fill.SettingGroup; MasterLabel = $fill.MasterLabel } }) })
     }
     if (-not $acc.Count) { & $note 'no break-glass account is configured (eps.BreakGlassAccount): the break-glass check uses the group only' }
     # 2.1.75 review A3 = B1: THE FIDO authentication strength a break-glass strength template may ask for - its name (the
@@ -1238,7 +1844,13 @@ function Get-EpsCaContext {
     $ctx.BreakGlass = @{ GroupIds = @($gids); RelatedGroupIds = @($rel); Accounts = @($acc); PilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $Names -Catalog $Catalog); MfaGroupIds = @($mfa)
                          BlockPilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $Names -Catalog $Catalog -ForBlock)
                          FidoGroupIds = @($fido); StrengthPilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $Names -Catalog $Catalog -ForStrength)
-                         FidoStrength = $(if ($fsName) { @{ Name = $fsName; Id = $fsId } }) }
+                         FidoStrength = $(if ($fsName) { @{ Name = $fsName; Id = $fsId } }); UnreadGroups = @($unreadBg) }
+    # BG-FINDING-EXEMPT-1: the groups EPS knows hold none of the break-glass accounts (the targeting snapshot; none = stricter)
+    # 2.1.110 review round 1 (HIGH 1): the members of the break-glass groups EPS knows completely - a named user or a group
+    # holding one of them can reach the break-glass accounts; a break-glass group not known completely = no relief
+    $ctx.BreakGlass.GroupMembers = Get-EpsCaKnownGroupMembers -ConnectionString $ConnectionString -GroupIds @($rel)
+    $bgMem = @(foreach ($k in @($ctx.BreakGlass.GroupMembers.Keys)) { @($ctx.BreakGlass.GroupMembers[$k]) })
+    $ctx.BreakGlass.ClearGroupIds = @(Get-EpsCaBreakGlassClearGroups -ConnectionString $ConnectionString -AccountIds @(@($acc | Where-Object { $_.Id } | ForEach-Object { "$($_.Id)" }) + @($bgMem)))
     $ctx
 }
 
@@ -1310,6 +1922,76 @@ COMMIT;
 '@)
 }
 
+# ---- BG-FINDING-EXEMPT-1 (B) (owner 2026-12-09 "yes C"): a SuperAdmin ACCEPTS one break-glass finding - a reason, 90 days,
+# audited (ca.finding.accept). It is a RECORD in eps.CaFindingAccept: nothing in the tenant changes and the finding row stays.
+# An accept holds only for the policy AS IT WAS when accepted (its body hash) and only inside its 90 days: a changed policy or
+# the end of the 90 days ends it by itself, and the finding is shown and alerted again.
+$script:EpsCaAcceptDays = 90
+$script:EpsCaAcceptKinds = @('BreakGlass')
+function Get-EpsCaAcceptValidSql {
+    # the SQL condition "this accept (alias -Accept) holds now" against the policy's last read (alias -Policy, eps.CaPolicy)
+    param([string]$Accept = 'a', [string]$Policy = 'cp')
+    "$Accept.EndedAtUtc IS NULL AND $Accept.ExpiresAtUtc > SYSUTCDATETIME() AND $Accept.PolicyHash = JSON_VALUE($Policy.ReviewJson, '`$.hash')"
+}
+function Get-EpsCaAcceptedSql {
+    # the SQL condition "this finding (alias -Finding, eps.CaFinding) is accepted now"
+    param([string]$Finding = 'f')
+    "EXISTS (SELECT 1 FROM eps.CaFindingAccept a JOIN eps.CaPolicy cp ON cp.PolicyId = a.PolicyId WHERE a.PolicyId = $Finding.PolicyId AND a.Kind = $Finding.Kind AND $(Get-EpsCaAcceptValidSql -Accept 'a' -Policy 'cp'))"
+}
+
+function Save-EpsCaFindingAccept {
+    <# The ENGINE (POST /api/capolicies/findings/{id}/accept, a SuperAdmin's signed request): records the accept of ONE open
+       break-glass finding for the policy as it is in the last read (-Expected = the review hash the person saw; a newer read
+       is refused), valid 90 days. A reason is required. Journaled. NOTHING in the tenant changes.
+       -> @{ Result = ok | missing | notkind | changed | already | refused; Reason; After } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][long]$FindingId, [string]$Expected, [Parameter(Mandatory)][string]$Actor, [string]$Reason)
+    if (-not "$Reason".Trim()) { $Reason = 'no reason given' }   # 2.1.111 NO-REASON-1 (owner 2026-12-09): a reason is never required; the audit stores "no reason given"
+    # 2.1.110 review round 1 (LOW 10): the hash the person saw is REQUIRED - without it the accept could cover a policy body nobody looked at
+    if (-not "$Expected".Trim()) { return @{ Result = 'refused'; Reason = 'the version of the policy you looked at is missing - reload the page and accept again' } }
+    $f = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = $FindingId } -Query "SELECT f.FindingId, f.PolicyId, f.DisplayName, f.Kind, f.Status, JSON_VALUE(p.ReviewJson, '`$.hash') AS PolicyHash FROM eps.CaFinding f LEFT JOIN eps.CaPolicy p ON p.PolicyId = f.PolicyId WHERE f.FindingId = @i")[0]
+    if (-not $f -or "$($f.Status)" -ne 'Open') { return @{ Result = 'missing'; Reason = 'no such open finding (it may have been cleared - reload the page)' } }
+    if ("$($f.Kind)" -notin $script:EpsCaAcceptKinds) { return @{ Result = 'notkind'; Reason = 'only a break-glass finding can be accepted' } }
+    $hash = if ($f.PolicyHash -is [string]) { "$($f.PolicyHash)" } else { '' }
+    if (-not $hash) { return @{ Result = 'missing'; Reason = 'the policy is not in the last read of the policy list (read it again)' } }
+    if ("$Expected".Trim() -ne $hash) { return @{ Result = 'changed'; Reason = 'the policy changed since you looked at it (a newer read of the tenant) - reload and look again' } }
+    $cur = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ p = [guid]"$($f.PolicyId)"; k = "$($f.Kind)" } -Query "SELECT TOP (1) a.AcceptedBy FROM eps.CaFindingAccept a JOIN eps.CaPolicy cp ON cp.PolicyId = a.PolicyId WHERE a.PolicyId = @p AND a.Kind = @k AND $(Get-EpsCaAcceptValidSql -Accept 'a' -Policy 'cp')")[0]
+    if ($cur) { return @{ Result = 'already'; Reason = "the finding is accepted already (by $($cur.AcceptedBy))" } }
+    $until = [datetime]::UtcNow.AddDays($script:EpsCaAcceptDays)
+    $rs = "$Reason".Trim(); if ($rs.Length -gt 400) { $rs = $rs.Substring(0, 400) }
+    $after = [ordered]@{ findingId = $FindingId; policyId = "$($f.PolicyId)"; displayName = "$($f.DisplayName)"; kind = "$($f.Kind)"; policyHash = $hash; acceptedBy = $Actor; untilUtc = $until.ToString('o'); reason = $rs }
+    $p = @{ p = [guid]"$($f.PolicyId)"; k = "$($f.Kind)"; n = "$($f.DisplayName)"; h = $hash; by = $Actor; rs = $rs; u = $until } +
+         (New-EpsJournalParameters -Actor $Actor -Entity 'CaFindingAccept' -Key "$($f.PolicyId)|$($f.Kind)" -Action 'Create' -Before $null -After ($after | ConvertTo-Json -Compress))
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
+SET XACT_ABORT ON; BEGIN TRAN;
+INSERT INTO eps.CaFindingAccept (PolicyId, Kind, DisplayName, PolicyHash, Reason, AcceptedBy, ExpiresAtUtc) VALUES (@p, @k, @n, @h, @rs, @by, @u);
+$(Get-EpsJournalSql)
+COMMIT;
+"@)
+    @{ Result = 'ok'; After = $after }
+}
+
+function Update-EpsCaFindingAccepts {
+    <# The ENGINE, inside the monitor check: every accept that has not ended is ENDED when its policy changed since (another body
+       hash in this read) or its 90 days are over - recorded with why, and the finding (still open) is alerted again. A policy not
+       in this read is left as it is (judged at the next read that has it). Returns the number ended. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Policies = @())
+    $byId = @{}; foreach ($p in @($Policies)) { $byId["$($p.id)".ToLowerInvariant()] = $p }
+    $ended = 0
+    foreach ($a in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT AcceptId, PolicyId, Kind, PolicyHash, ExpiresAtUtc FROM eps.CaFindingAccept WHERE EndedAtUtc IS NULL')) {
+        $p = $byId["$($a.PolicyId)".ToLowerInvariant()]
+        $why = if ([datetime]$a.ExpiresAtUtc -le [datetime]::UtcNow) { "the $script:EpsCaAcceptDays days ended" } elseif ($p -and (Get-EpsCaBodyHash $p) -ne "$($a.PolicyHash)") { 'the policy changed since it was accepted' } else { '' }
+        if (-not $why) { continue }
+        $ended++
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = [long]$a.AcceptId; w = $why; p = [guid]"$($a.PolicyId)"; k = "$($a.Kind)" } -Query @'
+SET XACT_ABORT ON; BEGIN TRAN;
+UPDATE eps.CaFindingAccept SET EndedAtUtc = SYSUTCDATETIME(), EndedWhy = @w WHERE AcceptId = @i AND EndedAtUtc IS NULL;
+UPDATE eps.CaFinding SET AlertedAtUtc = NULL WHERE PolicyId = @p AND Kind = @k AND Status = 'Open';
+COMMIT;
+'@)
+    }
+    $ended
+}
+
 function Invoke-EpsCaMonitorCheck {
     <#
       CA.Monitoring.Enabled (off by default): for every ADOPTED policy - Drift (its body differs from the body recorded at
@@ -1319,7 +2001,7 @@ function Invoke-EpsCaMonitorCheck {
       Returns @{ Enabled; Adopted; Open; New; Mail }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Policies = @(), [hashtable]$Reviews = @{}, [hashtable]$Names = @{}, [string]$Version = '2.0.0', [scriptblock]$Log = { param($l, $m) })
-    if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.Monitoring.Enabled' -Default 'false')" -ne 'true') { return @{ Enabled = $false } }
+    if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.Monitoring.Enabled' -Default 'true')" -ne 'true') { return @{ Enabled = $false } }
     $byId = @{}; foreach ($p in @($Policies)) { $byId["$($p.id)".ToLowerInvariant()] = $p }
     $now = @{}   # "<policyId>|<kind>" -> @{ Detail; Json; Hash }
     $reviewFailed = 0   # adopted policies whose review failed this run (eps-rule-0102 even without an open finding)
@@ -1370,6 +2052,9 @@ function Invoke-EpsCaMonitorCheck {
         }
     }
     if ($kept) { & $Log 'Warning' "eps-rule-0102: $kept open finding(s) could not be checked this run - kept, not cleared ($(@($notChecked.Values | Select-Object -Unique -First 3) -join '; '))" }
+    # BG-FINDING-EXEMPT-1 (B): an accept ends by itself when its policy changed or its 90 days are over - the finding is alerted again
+    try { $acEnded = Update-EpsCaFindingAccepts -ConnectionString $ConnectionString -Policies $Policies; if ($acEnded) { & $Log 'Warning' "CA monitor: $acEnded accepted finding(s) came back (the policy changed, or the $script:EpsCaAcceptDays days ended)" } }
+    catch { & $Log 'Warning' "CA monitor: the accepted findings could not be checked this run: $((("$($_.Exception.Message)") -split "`n")[0])" }
     foreach ($key in @($open.Keys | Where-Object { -not $now.ContainsKey($_) -and -not $notChecked.ContainsKey($_) })) {
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [long]$open[$key].FindingId } -Query "UPDATE eps.CaFinding SET Status = 'Cleared', ClearedAtUtc = SYSUTCDATETIME() WHERE FindingId = @id AND Status = 'Open'")
     }
@@ -1383,7 +2068,8 @@ function Send-EpsCaMonitorAlert {
     # ONE mail for the open findings not alerted yet (MAIL-1 / MAIL-3, the tamper alert's pattern); each is alerted once,
     # a failed send is tried again by the next run. Never throws. Returns @{ Findings; Sent; Reason }.
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version = '2.0.0')
-    $open = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT FindingId, DisplayName, Kind, Detail, FirstSeenUtc FROM eps.CaFinding WHERE Status = 'Open' AND AlertedAtUtc IS NULL ORDER BY CASE Kind WHEN 'BreakGlass' THEN 0 WHEN 'Missing' THEN 1 ELSE 2 END, FirstSeenUtc")
+    # BG-FINDING-EXEMPT-1 (B): an accepted finding is not alerted while its accept holds
+    $open = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT f.FindingId, f.DisplayName, f.Kind, f.Detail, f.FirstSeenUtc FROM eps.CaFinding f WHERE f.Status = 'Open' AND f.AlertedAtUtc IS NULL AND NOT $(Get-EpsCaAcceptedSql 'f') ORDER BY CASE f.Kind WHEN 'BreakGlass' THEN 0 WHEN 'Missing' THEN 1 ELSE 2 END, f.FirstSeenUtc")
     if (-not $open.Count) { return @{ Findings = 0; Sent = $false; Reason = 'nothing new to alert' } }
     $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
     $bg = @($open | Where-Object { $_.Kind -ne 'Drift' }).Count

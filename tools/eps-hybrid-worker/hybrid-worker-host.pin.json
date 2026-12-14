@@ -1,0 +1,11 @@
+{
+  "_about": "HYBRID-WORKER-1 (framework, Invardia 2026-11-29): the shared hybrid worker host scripts (published by Invardia at https://invardia.com/support/hybrid-worker/, owned by PIM) that this Entra Policy Suite release points to. Each product's install layer pins the host version and the SHA-256 of each script; the docs link exactly these. A newer host version is taken only by a new Entra Policy Suite release that changes this file.",
+  "version": "1.1.1",
+  "baseUrl": "https://invardia.com/support/hybrid-worker/",
+  "scripts": {
+    "New-HybridWorkerHost.ps1": "baec0fecb31f520a4e52d107c2eb23993d0ed761c6d47df2e37227363a326b69",
+    "Join-HybridWorkerHost.ps1": "2c9bc7256a3525380a8a1c3e63b3f4ab940433dd5facf65fac78d52677c2d580",
+    "Set-HybridWorkerHostPeering.ps1": "8a40c9bb3adfe5eec22ff311595089cfcb85a32e68204a51de2b11d3d2cd18d0",
+    "Set-HybridWorkerHostEgress.ps1": "faae7eeb367e98c6b710a09699540b151c93a49571fbca7ad18eab36db1129e6"
+  }
+}

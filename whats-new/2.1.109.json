@@ -1,0 +1,22 @@
+{
+  "version": "2.1.109",
+  "date": "2026-12-08",
+  "type": "feature",
+  "summary": "Mails for held runs and unusual numbers are on by default, and a named location that is too large for Microsoft is reported clearly.",
+  "new": [
+    {
+      "title": "Held-run and data quality mails on by default",
+      "text": "The mail when a guard holds a run and the daily Data quality alert mail are now on by default. You can switch each off in Settings."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Named location too large",
+      "text": "A service tag with more IP ranges than Microsoft allows in one named location is no longer sent. Its named location keeps its ranges, and the run says which tag to replace with a smaller one."
+    },
+    {
+      "title": "Clearer error codes",
+      "text": "A failed named-location write and a job that could not be started now have their own error codes with what to do, instead of an unclassified error."
+    }
+  ]
+}

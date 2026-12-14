@@ -161,8 +161,10 @@ function Get-EpsOnboardPreviewState {
     #>
     param([Parameter(Mandatory)][string]$ConnectionString)
     $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Step, Item, State FROM eps.OnboardingCheck')
-    $st = @{}; foreach ($r in $rows) { $st["$($r.Step)|$($r.Item)"] = "$($r.State)" }
-    $found = { param($k) switch ($st[$k]) { 'missing' { $false } { $_ -in 'ok', 'check' } { $true } default { $null } } }
+    # 2.1.114: the keys lower-case on both sides - a break-glass UPN stored in another case than the check's item key is the
+    # same account (UPNs are case-insensitive in Entra)
+    $st = @{}; foreach ($r in $rows) { $st["$($r.Step)|$($r.Item)".ToLowerInvariant()] = "$($r.State)" }
+    $found = { param($k) switch ($st["$k".ToLowerInvariant()]) { 'missing' { $false } { $_ -in 'ok', 'check' } { $true } default { $null } } }
     $acc = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT UserPrincipalName, DisplayName FROM eps.BreakGlassAccount WHERE Directory = 'Entra' AND Enabled = 1 ORDER BY UserPrincipalName" | ForEach-Object {
         @{ Upn = "$($_.UserPrincipalName)"; DisplayName = $(if ($_.DisplayName -isnot [DBNull]) { "$($_.DisplayName)" }); Found = (& $found "breakglass|account:$("$($_.UserPrincipalName)")") } })
     @{ Strengths = @{ FIDO = @{ Found = (& $found 'auth|strength:FIDO') }; WHfB = @{ Found = (& $found 'auth|strength:WHfB') } }
@@ -183,4 +185,70 @@ function Get-EpsServiceTagChange {
     if (($f -join ',') -ne ($c -join ',')) { $plus = @($f | Where-Object { $c -notcontains $_ }).Count; $minus = @($c | Where-Object { $f -notcontains $_ }).Count; return @{ Write = $true; Reason = "changed: $plus added, $minus gone ($($f.Count) prefixes)"; Prefixes = $f } }
     if (-not $LocationExists) { return @{ Write = $true; Reason = "the named location is missing in the tenant - made again ($($f.Count) prefixes)"; Prefixes = $f } }
     @{ Write = $false; Reason = "no change ($($f.Count) prefixes)"; Prefixes = $f }
+}
+
+# ==== 2.1.110 NL-ID-1 (owner 2026-12-09 "can you fix it", eps-rule-0106 name-taken): which ONE location of a service tag's name is
+# Entra Policy Suite's, and the duplicates a SuperAdmin may remove (pure + SQL reads; the writes are in EPS-OnboardWrite.ps1)
+function Get-EpsNamedLocationUse {
+    # PURE. Conditional Access policies (Graph) -> @{ <location id, lower case> = @(the policy names that include / exclude it) }
+    param([object[]]$Policies = @())
+    $u = @{}
+    foreach ($p in @($Policies | Where-Object { $_ })) {
+        $l = $p.conditions.locations
+        foreach ($x in @(@($l.includeLocations) + @($l.excludeLocations) | Where-Object { "$_" -match '^[0-9a-fA-F-]{36}$' })) {
+            $k = "$x".ToLowerInvariant(); if (-not $u.ContainsKey($k)) { $u[$k] = [System.Collections.Generic.List[string]]::new() }
+            if (-not $u[$k].Contains("$($p.displayName)")) { $u[$k].Add("$($p.displayName)") }
+        }
+    }
+    $u
+}
+
+function Select-EpsNamedLocationTarget {
+    <# PURE. The ONE named location the service-tag job keeps for -Name: the one whose id it stored (-StoredId) first; else the one
+       of that name; on a name clash the one a Conditional Access policy uses when exactly one is used (-UsedBy: Get-EpsNamedLocationUse),
+       else the OLDEST (createdDateTime). The others of that name are duplicates (each with the policies that use it). A clash with
+       the policies not readable (-UseUnread) is refused - nothing is guessed. -> @{ Pick; How; Duplicates; Refused } #>
+    param([Parameter(Mandatory)][string]$Name, [object[]]$Locations = @(), [string]$StoredId, [hashtable]$UsedBy = @{}, [switch]$UseUnread)
+    $same = @($Locations | Where-Object { $_ -and "$($_.displayName)" -eq $Name })
+    $byId = if ($StoredId) { @($Locations | Where-Object { $_ -and "$($_.id)" -ieq $StoredId })[0] }
+    $pick = $null; $how = ''
+    if ($byId) { $pick = $byId; $how = 'its stored id' }
+    elseif ($same.Count -eq 0) { return @{ Pick = $null; How = 'create'; Duplicates = @(); Refused = '' } }
+    elseif ($same.Count -eq 1) { $pick = $same[0]; $how = 'its name' }
+    elseif ($UseUnread) { return @{ Pick = $null; How = ''; Duplicates = @(); Refused = "$($same.Count) named locations have the name $Name and the Conditional Access policies could not be read to see which one is used" } }
+    else {
+        # (@($null).Count is 1 in PowerShell - an unused location has NO key, so test the key and the list, never @() of the lookup)
+        $used = @($same | Where-Object { $k = "$($_.id)".ToLowerInvariant(); $UsedBy.ContainsKey($k) -and @($UsedBy[$k] | Where-Object { $_ }).Count -gt 0 })
+        if ($used.Count -eq 1) { $pick = $used[0]; $how = 'the one a policy uses' }
+        else { $pick = @($same | Sort-Object { $d = [datetime]::MaxValue; if ("$($_.createdDateTime)") { try { $d = ([datetime]$_.createdDateTime).ToUniversalTime() } catch { } }; $d }, { "$($_.id)" })[0]; $how = 'the oldest' }
+    }
+    $dups = @($same | Where-Object { "$($_.id)" -ine "$($pick.id)" } | ForEach-Object {
+        [ordered]@{ id = "$($_.id)"; displayName = "$($_.displayName)"; createdDateTime = "$($_.createdDateTime)"; usedBy = @(if ($UseUnread) { } else { @($UsedBy["$($_.id)".ToLowerInvariant()] | Where-Object { $_ }) }); usedKnown = -not $UseUnread } })
+    @{ Pick = $pick; How = $how; Duplicates = $dups; Refused = '' }
+}
+
+function Get-EpsNamedLocationRows {
+    # SQL READ (GET /api/namedlocations): each service-tag named location with the id Entra Policy Suite keeps and its duplicates
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Tag, DisplayName, LocationId, HowMatched, DuplicatesJson, MatchedAtUtc FROM eps.NamedLocationId ORDER BY DisplayName' | ForEach-Object {
+        $d = @(if ($_.DuplicatesJson -is [string] -and "$($_.DuplicatesJson)") { try { "$($_.DuplicatesJson)" | ConvertFrom-Json } catch { } })
+        [pscustomobject]@{ tag = "$($_.Tag)"; name = "$($_.DisplayName)"; locationId = "$($_.LocationId)"; how = "$($_.HowMatched)"; matchedAtUtc = $_.MatchedAtUtc
+            duplicates = @($d | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ id = "$($_.id)"; createdDateTime = "$($_.createdDateTime)"; usedBy = @($_.usedBy | Where-Object { $_ }); usedKnown = ($_.usedKnown -ne $false) } }) } })
+}
+
+function Get-EpsNamedLocationDuplicatePlan {
+    <# SQL READ (the web's plan AND the engine's check again). "Remove duplicate ..." of ONE location (-LocationId): it must be listed as
+       a duplicate of a service-tag location (never the one Entra Policy Suite keeps), and no Conditional Access policy used it in the
+       last read. -> @{ Ok; Reasons; Tag; Name; KeptId; Expected; Summary } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$LocationId)
+    $id = "$LocationId".ToLowerInvariant(); $why = [System.Collections.Generic.List[string]]::new()
+    $row = $null; $dup = $null
+    if ($id -match '^[0-9a-f-]{36}$') { foreach ($r in @(Get-EpsNamedLocationRows -ConnectionString $ConnectionString)) { $x = @($r.duplicates | Where-Object { "$($_.id)" -ieq $id })[0]; if ($x) { $row = $r; $dup = $x; break } } }
+    if (-not $row) { $why.Add('not a duplicate of a service-tag named location in the last run - run the named-locations job again') }
+    elseif ("$($row.locationId)" -ieq $id) { $why.Add('this is the location Entra Policy Suite keeps - never removed here') }
+    elseif (-not $dup.usedKnown) { $why.Add('the last run could not read which policies use it - run the named-locations job again') }
+    elseif (@($dup.usedBy).Count) { $why.Add("used by $(@($dup.usedBy) -join ', ') - a location a policy uses is never removed here") }
+    @{ Ok = -not $why.Count; Reasons = @($why); Tag = $(if ($row) { $row.tag }); Name = $(if ($row) { $row.name }); KeptId = $(if ($row) { $row.locationId }); Id = $id; Created = $(if ($dup) { $dup.createdDateTime })
+       Expected = $(if ($row) { ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("nldup|$id|$($row.name)|$($row.locationId)"))).Replace('-', '').Substring(0, 24).ToLowerInvariant()) } else { '' })
+       Summary = $(if ($row) { "Removes the duplicate named location $($row.name) ($id, made $($dup.createdDateTime)). Entra Policy Suite keeps $($row.locationId)." } else { '' }) }
 }

@@ -1,0 +1,707 @@
+# EntraPolicySuite -- Targeting Packages: switch Dynamic -> Assigned, rollback, and Intune assignments (TARGETING-ADJUSTMENTS
+# v5 Principle 0, items 12, 13, 14, 28, 34; build spec "Switch workflow", "Intune view and linking wizard").
+#
+#   Principle 0 (owner 2026-12-06): "all changes are contolled by operator actions. nothing gets impemented automticaly by
+#   an engine of these major changes like changing ca policies or intune policies". So every function here that changes a
+#   CA policy or an Intune assignment runs ONLY from an operator's signed request (eps.JobRequest, Job TargetingSwitch),
+#   applied by the engine; nothing here is called by a schedule, a monitor or an automatic rollback (item 28 DROPPED).
+#   Red parity after a switch only PRE-FILLS a rollback for an operator to sign (New-EpsTgtRollbackDraft).
+#
+#   Every write uses the stage-move pattern (item 13): read live -> refuse when it changed since the preview (-Expected) ->
+#   backup -> write -> read back -> compensate on failure. A CA policy is changed through Invoke-EpsTgtCaSlotSwap in
+#   EPS-CaWrite.ps1 (the engine-only file that holds every Conditional Access write), which goes through the CA edit path.
+#   An Intune write needs a per-operation delegated grant (owner item 34: Intune write rights are never standing): without
+#   one the request is kept as "needs delegation", prepared, and nothing is written.
+#
+#   Both directions (TGT-SWITCH-MENU-1, 2.1.99, owner 2026-12-07 "chg the targetting here t the available groups (dynamics and
+#   assinged) if both exist"): a switch replaces the group in one slot by its TWIN of the other type - Dynamic -> Assigned, or
+#   back, Assigned -> Dynamic - through the same request, preview, rules and stage-move write; nothing here assumes a side.
+#
+#   Web side (no Graph, no write outside EPS's SQL): Get-EpsTgtSwitchPreview -FromSnapshot, New-EpsTgtSwitchRequest,
+#   New-EpsTgtIntuneAssignRequest, Approve-EpsTgtSwitchRequest. Engine side: Invoke-EpsTgtSwitch, Invoke-EpsTgtRollback,
+#   Invoke-EpsTgtIntuneAssign (all through Invoke-EpsTgtSwitchJob).
+
+Set-StrictMode -Off
+
+$script:EpsTgtParity = @{ GreenPercent = 2; GreenAbsolute = 2; YellowPercent = 5 }   # spec "Parity check" defaults
+# Intune collections EPS can assign: the path, the assign body's key, the right a write needs
+$script:EpsTgtIntuneCollections = @{
+    configurationPolicies     = @{ Path = 'beta/deviceManagement/configurationPolicies'; Key = 'assignments'; Right = 'DeviceManagementConfiguration.ReadWrite.All' }
+    deviceConfigurations      = @{ Path = 'beta/deviceManagement/deviceConfigurations'; Key = 'assignments'; Right = 'DeviceManagementConfiguration.ReadWrite.All' }
+    deviceCompliancePolicies  = @{ Path = 'beta/deviceManagement/deviceCompliancePolicies'; Key = 'assignments'; Right = 'DeviceManagementConfiguration.ReadWrite.All' }
+    intents                   = @{ Path = 'beta/deviceManagement/intents'; Key = 'assignments'; Right = 'DeviceManagementConfiguration.ReadWrite.All' }
+    deviceManagementScripts   = @{ Path = 'beta/deviceManagement/deviceManagementScripts'; Key = 'deviceManagementScriptAssignments'; Right = 'DeviceManagementConfiguration.ReadWrite.All' }
+    deviceHealthScripts       = @{ Path = 'beta/deviceManagement/deviceHealthScripts'; Key = 'deviceHealthScriptAssignments'; Right = 'DeviceManagementConfiguration.ReadWrite.All' }
+    deviceEnrollmentConfigurations = @{ Path = 'beta/deviceManagement/deviceEnrollmentConfigurations'; Key = 'enrollmentConfigurationAssignments'; Right = 'DeviceManagementServiceConfig.ReadWrite.All' }
+    mobileApps                = @{ Path = 'beta/deviceAppManagement/mobileApps'; Key = 'mobileAppAssignments'; Right = 'DeviceManagementApps.ReadWrite.All' }
+}
+$script:EpsTgtIncludeType = '#microsoft.graph.groupAssignmentTarget'
+$script:EpsTgtExcludeType = '#microsoft.graph.exclusionGroupAssignmentTarget'
+# CORE's eps.TgtSwitch (sql/eps-schema.sql v49) read in this file's words: Kind = CA | Intune | IntuneAssign (the row's
+# TargetKind, or IntuneAssign), Action = switch | rollback | assign (the row's Kind), the group / text / rollback columns
+$script:EpsTgtSwitchCols = "SwitchId, CASE WHEN Kind = N'IntuneAssign' THEN N'IntuneAssign' ELSE TargetKind END AS Kind, CASE Kind WHEN N'Rollback' THEN N'rollback' WHEN N'IntuneAssign' THEN N'assign' WHEN N'GroupCreate' THEN N'create' ELSE N'switch' END AS Action, PackageId, TargetId, TargetType, TargetName, Slot, CONVERT(NVARCHAR(36), FromObjectId) AS FromGroupId, CONVERT(NVARCHAR(36), ToObjectId) AS ToGroupId, FilterId, FilterMode, ExpectedHash, RequestJson, BeforeJson, AfterJson, Status, ResultText AS StatusText, RequestedBy, ApprovedBy, Reason, RollbackOfId AS RollbackOf, RequestedAtUtc AS CreatedAtUtc, AppliedAtUtc"
+
+# ---- the feature switches (review M item 1): a switched-off feature refuses at the click AND in the engine ------------------
+function Get-EpsTgtFeatureOff {
+    <#
+      $null while -Key (TargetingSwitch.Enabled off by default; TargetingReports.Enabled on by default since 2.1.103 DEFAULTS-ON-1) is on, else the plain text
+      "<What> is switched off - switch it on in Settings > <the feature's settings group>" (the words of Get-EpsSwitchedOffText,
+      EPS-SqlStore.ps1). A setting that cannot be read = off (fail closed). Used by the web's click check, the bridge and the
+      engine's own entry points.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('TargetingSwitch.Enabled', 'TargetingReports.Enabled')][string]$Key, [string]$What)
+    $on = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $Key -Default $(if ($Key -eq 'TargetingReports.Enabled') { 'true' } else { 'false' }))" -eq 'true' } catch { $false }   # 2.1.103 DEFAULTS-ON-1: the reports are on by default, the switch job stays off
+    if ($on) { return $null }
+    $where = if ($Key -eq 'TargetingSwitch.Enabled') { 'Settings > EPS-assigned groups: switch and Intune links' } else { 'Settings > EPS-assigned groups: reports' }
+    if (Get-Command Get-EpsSwitchedOffText -ErrorAction SilentlyContinue) { $t = "$(Get-EpsSwitchedOffText -Key $Key)"; if ($t -match ' - switch (?:it|them) on in (Settings > .+)$') { $where = $Matches[1] } }
+    if (-not $What) { $What = if ($Key -eq 'TargetingSwitch.Enabled') { 'Switching, rolling back and linking Intune objects' } else { 'Making and mailing the targeting reports' } }
+    "$What is switched off - switch it on in $where"
+}
+
+# ---- parity (item 12) - PURE ------------------------------------------------------------------------------------------------
+function Get-EpsTgtParity {
+    <#
+      PURE. Member-level parity of a Dynamic group and its Assigned twin: missing (in the Dynamic, not in the Assigned) and
+      extra (the other way), by id with names; the colour by the spec's defaults (green within 2 % or 2 members, yellow up
+      to 5 %, red above); expected 0 handled; a paused / errored Dynamic group is never green. -From / -To: @(@{ Id; Name; Type }).
+    #>
+    param([object[]]$From = @(), [object[]]$To = @(), [string]$ProcessingState = 'On', $Thresholds = $script:EpsTgtParity)
+    $f = @{}; foreach ($m in $From) { if ($m) { $f["$($m.Id)".ToLowerInvariant()] = $m } }
+    $t = @{}; foreach ($m in $To) { if ($m) { $t["$($m.Id)".ToLowerInvariant()] = $m } }
+    $missing = @(foreach ($k in $f.Keys) { if (-not $t.ContainsKey($k)) { $f[$k] } })
+    $extra = @(foreach ($k in $t.Keys) { if (-not $f.ContainsKey($k)) { $t[$k] } })
+    $diff = $missing.Count + $extra.Count; $base = [math]::Max($f.Count, $t.Count)
+    $pct = if ($base) { 100.0 * $diff / $base } else { 0 }
+    $colour = if ($diff -le $Thresholds.GreenAbsolute -or $pct -le $Thresholds.GreenPercent) { 'green' } elseif ($pct -le $Thresholds.YellowPercent) { 'yellow' } else { 'red' }
+    if ("$ProcessingState" -and "$ProcessingState" -notin 'On', 'Evaluated', '') { $colour = $(if ($colour -eq 'green') { 'yellow' } else { $colour }) }
+    $types = @(@($From + $To) | Where-Object { $_ } | ForEach-Object { "$($_.Type)" } | Where-Object { $_ -in 'user', 'device' } | Select-Object -Unique)
+    @{ Colour = $colour; Missing = $missing; Extra = $extra; Percent = [math]::Round($pct, 2); FromCount = $f.Count; ToCount = $t.Count; Mixed = ($types.Count -gt 1) }
+}
+
+function Test-EpsTgtSwitchRules {
+    <#
+      PURE. May this switch go ahead? Exclude slot: ZERO missing (nobody may lose an exclusion). Include slot: green parity.
+      CA: a group holding users AND devices is never linked to CA (item 14). Returns @{ Ok; Reasons }.
+    #>
+    param([Parameter(Mandatory)]$Parity, [ValidateSet('include', 'exclude')][string]$Slot, [ValidateSet('CA', 'Intune')][string]$Kind)
+    # TGT-SWITCH-MENU-1 (2.1.99): the same rules both ways - Dynamic -> Assigned and back (Assigned -> Dynamic); -Parity is
+    # always "the group in the slot now" (From) against "the group that replaces it" (To)
+    $r = [System.Collections.Generic.List[string]]::new()
+    if ($Slot -eq 'exclude' -and @($Parity.Missing).Count) { $r.Add("$(@($Parity.Missing).Count) member(s) of the group in the slot now are not in the group that replaces it - an exclude slot needs zero missing: $(@($Parity.Missing | Select-Object -First 10 | ForEach-Object { if ($_.Name) { "$($_.Name)" } else { "$($_.Id)" } }) -join ', ')") }
+    if ($Slot -eq 'include' -and $Parity.Colour -ne 'green') { $r.Add("parity is $($Parity.Colour) ($($Parity.Percent) % different) - an include slot switches only on green") }
+    if ($Kind -eq 'CA' -and $Parity.Mixed) { $r.Add('the group holds users AND devices - it cannot be linked to Conditional Access') }
+    @{ Ok = -not $r.Count; Reasons = @($r) }
+}
+
+# ---- Intune assignments: canonical form, hash, merge, validity (items 13, 14) - PURE ------------------------------------
+function ConvertTo-EpsTgtAssignmentTuple {
+    # PURE. One assignment -> @{ Role (include|exclude|allusers|alldevices|other); GroupId; FilterId; FilterType; Intent }
+    param($Assignment)
+    $t = $Assignment.target
+    $type = "$($t.'@odata.type')"
+    $role = switch -Regex ($type) { 'exclusionGroupAssignmentTarget$' { 'exclude'; break } 'groupAssignmentTarget$' { 'include'; break } 'allLicensedUsersAssignmentTarget$' { 'allusers'; break } 'allDevicesAssignmentTarget$' { 'alldevices'; break } default { 'other' } }
+    $ft = "$($t.deviceAndAppManagementAssignmentFilterType)"; if ($ft -eq 'none') { $ft = '' }
+    @{ Role = $role; GroupId = "$($t.groupId)".ToLowerInvariant(); FilterId = $(if ($ft) { "$($t.deviceAndAppManagementAssignmentFilterId)".ToLowerInvariant() } else { '' }); FilterType = $ft; Intent = "$($Assignment.intent)" }
+}
+
+function Get-EpsTgtIntuneHash {
+    <#
+      PURE. The hash of an object's GROUP assignments (role, group, filter, filter type, intent), order-free - the same from
+      the live object (the engine) and from the snapshot's link rows (the web preview), so "changed since you looked" is the
+      same question on both sides. -Tuples: @(@{ Role; GroupId; FilterId; FilterType; Intent }).
+    #>
+    param([object[]]$Tuples = @())
+    $keys = @($Tuples | Where-Object { $_ -and $_.Role -in 'include', 'exclude' } | ForEach-Object { "$($_.Role)|$("$($_.GroupId)".ToLowerInvariant())|$("$($_.FilterId)".ToLowerInvariant())|$("$($_.FilterType)".ToLowerInvariant())|$("$($_.Intent)".ToLowerInvariant())" } | Sort-Object)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(($keys -join "`n")))) -replace '-', '').ToLowerInvariant() } finally { $sha.Dispose() }
+}
+
+function ConvertTo-EpsTgtAssignBody {
+    # PURE. A live assignment as it goes back into an assign call: everything kept (target with its filter, intent,
+    # settings) except the read-only id / source fields and top-level annotations (item 13: read-merge-write keeps intent,
+    # per-assignment settings and filters)
+    param($Assignment)
+    $h = ConvertTo-Json -InputObject $Assignment -Depth 20 -Compress | ConvertFrom-Json -AsHashtable -Depth 20
+    $o = [ordered]@{}
+    foreach ($k in @($h.Keys)) { if ("$k" -in 'id', 'source', 'sourceId' -or "$k" -like '@odata.*' -and "$k" -ne '@odata.type') { continue }; $o[$k] = $h[$k] }
+    $o
+}
+
+function Merge-EpsTgtAssignments {
+    <#
+      PURE. The new assignment list: the live list with -Swap @{ Slot; From; To } (the group in that slot replaced, all its
+      other settings kept) and / or -Add @(@{ GroupId; Role; FilterId; FilterType; Intent; Settings }) appended. Every other
+      assignment stays exactly as it is. Returns @{ Ok; Reason; List; Changed }.
+    #>
+    # 2.1.111 INTUNE-STAGES-1: -Remove @(group ids) = those groups' include / exclude assignments left out (a stage move, an unassign); a
+    # group to remove that is not assigned any more refuses the merge; -Add is checked against the list AFTER the removals
+    # 2.1.111 review A M4: a change with -Remove that leaves no include (nor all users / all devices) is refused unless -AllowNone (the person ticked "remove all assignments")
+    param([object[]]$Live = @(), [hashtable]$Swap, [object[]]$Add = @(), [string[]]$Remove = @(), [switch]$AllowNone)
+    $rm = @($Remove | Where-Object { "$_" } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+    foreach ($g in $rm) { if (-not @($Live | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ } | Where-Object { $_.Role -in 'include', 'exclude' -and $_.GroupId -eq $g }).Count) { return @{ Ok = $false; Reason = "the group $g is not assigned to this object any more - read the object again" } } }
+    if ($rm.Count) { $Live = @($Live | Where-Object { $tp0 = ConvertTo-EpsTgtAssignmentTuple $_; -not ($tp0.Role -in 'include', 'exclude' -and $rm -contains $tp0.GroupId) }) }
+    $list = [System.Collections.Generic.List[object]]::new(); $hit = 0
+    foreach ($a in $Live) {
+        $b = ConvertTo-EpsTgtAssignBody $a
+        if ($Swap) {
+            $tp = ConvertTo-EpsTgtAssignmentTuple $a
+            if ($tp.Role -eq $Swap.Slot -and $tp.GroupId -eq "$($Swap.From)".ToLowerInvariant()) { $b.target.groupId = "$($Swap.To)"; $hit++ }
+        }
+        $list.Add($b)
+    }
+    if ($Swap -and -not $hit) { return @{ Ok = $false; Reason = "the $($Swap.Slot) slot no longer holds the group being replaced - read the object again" } }
+    if ($Swap -and @($Live | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ } | Where-Object { $_.Role -eq $Swap.Slot -and $_.GroupId -eq "$($Swap.To)".ToLowerInvariant() }).Count) { return @{ Ok = $false; Reason = 'the new group is already assigned in that slot' } }
+    foreach ($n in $Add) {
+        $have = @($Live | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ } | Where-Object { $_.GroupId -eq "$($n.GroupId)".ToLowerInvariant() })
+        if ($have.Count) { return @{ Ok = $false; Reason = "the group $($n.GroupId) is already assigned to this object ($($have[0].Role)) - change that assignment instead" } }
+        $tgt = [ordered]@{ '@odata.type' = $(if ("$($n.Role)" -eq 'exclude') { $script:EpsTgtExcludeType } else { $script:EpsTgtIncludeType }); groupId = "$($n.GroupId)" }
+        if ($n.FilterId -and "$($n.FilterType)" -in 'include', 'exclude') { $tgt.deviceAndAppManagementAssignmentFilterId = "$($n.FilterId)"; $tgt.deviceAndAppManagementAssignmentFilterType = "$($n.FilterType)" }
+        $o = [ordered]@{ target = $tgt }
+        if ($n.Intent) { $o.intent = "$($n.Intent)" }
+        if ($n.Settings) { $o.settings = $n.Settings }
+        $list.Add($o)
+    }
+    if ($rm.Count -and -not $AllowNone -and -not @($list | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ } | Where-Object { $_.Role -in 'include', 'allusers', 'alldevices' }).Count) { return @{ Ok = $false; Reason = 'after this nobody gets the object: no include assignment would remain (only on purpose: remove all assignments)' } }
+    @{ Ok = $true; List = $list.ToArray(); Changed = $hit + @($Add).Count + $rm.Count }
+}
+
+function Test-EpsTgtIntuneAssignment {
+    <#
+      PURE. item 14: the combinations Intune does not support are refused before anything is sent - an assignment filter on
+      an exclude; user groups excluded where device groups are included (or the other way round); a mixed user + device
+      group as an exclude. -List: the assign bodies; -GroupKinds @{ groupId = user | device | mixed }; -IsApp: an app
+      assignment needs an intent. Returns @{ Ok; Reasons }.
+    #>
+    param([object[]]$List = @(), [hashtable]$GroupKinds = @{}, [switch]$IsApp)
+    $r = [System.Collections.Generic.List[string]]::new()
+    $inc = [System.Collections.Generic.HashSet[string]]::new(); $exc = [System.Collections.Generic.HashSet[string]]::new()
+    foreach ($a in $List) {
+        $tp = ConvertTo-EpsTgtAssignmentTuple $a
+        $kind = "$($GroupKinds[$tp.GroupId])"
+        if ($tp.Role -eq 'exclude') {
+            if ($tp.FilterType) { $r.Add("an assignment filter on an exclude ($($tp.GroupId)) is not supported by Intune") }
+            if ($kind -eq 'mixed') { $r.Add("$($tp.GroupId) holds users and devices - it cannot be an exclude") }
+            if ($kind) { [void]$exc.Add($kind) }
+        } elseif ($tp.Role -eq 'include') { if ($kind) { [void]$inc.Add($kind) } }
+        elseif ($tp.Role -eq 'allusers') { [void]$inc.Add('user') } elseif ($tp.Role -eq 'alldevices') { [void]$inc.Add('device') }
+        if ($IsApp -and $tp.Role -eq 'include' -and -not $tp.Intent) { $r.Add("an app assignment needs an intent (required, available or uninstall) for $($tp.GroupId)") }
+    }
+    if ($exc.Contains('user') -and $inc.Contains('device')) { $r.Add('user groups are excluded where device groups are included - Intune does not support that mix') }
+    if ($exc.Contains('device') -and $inc.Contains('user')) { $r.Add('device groups are excluded where user groups are included - Intune does not support that mix') }
+    @{ Ok = -not $r.Count; Reasons = @($r) }
+}
+
+# ---- the delegated Intune write grant (owner item 34) -----------------------------------------------------------------------
+function Test-EpsTgtIntuneWriteGrant {
+    <#
+      Is there a per-operation grant for this request NOW: a row in eps.TgtWriteGrant for the operation and the right, not
+      expired, not used - and, when the engine's Graph token is a JWT, that token carries the right. Never standing.
+      Returns @{ Ok; Reason; GrantId }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$OperationId, [Parameter(Mandatory)][string]$Right, [switch]$CheckToken)
+    if ("$OperationId" -notmatch '^\d{1,18}$') { return @{ Ok = $false; Reason = 'needs delegation: the change is not a stored request' } }
+    $g = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ o = [long]$OperationId; r = $Right } -Query 'SELECT TOP 1 CONVERT(NVARCHAR(36), GrantId) AS GrantId FROM eps.TgtWriteGrant WHERE OperationId = @o AND RightName = @r AND UsedAtUtc IS NULL AND ExpiresAtUtc > SYSUTCDATETIME() ORDER BY ExpiresAtUtc DESC')[0]
+    if (-not $g) { return @{ Ok = $false; Reason = "needs delegation: $Right for this one change (Intune write rights are granted per change, never standing)" } }
+    if ($CheckToken) {
+        try {
+            $tok = Get-EpsToken -Resource 'https://graph.microsoft.com'
+            $parts = "$tok".Split('.')
+            if ($parts.Count -eq 3) {
+                $p = $parts[1].Replace('-', '+').Replace('_', '/'); switch ($p.Length % 4) { 2 { $p += '==' } 3 { $p += '=' } }
+                $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) | ConvertFrom-Json
+                if (@($claims.roles) -notcontains $Right) { return @{ Ok = $false; Reason = "needs delegation: the grant is recorded but the engine's token does not carry $Right yet (it can take a few minutes after the grant)" } }
+            }
+        } catch { return @{ Ok = $false; Reason = "needs delegation: the engine's rights could not be read ($($_.Exception.Message))" } }
+    }
+    @{ Ok = $true; Reason = 'granted for this change'; GrantId = "$($g.GrantId)" }
+}
+
+function Add-EpsTgtWriteGrant {
+    # ENGINE, from a SuperAdmin's signed request (after the Intune right was granted to the engine for this change, through
+    # the support / install script): records the grant for ONE operation, at most -Minutes long. Journaled.
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$OperationId, [Parameter(Mandatory)][string]$Right, [Parameter(Mandatory)][string]$Actor, [string]$ActorObjectId, [ValidateRange(5, 240)][int]$Minutes = 60, [string]$Reason)
+    if ((Get-EpsWebRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId) -ne 'SuperAdmin') { return @{ Result = 'refused'; Reason = 'only a SuperAdmin records a write grant' } }
+    if ($Right -notin @($script:EpsTgtIntuneCollections.Values | ForEach-Object { $_.Right } | Select-Object -Unique)) { return @{ Result = 'refused'; Reason = "$Right is not an Intune write right EPS uses" } }
+    if ("$OperationId" -notmatch '^\d{1,18}$') { return @{ Result = 'refused'; Reason = 'no such request' } }
+    $id = [guid]::NewGuid()
+    $p = @{ i = $id; o = [long]$OperationId; r = $Right; b = $Actor; m = $Minutes } + (New-EpsJournalParameters -Actor $Actor -Entity 'TgtWriteGrant' -Key "$OperationId" -Action 'Create' -Before $null -After ([ordered]@{ right = $Right; minutes = $Minutes; reason = $Reason } | ConvertTo-Json -Compress))
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
+SET XACT_ABORT ON; BEGIN TRAN;
+INSERT INTO eps.TgtWriteGrant (GrantId, OperationId, RightName, GrantedBy, ExpiresAtUtc) VALUES (@i, @o, @r, @b, DATEADD(minute, @m, SYSUTCDATETIME()));
+$(Get-EpsJournalSql)
+COMMIT;
+"@)
+    @{ Result = 'ok'; GrantId = "$id" }
+}
+
+# ---- the preview (web: from the snapshot; engine: live) -------------------------------------------------------------------
+function Get-EpsTgtSnapMembers {
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$GroupObjectId)
+    @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $GroupObjectId } -Query 'SELECT MemberId, DisplayName, MemberType FROM eps.TgtMemberSnap WHERE GroupObjectId = @g' | ForEach-Object { @{ Id = "$($_.MemberId)"; Name = "$($_.DisplayName)"; Type = "$($_.MemberType)" } })
+}
+
+function Get-EpsTgtLiveMembers {
+    # ENGINE (Graph). -Transitive (review M item 5): the people and devices a policy really reaches through the group - nested
+    # groups resolved, the nested group objects themselves left out
+    param([Parameter(Mandatory)][string]$GroupObjectId, [switch]$Transitive)
+    $rel = if ($Transitive) { 'transitiveMembers' } else { 'members' }
+    @(Invoke-EpsGraph -Path "v1.0/groups/$GroupObjectId/$rel`?`$select=id,displayName,userPrincipalName&`$top=999" -All | ForEach-Object { @{ Id = "$($_.id)"; Name = $(if ($_.userPrincipalName) { "$($_.userPrincipalName)" } else { "$($_.displayName)" }); Type = (ConvertTo-EpsTgtMemberType "$($_.'@odata.type')") } } | Where-Object { -not $Transitive -or $_.Type -ne 'group' })
+}
+
+function Get-EpsTgtPairProcessingState {
+    <#
+      The rule processing state of the DYNAMIC group of a switch pair (last sync), whichever side it is on: Dynamic -> Assigned
+      (the From group) or back, Assigned -> Dynamic (TGT-SWITCH-MENU-1, 2.1.99: the To group) - a paused or failing Dynamic
+      group is never green, in either direction. '' when neither is a known Dynamic group.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId)
+    "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ g = $FromGroupId; t = $ToGroupId } -Query "SELECT TOP (1) ProcessingState FROM eps.TgtGroupSnap WHERE ObjectId IN (TRY_CONVERT(UNIQUEIDENTIFIER, @g), TRY_CONVERT(UNIQUEIDENTIFIER, @t)) AND GroupType = N'Dynamic' ORDER BY CASE WHEN ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g) THEN 0 ELSE 1 END")"
+}
+
+function Test-EpsTgtSwitchLiveRules {
+    <#
+      ENGINE (review M item 5). The switch rules (Test-EpsTgtSwitchRules: an exclude slot needs ZERO missing, an include slot
+      green parity, CA never a mixed group) on the two groups' TRANSITIVE members read LIVE from Graph now - never the
+      snapshot. A read that fails = refused (fail closed). Returns @{ Ok; Reasons; Parity }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('CA', 'Intune')][string]$Kind, [Parameter(Mandatory)][ValidateSet('include', 'exclude')][string]$Slot,
+          [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId)
+    try {
+        $from = Get-EpsTgtLiveMembers -GroupObjectId $FromGroupId -Transitive
+        $to = Get-EpsTgtLiveMembers -GroupObjectId $ToGroupId -Transitive
+    } catch { return @{ Ok = $false; Reasons = @("the members of the two groups could not be read live just now ($((("$($_.Exception.Message)") -split '->')[-1].Trim())) - nothing is changed on a doubt"); Parity = $null } }
+    $proc = try { Get-EpsTgtPairProcessingState -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId } catch { '' }
+    $par = Get-EpsTgtParity -From $from -To $to -ProcessingState $proc
+    $r = Test-EpsTgtSwitchRules -Parity $par -Slot $Slot -Kind $Kind
+    @{ Ok = $r.Ok; Reasons = @($r.Reasons | ForEach-Object { "checked live just now: $_" }); Parity = $par }
+}
+
+function Get-EpsTgtSwitchPreview {
+    <#
+      What the switch would do, for the operator to look at before he signs: parity by name (missing / extra), the rules'
+      verdict, and -Expected = the hash of the target as it is now (the engine refuses when the target changed since).
+      -FromSnapshot (the web app): members from eps.TgtMemberSnap, the CA policy from eps.CaPolicy, the Intune links from
+      eps.TgtLinkSnap - no Graph. Without it (the engine): live from Graph.
+      Returns @{ Ok; Reasons; Expected; Parity; TargetName }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('CA', 'Intune')][string]$Kind, [Parameter(Mandatory)][string]$TargetId, [string]$TargetType,
+          [Parameter(Mandatory)][ValidateSet('include', 'exclude')][string]$Slot, [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId, [switch]$FromSnapshot,
+          # review M (item 28): the preview of a ROLLBACK - the parity is shown for information only; Ok depends only on the
+          # stage-move checks (the target is known and unchanged, the slot still holds what the switch wrote)
+          [switch]$Rollback)
+    $from = if ($FromSnapshot) { Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $FromGroupId } else { Get-EpsTgtLiveMembers -GroupObjectId $FromGroupId -Transitive }
+    $to = if ($FromSnapshot) { Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $ToGroupId } else { Get-EpsTgtLiveMembers -GroupObjectId $ToGroupId -Transitive }
+    $proc = Get-EpsTgtPairProcessingState -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId
+    $par = Get-EpsTgtParity -From $from -To $to -ProcessingState $proc
+    $rules = Test-EpsTgtSwitchRules -Parity $par -Slot $Slot -Kind $Kind
+    $reasons = [System.Collections.Generic.List[string]]::new()
+    if (-not $Rollback) {
+        foreach ($x in $rules.Reasons) { $reasons.Add($x) }
+        if ($FromSnapshot -and (-not $from.Count -and -not $to.Count)) { $reasons.Add('no member list is stored for these groups yet - refresh their members first') }
+    }
+    $expected = $null; $name = $null
+    if ($Kind -eq 'CA') {
+        $body = if ($FromSnapshot) { $b = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ p = [guid]$TargetId } -Query 'SELECT BodyJson FROM eps.CaPolicy WHERE PolicyId = @p'; if ($b) { $b | ConvertFrom-Json -AsHashtable -Depth 30 } }
+                else { (Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/policies/$TargetId") | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable -Depth 30 }
+        if (-not $body) { $reasons.Add('the policy is not known - read the policy list again') }
+        else {
+            $expected = Get-EpsCaBodyHash $body; $name = "$($body.displayName)"
+            $lst = @($body.conditions.users["$($Slot)Groups"] | ForEach-Object { "$_".ToLowerInvariant() })
+            if ($lst -notcontains $FromGroupId.ToLowerInvariant()) { $reasons.Add("the policy's $Slot groups do not hold the group being replaced") }
+        }
+    } else {
+        $col = $script:EpsTgtIntuneCollections[$TargetType]
+        if (-not $col) { $reasons.Add("$TargetType is not an Intune object type EPS can assign") }
+        else {
+            $tuples = if ($FromSnapshot) { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $TargetId } -Query "SELECT ObjectId, Role, FilterId, FilterMode, Intent, TargetName FROM eps.TgtLinkSnap WHERE TargetKind = N'Intune' AND TargetId = @t" | ForEach-Object { $name = "$($_.TargetName)"; @{ Role = "$($_.Role)".ToLowerInvariant(); GroupId = "$($_.ObjectId)"; FilterId = $(if ($_.FilterId -is [string]) { "$($_.FilterId)" }); FilterType = $(if ($_.FilterMode -is [string] -and "$($_.FilterMode)" -ne 'none') { "$($_.FilterMode)" }); Intent = $(if ($_.Intent -is [string]) { "$($_.Intent)" }) } }) }
+                      else { @(Invoke-EpsGraph -Path "$($col.Path)/$TargetId/assignments" -All | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ }) }
+            $expected = Get-EpsTgtIntuneHash -Tuples $tuples
+            if (-not @($tuples | Where-Object { $_.Role -eq $Slot -and "$($_.GroupId)" -ieq $FromGroupId }).Count) { $reasons.Add("the object's $Slot assignments do not hold the group being replaced") }
+        }
+    }
+    @{ Ok = -not $reasons.Count; Reasons = @($reasons); Expected = $expected; Parity = $par; TargetName = $name; ParityNotes = @($rules.Reasons)
+       Affected = @{ Missing = @($par.Missing | ForEach-Object { if ($_.Name) { "$($_.Name)" } else { "$($_.Id)" } }); Extra = @($par.Extra | ForEach-Object { if ($_.Name) { "$($_.Name)" } else { "$($_.Id)" } }) } }
+}
+
+# ---- web side: the operator's request ------------------------------------------------------------------------------------
+function New-EpsTgtSwitchRequest {
+    <#
+      WEB: the operator asks for a switch (or a rollback, -RollbackOf). Checks the package roles (both groups, strictest;
+      CA needs SuperAdmin), a reason, the preview's verdict (from the snapshot) and that -Expected is what the preview shows
+      now. Stores the prepared request (eps.TgtSwitch) and, unless a second approver is needed in that package, queues the
+      signed request (Job TargetingSwitch, Apply) the engine runs. -Ctx: the route context (Ctx.ConnectionString, Caller,
+      Correlation, Body.reason). Returns @{ Result = queued | awaitingapproval | refused; SwitchId; RequestId; Reason; Preview }.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][ValidateSet('CA', 'Intune')][string]$Kind, [Parameter(Mandatory)][string]$TargetId, [string]$TargetType,
+          [Parameter(Mandatory)][ValidateSet('include', 'exclude')][string]$Slot, [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId, [string]$Expected, [string]$RollbackOf)
+    $cs = $Ctx.Ctx.ConnectionString; $who = "$($Ctx.Caller.identity)"; $oid = "$($Ctx.Caller.objectId)"; $reason = "$($Ctx.Body.reason)".Trim()
+    if (-not $reason) { $reason = 'no reason given' }   # 2.1.111 NO-REASON-1 (owner 2026-12-09): a reason is never required; the audit stores "no reason given"
+    foreach ($g in $FromGroupId, $ToGroupId) { if ("$g" -notmatch '^[0-9a-fA-F-]{36}$') { return @{ Result = 'refused'; Reason = 'the groups are given by their object id' } } }
+    $act = if ($Kind -eq 'CA') { if ($RollbackOf) { 'ca.rollback' } else { 'ca.switch' } } else { if ($RollbackOf) { 'intune.rollback' } else { 'intune.switch' } }
+    foreach ($g in $FromGroupId, $ToGroupId) {
+        $chk = Test-EpsTgtPackageRole -ConnectionString $cs -Identity $who -ObjectId $oid -Action $act -GroupObjectId $g -PackageIds @($(if ($Kind -eq 'CA') { 'CA' } else { 'Intune' })) -Target @{ LinkRoles = @($(if ($Slot -eq 'exclude') { 'Exclude' } else { 'Include' })) }
+        if (-not $chk.Allowed) { return @{ Result = 'refused'; Reason = $chk.Reason } }
+    }
+    $off = Get-EpsTgtFeatureOff -ConnectionString $cs -Key 'TargetingSwitch.Enabled' -What $(if ($RollbackOf) { 'Rolling back a switch' } else { 'Switching to the Assigned twin' })
+    if ($off) { return @{ Result = 'refused'; Reason = $off } }
+    # the target's hash (-Expected) is compared with the last sync the operator's preview showed; the MEMBERS are read live
+    $pv = if ($RollbackOf) { $null } else { Get-EpsTgtSwitchPreview -ConnectionString $cs -Kind $Kind -TargetId $TargetId -TargetType $TargetType -Slot $Slot -FromGroupId $FromGroupId -ToGroupId $ToGroupId -FromSnapshot }
+    if ($pv -and -not $pv.Ok) { return @{ Result = 'refused'; Reason = ($pv.Reasons -join '; '); Preview = $pv } }
+    if ($pv -and (-not $Expected -or $Expected -ne $pv.Expected)) { return @{ Result = 'refused'; Reason = 'the target changed since your preview - look at the preview again'; Preview = $pv } }
+    # review M item 5: the switch rules on the members as they are NOW (transitive, from Graph) - the switch and its rollback
+    # review M delta (item 28): a ROLLBACK is never held by the switch rules (green parity / zero missing) - a red switch must
+    # always be rollable; it keeps only the stage-move checks (item 13: unchanged since the switch, backup, write, read back)
+    if (-not $RollbackOf) {
+        $lr = Test-EpsTgtSwitchLiveRules -ConnectionString $cs -Kind $Kind -Slot $Slot -FromGroupId $FromGroupId -ToGroupId $ToGroupId
+        if (-not $lr.Ok) { return @{ Result = 'refused'; Reason = ($lr.Reasons -join '; '); Preview = $pv } }
+    }
+    $pkg = if ($Kind -eq 'CA') { 'CA' } else { 'Intune' }
+    $needApproval = Get-EpsTgtSecondApproverOn -ConnectionString $cs -PackageId $pkg
+    if ($RollbackOf -and "$RollbackOf" -notmatch '^\d{1,18}$') { return @{ Result = 'refused'; Reason = 'the switch to roll back is given by its number (from its history)' } }
+    # requesterId: the requester's object id, kept with the request - the engine re-checks the requester's roles by it (review M)
+    $req = [ordered]@{ kind = $Kind; targetId = $TargetId; targetType = $TargetType; slot = $Slot; from = $FromGroupId; to = $ToGroupId; expected = $Expected; rollbackOf = $RollbackOf; package = $pkg; requesterId = $oid }
+    $id = Invoke-EpsSql -ConnectionString $cs -Scalar -Parameters @{ k = $(if ($RollbackOf) { 'Rollback' } else { 'Switch' }); tk = $Kind; pk = $pkg; t = $TargetId; tt = $(if ($TargetType) { $TargetType } else { [DBNull]::Value }); tn = $(if ($pv) { "$($pv.TargetName)" } else { [DBNull]::Value }); s = $Slot; f = $FromGroupId; to = $ToGroupId
+        h = $(if ($Expected) { $Expected } else { [DBNull]::Value }); rj = ($req | ConvertTo-Json -Compress); st = $(if ($needApproval) { 'AwaitingApproval' } else { 'Prepared' }); by = $who; r = $reason; rb = $(if ($RollbackOf) { [long]$RollbackOf } else { [DBNull]::Value }) } -Query @'
+INSERT INTO eps.TgtSwitch (Kind, TargetKind, PackageId, TargetId, TargetType, TargetName, Slot, FromObjectId, ToObjectId, ExpectedHash, RequestJson, Status, RequestedBy, Reason, RollbackOfId)
+OUTPUT INSERTED.SwitchId
+VALUES (@k, @tk, @pk, @t, @tt, @tn, @s, TRY_CONVERT(UNIQUEIDENTIFIER, @f), TRY_CONVERT(UNIQUEIDENTIFIER, @to), @h, @rj, @st, @by, @r, @rb)
+'@
+    if ($needApproval) { return @{ Result = 'awaitingapproval'; SwitchId = "$id"; Reason = "this package needs a second approver: another package Manager must approve it before it runs"; Preview = $pv } }
+    $rq = New-EpsSignedJobRequest -Ctx $Ctx -Job 'TargetingSwitch' -Mode 'Apply' -Scope @{ switchId = "$id" }
+    @{ Result = 'queued'; SwitchId = "$id"; RequestId = $rq; Preview = $pv; Reason = 'the engine applies it within minutes; the result shows on the switch history' }
+}
+
+function Approve-EpsTgtSwitchRequest {
+    # WEB: the second approver approves (or re-submits a request that needed delegation): his own signed request carries it
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$SwitchId)
+    $cs = $Ctx.Ctx.ConnectionString; $who = "$($Ctx.Caller.identity)"; $oid = "$($Ctx.Caller.objectId)"
+    if ("$SwitchId" -notmatch '^\d{1,18}$') { return @{ Result = 'refused'; Reason = 'no such request' } }
+    $row = @(Invoke-EpsSql -ConnectionString $cs -Parameters @{ i = [long]$SwitchId } -Query "SELECT $script:EpsTgtSwitchCols FROM eps.TgtSwitch WHERE SwitchId = @i")[0]
+    if (-not $row -or "$($row.Status)" -notin 'AwaitingApproval', 'NeedsDelegation', 'Prepared') { return @{ Result = 'refused'; Reason = 'this request is not waiting' } }
+    $pkg = "$((ConvertFrom-Json "$($row.RequestJson)").package)"
+    if ("$($row.Status)" -eq 'AwaitingApproval') {
+        $ap = Get-EpsTgtApprovers -ConnectionString $cs -PackageId $pkg
+        $ok = Test-EpsTgtSecondApproval -On $true -RequestedBy "$($row.RequestedBy)" -ApprovedBy $who -ApprovedById $oid -Approvers $ap.Approvers
+        if (-not $ok.Allowed) { return @{ Result = 'refused'; Reason = $ok.Reason } }
+    } elseif ("$($row.RequestedBy)" -ine $who) { return @{ Result = 'refused'; Reason = 'only the requester re-submits a prepared request' } }
+    $rq = New-EpsSignedJobRequest -Ctx $Ctx -Job 'TargetingSwitch' -Mode 'Apply' -Scope @{ switchId = $SwitchId }
+    @{ Result = 'queued'; SwitchId = $SwitchId; RequestId = $rq }
+}
+
+function New-EpsTgtIntuneAssignRequest {
+    <#
+      WEB: the linking wizard's apply (item 13 / 14): -Objects @(@{ ObjectType; ObjectId; Expected }) each get -Add
+      @(@{ GroupId; Role; FilterId; FilterType; Intent }) merged into their CURRENT assignments. Per object: the role check
+      (intune.link, every group), the validity check on the merged list (from the snapshot), a prepared request, and the
+      grant check (no grant = needs delegation, the request kept prepared). Returns one @{ ObjectId; Result; SwitchId;
+      Reason; Right } per object - the "done / not done" list.
+    #>
+    # 2.1.111 INTUNE-STAGES-1: -Remove @(group ids) = those groups unassigned in the same change (a stage move, an unassign); -Add may be empty then
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][object[]]$Objects, [AllowEmptyCollection()][object[]]$Add = @(), [string[]]$Remove = @(), [switch]$AllowNone)
+    $cs = $Ctx.Ctx.ConnectionString; $who = "$($Ctx.Caller.identity)"; $oid = "$($Ctx.Caller.objectId)"; $reason = "$($Ctx.Body.reason)".Trim()
+    $Remove = @($Remove | Where-Object { "$_" -match '^[0-9a-fA-F-]{36}$' } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+    if (-not @($Add).Count -and -not $Remove.Count) { return , @(foreach ($o in $Objects) { @{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = 'nothing to assign or unassign' } }) }
+    $out = [System.Collections.Generic.List[object]]::new()
+    $off = Get-EpsTgtFeatureOff -ConnectionString $cs -Key 'TargetingSwitch.Enabled' -What 'Linking a group to Intune objects'
+    if ($off) { foreach ($o in $Objects) { $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = $off }) }; return , $out.ToArray() }
+    foreach ($o in $Objects) {
+        $col = $script:EpsTgtIntuneCollections["$($o.ObjectType)"]
+        if (-not $col) { $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = "$($o.ObjectType) is not an Intune object type EPS can assign" }); continue }
+        if (-not $reason) { $reason = 'no reason given' }   # 2.1.111 NO-REASON-1 (owner 2026-12-09): a reason is never required; the audit stores "no reason given"
+        $deny = $null
+        foreach ($a in $Add) { $chk = Test-EpsTgtPackageRole -ConnectionString $cs -Identity $who -ObjectId $oid -Action 'intune.link' -GroupObjectId "$($a.GroupId)" -PackageIds @('Intune') -Target @{ LinkRoles = @($(if ("$($a.Role)" -eq 'exclude') { 'Exclude' } else { 'Include' })) }; if (-not $chk.Allowed) { $deny = $chk.Reason; break } }
+        $snap = @(Invoke-EpsSql -ConnectionString $cs -Parameters @{ t = "$($o.ObjectId)" } -Query "SELECT ObjectId, Role, FilterId, FilterMode, Intent FROM eps.TgtLinkSnap WHERE TargetKind = N'Intune' AND TargetId = @t")
+        # a group unassigned needs the same role as one linked, in the slot it leaves (an exclusion is the stricter one)
+        if (-not $deny) { foreach ($g in $Remove) { $sl = @($snap | Where-Object { "$($_.ObjectId)".ToLowerInvariant() -eq $g } | ForEach-Object { "$($_.Role)" }); $chk = Test-EpsTgtPackageRole -ConnectionString $cs -Identity $who -ObjectId $oid -Action 'intune.link' -GroupObjectId $g -PackageIds @('Intune') -Target @{ LinkRoles = @($(if ($sl -contains 'Exclude') { 'Exclude' } else { 'Include' })) }; if (-not $chk.Allowed) { $deny = $chk.Reason; break } } }
+        if ($deny) { $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = $deny }); continue }
+        $tuples = @($snap | ForEach-Object { @{ Role = "$($_.Role)".ToLowerInvariant(); GroupId = "$($_.ObjectId)"; FilterId = $(if ($_.FilterId -is [string]) { "$($_.FilterId)" }); FilterType = $(if ($_.FilterMode -is [string] -and "$($_.FilterMode)" -ne 'none') { "$($_.FilterMode)" }); Intent = $(if ($_.Intent -is [string]) { "$($_.Intent)" }) } })
+        if ("$($o.Expected)" -ne (Get-EpsTgtIntuneHash -Tuples $tuples)) { $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = 'the object changed since your preview - look at it again' }); continue }
+        $live = @($tuples | ForEach-Object { @{ target = @{ '@odata.type' = $(if ($_.Role -eq 'exclude') { $script:EpsTgtExcludeType } else { $script:EpsTgtIncludeType }); groupId = $_.GroupId; deviceAndAppManagementAssignmentFilterId = $_.FilterId; deviceAndAppManagementAssignmentFilterType = $(if ($_.FilterType) { $_.FilterType } else { 'none' }) }; intent = $_.Intent } })
+        $m = Merge-EpsTgtAssignments -Live $live -Add $Add -Remove $Remove -AllowNone:$AllowNone
+        if (-not $m.Ok) { $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = $m.Reason }); continue }
+        $kinds = Get-EpsTgtGroupKinds -ConnectionString $cs -GroupIds @($m.List | ForEach-Object { "$($_.target.groupId)" })
+        $v = Test-EpsTgtIntuneAssignment -List $m.List -GroupKinds $kinds -IsApp:("$($o.ObjectType)" -eq 'mobileApps')
+        if (-not $v.Ok) { $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = ($v.Reasons -join '; ') }); continue }
+        $req = [ordered]@{ kind = 'IntuneAssign'; targetId = "$($o.ObjectId)"; targetType = "$($o.ObjectType)"; add = @($Add); remove = @($Remove); allowNone = [bool]$AllowNone; expected = "$($o.Expected)"; package = 'Intune'; requesterId = $oid }
+        $id = Invoke-EpsSql -ConnectionString $cs -Scalar -Parameters @{ t = "$($o.ObjectId)"; tt = "$($o.ObjectType)"; h = "$($o.Expected)"; rj = ($req | ConvertTo-Json -Compress -Depth 6); st = 'NeedsDelegation'; by = $who; r = $reason } -Query @'
+INSERT INTO eps.TgtSwitch (Kind, TargetKind, PackageId, TargetId, TargetType, ExpectedHash, RequestJson, Status, ResultText, RequestedBy, Reason)
+OUTPUT INSERTED.SwitchId
+VALUES (N'IntuneAssign', N'Intune', N'Intune', @t, @tt, @h, @rj, @st, N'waiting for the write grant of this change', @by, @r)
+'@
+        # a new request has no grant yet (Intune write rights are granted per change, never standing)
+        $grant = Test-EpsTgtIntuneWriteGrant -ConnectionString $cs -OperationId "$id" -Right $col.Right
+        $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'needsdelegation'; SwitchId = "$id"; Right = $col.Right; Reason = $grant.Reason })
+    }
+    , $out.ToArray()
+}
+
+function Get-EpsTgtGroupKinds {
+    # group id -> user | device | mixed (from the snapshot's members; a group with no stored members is left out)
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$GroupIds = @())
+    $out = @{}
+    foreach ($g in @($GroupIds | Where-Object { $_ } | Select-Object -Unique)) {
+        $t = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $g } -Query "SELECT DISTINCT MemberType FROM eps.TgtMemberSnap WHERE GroupObjectId = @g AND MemberType IN (N'user', N'device')" | ForEach-Object { "$($_.MemberType)" })
+        if (-not $t.Count) { $tg = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ g = $g } -Query 'SELECT Target FROM eps.TgtGroupSnap WHERE ObjectId = @g')"; if ($tg -match '(?i)^user') { $t = @('user') } elseif ($tg -match '(?i)^device') { $t = @('device') } }
+        if ($t.Count -gt 1) { $out["$g".ToLowerInvariant()] = 'mixed' } elseif ($t.Count) { $out["$g".ToLowerInvariant()] = $t[0] }
+    }
+    $out
+}
+
+# ---- engine side --------------------------------------------------------------------------------------------------------
+function Invoke-EpsTgtIntuneWrite {
+    <#
+      ENGINE. ONE Intune object, the stage-move pattern (item 13): read the assignments LIVE -> refuse when they are not
+      what the operator looked at (-Expected) -> merge (-Swap / -Add) -> validity (item 14) -> the backup (the live list in
+      the request's row, written BEFORE the assign; no backup, no change) -> ONE assign -> read back -> on a refusal or a
+      read back that differs: the live list as it was is assigned again (compensate) and read back.
+      Returns @{ Result = ok | changed | refused | failed; Reason; Before; After; Compensated }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)][string]$ObjectType, [Parameter(Mandatory)][string]$ObjectId,
+          [string]$Expected, [hashtable]$Swap, [object[]]$Add = @(), [string[]]$Remove = @(), [switch]$AllowNone,
+          # 2.1.111 review A M5: -Replace = the whole list put back exactly (the roll back of a stage move / unassign: its backup)
+          [object[]]$Replace, [scriptblock]$Log = { param($l, $m) })
+    $col = $script:EpsTgtIntuneCollections[$ObjectType]
+    if (-not $col) { return @{ Result = 'refused'; Reason = "$ObjectType is not an Intune object type EPS can assign" } }
+    $live = @(Invoke-EpsGraph -Path "$($col.Path)/$ObjectId/assignments" -All)
+    $hash = Get-EpsTgtIntuneHash -Tuples @($live | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ })
+    if (-not $Expected -or $Expected -ne $hash) { return @{ Result = 'changed'; Reason = 'the object''s assignments are not the ones you looked at (they changed since) - look at the preview again' } }
+    $m = if ($null -ne $Replace) { @{ Ok = $true; List = @($Replace | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Changed = 1 } } else { Merge-EpsTgtAssignments -Live $live -Swap $Swap -Add $Add -Remove $Remove -AllowNone:$AllowNone }
+    if (-not $m.Ok) { return @{ Result = 'refused'; Reason = $m.Reason } }
+    $kinds = @{}
+    foreach ($a in $m.List) { $g = "$($a.target.groupId)"; if ($g -and -not $kinds.ContainsKey($g.ToLowerInvariant())) { $mt = @(Get-EpsTgtLiveMembers -GroupObjectId $g | ForEach-Object { $_.Type } | Where-Object { $_ -in 'user', 'device' } | Select-Object -Unique); $kinds[$g.ToLowerInvariant()] = $(if ($mt.Count -gt 1) { 'mixed' } elseif ($mt.Count) { $mt[0] }) } }
+    $v = Test-EpsTgtIntuneAssignment -List $m.List -GroupKinds $kinds -IsApp:($ObjectType -eq 'mobileApps')
+    if (-not $v.Ok) { return @{ Result = 'refused'; Reason = ($v.Reasons -join '; ') } }
+    $before = @($live | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ })
+    try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = [long]$SwitchId; b = (ConvertTo-Json -InputObject @($before) -Depth 20 -Compress) } -Query "UPDATE eps.TgtSwitch SET BeforeJson = @b, Status = N'Applying' WHERE SwitchId = @i") }
+    catch { return @{ Result = 'refused'; Reason = "the backup before the change could not be written ($($_.Exception.Message))" } }
+    $assign = { param($list) [void](Invoke-EpsGraph -Method 'POST' -Path "$($col.Path)/$ObjectId/assign" -Body (ConvertTo-Json -Depth 20 -Compress -InputObject @{ $col.Key = @($list) })) }
+    $want = Get-EpsTgtIntuneHash -Tuples @($m.List | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ })
+    & $Log 'Info' "Intune assign: $ObjectType $ObjectId ($($m.Changed) change(s))"
+    $err = $null
+    try { & $assign $m.List } catch { $err = "the tenant refused the change: $((("$($_.Exception.Message)") -split '->')[-1].Trim())" }
+    $now = if (-not $err) { try { @(Invoke-EpsGraph -Path "$($col.Path)/$ObjectId/assignments" -All) } catch { $null } }
+    $nowHash = if ($null -ne $now) { Get-EpsTgtIntuneHash -Tuples @($now | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ }) }
+    if (-not $err -and $nowHash -eq $want) { return @{ Result = 'ok'; Before = $before; After = @($now | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Compensated = $false } }
+    if (-not $err) { $err = 'the read back differs from the change' }
+    # compensate: the list as it was
+    $comp = 'put back'
+    try {
+        & $assign $before
+        $back = @(Invoke-EpsGraph -Path "$($col.Path)/$ObjectId/assignments" -All)
+        if ((Get-EpsTgtIntuneHash -Tuples @($back | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ })) -ne $hash) { $comp = 'put back, but the read back still differs - check the object in Intune' }
+    } catch { $comp = "NOT put back ($((("$($_.Exception.Message)") -split '->')[-1].Trim())) - the backup is in the request's history" }
+    & $Log 'Warning' "  Intune assign failed: $err - $comp"
+    @{ Result = 'failed'; Reason = "$err; the assignments as they were: $comp"; Before = $before; Compensated = ($comp -eq 'put back') }
+}
+
+function Confirm-EpsTgtSwitchSigner {
+    # ENGINE: who signed may run this request now - the package roles re-checked (item 35 c) and the second approver
+    # (per package) honoured. Returns @{ Ok; Reason; ApprovedBy }.
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Row, [Parameter(Mandatory)]$Confirmation)
+    if (-not $Confirmation.Allow) { return @{ Ok = $false; Reason = "$($Confirmation.Text)" } }
+    $req = ConvertFrom-Json "$($Row.RequestJson)"
+    $signer = "$($Confirmation.Identity)"; $sid = "$($Confirmation.ObjectId)"
+    if (-not $signer) { return @{ Ok = $false; Reason = 'the request carries no signature of a person' } }
+    $act = switch ("$($Row.Kind)") { 'CA' { if ("$($Row.Action)" -eq 'rollback') { 'ca.rollback' } else { 'ca.switch' } } 'Intune' { if ("$($Row.Action)" -eq 'rollback') { 'intune.rollback' } else { 'intune.switch' } } default { 'intune.link' } }
+    # 2.1.111: an Intune assign request's removed groups are checked like its added ones
+    # 2.1.111 review A re-check: a restore also REMOVES the groups on the object now - they are checked like the web side's
+    $groups = if ("$($Row.Kind)" -eq 'IntuneAssign') { @(@($req.add | Where-Object { $_ } | ForEach-Object { "$($_.GroupId)" }) + @($req.remove | Where-Object { $_ } | ForEach-Object { "$_" }) + @($req.restore | Where-Object { $_ -and $_.target.groupId } | ForEach-Object { "$($_.target.groupId)" }) + @(if ($null -ne $req.restore) { Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = "$($Row.TargetId)" } -Query "SELECT CONVERT(NVARCHAR(36), ObjectId) AS G FROM eps.TgtLinkSnap WHERE TargetKind = N'Intune' AND TargetId = @t" | ForEach-Object { "$($_.G)" } })) } else { @("$($Row.FromGroupId)", "$($Row.ToGroupId)") }
+    $pkg = "$($req.package)"
+    $on = Get-EpsTgtSecondApproverOn -ConnectionString $ConnectionString -PackageId $pkg
+    $approvedBy = $null
+    if ($on) {
+        $ap = Get-EpsTgtApprovers -ConnectionString $ConnectionString -PackageId $pkg
+        $ok = Test-EpsTgtSecondApproval -On $true -RequestedBy "$($Row.RequestedBy)" -ApprovedBy $signer -ApprovedById $sid -Approvers $ap.Approvers
+        if (-not $ok.Allowed) { return @{ Ok = $false; Reason = $ok.Reason } }
+        $approvedBy = $signer
+    } elseif ($signer -ine "$($Row.RequestedBy)") { return @{ Ok = $false; Reason = "the request was made by $($Row.RequestedBy), the signature is $signer's" } }
+    # the requester's rights are re-checked as they are NOW (and the approver's too) - the requester by the object id stored
+    # with the request (review M: a group-held package role is found only by the object id; an older request without it
+    # falls back to the signer's id when the signer is the requester)
+    $rid = "$($req.requesterId)"; if ($rid -notmatch '^[0-9a-fA-F-]{36}$') { $rid = $(if ($signer -ieq "$($Row.RequestedBy)") { $sid } else { '' }) }
+    foreach ($who in @(@{ I = "$($Row.RequestedBy)"; O = $rid }, $(if ($on) { @{ I = $signer; O = $sid } })) | Where-Object { $_ }) {
+        foreach ($g in $groups) {
+            $chk = Test-EpsTgtPackageRole -ConnectionString $ConnectionString -Identity $who.I -ObjectId $who.O -Action $act -GroupObjectId $g -PackageIds @($pkg) -Target @{ LinkRoles = @($(if ("$($Row.Slot)" -eq 'exclude') { 'Exclude' } else { 'Include' })) }
+            if (-not $chk.Allowed) { return @{ Ok = $false; Reason = "$($who.I): $($chk.Reason)" } }
+        }
+    }
+    @{ Ok = $true; ApprovedBy = $approvedBy }
+}
+
+function Save-EpsTgtSwitchResult {
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)][string]$Status, [string]$Text, $After, [string]$ApprovedBy, [string]$Actor, $Row)
+    $p = @{ i = [long]$SwitchId; s = $Status; t = $(if ($Text) { $Text.Substring(0, [math]::Min(1000, $Text.Length)) } else { [DBNull]::Value }); a = $(if ($null -ne $After) { ConvertTo-Json -InputObject $After -Depth 20 -Compress } else { [DBNull]::Value }); ap = $(if ($ApprovedBy) { $ApprovedBy } else { [DBNull]::Value }) } +
+         (New-EpsJournalParameters -Actor $(if ($Actor) { $Actor } else { "$($Row.RequestedBy)" }) -Entity 'TgtSwitch' -Key $SwitchId -Action 'Update' -Before $null -After ([ordered]@{ kind = "$($Row.Kind)"; action = "$($Row.Action)"; target = "$($Row.TargetId)"; slot = "$($Row.Slot)"; from = "$($Row.FromGroupId)"; to = "$($Row.ToGroupId)"; status = $Status; text = $Text } | ConvertTo-Json -Compress))
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
+SET XACT_ABORT ON; BEGIN TRAN;
+UPDATE eps.TgtSwitch SET Status = @s, ResultText = @t, AfterJson = COALESCE(@a, AfterJson), ApprovedBy = COALESCE(@ap, ApprovedBy), AppliedAtUtc = CASE WHEN @s IN (N'Applied', N'RolledBack') THEN SYSUTCDATETIME() ELSE AppliedAtUtc END WHERE SwitchId = @i;
+$(Get-EpsJournalSql)
+COMMIT;
+"@)
+}
+
+function Invoke-EpsTgtSwitch {
+    <#
+      ENGINE, from the operator's signed request (Principle 0): ONE switch (Dynamic -> Assigned in one slot of one CA policy
+      or Intune object), or the rollback a request names (Action rollback). The signer re-checked; the live target compared
+      with the operator's -Expected; CA through Invoke-EpsTgtCaSlotSwap (EPS-CaWrite.ps1: break-glass check, backup, ONE
+      PATCH, read back); Intune through Invoke-EpsTgtIntuneWrite under the per-change grant. Returns @{ Result; Reason }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)]$Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
+    if ("$SwitchId" -notmatch '^\d{1,18}$') { return @{ Result = 'missing'; Reason = 'no such request' } }
+    # review M item 1: TargetingSwitch.Enabled (off by default) holds every switch / rollback / link, however it reached the
+    # engine (its own job, or the Config job through the bridge) - the request stays prepared, nothing is written
+    $off = Get-EpsTgtFeatureOff -ConnectionString $ConnectionString -Key 'TargetingSwitch.Enabled'
+    if ($off) { return @{ Result = 'refused'; Reason = $off } }
+    $row = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = [long]$SwitchId } -Query "SELECT $script:EpsTgtSwitchCols FROM eps.TgtSwitch WHERE SwitchId = @i")[0]
+    if (-not $row) { return @{ Result = 'missing'; Reason = 'no such request' } }
+    if ("$($row.Status)" -notin 'Prepared', 'AwaitingApproval', 'NeedsDelegation') { return @{ Result = 'refused'; Reason = "the request is $($row.Status) - nothing to do" } }
+    # 2.1.96 review A-M5: the row is CLAIMED atomically - ONE UPDATE from a waiting status to Applying; a second engine run that
+    # read the same row loses the claim (0 rows) and stops here, writing nothing (it never overwrites an Applied row)
+    $won = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = [long]$SwitchId; cur = "$($row.Status)" } -Query "UPDATE eps.TgtSwitch SET Status = N'Applying' WHERE SwitchId = @i AND Status = @cur AND Status IN (N'Prepared', N'AwaitingApproval', N'NeedsDelegation')")
+    if ($won -ne 1) { return @{ Result = 'refused'; Reason = 'another engine run took this request first - nothing was written here' } }
+    # from here every path ends with the row's own status; an error ends it Failed (never left Applying)
+    try {
+    $sg = Confirm-EpsTgtSwitchSigner -ConnectionString $ConnectionString -Row $row -Confirmation $Confirmation
+    if (-not $sg.Ok) { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'Refused' -Text $sg.Reason -Row $row; return @{ Result = 'refused'; Reason = $sg.Reason } }
+    $req = ConvertFrom-Json "$($row.RequestJson)"
+    $slot = "$($row.Slot)"; $from = "$($row.FromGroupId)"; $to = "$($row.ToGroupId)"
+    if ("$($row.Action)" -eq 'rollback') {
+        # item 13: a rollback restores only the slot EPS changed, and only while it still holds what EPS wrote
+        $orig = if ("$($row.RollbackOf)" -match '^\d{1,18}$') { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = [long]"$($row.RollbackOf)" } -Query "SELECT $script:EpsTgtSwitchCols FROM eps.TgtSwitch WHERE SwitchId = @i")[0] }
+        # 2.1.96 review A-M1: a switch "sent, not confirmed" (SentUnconfirmed) may be rolled back too - the live slot check below
+        # refuses it when the change did not land
+        if (-not $orig -or "$($orig.Status)" -notin 'Applied', 'SentUnconfirmed' -or "$($orig.TargetId)" -ne "$($row.TargetId)") { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'Refused' -Text 'only an applied switch of this object is rolled back' -Row $row; return @{ Result = 'refused'; Reason = 'only an applied switch of this object is rolled back' } }
+        $slot = "$($orig.Slot)"; $from = "$($orig.ToGroupId)"; $to = "$($orig.FromGroupId)"
+    }
+    # review M item 5: at APPLY time the switch rules on both groups' members read LIVE (transitive) - an exclude slot is
+    # never switched while anyone in the group now in it is missing from the group that replaces it
+    # review M delta (item 28): never for a ROLLBACK - a red switch is always rollable (the stage-move checks below still hold)
+    if ("$($row.Action)" -ne 'rollback' -and "$($row.Kind)" -in 'CA', 'Intune' -and $slot -in 'include', 'exclude') {
+        $lr = Test-EpsTgtSwitchLiveRules -ConnectionString $ConnectionString -Kind "$($row.Kind)" -Slot $slot -FromGroupId $from -ToGroupId $to
+        if (-not $lr.Ok) { $t = ($lr.Reasons -join '; '); Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'Refused' -Text $t -Row $row; return @{ Result = 'refused'; Reason = $t } }
+    }
+    $res = $null
+    if ("$($row.Kind)" -eq 'CA') {
+        if (-not (Get-Command Invoke-EpsTgtCaSlotSwap -ErrorAction SilentlyContinue)) { $res = @{ Result = 'refused'; Reason = 'the Conditional Access write is not loaded in this process (the engine applies it)' } }
+        else { $res = Invoke-EpsTgtCaSlotSwap -ConnectionString $ConnectionString -PolicyId ([guid]"$($row.TargetId)") -Slot $slot -FromGroupId $from -ToGroupId $to -Expected "$($row.ExpectedHash)" -Actor "$($row.RequestedBy)" -Reason "$($row.Reason)$(if ($sg.ApprovedBy) { " (approved by $($sg.ApprovedBy))" })" -Log $Log }
+    } else {
+        $col = $script:EpsTgtIntuneCollections["$($row.TargetType)"]
+        $gr = if ($col) { Test-EpsTgtIntuneWriteGrant -ConnectionString $ConnectionString -OperationId $SwitchId -Right $col.Right -CheckToken } else { @{ Ok = $false; Reason = "$($row.TargetType) is not an Intune object type EPS can assign" } }
+        if (-not $gr.Ok) { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'NeedsDelegation' -Text $gr.Reason -Row $row; return @{ Result = 'needsdelegation'; Reason = $gr.Reason; Right = $(if ($col) { $col.Right }) } }
+        $res = if ("$($row.Kind)" -eq 'IntuneAssign' -and $null -ne $req.restore) { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Replace @($req.restore) -Log $Log }
+               elseif ("$($row.Kind)" -eq 'IntuneAssign') { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Add @($req.add | Where-Object { $_ } | ForEach-Object { @{ GroupId = "$($_.GroupId)"; Role = "$($_.Role)"; FilterId = "$($_.FilterId)"; FilterType = "$($_.FilterType)"; Intent = "$($_.Intent)" } }) -Remove @($req.remove | Where-Object { $_ } | ForEach-Object { "$_" }) -AllowNone:([bool]$req.allowNone) -Log $Log }
+               else { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Swap @{ Slot = $slot; From = $from; To = $to } -Log $Log }
+        # review M delta: the grant is for ONE run of this change - used (void) whatever the run ended in (ok, failed, changed, refused)
+        if ($gr.Ok -and $gr.GrantId) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ g = [guid]$gr.GrantId } -Query 'UPDATE eps.TgtWriteGrant SET UsedAtUtc = SYSUTCDATETIME() WHERE GrantId = @g') }
+    }
+    # 2.1.96 review A-M1: a CA write sent but not confirmed (no read back / its record failed) = SentUnconfirmed with the backup
+    # id in the text - never Failed (a rollback may start from it)
+    $status = switch ($res.Result) { 'ok' { if ("$($row.Action)" -eq 'rollback') { 'Applied' } else { 'Applied' } } 'failed' { if ($res.Unconfirmed) { 'SentUnconfirmed' } else { 'Failed' } } default { 'Refused' } }
+    $txt = "$($res.Reason)"; if ($res.Unconfirmed -and $res.BackupId -and $txt -notmatch [regex]::Escape("$($res.BackupId)")) { $txt = "$txt (backup $($res.BackupId))" }
+    Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status $status -Text $txt -After $res.After -ApprovedBy $sg.ApprovedBy -Row $row
+    # 2.1.111 review A M5: the roll back of an Intune assign (a restore) marks the change it undid
+    if ($res.Result -eq 'ok' -and "$($row.Kind)" -eq 'IntuneAssign' -and "$($row.RollbackOf)" -match '^\d{1,18}$') { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $SwitchId" -Row $row }
+    if ($res.Result -eq 'ok' -and "$($row.Action)" -eq 'rollback') { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $SwitchId" -Row $row }
+    @{ Result = $res.Result; Reason = $res.Reason }
+    } catch {
+        # 2.1.96 A-M5: a claimed row never stays Applying - an error ends it Failed (a backup, if one was taken, is in its BeforeJson)
+        $e = (("$($_.Exception.Message)") -split "`n")[0]
+        try { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'Failed' -Text "the run stopped: $e" -Row $row } catch { }
+        throw
+    }
+}
+
+function Invoke-EpsTgtRollback {
+    # ENGINE: a rollback is a request of its own (Action rollback, RollbackOf = the applied switch) run like a switch
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)]$Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
+    if ("$SwitchId" -notmatch '^\d{1,18}$') { return @{ Result = 'refused'; Reason = 'not a rollback request' } }
+    $a = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ i = [long]$SwitchId } -Query 'SELECT Kind FROM eps.TgtSwitch WHERE SwitchId = @i')"
+    if ($a -ne 'Rollback') { return @{ Result = 'refused'; Reason = 'not a rollback request' } }
+    Invoke-EpsTgtSwitch -ConnectionString $ConnectionString -SwitchId $SwitchId -Confirmation $Confirmation -Log $Log
+}
+
+function Invoke-EpsTgtIntuneAssign {
+    # ENGINE: a wizard link request (Kind IntuneAssign) run like a switch (grant, live read, merge, backup, assign, read back)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)]$Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
+    Invoke-EpsTgtSwitch -ConnectionString $ConnectionString -SwitchId $SwitchId -Confirmation $Confirmation -Log $Log
+}
+
+function Invoke-EpsTgtSwitchJob {
+    <#
+      ENGINE entry for Job TargetingSwitch: the request's signature is checked (Confirm-EpsJobRequest, needs Admin; the CA
+      path re-checks SuperAdmin) and the request's switchId run. Returns the result.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Request, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
+    $scope = if ($Request.Scope -is [string]) { ConvertFrom-Json "$($Request.Scope)" } else { $Request.Scope }
+    $sid = "$($scope.switchId)"
+    if ($sid -notmatch '^\d{1,18}$') { return @{ Result = 'refused'; Reason = 'the request names no switch' } }
+    $off = Get-EpsTgtFeatureOff -ConnectionString $ConnectionString -Key 'TargetingSwitch.Enabled'
+    if ($off) { return @{ Result = 'refused'; Reason = $off } }
+    $conf = Confirm-EpsJobRequest -Request $Request -ConnectionString $ConnectionString -ChangesOutside -NeedRole 'Admin'
+    if (-not $conf.Verified -and $conf.Allow) { $conf = @{ Allow = $false; Text = "a Targeting change needs a verified signature ($($conf.Text))" } }
+    Invoke-EpsTgtSwitch -ConnectionString $ConnectionString -SwitchId $sid -Confirmation $conf -Log $Log
+}
+
+function New-EpsTgtRollbackDraft {
+    <#
+      item 28 (Principle 0): red parity after a switch never rolls back by itself - it ALERTS and pre-fills the rollback for an
+      operator to sign. The draft is the preview of the way back (with its -Expected read now); the operator still signs it
+      through New-EpsTgtSwitchRequest -RollbackOf, and the engine re-reads the target when it runs (item 13).
+    #>
+    # -Live (the engine, review M item 5): the members of both groups read live (transitive) for the switch rules; without it
+    # (the web's preview) the last sync - the engine checks live again before anything changes
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [switch]$Live)
+    if ("$SwitchId" -notmatch '^\d{1,18}$') { return @{ Ok = $false; Reason = 'only an applied switch has a way back' } }
+    # 2.1.111 review A M5: an applied Intune assign (a link, a stage move, an unassign) has a way back too - its backup (BeforeJson)
+    $o = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = [long]$SwitchId } -Query "SELECT $script:EpsTgtSwitchCols FROM eps.TgtSwitch WHERE SwitchId = @i AND Kind IN (N'Switch', N'IntuneAssign')")[0]
+    if (-not $o -or "$($o.Status)" -notin 'Applied', 'SentUnconfirmed') { return @{ Ok = $false; Reason = 'only an applied (or sent, not confirmed) switch has a way back' } }
+    if ("$($o.Kind)" -eq 'IntuneAssign') {
+        if (-not ($o.BeforeJson -is [string]) -or -not "$($o.BeforeJson)".Trim()) { return @{ Ok = $false; Reason = 'this change has no backup of the assignments to put back' } }
+        # 2.1.111 review A re-check: a backup is put back only over the NEWEST applied change of the object - else the newer one would be lost
+        $newer = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ t = "$($o.TargetId)"; i = [long]$SwitchId } -Query "SELECT TOP (1) SwitchId FROM eps.TgtSwitch WHERE TargetId = @t AND SwitchId > @i AND Status IN (N'Applied', N'SentUnconfirmed') ORDER BY SwitchId DESC"
+        if ("$newer" -match '^\d+$') { return @{ Ok = $false; Reason = "change $newer of this object is newer - roll back the newest change first" } }
+        $before = @("$($o.BeforeJson)" | ConvertFrom-Json -Depth 20)
+        # the target as the last read has it now (the engine reads it LIVE again and refuses when it is not this)
+        $snap = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = "$($o.TargetId)" } -Query "SELECT ObjectId, Role, FilterId, FilterMode, Intent, TargetName FROM eps.TgtLinkSnap WHERE TargetKind = N'Intune' AND TargetId = @t")
+        $tuples = @($snap | ForEach-Object { @{ Role = "$($_.Role)".ToLowerInvariant(); GroupId = "$($_.ObjectId)"; FilterId = $(if ($_.FilterId -is [string]) { "$($_.FilterId)" }); FilterType = $(if ($_.FilterMode -is [string] -and "$($_.FilterMode)" -ne 'none') { "$($_.FilterMode)" }); Intent = $(if ($_.Intent -is [string]) { "$($_.Intent)" }) } })
+        $name = "$(if ($o.TargetName -is [string] -and "$($o.TargetName)") { $o.TargetName } else { @($snap | ForEach-Object { $_.TargetName } | Where-Object { $_ })[0] })"
+        return @{ Ok = $true; RollbackOf = $SwitchId; Kind = 'IntuneAssign'; TargetId = "$($o.TargetId)"; TargetType = "$($o.TargetType)"; Slot = 'all'; Restore = @($before); Expected = (Get-EpsTgtIntuneHash -Tuples $tuples)
+            Preview = @{ Ok = $true; Reasons = @(); ParityNotes = @(); TargetName = $name; Affected = @{ Missing = @(); Extra = @() } } }
+    }
+    $pv = Get-EpsTgtSwitchPreview -ConnectionString $ConnectionString -Kind "$($o.Kind)" -TargetId "$($o.TargetId)" -TargetType "$($o.TargetType)" -Slot "$($o.Slot)" -FromGroupId "$($o.ToGroupId)" -ToGroupId "$($o.FromGroupId)" -FromSnapshot -Rollback
+    # review M delta (item 28): the way back is never held by the switch rules (-Live no longer adds them); the preview shows
+    # the parity for information and the engine re-reads the target (item 13) when it runs
+    @{ Ok = $true; RollbackOf = $SwitchId; Kind = "$($o.Kind)"; TargetId = "$($o.TargetId)"; TargetType = "$($o.TargetType)"; Slot = "$($o.Slot)"; FromGroupId = "$($o.ToGroupId)"; ToGroupId = "$($o.FromGroupId)"; Expected = $pv.Expected; Preview = $pv }
+}
+
+function New-EpsTgtIntuneRestoreRequest {
+    <# WEB half (2.1.111 review A M5): the roll back of ONE applied Intune assign (-Draft = New-EpsTgtRollbackDraft of it): its backup put
+       back EXACTLY, through the same path as every Intune change - the roles (every group in the backup and in the object now), the
+       operator's -Expected (the object as the plan showed it), a prepared request (Kind IntuneAssign, RollbackOfId) that waits for its
+       per-change write grant; the engine reads the object LIVE and refuses when it is not the expected one, backs it up, writes ONE
+       assign, reads back. -> @{ ObjectId; Result = needsdelegation | refused; SwitchId; Right; Reason } #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)]$Draft, [string]$Expected)
+    $cs = $Ctx.Ctx.ConnectionString; $who = "$($Ctx.Caller.identity)"; $oid = "$($Ctx.Caller.objectId)"; $reason = "$($Ctx.Body.reason)".Trim(); if (-not $reason) { $reason = 'no reason given' }
+    $col = $script:EpsTgtIntuneCollections["$($Draft.TargetType)"]
+    if (-not $col) { return @{ ObjectId = "$($Draft.TargetId)"; Result = 'refused'; Reason = "$($Draft.TargetType) is not an Intune object type EPS can assign" } }
+    if (-not $Expected -or "$Expected" -ne "$($Draft.Expected)") { return @{ ObjectId = "$($Draft.TargetId)"; Result = 'refused'; Reason = 'the object changed since your preview - look at it again' } }
+    $now = @(Invoke-EpsSql -ConnectionString $cs -Parameters @{ t = "$($Draft.TargetId)" } -Query "SELECT ObjectId, Role FROM eps.TgtLinkSnap WHERE TargetKind = N'Intune' AND TargetId = @t")
+    $groups = @(@($Draft.Restore | ForEach-Object { $tp = ConvertTo-EpsTgtAssignmentTuple $_; if ($tp.GroupId) { @{ G = $tp.GroupId; R = $tp.Role } } }) + @($now | ForEach-Object { @{ G = "$($_.ObjectId)".ToLowerInvariant(); R = "$($_.Role)".ToLowerInvariant() } }))
+    foreach ($g in $groups) { $chk = Test-EpsTgtPackageRole -ConnectionString $cs -Identity $who -ObjectId $oid -Action 'intune.rollback' -GroupObjectId "$($g.G)" -PackageIds @('Intune') -Target @{ LinkRoles = @($(if ($g.R -eq 'exclude') { 'Exclude' } else { 'Include' })) }; if (-not $chk.Allowed) { return @{ ObjectId = "$($Draft.TargetId)"; Result = 'refused'; Reason = $chk.Reason } } }
+    $req = [ordered]@{ kind = 'IntuneAssign'; targetId = "$($Draft.TargetId)"; targetType = "$($Draft.TargetType)"; restore = @($Draft.Restore); rollbackOf = "$($Draft.RollbackOf)"; expected = "$Expected"; package = 'Intune'; requesterId = $oid }
+    $id = Invoke-EpsSql -ConnectionString $cs -Scalar -Parameters @{ t = "$($Draft.TargetId)"; tt = "$($Draft.TargetType)"; h = "$Expected"; rj = ($req | ConvertTo-Json -Compress -Depth 20); by = $who; r = $reason; rb = [long]"$($Draft.RollbackOf)" } -Query @'
+INSERT INTO eps.TgtSwitch (Kind, TargetKind, PackageId, TargetId, TargetType, ExpectedHash, RequestJson, Status, ResultText, RequestedBy, Reason, RollbackOfId)
+OUTPUT INSERTED.SwitchId
+VALUES (N'IntuneAssign', N'Intune', N'Intune', @t, @tt, @h, @rj, N'NeedsDelegation', N'waiting for the write grant of this change', @by, @r, @rb)
+'@
+    $grant = Test-EpsTgtIntuneWriteGrant -ConnectionString $cs -OperationId "$id" -Right $col.Right
+    @{ ObjectId = "$($Draft.TargetId)"; Result = 'needsdelegation'; SwitchId = "$id"; Right = $col.Right; Reason = $grant.Reason }
+}
+
+function Get-EpsTgtSwitchHistory {
+    # the switch / rollback / link requests (newest first) with their state - the GUI's history and the rollback's source
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$TargetId, [int]$Top = 200)
+    $cols = $script:EpsTgtSwitchCols -replace ', ExpectedHash, RequestJson, BeforeJson, AfterJson', ''
+    @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = "$TargetId"; n = [math]::Min(1000, [math]::Max(1, $Top)) } -Query "SELECT TOP (@n) $cols FROM eps.TgtSwitch WHERE (@t = N'' OR TargetId = @t) ORDER BY RequestedAtUtc DESC")
+}

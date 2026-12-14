@@ -35,6 +35,10 @@ code { background:var(--code-bg); padding:1px 4px; border-radius:3px; }
 .brand-sr { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
 #versionBadge { font-weight:600; font-size:12.5px; color:#fff; background:rgba(255,255,255,.25); border:1px solid rgba(255,255,255,.55); padding:2px 8px; border-radius:10px; }
 .brand-sub { font-size:12.5px; opacity:.85; }
+/* 2.1.128 (owner: the Strict line was "impossible to read"): a short amber chip on the dark bar - dark text on light amber (about 9:1), no underline */
+#brand a.hdr-chip { font-size:12px; font-weight:600; color:#3d2a00; background:#ffd98a; border:1px solid #f0b84a; padding:2px 8px; border-radius:10px; text-decoration:none; white-space:nowrap; }
+#brand a.hdr-chip:hover { background:#ffe7b0; text-decoration:none; }
+#brand a.hdr-chip:focus-visible { outline:2px solid #fff; outline-offset:2px; }
 #brandRight { margin-left:auto; display:flex; align-items:center; gap:18px; flex-wrap:wrap; }
 .brand-group { display:flex; flex-direction:column; gap:1px; line-height:1.2; }
 .brand-cap { font-size:12px; text-transform:uppercase; letter-spacing:.6px; opacity:.8; }
@@ -97,6 +101,10 @@ table.grid th, table.grid td { padding:5px 8px; border-bottom:1px solid var(--bo
 table.grid thead th { position:sticky; top:0; background:var(--surface-alt); z-index:2; cursor:pointer; white-space:nowrap; color:var(--text-heading); }
 table.grid thead tr.filters th { top:27px; cursor:default; padding:3px 6px; }
 table.grid thead tr.filters input, table.grid thead tr.filters select { width:100%; box-sizing:border-box; font-size:13px; }
+/* TGT-GROUPS-PAGE-1 e (2.1.99, owner "filter is wrong"): the rule above made each CHECKBOX of a column filter's list
+   100 % wide, which pushed its label out of the list (only checkboxes showed) - a checkbox keeps its own size */
+table.grid thead tr.filters .msel-list input[type=checkbox] { width:auto; margin:0 4px 0 0; vertical-align:middle; }
+.msel-n { color:var(--text-muted); font-variant-numeric:tabular-nums; }
 table.grid td.num, table.grid th.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
 table.grid td.wrap { min-width:16ch; white-space:pre-wrap; overflow-wrap:anywhere; }
 table.grid tbody tr:hover td { background:var(--surface-alt); }
@@ -116,7 +124,7 @@ button.link { background:none; border:0; color:var(--link); padding:4px 4px; }
 .nav-block-count, .nav-block-badge { display:inline-block; min-width:18px; height:18px; line-height:18px; padding:0 5px; margin-left:6px; border-radius:9px;
   background:#cf222e; color:#fff; font-size:12px; font-weight:700; text-align:center; box-shadow:0 0 0 2px #fff, 0 0 0 3px #cf222e; vertical-align:middle; }
 .nav-block-count[hidden], .nav-block-badge[hidden] { display:none; }
-.nav-grp.has-block > .nav-grp-btn, .nav-item.has-block .nav-item-l { color:#cf222e; font-weight:600; }
+.nav-grp.has-block > .nav-grp-btn, .nav-item.has-block .nav-item-l { color:var(--danger); font-weight:600; }
 .bar.bar-block { background:var(--danger-bg); border:1px solid var(--danger); border-radius:6px; margin:6px 0; }
 /* a destructive action looks destructive (owner 2026-11-09, the commit queue's "Discard ALL" was a plain link) */
 button.danger { background:var(--surface-card); color:var(--danger); border-color:var(--danger); }
@@ -186,6 +194,8 @@ dialog.dlg-wide .editor h3 { margin:0 0 12px; overflow-wrap:anywhere; }
 /* CA-EDIT-PICKERS (owner 2026-11-05 "where are the add buttn" / "too shaky for a text field"): a list of objects as chips
    + Add (a search picker); a set of values as check boxes; break-glass entries marked */
 .chip-field { display:flex; flex-direction:column; gap:4px; min-width:0; }
+.chip-field .pp-typed { min-width:220px; flex:1 1 220px; }
+.chip.chip-refused { border-color:var(--danger); }
 .chips { display:flex; flex-wrap:wrap; gap:4px 6px; align-items:center; min-height:24px; }
 .chip { display:inline-flex; align-items:center; gap:6px; max-width:100%; border:1px solid var(--border); border-radius:12px; padding:1px 4px 1px 10px; background:var(--surface-card); overflow-wrap:anywhere; }
 .chip-kind { font-size:12px; color:var(--text-muted); }
@@ -225,7 +235,7 @@ button.chip-x:hover { color:var(--danger); }
 /* BRAND-2.12 - white inputs, last in the sheet */
 input[type="text"], input[type="search"], input[type="date"], input:not([type]), select, textarea {
   background:var(--input-bg); color:var(--text); border:1px solid var(--input-border); border-radius:4px; padding:3px 6px; font-family:inherit; font-size:13.5px; }
-input:focus, select:focus, textarea:focus { outline:none; border-color:#0969da; box-shadow:0 0 0 3px rgba(9,105,218,.25); }
+input:focus, select:focus, textarea:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 3px rgba(9,105,218,.25); }
 ::placeholder { color:var(--placeholder); opacity:1; }
 #brand select.brand-pick { background:rgba(255,255,255,.15); color:#fff; border-color:rgba(255,255,255,.55); }
 @media (max-width: 600px) { main { padding:10px 12px; } #brandRight { gap:10px; } .brand-guid { display:none; } }
@@ -261,6 +271,9 @@ input:focus, select:focus, textarea:focus { outline:none; border-color:#0969da; 
 .rx-table th { text-align:left; font-size:12px; text-transform:uppercase; letter-spacing:.4px; color:var(--text-muted); padding:4px 8px; font-weight:600; }
 .rx-table td { padding:6px 8px; vertical-align:top; border-top:1px solid var(--border); }
 .rx-table .num { text-align:right; white-space:nowrap; font-variant-numeric:tabular-nums; width:60px; }
+/* PRIORITY-1 (2.1.94): the place of a rule within its tag type */
+.rx-table td.rx-prio { width:72px; font-weight:600; }
+input.prio-in { width:6em; }
 .rx-row { cursor:pointer; }
 .rx-row:hover { background:var(--surface-alt); }
 .rx-row.sel { background:var(--surface-alt); box-shadow:inset 3px 0 0 var(--accent); }
@@ -386,6 +399,16 @@ details.more .form .wide { flex:1 1 100%; }
 .nav-item.on { background:var(--surface-alt); font-weight:600; }
 .nav-item-l { display:block; }
 .nav-item-d { display:block; font-size:13px; color:var(--text-muted); font-weight:400; line-height:1.35; }
+/* 2.1.119 fix round: an area with a home page - its label is a link (one click), its menu opens on the caret next to it */
+.nav-grp-home { text-decoration:none; padding-right:2px; }
+.nav-grp-caret { padding-left:4px; padding-right:8px; }
+/* 2.1.119 fix round: the tab's further pages (navMoreRow) are secondary navigation - pills, not action buttons - with room
+   above them so they never touch the switched-off line */
+.nav-more { margin-top:10px; gap:6px; }
+.nav-pill { display:inline-block; padding:3px 12px; border:1px solid var(--border); border-radius:999px; font-size:13px; text-decoration:none; color:var(--link); background:var(--surface); line-height:1.6; }
+.nav-pill:hover, .nav-pill:focus-visible { background:var(--surface-alt); }
+.nav-pill.on { background:var(--surface-alt); color:var(--text); font-weight:600; border-color:var(--text-muted); }
+.nav-pill.nav-back { border-color:transparent; padding-left:4px; }
 @media (max-width:700px) { .nav-grp { display:block; } .nav-grp-menu { position:static; box-shadow:none; border:0; min-width:0; padding-left:12px; } }
 /* MENU-1 fix (owner 2026-11-03: "menus are not folding out when i move mouse over or click, they seem dead"): the strip
    scrolled sideways (overflow-x:auto), and a scrolling box CLIPS the dropdown under it - so the strip wraps instead,
@@ -428,6 +451,8 @@ table.grid tr.idrow { cursor:pointer; }
 /* 2.1.90 UX-B (owner 2026-12-05): info has a colour, the step list on top, a fix command in the "How to fix" column */
 .c-info { color:var(--accent); font-weight:600; }
 .gs-nav { margin:8px 0; line-height:1.8; }
+.gs-network { margin:8px 0; }
+.gs-network-lines { white-space:pre-wrap; overflow-x:auto; margin:6px 0 0; }
 .gs-cmd { margin:2px 0 6px; } .gs-cmd code { font-size:12px; word-break:break-all; }
 .gs-super .smeta { margin-left:4px; }
 .settings-index { display:flex; flex-wrap:wrap; gap:4px 12px; margin:0 0 8px; }
@@ -443,6 +468,12 @@ a.btn-link.secondary { background:var(--surface-card); color:var(--accent); bord
 .rowmenu-list[hidden] { display:none; }
 .rowmenu-item { display:block; width:100%; text-align:left; white-space:nowrap; background:none; border:0; border-radius:0; color:var(--text); padding:5px 12px; }
 .rowmenu-item:hover, .rowmenu-item:focus { background:var(--surface-alt); color:var(--accent); outline:none; }
+/* 2.1.111 GUI rule 2: an action that still needs something is shown greyed with "needs: ..." - never hidden */
+.rowmenu-item.rowmenu-needs { color:var(--text-muted); font-style:italic; }
+.tgt-gap0 { color:var(--good); font-weight:600; }
+.tgt-gapn { color:var(--warning); font-weight:600; }
+.tgt-tabs { display:flex; gap:6px; margin:6px 0 10px; }
+.tgt-tabs button.on { background:var(--surface-alt); color:var(--accent); }
 /* ADMIN-WALK Pro (2026-11-06): the License page's details - label and value on one row */
 dl.kv { display:grid; grid-template-columns:max-content 1fr; gap:6px 18px; margin:12px 0 16px; }
 dl.kv dt { color:var(--text-muted, inherit); font-weight:600; }
@@ -489,6 +520,9 @@ a.tab { display:inline-block; text-decoration:none; }
 td .failline { margin:0; }
 td .failline-acts { display:flex; margin:4px 0 0; }
 .schedcell button.link { padding:0 4px; }
+/* JOB-PROGRESS (2.1.104): the Jobs page's live bar for a running run and its step */
+.jp-bar { display:inline-block; width:90px; height:8px; border-radius:4px; background:var(--line, #d0d7de); vertical-align:middle; overflow:hidden; }
+.jp-fill { display:block; height:100%; background:var(--accent, #1B4FE4); }
 /* WIZARD-1 (framework §12.4, 2.1.89): Get Started - "N of M steps done", the bar, a chip per step, one card per step */
 .wiz-head { margin:4px 0 6px; }
 .wiz-bar { height:8px; background:var(--surface-alt); border:1px solid var(--border); border-radius:5px; overflow:hidden; margin:0 0 10px; max-width:1100px; }
@@ -511,6 +545,14 @@ td .failline-acts { display:flex; margin:4px 0 0; }
 .wiz-checks { margin-top:12px; }
 .wiz-buttons { display:flex; justify-content:space-between; gap:8px; margin-top:14px; padding-top:10px; border-top:1px solid var(--border); }
 .wiz-right { display:inline-flex; gap:8px; }
+/* GETSTARTED-WIZARD-1: the finish banner, the real controls of a step, and the "open the full page" line (secondary) */
+.bar-ok { background:var(--surface-alt); color:var(--good); border:1px solid var(--good); }
+.wiz-finished { max-width:1100px; margin:0 0 10px; }
+.wiz-act { margin:10px 0; padding:8px 0; border-top:1px solid var(--border); }
+.wiz-act > h4 { margin:0 0 6px; }
+.wiz-act-out { margin-top:6px; }
+.wiz-more { margin-top:8px; font-size:12px; color:var(--text-muted); }
+.wiz-blocked { color:var(--text-muted); font-style:italic; }
 @media (max-width: 760px) { .wiz-field { grid-template-columns:minmax(0, 1fr); } }
 /* SETTINGS-PAGE-1 (framework §12.4c, 2.1.89): SI's / PIM's category bar - a quick link per area, kept at the top, the area in view marked */
 .set-catbar { display:flex; flex-wrap:wrap; gap:6px; position:sticky; top:41px; z-index:15; background:var(--surface); padding:6px 0; margin:0 0 12px; border-bottom:1px solid var(--border); }
@@ -518,8 +560,121 @@ td .failline-acts { display:flex; margin:4px 0 0; }
 .set-catbtn[aria-current="true"] { border-color:var(--accent); color:var(--accent); font-weight:700; }
 .set-catbtn[hidden] { display:none; }
 h3.set-cat-h { scroll-margin-top:120px; }
+/* 2.1.110 SETTINGS-GROUPS-1: a section of a shared area (EPS-assigned groups); the SuperAdmin's closed "Engine state" at the bottom */
+h4.set-cat-sub { scroll-margin-top:120px; margin:14px 0 6px; }
+.set-engine-state { margin-top:28px; }
+.set-engine-state > summary { cursor:pointer; color:var(--text-secondary); }
 /* TAGTYPES-PAGE-1 (2.1.89): the rules in v1's layout - one row per rule, real buttons */
 .rx-v1 td { vertical-align:top; }
 .rx-v1-acts { white-space:nowrap; }
 .rx-v1-acts button { padding:3px 8px; margin:0 2px 2px 0; font-size:12.5px; }
 .rx-more > summary { cursor:pointer; color:var(--link); font-size:12.5px; }
+
+/* 2.1.94 TARGETING GROUPS: badges (type, include / exclude, mode, guidance), parity dots, quick filters, the sync progress,
+   the package cards and the linking wizard's steps - the BRAND-2 tokens only, so light and dark both work */
+.tgt-b { display:inline-block; padding:1px 8px; margin:0 2px; border-radius:10px; font-size:12px; line-height:18px; border:1px solid var(--border); background:var(--surface-alt); color:var(--text); white-space:nowrap; vertical-align:middle; }
+.tgt-dyn { border-color:var(--accent); color:var(--accent); }
+.tgt-asg { border-color:var(--good); color:var(--good); }
+.tgt-inc { background:var(--good-bg); border-color:var(--good); color:var(--good); }
+.tgt-exc { background:var(--danger-bg); border-color:var(--danger); color:var(--danger); }
+.tgt-warn { background:var(--warning-bg); border-color:var(--warning); color:var(--warning); }
+.tgt-role { font-weight:600; }
+.tgt-m-off { color:var(--text-muted); }
+.tgt-m-dry { background:var(--warning-bg); border-color:var(--warning); color:var(--warning); font-weight:600; }
+.tgt-m-live { background:var(--good-bg); border-color:var(--good); color:var(--good); font-weight:600; }
+.tgt-m-stop { background:var(--danger-bg); border-color:var(--danger); color:var(--danger); font-weight:600; text-decoration:none; }
+.tgt-g-minimum { border-color:var(--danger); color:var(--danger); }
+.tgt-g-recommended { border-color:var(--accent); color:var(--accent); }
+.tgt-g-optional { color:var(--text-muted); }
+.tgt-par { display:inline-flex; align-items:center; gap:4px; white-space:nowrap; font-size:12.5px; }
+.tgt-dot { display:inline-block; width:9px; height:9px; border-radius:50%; background:var(--text-muted); }
+.tgt-green { color:var(--good); } .tgt-green .tgt-dot { background:var(--good); }
+.tgt-yellow { color:var(--warning); } .tgt-yellow .tgt-dot { background:var(--warning); }
+.tgt-red { color:var(--danger); font-weight:600; } .tgt-red .tgt-dot { background:var(--danger); }
+/* TGT-GROUPS-PAGE-1 d (2.1.99): "In step" is a clear badge with its word - tinted background + coloured border + bold word,
+   the same tokens in light and dark (good / warning / danger on their -bg) */
+.tgt-b.tgt-par { gap:5px; padding:1px 9px 1px 7px; font-weight:600; }
+.tgt-b.tgt-green { background:var(--good-bg); border-color:var(--good); color:var(--good); }
+.tgt-b.tgt-yellow { background:var(--warning-bg); border-color:var(--warning); color:var(--warning); }
+.tgt-b.tgt-red { background:var(--danger-bg); border-color:var(--danger); color:var(--danger); }
+.tgt-b.tgt-par .tgt-dot { width:8px; height:8px; }
+/* TGT-SWITCH-MENU-1 (2.1.99): "Change targeting ..." - one block per slot whose group has a twin */
+.tgt-pairs { display:flex; flex-direction:column; gap:8px; margin:8px 0; }
+.tgt-pair { border:1px solid var(--border); border-radius:6px; padding:8px 10px; background:var(--surface-card); }
+.tgt-pair-g { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+.tgt-pair-s { margin:4px 0; font-size:13px; }
+.tgt-actual { display:inline-flex; gap:6px; align-items:center; justify-content:flex-end; }
+.tgt-head { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin:0 0 8px; }
+.tgt-headlink { font-size:13px; }
+.tgt-grow { flex:1 1 auto; }
+.tgt-bar { border-radius:6px; margin:6px 0 10px; border:1px solid var(--border); }
+.tgt-syncline { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:4px 0 10px; }
+.tgt-prog { height:6px; background:var(--surface-alt); border:1px solid var(--border); border-radius:4px; margin-top:6px; overflow:hidden; }
+.tgt-prog-fill { height:100%; background:var(--accent-fill); transition:width .4s; }
+.tgt-quick { display:flex; flex-wrap:wrap; gap:6px; margin:0 0 8px; }
+.tgt-chipbtn { display:inline-block; padding:4px 12px; border-radius:14px; border:1px solid var(--border); background:var(--surface-card); color:var(--text); font-size:13px; cursor:pointer; text-decoration:none; }
+.tgt-chipbtn.on { background:var(--accent-fill); border-color:var(--accent-fill); color:#fff; }
+.tgt-cols .msel-list { min-width:220px; }
+.tgt-purpose { display:inline-flex; gap:2px; align-items:baseline; }
+.tgt-info { padding:0 4px; font-size:14px; }
+.tgt-chips { display:flex; flex-wrap:wrap; gap:4px; }
+.tgt-chip { display:inline-flex; flex-wrap:wrap; align-items:center; gap:2px; border:1px solid var(--border); border-radius:12px; padding:1px 8px 1px 2px; background:var(--surface-card); max-width:100%; overflow-wrap:anywhere; }
+.tgt-chip-warn { border-color:var(--warning); background:var(--warning-bg); }
+.tgt-dlg-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
+.tgt-dlg-head .link { font-size:22px; line-height:1; }
+.tgt-sum { font-weight:600; }
+.tgt-pkgs { display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:12px; margin:8px 0 14px; }
+.tgt-card { display:block; border:1px solid var(--border); border-radius:8px; background:var(--surface-card); padding:12px 14px; margin-bottom:12px; color:var(--text); }
+.tgt-card-link { text-decoration:none; }
+.tgt-card-link:hover { border-color:var(--accent); }
+.tgt-card-head { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:6px; }
+.tgt-nums { display:flex; flex-wrap:wrap; gap:6px 14px; color:var(--text-muted); }
+.tgt-nums b { color:var(--text-heading); font-size:16px; }
+.tgt-steps { display:flex; flex-wrap:wrap; gap:4px; list-style:none; padding:0; margin:0 0 12px; counter-reset:tgtstep; }
+.tgt-steps li { counter-increment:tgtstep; padding:3px 10px; border-radius:12px; border:1px solid var(--border); color:var(--text-muted); font-size:12.5px; }
+.tgt-steps li::before { content:counter(tgtstep) '. '; }
+.tgt-steps li.on { background:var(--accent-fill); border-color:var(--accent-fill); color:#fff; font-weight:600; }
+.tgt-steps li.done { border-color:var(--good); color:var(--good); }
+.tgt-wiz { min-height:220px; }
+.tgt-inline { display:inline-flex; flex-wrap:wrap; gap:6px; align-items:center; }
+.tgt-trace { padding-left:18px; }
+.tgt-trace > li { margin:6px 0; }
+/* ---- 2.1.96 GUI review D (owner 2026-12-06 "Approve all") ---------------------------------------------------------- */
+/* D-10: a visible focus outline on everything a keyboard reaches (links, buttons, menu items, summaries, tabs) */
+a:focus-visible, button:focus-visible, summary:focus-visible, [tabindex]:focus-visible, .nav-item:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+.nav-item:focus-visible { background:var(--surface-alt); }
+/* D-10: the sortable column header is a button that looks like the header */
+table.grid thead th { cursor:default; }
+table.grid thead th .th-sort { all:unset; cursor:pointer; display:inline-flex; gap:2px; align-items:center; font:inherit; color:inherit; }
+table.grid thead th .th-sort:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+table.grid thead th[hidden], table.grid td[hidden] { display:none; }
+/* D-9: the column chooser and the pager of a big table */
+.col-pick > summary { cursor:pointer; color:var(--link); }
+.pager[hidden] { display:none; }
+.pager { display:flex; gap:8px; align-items:center; margin:6px 0; }
+/* MENU-4: the tabs of one page (Policies | Guidance and targeting, Groups | Create groups, ...) */
+.page-tabs { display:flex; gap:2px; border-bottom:1px solid var(--border); margin:0 0 12px; flex-wrap:wrap; }
+.page-tab { padding:6px 14px; border:1px solid transparent; border-bottom:none; border-radius:6px 6px 0 0; color:var(--text-secondary); text-decoration:none; }
+.page-tab:hover { background:var(--surface-alt); }
+.page-tab.on { border-color:var(--border); background:var(--surface); color:var(--text-heading); font-weight:600; margin-bottom:-1px; }
+/* D-8: the ONE red banner of a change to the tenant (dialogs, previews, the reason dialog) */
+.bar-tenant { background:var(--danger-bg); color:var(--text); border-left:4px solid var(--danger); padding:8px 12px; margin:0 0 10px; }
+.bar-tenant strong { color:var(--danger); }
+.bar-tenant[hidden] { display:none; }
+/* D-5: a wizard step a preset skipped is not shown as done */
+.tgt-steps li.skipped { border-style:dashed; color:var(--text-muted); }
+.tgt-steps li.skipped::after { content:' (skipped)'; font-size:12px; }
+/* 2.1.99 SETTING-OFF-VISIBLE-1: the "switched off" bar under every page title - theme tokens only, so it reads the same
+   in the light and the dark theme (amber band, normal text colour, links in the link colour) */
+.off-bar { background:var(--warning-bg); color:var(--text); border:1px solid var(--warning); border-left:4px solid var(--warning); border-radius:6px; padding:8px 12px; margin:4px 0 12px; font-size:14px; }
+.off-bar-head { font-weight:600; color:var(--text); }
+.off-bar ul { margin:4px 0 0; padding-left:18px; }
+.off-bar li { margin:2px 0; }
+.off-bar li[hidden] { display:none; }
+.off-bar .off-what { font-weight:600; }
+.off-bar .off-role { color:var(--text-secondary); font-size:12px; }
+.off-bar a { color:var(--link); }
+.off-bar button.link { padding:2px 0; }
+.off-bar button.off-bar-hide { float:right; margin-left:12px; }
+/* 2.1.123 Support reads: the FULL result hash - monospace, wraps anywhere, selectable as one value */
+.sr-hash { font-family:ui-monospace, Consolas, monospace; font-size:12.5px; word-break:break-all; user-select:all; }

@@ -1033,10 +1033,102 @@ function Send-EpsCaAnalyzerAlert {
     if ($own.Count) { $cfg.Recipients = $own }
     $n = ($Analyses | ForEach-Object { $_.Summary.Impacted } | Measure-Object -Sum).Sum
     $rows = @($Analyses | ForEach-Object { [pscustomobject]@{ Policy = $_.DisplayName; State = $_.State; Method = $(if ($_.Mode -eq 'WhatIf') { 'predicted (What-If)' } else { 'observed (sign-in logs)' }); 'In scope' = $_.Summary.InScope; Impacted = $_.Summary.Impacted; Errors = $_.Summary.Errors } })
-    $subject = New-EpsMailSubject -Environment $cfg.Environment -What "CA Policy Analyzer$(if ($Monitor) { " ($Monitor)" }): $(if ($PartialNote) { 'at least ' })$n impacted user(s) in $(@($Analyses).Count) policy(ies)" -Severity 'Warning'
-    $html = New-EpsMailBody -Summary "$(if ($PartialNote) { "$PartialNote. " })The CA Policy Analyzer found $(if ($PartialNote) { 'at least ' })$n user(s) a Conditional Access policy would block or challenge. Nothing was changed - the analyzer only reads." -Rows $rows -Columns @('Policy', 'State', 'Method', 'In scope', 'Impacted', 'Errors') `
-        -WhatToDo 'Open the CA Policy Analyzer page for the users and the reason per user before changing the policy.' -ButtonText 'Open the CA Policy Analyzer' -ButtonPage 'ca' -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
-    Send-EpsMail -Config $cfg -Subject $subject -Html $html
+    # MAIL-LINK-1 (2.1.108): one policy's result = the link opens that result (#ca/<analysis id>); more = the analyzer page
+    $ids = @($Analyses | ForEach-Object { "$($_.AnalysisId)" } | Where-Object { $_ -match '^[0-9a-fA-F-]{36}$' })
+    $one = if (@($Analyses).Count -eq 1 -and $ids.Count -eq 1) { $ids[0] } else { '' }
+    $subject = New-EpsMailSubject -Environment $cfg.Environment -What "Sign-in impact$(if ($Monitor) { " ($Monitor)" }): $(if ($PartialNote) { 'at least ' })$n impacted user(s) in $(@($Analyses).Count) policy(ies)" -Severity 'Warning'
+    # MAI-01 (one layout): every body is New-EpsMailBody, built here, in the function that sends it
+    # 2.1.121 walk-through (GUI rule 5): the page is named as the menu names it - "Sign-in impact" - everywhere in the mail
+    # (the subject, the summary and the button)
+    $mb = @{ Summary = "$(if ($PartialNote) { "$PartialNote. " })Sign-in impact found $(if ($PartialNote) { 'at least ' })$n user(s) a Conditional Access policy would block or challenge. Nothing was changed - Sign-in impact only reads."; Rows = $rows; Columns = @('Policy', 'State', 'Method', 'In scope', 'Impacted', 'Errors')
+             WhatToDo = 'Open the Sign-in impact page for the users and the reason per user before changing the policy.'; ButtonText = $(if ($one) { 'Open the result' } else { 'Open Sign-in impact' }); Footer = @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version } }
+    # 2.1.120 owner ticket SUP-2026-00962 ("it would be nie to show impacted users with less than 50 or a direct link to see
+    # more"): the impacted users by name (display name + UPN) - every one below 50, else the first ones and, per policy, a
+    # link straight to that result's impacted-users list (#ca/<analysis id> opens on the impacted users). The names are
+    # tenant data: only recipients with a role in Entra Policy Suite (eps.WebAccess) get them; any other recipient gets the
+    # mail as before (counts + link). Names that cannot be read, or roles that cannot be read = the mail as before.
+    $holders = @(Get-EpsCaAlertRoleHolders -ConnectionString $ConnectionString)
+    $withRole = @(@($cfg.Recipients) | Where-Object { "$_".Trim() -and $holders -contains "$_".Trim().ToLowerInvariant() })
+    $noRole = @(@($cfg.Recipients) | Where-Object { "$_".Trim() -and $holders -notcontains "$_".Trim().ToLowerInvariant() })
+    $usersHtml = ''
+    if ($withRole.Count -and $ids.Count) {
+        $take = if ($n -lt $script:EpsCaAlertUserListMax) { $script:EpsCaAlertUserListMax } else { $script:EpsCaAlertUserListFirst }
+        $users = Get-EpsCaAlertImpactedUsers -ConnectionString $ConnectionString -AnalysisIds $ids -Top $take
+        if ($null -ne $users) { $usersHtml = New-EpsCaAlertUsersHtml -Analyses $Analyses -Users @($users) -Total ([int]$n) }
+    }
+    $html = New-EpsMailBody @mb -ButtonPage $(if ($one) { "ca/$one" } else { 'ca' })
+    if (-not $usersHtml) { return (Send-EpsMail -Config $cfg -Subject $subject -Html $html) }
+    $htmlNames = New-EpsMailBody @mb -SummaryHtml $usersHtml -ButtonPage $(if ($one) { "ca/$one" } else { 'ca' })
+    $results = @()
+    if ($withRole.Count) { $c = $cfg.PSObject.Copy(); $c.Recipients = @($withRole); $results += , (Send-EpsMail -Config $c -Subject $subject -Html $htmlNames) }
+    if ($noRole.Count) { $c = $cfg.PSObject.Copy(); $c.Recipients = @($noRole); $results += , (Send-EpsMail -Config $c -Subject $subject -Html $html) }
+    # one mail per recipient group; the run counts as mailed only when every group got it (a failed group = sent again)
+    @{ Sent = -not @($results | Where-Object { -not $_.Sent }).Count; Reason = (@($results | ForEach-Object { "$($_.Reason)" }) -join '; ') }
+}
+
+# 2.1.120 SUP-2026-00962: below this many impacted users every one is named; at or above it the first ones + the list link
+$script:EpsCaAlertUserListMax = 50
+$script:EpsCaAlertUserListFirst = 20
+
+function Get-EpsCaAlertRoleHolders {
+    # the lower-case principals with a role in Entra Policy Suite (eps.WebAccess); @() when they cannot be read. Never throws.
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Principal FROM eps.WebAccess' | ForEach-Object { "$($_.Principal)".Trim().ToLowerInvariant() } | Where-Object { $_ }) } catch { @() }
+}
+
+function Get-EpsCaAlertImpactedUsers {
+    # the first -Top impacted rows of the given analyses, in the analyses' order then the stored order: AnalysisId,
+    # DisplayName, UserPrincipalName, IsSpn. $null when they cannot be read (the mail then goes as before). Never throws.
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$AnalysisIds = @(), [int]$Top = 50)
+    $ids = @($AnalysisIds | Where-Object { "$_" -match '^[0-9a-fA-F-]{36}$' })
+    if (-not $ids.Count) { return @() }
+    try {
+        @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = [math]::Max(1, $Top); j = (ConvertTo-Json -InputObject @($ids) -Compress) } -Query @'
+SELECT TOP (@t) CONVERT(NVARCHAR(36), r.AnalysisId) AS AnalysisId, r.DisplayName, r.UserPrincipalName, r.IsSpn
+FROM eps.CaAnalysisResult r
+JOIN OPENJSON(@j) j ON r.AnalysisId = TRY_CONVERT(UNIQUEIDENTIFIER, j.[value])
+WHERE r.Impacted = 1
+ORDER BY CONVERT(INT, j.[key]), r.Seq
+'@)
+    } catch { $null }
+}
+
+function New-EpsCaAlertUsersHtml {
+    <# PURE. 2.1.120 SUP-2026-00962: the impacted users block of the analyzer mail (every value encoded). -Users: the rows read
+       (AnalysisId, DisplayName, UserPrincipalName, IsSpn), -Total: the impacted count of the mail. Below
+       $script:EpsCaAlertUserListMax every user is listed; at or above it the first $script:EpsCaAlertUserListFirst, then per
+       policy a link to its whole impacted-users list (no web address known = the line names the page instead). '' = none. #>
+    param([object[]]$Analyses = @(), [object[]]$Users = @(), [int]$Total = 0, [string]$WebUrl = $env:EPS_WEB_URL)
+    $rows = @($Users | Where-Object { $_ })
+    if (-not $rows.Count) { return '' }
+    $cut = $Total -ge $script:EpsCaAlertUserListMax
+    if ($cut) { $rows = @($rows | Select-Object -First $script:EpsCaAlertUserListFirst) } else { $rows = @($rows | Select-Object -First ($script:EpsCaAlertUserListMax - 1)) }
+    $h = { param($s) [Net.WebUtility]::HtmlEncode("$s") }
+    $name = @{}; foreach ($a in @($Analyses)) { $name["$($a.AnalysisId)".ToLowerInvariant()] = "$($a.DisplayName)" }
+    $many = @($Analyses).Count -gt 1
+    $td = 'border-bottom:1px solid #eee;padding:4px 10px'; $th = 'text-align:left;border-bottom:1px solid #ccc;padding:4px 10px'
+    $sb = [Text.StringBuilder]::new()
+    [void]$sb.Append("<p><b>$(if ($cut) { "The first $($rows.Count) of $Total impacted users" } else { 'The impacted users' })</b></p>")
+    $thP = if ($many) { '<th style="' + $th + '">Policy</th>' } else { '' }
+    [void]$sb.Append('<table style="border-collapse:collapse;font-size:13px;margin-bottom:12px"><tr>' + $thP + '<th style="' + $th + '">Display name</th><th style="' + $th + '">User principal name</th></tr>')
+    foreach ($u in $rows) {
+        $isSpn = $u.IsSpn -isnot [DBNull] -and [bool]$u.IsSpn
+        $dn = if ($u.DisplayName -is [DBNull] -or -not "$($u.DisplayName)".Trim()) { '(no name)' } else { "$($u.DisplayName)" }
+        $upn = if ($isSpn) { '(service principal)' } elseif ($u.UserPrincipalName -is [DBNull]) { '' } else { "$($u.UserPrincipalName)" }
+        $tdP = if ($many) { '<td style="' + $td + '">' + (& $h $name[([string]$u.AnalysisId).ToLowerInvariant()]) + '</td>' } else { '' }
+        [void]$sb.Append('<tr>' + $tdP + '<td style="' + $td + '">' + (& $h $dn) + '</td><td style="' + $td + '">' + (& $h $upn) + '</td></tr>')
+    }
+    [void]$sb.Append('</table>')
+    if ($cut) {
+        [void]$sb.Append('<p style="font-size:13px">See every impacted user:</p><ul style="font-size:13px">')
+        foreach ($a in @($Analyses | Where-Object { [int]$_.Summary.Impacted -gt 0 -and "$($_.AnalysisId)" -match '^[0-9a-fA-F-]{36}$' })) {
+            $link = Get-EpsMailLink -WebUrl $WebUrl -Page "ca/$($a.AnalysisId)"
+            $txt = "$($a.DisplayName): all $([int]$a.Summary.Impacted) impacted users"
+            [void]$sb.Append($(if ($link) { "<li><a href=""$(& $h $link)"" style=""color:#0969da"">$(& $h $txt)</a></li>" } else { "<li>$(& $h $txt) (Sign-in impact page)</li>" }))
+        }
+        [void]$sb.Append('</ul>')
+    }
+    $sb.ToString()
 }
 
 # ---- MAIL-RETRY (2.1.74, Invardia 2026-11-26): a failed impact mail is sent again --------------------------------------
@@ -1146,8 +1238,8 @@ ORDER BY r.StartedAtUtc
             # L3: claim first - another sender at the same time (the tick, the end of a monitor run) finds the row claimed
             $got = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $rid } -Query 'UPDATE eps.Run SET AlertClaimAtUtc = SYSUTCDATETIME() WHERE RunId = @r AND AlertedAtUtc IS NULL AND (AlertClaimAtUtc IS NULL OR AlertClaimAtUtc < DATEADD(MINUTE, -10, SYSUTCDATETIME()))')
             if ($got -ne 1) { $out.Claimed++; $out.Lines.Add("analyzer alert of run $rid`: another sender has it - not sent here"); continue }
-            $an = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $rid } -Query 'SELECT DisplayName, PolicyState, Mode, InScope, Impacted, Errors FROM eps.CaAnalysis WHERE RunId = @r AND Impacted > 0 ORDER BY CreatedAtUtc, AnalysisId' |
-                ForEach-Object { [pscustomobject]@{ DisplayName = "$($_.DisplayName)"; State = $(if ($_.PolicyState -is [DBNull]) { '' } else { "$($_.PolicyState)" }); Mode = "$($_.Mode)"; Summary = @{ InScope = [int]$_.InScope; Impacted = [int]$_.Impacted; Errors = [int]$_.Errors } } })
+            $an = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $rid } -Query 'SELECT AnalysisId, DisplayName, PolicyState, Mode, InScope, Impacted, Errors FROM eps.CaAnalysis WHERE RunId = @r AND Impacted > 0 ORDER BY CreatedAtUtc, AnalysisId' |
+                ForEach-Object { [pscustomobject]@{ AnalysisId = "$($_.AnalysisId)"; DisplayName = "$($_.DisplayName)"; State = $(if ($_.PolicyState -is [DBNull]) { '' } else { "$($_.PolicyState)" }); Mode = "$($_.Mode)"; Summary = @{ InScope = [int]$_.InScope; Impacted = [int]$_.Impacted; Errors = [int]$_.Errors } } })
             if (-not $an.Count) { & $mark $x 'alert handled: the analyses of this run are gone (retention) - nothing left to send' 'Handled' 'its analyses are gone - handled, not sent'; continue }
             $note = ''; if ($x.SummaryJson -isnot [DBNull] -and "$($x.SummaryJson)") { try { $note = "$((("$($x.SummaryJson)") | ConvertFrom-Json).AlertNote)" } catch { $note = '' } }
             $to = @(Get-EpsCaAlertRequest -ConnectionString $ConnectionString -Monitor $mon -RunId $rid)

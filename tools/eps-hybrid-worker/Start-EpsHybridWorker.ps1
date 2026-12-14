@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     One Entra Policy Suite hybrid worker cycle - what the scheduled task 'EntraPolicySuite Hybrid Worker' runs every 5
@@ -19,6 +17,8 @@
       - Hosts it calls: <server>.database.windows.net (the worker's database, with the machine's managed identity), the domain controllers (LDAP).
 #>
 [CmdletBinding()] param([string]$Root = 'C:\EntraPolicySuite', [switch]$Once)
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 $app = Join-Path $Root 'app'
 $logDir = Join-Path $Root 'logs'; New-Item -ItemType Directory -Force -Path $logDir | Out-Null
@@ -40,15 +40,27 @@ $cfg = Get-Content -LiteralPath $cfgFile -Raw | ConvertFrom-Json
 try { $runAs = Assert-EpsAdWriter } catch { Say "$($_.Exception.Message)"; exit 2 }
 if ($cfg.ManagedIdentityClientId) { $env:EPS_ManagedIdentityClientId = $cfg.ManagedIdentityClientId }
 $version = (Get-Content -LiteralPath (Join-Path $app 'VERSION') -Raw).Trim()
+# 2.1.96 (item 3, internal's task "Running" for 6 days): a cycle that runs longer than 35 minutes is ended by a watchdog - a
+# second pwsh started here that ends THIS process and writes why in the log. The cycle itself stops taking new work at 25
+# minutes (Invoke-EpsHybridWorkerCycle -DeadlineMinutes); the watchdog is for a call that never returns (AD, SQL).
+$watchdog = $null
+try {
+    $me = Get-Process -Id $PID
+    $wd = Get-EpsWorkerWatchdogCommand -WorkerPid $PID -StartTicks $me.StartTime.ToUniversalTime().Ticks -LogFile $log -Minutes 35
+    $watchdog = Start-Process -FilePath $me.Path -ArgumentList @('-NoProfile', '-NonInteractive', '-EncodedCommand', [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wd))) -WindowStyle Hidden -PassThru
+} catch { Say "the watchdog could not start ($($_.Exception.Message)) - the cycle runs with its own 25-minute limit only" }
+$stopWatchdog = { if ($watchdog) { try { if (-not $watchdog.HasExited) { $watchdog.Kill() } } catch { } } }
 try {
     $ad = New-EpsAdDirectory -Server $cfg.AdServer
     # WORKER-GUI (2.0.82): the page shows this worker's scheduled task, AD environment (P14) and host type
     $taskFacts = Get-EpsWorkerTaskFacts
     $r = Invoke-EpsHybridWorkerCycle -ConnectionString $cfg.ConnectionString -Ad $ad -WorkerName $cfg.WorkerName -RunAs $runAs -Version $version `
-         -Environment "$($cfg.Environment)" -HostType "$($cfg.HostType)" -TaskFacts $taskFacts -DelegationDirectory (New-EpsAdDelegationDirectory -Server $cfg.AdServer)
-    Say "cycle as $runAs`: groups $($r.Groups) (errors $($r.GroupErrors)), packages $($r.Claimed): done $($r.Done), failed $($r.Failed)$(if ($r.AdUsers) { ", AD users read $(if ($r.AdUsers -lt 0) { 'FAILED' } else { $r.AdUsers })" })"
+         -Environment "$($cfg.Environment)" -HostType "$($cfg.HostType)" -TaskFacts $taskFacts -DelegationDirectory (New-EpsAdDelegationDirectory -Server $cfg.AdServer) -DeadlineMinutes 25
+    Say "cycle as $runAs`: groups $($r.Groups) (errors $($r.GroupErrors)), packages $($r.Claimed): done $($r.Done), failed $($r.Failed)$(if ($r.AdUsers) { ", AD users read $(if ($r.AdUsers -lt 0) { 'FAILED' } else { $r.AdUsers })" })$(if ($r.Deadline) { " - stopped at the 25-minute cycle limit, $($r.Released) package(s) back in the queue" })$(if ($r.Drain) { " - DRAINED (Home > Jobs & schedule > Hybrid worker): no new work taken$(if ($r.Released -and -not $r.Deadline) { ", $($r.Released) package(s) back in the queue" })" })$(if ($r.DrainCleared) { " - $($r.DrainCleared)" })"
+    & $stopWatchdog
     exit 0
 } catch {
     Say "FAILED: $($_.Exception.Message)"
+    & $stopWatchdog
     exit 1
 }

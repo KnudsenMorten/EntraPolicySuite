@@ -98,6 +98,13 @@ function Get-EpsWorkerUpdateDecision {
     param([Parameter(Mandatory)][hashtable]$Install, [AllowEmptyString()][string]$Running, [Parameter(Mandatory)][hashtable]$Target)
     if (-not $Install.Ok) { return @{ Action = 'wait'; Reason = $Install.Reason } }
     if ("$Running".Trim() -eq $Install.Version) { return @{ Action = 'none'; Reason = "the worker runs $Running, the version this install runs" } }
+    # 2.1.96 (review C LOW 3): a Pro four-part image patch (2.1.95.1) changes only the images - its worker code is the
+    # three-part release's (2.1.95), which is what the ring signs; the worker matches the install on that base version
+    $base = if ("$($Install.Version)" -match '^(\d+\.\d+\.\d+)\.\d+$') { $Matches[1] } else { "$($Install.Version)" }
+    if ($base -ne "$($Install.Version)") {
+        if ("$Running".Trim() -eq $base) { return @{ Action = 'none'; Reason = "the worker runs $Running, the release of this install's image patch $($Install.Version)" } }
+        $Install = @{} + $Install; $Install.Version = $base
+    }
     switch ("$($Target.State)") {
         'refused'     { return @{ Action = 'refused'; Reason = "the signed release did not verify: $($Target.Reason)" } }
         'unreachable' { return @{ Action = 'wait'; Reason = "Invardia could not be asked: $($Target.Reason)" } }
@@ -199,7 +206,7 @@ function Write-EpsWorkerUpdateBeat {
     <# The outcome on the worker's heartbeat row (the worker task writes the row itself; none yet = nothing to mark). #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$WorkerName, [Parameter(Mandatory)][string]$Result, [datetime]$NowUtc = [datetime]::UtcNow)
     $x = if ($Result.Length -gt 1000) { $Result.Substring(0, 997) + '...' } else { $Result }
-    Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ w = $WorkerName; x = $x; t = $NowUtc } -Query 'UPDATE eps.WorkerHeartbeat SET UpdateResult = @x, UpdateAtUtc = @t WHERE WorkerName = @w' | Out-Null
+    Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ w = $WorkerName; x = $x; t = $NowUtc } -Query 'EXEC eps.SetWorkerUpdateResultFromWorker @WorkerName = @w, @Result = @x, @AtUtc = @t' | Out-Null   # 2.1.122: its own row only (WorkerIdentity = USER_NAME())
 }
 
 function Invoke-EpsWorkerUpdate {
@@ -224,6 +231,17 @@ function Invoke-EpsWorkerUpdate {
         & $Say $line
         try { & $Beat $line } catch { & $Say "the heartbeat could not be marked: $((("$($_.Exception.Message)") -split "`n")[0])" }
         @{ Outcome = $o; Reason = $why; From = $running; To = $to }
+    }
+    # 2.1.96 (review C L2): an update killed in the middle of its switch / self-test (the marker is still there) is found on
+    # the next run: the worker goes back to the version it ran before that update, said and on the heartbeat
+    $markPath = Join-Path $Root 'update-switch.json'
+    if (Test-Path -LiteralPath $markPath) {
+        $mk = try { Get-Content -LiteralPath $markPath -Raw | ConvertFrom-Json } catch { $null }
+        $why0 = "an update to $($mk.to) was stopped in the middle of its switch (started $($mk.atUtc))"
+        if ($mk -and "$($mk.previousPath)" -and (Test-Path -LiteralPath (Join-Path "$($mk.previousPath)" 'VERSION'))) {
+            try { [void](Set-EpsWorkerAppLink -Root $Root -Target "$($mk.previousPath)"); & $ApplyAcl $Root; Remove-Item -LiteralPath $markPath -Force -ErrorAction SilentlyContinue; $cur = Get-EpsWorkerAppTarget -Root $Root; $running = $cur.Version; [void](& $done 'switched back' "$why0 - the worker runs $running again; the update is tried again") }
+            catch { return (& $done 'failed' "$why0 - and the switch back failed: $($_.Exception.Message)") }
+        } else { Remove-Item -LiteralPath $markPath -Force -ErrorAction SilentlyContinue; & $Say "$why0 - there was no previous version; the update is tried again" }
     }
     $inst = if ($InstallState) { $InstallState } else { Read-EpsWorkerInstallState -ConnectionString $ConnectionString }
     & $Say "worker runs $(if ($running) { $running } else { 'nothing' }); the install $(if ($inst.Ok) { "runs $($inst.Version), ring $($inst.Ring)" } else { "- $($inst.Reason)" })"
@@ -264,10 +282,13 @@ function Invoke-EpsWorkerUpdate {
 
     # ---- switch, ACLs, self-test; back on a failure
     $prev = $null
+    # 2.1.96 (L2): the marker of a switch in progress - removed only when the update ends (updated / switched back / failed)
+    try { ([ordered]@{ from = $running; to = $t.Version; previousPath = $(if ($cur.Kind -ne 'none') { $cur.Path } else { '' }); atUtc = $NowUtc.ToString('o') } | ConvertTo-Json) | Set-Content -LiteralPath $markPath -Encoding utf8 } catch { & $Say "the switch marker could not be written: $($_.Exception.Message)" }
+    $unmark = { Remove-Item -LiteralPath $markPath -Force -ErrorAction SilentlyContinue }
     try { $prev = Set-EpsWorkerAppLink -Root $Root -Target $dest; & $ApplyAcl $Root }
     catch {
         $why = "the switch to $($t.Version) failed: $((("$($_.Exception.Message)") -split "`n")[0])"
-        if ($prev -or $cur.Kind -ne 'none') { try { $back = if ($prev) { $prev } else { $cur.Path }; [void](Set-EpsWorkerAppLink -Root $Root -Target $back) } catch { $why += " - and the switch back failed too: $($_.Exception.Message)" } }
+        if ($prev -or $cur.Kind -ne 'none') { try { $back = if ($prev) { $prev } else { $cur.Path }; [void](Set-EpsWorkerAppLink -Root $Root -Target $back); & $unmark } catch { $why += " - and the switch back failed too: $($_.Exception.Message)" } } else { & $unmark }
         return (& $done 'failed' $why)
     }
     $testResult = $null
@@ -275,11 +296,13 @@ function Invoke-EpsWorkerUpdate {
     if (-not $testResult -or -not $testResult.Ok) {
         $why = "$($t.Version) failed its self-test ($(if ($testResult) { $testResult.Reason } else { 'no answer' }))"
         if ($prev) {
-            try { [void](Set-EpsWorkerAppLink -Root $Root -Target $prev); & $ApplyAcl $Root; Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue; return (& $done 'switched back' "$why - the worker runs $running again" $t.Version) }
+            try { [void](Set-EpsWorkerAppLink -Root $Root -Target $prev); & $ApplyAcl $Root; & $unmark; Remove-Item -LiteralPath $dest -Recurse -Force -ErrorAction SilentlyContinue; return (& $done 'switched back' "$why - the worker runs $running again" $t.Version) }
             catch { return (& $done 'failed' "$why - and the switch back to $running failed: $($_.Exception.Message)" $t.Version) }
         }
+        & $unmark
         return (& $done 'failed' "$why - there is no previous version to switch back to" $t.Version)
     }
+    & $unmark
     # the replay watermark, then keep only the new version and the one before it
     try { ([ordered]@{ ring = $inst.Ring; sequence = [int]$t.Sequence; version = $t.Version; previous = $running; atUtc = $NowUtc.ToString('o') } | ConvertTo-Json) | Set-Content -LiteralPath $statePath -Encoding utf8 } catch { & $Say "update-state.json could not be written: $($_.Exception.Message)" }
     $keep = @($dest, $prev) | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') }
@@ -488,10 +511,13 @@ function Set-EpsWorkerFolderAcl {
 
 # ------------------------------------------------------------- HYBRID-WORKER-1 G1: a guest on PIM's host (framework §12.26)
 # PIM's VM firewall rule 'PIM Hybrid Worker - metadata service access' blocks the instance metadata service (the managed
-# identity token) for every account it does not name; it names SYSTEM, PIM's gMSAs and each registered guest's gMSA
-# (C:\ProgramData\HybridWorkerHost\guests\*.json). A guest that registers or unregisters runs PIM's
-# C:\PIM\bin\Install-PimHybridWorker.ps1 -Phase MetadataAccess as SYSTEM right after (PIM Install-PimHybridWorker.ps1:41-46),
-# then reads the rule back: its gMSA is exempt (a DENY ACE in the rule's LocalUser) after it registered, not after it left.
+# identity token) for every account it does not name. Since PIM 3.1.90 (framework SHARED-WORKER / HYBRID-WORKER-1 (no guest exemption, PIM 3.1.90), one hybrid
+# worker server per product) it names only SYSTEM and PIM's own gMSAs - a registered guest's gMSA
+# (C:\ProgramData\HybridWorkerHost\guests\*.json) is listed as ignored and never exempted. A guest that registers or
+# unregisters runs PIM's C:\PIM\bin\Install-PimHybridWorker.ps1 -Phase MetadataAccess as SYSTEM right after (PIM refreshes
+# its rule from the files it trusts), then reads the rule back: after leaving, its gMSA must not be exempt. After registering
+# (the lab guest path only) the read-back finds the gMSA NOT exempt on a PIM 3.1.90+ host and the install stops there and
+# says why - Entra Policy Suite never adds itself to PIM's rule.
 $script:EpsHostMetadataRule = [pscustomobject]@{ HostScript = 'C:\PIM\bin\Install-PimHybridWorker.ps1'; RuleName = 'PIM-HybridWorker-MetadataAccess'; TaskName = 'EntraPolicySuite Host MetadataAccess' }
 function Get-EpsHostMetadataAccessScript {
     <# PURE. The script the one-shot SYSTEM task runs (as -EncodedCommand - no quoting through Task Scheduler): PIM's
@@ -519,11 +545,339 @@ function Test-EpsHostMetadataRule {
     $has = $deny -contains $Sid
     if ($Expect -eq 'Present') {
         if (-not "$Sddl".Trim()) { return @{ Ok = $false; Reason = "PIM's metadata-service rule is not there - run C:\PIM\bin\Install-PimHybridWorker.ps1 -Phase MetadataAccess as SYSTEM and read its warnings" } }
-        if (-not $has) { return @{ Ok = $false; Reason = "PIM's metadata-service rule does not exempt $Sid (the guest's gMSA) - its managed identity token is blocked; read PIM's -Phase MetadataAccess output (a guest file it ignored, or an account it could not resolve)" } }
+        # SHARED-WORKER / HYBRID-WORKER-1 (no guest exemption, PIM 3.1.90): PIM 3.1.90+ never exempts a guest - one hybrid worker server per product
+        if (-not $has) { return @{ Ok = $false; Reason = "PIM's metadata-service rule does not exempt $Sid (the guest's gMSA): since PIM 3.1.90 PIM exempts only SYSTEM and its own accounts (one hybrid worker server per product), so a guest's managed identity token is blocked on this server. The guest install stops here; Entra Policy Suite does not add itself to PIM's rule. Run this script again with -Remove -AsGuestOf pim to take the guest registration away, and install the Entra Policy Suite worker on a server of its own." } }
         return @{ Ok = $true; Reason = "the guest's gMSA $Sid is exempt from PIM's metadata-service block" }
     }
     if ($has) { return @{ Ok = $false; Reason = "PIM's metadata-service rule still exempts $Sid after the guest left - run PIM's -Phase MetadataAccess again" } }
     @{ Ok = $true; Reason = "$Sid is no longer exempt from PIM's metadata-service block" }
+}
+
+# ------------------------------------------------------------- SHARED-WORKER / HYBRID-WORKER-1 (no guest exemption, PIM 3.1.90) (2.1.121)
+# Entra Policy Suite's OWN metadata-service block, on Entra Policy Suite's own worker server (an Azure VM): ONE outbound BLOCK
+# rule for the instance metadata service (169.254.169.254, TCP 80 - where the server's managed identity token comes from)
+# for every account except SYSTEM (the Azure VM agent, its extensions and the worker's update task) and Entra Policy Suite's
+# own gMSA(s) from worker.json. ONE function for both callers: Install-EpsHybridWorker.ps1 applies it, and the hourly update
+# (Update-EpsHybridWorker.ps1, as SYSTEM) applies it again on every run - same rule, same exemptions, same read-back.
+#   - The rule's LocalUser is a security descriptor checked against the token of the process that connects: one DENY ACE per
+#     exempt SID before one ALLOW for Everyone = "everyone except these" (a block rule always wins over an allow rule).
+#   - Fail CLOSED: an account that does not resolve to a SID (exactly the name worker.json gives) is never exempted - nothing
+#     is written, the rule in place is kept as it is (never removed on a doubt), and the state is 'failed' with why.
+#   - Read back after writing: exactly one rule of this name, outbound, block, enabled, 169.254.169.254 TCP 80, its LocalUser
+#     denying exactly SYSTEM + the gMSA(s) and allowing only Everyone. A rule that already reads back right is not rewritten.
+#   - The state also says when Windows Firewall does not apply it (a profile switched off or local rules kept out by a domain
+#     Group Policy): the rule stays in place, the state is 'failed' and the reason names the profile.
+#   - Only where Entra Policy Suite is the HOST (a trusted host.json naming it, or an older own install without one). Not on
+#     a server where it is a guest or another product's worker is installed, and not on an Azure Arc server (its identity
+#     comes from the local Arc agent, whose key file only the gMSA's group and administrators can read).
+# The state goes to the worker's heartbeat row (eps.WorkerHeartbeat MetadataBlock = applied | missing | failed, the reason and
+# when) and the Hybrid worker page shows it.
+$script:EpsMetadataBlockRule = [pscustomobject]@{ Name = 'EPS-HybridWorker-MetadataBlock'; DisplayName = 'Entra Policy Suite Hybrid Worker - metadata service block'
+    Group = 'Entra Policy Suite Hybrid Worker'; RemoteAddress = '169.254.169.254'; Protocol = 'TCP'; RemotePort = '80' }
+# the rule's conditions that must stay Any - read back by Get-EpsMetadataBlockFacts, checked by Test-EpsMetadataBlockReadBack
+$script:EpsMetadataBlockAnyFields = @('Profile', 'Program', 'Service', 'LocalAddress', 'LocalPort', 'InterfaceType')
+$script:EpsSddlAliasSids = @{ SY = 'S-1-5-18'; WD = 'S-1-1-0'; BA = 'S-1-5-32-544'; BU = 'S-1-5-32-545'; LS = 'S-1-5-19'; NS = 'S-1-5-20'; AU = 'S-1-5-11'; IU = 'S-1-5-4'; SU = 'S-1-5-6'; AN = 'S-1-5-7' }
+function ConvertTo-EpsMetadataBlockSddl {
+    # PURE. Owner LocalService (as Windows writes it), one DENY per exempt SID, then ALLOW Everyone: "everyone except these"
+    param([string[]]$Sids = @())
+    'O:LSD:' + (($Sids | ForEach-Object { "(D;;CC;;;$_)" }) -join '') + '(A;;CC;;;WD)'
+}
+function Get-EpsMetadataBlockSddlSids {
+    <# PURE (no Windows API - the runner is Linux). A LocalUser string -> @{ Ok; Deny (sorted unique SIDs); Allow }, the
+       aliases (SY, WD, ...) resolved. Ok = $false for an empty string, an ACE of another type or an alias not in the table -
+       a LocalUser this function cannot read is never taken as right. #>
+    # 2.1.121 security review L3: every ACE is checked whole - its access mask is exactly CC (connect; 0x1), no ACE flags, no
+    # object types; an ACE with another mask (e.g. a DENY that no longer covers connect) is never taken as right. Reason = why not.
+    param([AllowEmptyString()][string]$Sddl)
+    $no = @{ Ok = $false; Deny = @(); Allow = @(); Reason = 'its accounts cannot be read' }
+    $s = "$Sddl".Trim(); $i = $s.IndexOf('D:')
+    if (-not $s -or $i -lt 0) { return $no }
+    $deny = @(); $allow = @(); $n = 0
+    foreach ($m in [regex]::Matches($s.Substring($i + 2), '\(([^()]*)\)')) {
+        $p = $m.Groups[1].Value -split ';'
+        if ($p.Count -ne 6) { return $no }
+        if ($p[2].Trim() -notin 'CC', '0x1' -or $p[1].Trim() -or $p[3].Trim() -or $p[4].Trim()) { return @{ Ok = $false; Deny = @(); Allow = @(); Reason = "an access entry has the access mask or flags '$($p[0]);$($p[1]);$($p[2]);$($p[3]);$($p[4])', not exactly CC (connect)" } }
+        $sid = $p[5].Trim()
+        if ($script:EpsSddlAliasSids.ContainsKey($sid.ToUpperInvariant())) { $sid = $script:EpsSddlAliasSids[$sid.ToUpperInvariant()] }
+        if ($sid -notmatch '^S-1-\d+(-\d+)+$') { return $no }
+        switch ($p[0].Trim().ToUpperInvariant()) { 'D' { $deny += $sid } 'A' { $allow += $sid } default { return $no } }
+        $n++
+    }
+    if (-not $n) { return $no }
+    @{ Ok = $true; Deny = @($deny | Sort-Object -Unique); Allow = @($allow | Sort-Object -Unique); Reason = '' }
+}
+function Resolve-EpsMetadataBlockSid {
+    # an account name -> its SID on this server, or '' - exactly the name given (never a look-alike without / with '$')
+    param([string]$Name)
+    $n = "$Name".Trim(); if (-not $n) { return '' }
+    if ($n -match '^S-1-\d+(-\d+)+$') { return $n }
+    try { "$(([Security.Principal.NTAccount]$n).Translate([Security.Principal.SecurityIdentifier]).Value)" } catch { '' }
+}
+function Get-EpsMetadataBlockPlan {
+    <# The accounts that keep access: SYSTEM + the gMSA worker.json names in its documented property Gmsa (that exact name
+       only - 2.1.121 security review L2: no other property is ever read as an exemption). worker.json without Gmsa (an install
+       older than 2.0.102): -FallbackGmsa, the exact account the update read from the worker task's own principal.
+       -> @{ Ok; Allowed = @(@{ Name; Sid }); Sids (the exempt SIDs, SYSTEM first); Problems; Sddl }. Ok only when every
+       account resolved and a gMSA is named (fail closed). -Resolve { param($Name) } -> SID or '' (tests). #>
+    param($Config, [string]$FallbackGmsa = '', [scriptblock]$Resolve = { param($n) Resolve-EpsMetadataBlockSid $n })
+    $props = if ($Config -is [System.Collections.IDictionary]) { @($Config.Keys | ForEach-Object { [pscustomobject]@{ Name = "$_"; Value = $Config[$_] } }) }
+             elseif ($null -ne $Config) { @($Config.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Value = $_.Value } }) } else { @() }
+    $names = @(foreach ($p in $props) { if ($p.Name -ceq 'Gmsa') { foreach ($v in @($p.Value)) { if ($v -is [string] -and $v.Trim()) { $v.Trim() } } } }) | Select-Object -Unique
+    if (-not @($names).Count -and "$FallbackGmsa".Trim()) { $names = @("$FallbackGmsa".Trim()) }
+    $allowed = @(@{ Name = 'NT AUTHORITY\SYSTEM'; Sid = 'S-1-5-18' }); $problems = @()
+    if (-not @($names).Count) { $problems += "worker.json names no gMSA (Gmsa) - the worker's own account cannot be exempted" }
+    foreach ($nm in @($names)) {
+        $sid = "$(& $Resolve $nm)".Trim()
+        if ($sid -notmatch '^S-1-\d+(-\d+)+$') { $problems += "$nm does not resolve to a SID on this server"; continue }
+        if (@($allowed | Where-Object { $_.Sid -ieq $sid }).Count) { continue }
+        $allowed += @{ Name = $nm; Sid = $sid }
+    }
+    [string[]]$sids = @($allowed | ForEach-Object { $_.Sid })
+    @{ Ok = (-not $problems.Count); Allowed = $allowed; Sids = $sids; Problems = $problems; Sddl = (ConvertTo-EpsMetadataBlockSddl -Sids $sids) }
+}
+function Test-EpsMetadataBlockReadBack {
+    <# PURE. -Rules: what the firewall holds under the rule's name or display name, each @{ Name; Direction; Action; Enabled;
+       RemoteAddress; RemotePort; Protocol; LocalUser } (Get-EpsMetadataBlockFacts). -Sids: the exempt SIDs written. Ok only
+       for exactly ONE rule, outbound, block, enabled, 169.254.169.254 TCP 80, Profile / Program / Service / LocalAddress /
+       LocalPort / InterfaceType Any, whose LocalUser denies exactly -Sids and allows only Everyone, each with the access mask
+       CC. -> @{ Ok; Present (any rule there); Reason }. #>
+    param([object[]]$Rules = @(), [string[]]$Sids = @(), [switch]$FixAdvice)
+    $spec = $script:EpsMetadataBlockRule
+    $r = @($Rules | Where-Object { $_ })
+    if (-not $r.Count) { return @{ Ok = $false; Present = $false; Reason = "the rule '$($spec.DisplayName)' is not there" } }
+    if ($r.Count -gt 1) { return @{ Ok = $false; Present = $true; Reason = "$($r.Count) rules carry the name '$($spec.DisplayName)' - one is expected" } }
+    $g = { param($o, $n) if ($o -is [System.Collections.IDictionary]) { "$($o[$n])" } else { "$($o.$n)" } }
+    $x = $r[0]; $why = @()
+    if ((& $g $x 'Name') -notmatch "^$([regex]::Escape($spec.Name))(-[0-9a-f]{8})?$") { $why += "its name is '$(& $g $x 'Name')'" }
+    if ((& $g $x 'Direction') -ne 'Outbound') { $why += 'not outbound' }
+    if ((& $g $x 'Action') -ne 'Block') { $why += 'not a block' }
+    if ((& $g $x 'Enabled') -notin 'True', '1') { $why += 'not enabled' }
+    if ((& $g $x 'RemoteAddress') -ne $spec.RemoteAddress) { $why += "remote address '$(& $g $x 'RemoteAddress')'" }
+    if ((& $g $x 'RemotePort') -ne $spec.RemotePort) { $why += "remote port '$(& $g $x 'RemotePort')'" }
+    if ((& $g $x 'Protocol') -ne $spec.Protocol) { $why += "protocol '$(& $g $x 'Protocol')'" }
+    # 2.1.121 security review L3: a rule narrowed by a Group Policy or an admin (one profile, one program or service, one local
+    # address, port or interface type) blocks less than written - each of these must read back Any (a value not read = not Any)
+    foreach ($k in $script:EpsMetadataBlockAnyFields) { if ((& $g $x $k) -ne 'Any') { $why += "$k is '$(& $g $x $k)', not Any" } }
+    $got = Get-EpsMetadataBlockSddlSids -Sddl (& $g $x 'LocalUser')
+    $want = @($Sids | Where-Object { $_ } | Sort-Object -Unique)
+    # 2.1.123 (Invardia read-back 2026-12-12): the reason names the accounts by ROLE, never by SID (it goes to the heartbeat and
+    # the Hybrid worker page): SYSTEM, the worker's gMSA, another account
+    $known = @($want | Where-Object { $_ -ne 'S-1-5-18' })
+    if (-not $got.Ok) { $why += $got.Reason }
+    else {
+        # 2.1.123 fix round (walk-through): what it lets through, what is expected, and - fix round 3: only with -FixAdvice (the
+        # "written, but the read-back failed" path; never the plan of -PlanOnly, where nothing was written yet) - where a person
+        # removes the extra account(s), plural from 2 on
+        if (($got.Deny -join ',') -ne ($want -join ',')) {
+            $extra = @($got.Deny | Where-Object { $want -notcontains $_ })
+            $why += "it lets $(Get-EpsMetadataBlockAccountText -Sids $got.Deny -Known $known) reach the metadata service, expected only $(Get-EpsMetadataBlockAccountText -Sids $want -Known $known)$(if ($FixAdvice -and $extra.Count) { " - on the worker server, open the Windows Defender Firewall rule '$($spec.DisplayName)', go to its Local Principals tab and remove $(if ($extra.Count -ge 2) { 'the other accounts' } else { 'the other account' }) under Exceptions" })"
+        }
+        if (($got.Allow -join ',') -ne 'S-1-1-0') { $why += 'it does not apply to every other account' }
+    }
+    if ($why.Count) { return @{ Ok = $false; Present = $true; Reason = "the rule '$($spec.DisplayName)' is not as written: $($why -join '; ')" } }
+    @{ Ok = $true; Present = $true; Reason = "one rule; only $(Get-EpsMetadataBlockAccountText -Sids $want -Known $known) reach the metadata service" }
+}
+function Get-EpsMetadataBlockAccountText {
+    <# PURE. 2.1.123: the exempt accounts in words, by role - never a SID: S-1-5-18 = SYSTEM; a SID of -Known (the gMSA(s) the
+       plan resolved) = the worker's gMSA; any other = another account. 'SYSTEM and the worker's gMSA'; none = 'no account'. #>
+    param([string[]]$Sids = @(), [string[]]$Known = @())
+    $s = @($Sids | Where-Object { $_ } | Select-Object -Unique)
+    if (-not $s.Count) { return 'no account' }
+    $sys = @($s | Where-Object { $_ -eq 'S-1-5-18' }).Count
+    $gm = @($s | Where-Object { $_ -ne 'S-1-5-18' -and @($Known) -icontains $_ }).Count
+    $ot = $s.Count - $sys - $gm
+    $parts = @()
+    if ($sys) { $parts += 'SYSTEM' }
+    if ($gm -eq 1) { $parts += "the worker's gMSA" } elseif ($gm -gt 1) { $parts += "the worker's $gm gMSAs" }
+    if ($ot -eq 1) { $parts += 'another account' } elseif ($ot -gt 1) { $parts += "$ot other accounts" }
+    if ($parts.Count -eq 1) { return $parts[0] }
+    "$(@($parts | Select-Object -First ($parts.Count - 1)) -join ', ') and $($parts[-1])"
+}
+function Limit-EpsWorkerReasonText {
+    <# PURE. 2.1.123: at most -Max characters. A longer text is cut on a word (never mid-word), an opening ( or [ left without its
+       close goes with what follows it, and '...' ends it. #>
+    param([AllowNull()][AllowEmptyString()][string]$Text, [int]$Max = 400)
+    $s = "$Text"
+    if ($s.Length -le $Max) { return $s }
+    $room = [math]::Max(1, $Max - 3)
+    $cut = $s.Substring(0, $room)
+    if ($s[$room] -ne ' ') { $sp = $cut.LastIndexOf(' '); if ($sp -gt 0) { $cut = $cut.Substring(0, $sp) } }
+    foreach ($pair in @(@('(', ')'), @('[', ']'))) {
+        if (([regex]::Matches($cut, [regex]::Escape($pair[0]))).Count -gt ([regex]::Matches($cut, [regex]::Escape($pair[1]))).Count) { $o = $cut.LastIndexOf($pair[0]); if ($o -gt 0) { $cut = $cut.Substring(0, $o) } }
+    }
+    $tail = [char[]]@(' ', ',', ';', ':', '-', [char]40, [char]91)
+    $cut.TrimEnd($tail) + '...'
+}
+function Get-EpsMetadataBlockFacts {
+    # Windows (the in-box NetSecurity cmdlets): the rule(s) under this name or display name, in Test-EpsMetadataBlockReadBack's shape
+    $spec = $script:EpsMetadataBlockRule
+    $seen = @{}
+    foreach ($fr in @(@(Get-NetFirewallRule -Name $spec.Name -ErrorAction SilentlyContinue) + @(Get-NetFirewallRule -DisplayName $spec.DisplayName -ErrorAction SilentlyContinue) | Where-Object { $_ })) {
+        if ($seen.ContainsKey("$($fr.Name)")) { continue }
+        $af = $fr | Get-NetFirewallAddressFilter; $pf = $fr | Get-NetFirewallPortFilter; $sf = $fr | Get-NetFirewallSecurityFilter
+        $apf = $fr | Get-NetFirewallApplicationFilter; $svf = $fr | Get-NetFirewallServiceFilter; $itf = $fr | Get-NetFirewallInterfaceTypeFilter
+        $seen["$($fr.Name)"] = @{ Name = "$($fr.Name)"; Direction = "$($fr.Direction)"; Action = "$($fr.Action)"; Enabled = "$($fr.Enabled)"
+            RemoteAddress = (@($af.RemoteAddress) -join ','); RemotePort = (@($pf.RemotePort) -join ','); Protocol = "$($pf.Protocol)"; LocalUser = "$($sf.LocalUser)"
+            Profile = "$($fr.Profile)"; Program = (@($apf.Program) -join ','); Service = (@($svf.Service) -join ','); LocalAddress = (@($af.LocalAddress) -join ',')
+            LocalPort = (@($pf.LocalPort) -join ','); InterfaceType = "$($itf.InterfaceType)" }
+    }
+    @($seen.Values)
+}
+function Get-EpsMetadataBlockEnforcement {
+    # Windows: is the rule in the policy in force (a domain Group Policy can keep local rules out), and which profiles are off
+    $spec = $script:EpsMetadataBlockRule
+    @{ Active = [bool]@(Get-NetFirewallRule -DisplayName $spec.DisplayName -PolicyStore ActiveStore -ErrorAction SilentlyContinue).Count
+       ProfilesOff = @(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction SilentlyContinue | Where-Object { "$($_.Enabled)" -eq 'False' } | ForEach-Object { "$($_.Name)" }) }
+}
+function Get-EpsMetadataBlockFirewall {
+    # the firewall seams (tests replace each): Facts, Remove { param($Name) }, New { param($Spec, $Sddl, $Description) }, Enforcement
+    param([hashtable]$Fw = @{})
+    $d = @{
+        Facts = { Get-EpsMetadataBlockFacts }
+        Remove = { param($n) Remove-NetFirewallRule -Name $n -ErrorAction Stop }
+        New = { param($s, $sddl, $desc) New-NetFirewallRule -Name $s.Name -DisplayName $s.DisplayName -Group $s.Group -Description $desc -Direction Outbound -Action Block -Profile Any -Enabled True -RemoteAddress $s.RemoteAddress -Protocol $s.Protocol -RemotePort $s.RemotePort -LocalUser $sddl -ErrorAction Stop | Out-Null }
+        Enforcement = { Get-EpsMetadataBlockEnforcement }
+    }
+    foreach ($k in @($Fw.Keys)) { $d[$k] = $Fw[$k] }
+    $d
+}
+function Get-EpsWorkerServerRole {
+    <# Which role this server has for Entra Policy Suite - from TRUSTED files only (Test-EpsAdminOnlyPath: admin-owned, no link,
+       no other writer, the folders that hold them too); a file that is not trusted counts as not there. -> @{ Role; Reason }:
+         guest  our own guests\eps.json (Entra Policy Suite runs on another product's host)
+         other  a host.json naming another product, or another product's worker (PIM's C:\PIM\bin\worker.json)
+         host   a host.json naming entrapolicysuite, or none of the above (an own worker installed before host.json)
+         unknown  (2.1.121 review MEDIUM) a marker file that EXISTS but is not admin-only, or cannot be read - never taken as
+                absent: no rule is written, the state is 'failed' with the reason
+       -Read { param($Path, $Folders) } -> the file's object, $null when it is missing, or $script:EpsMarkerUntrusted when it
+       is there but not trusted / not readable (tests). The folders checked are the installer's (Install-EpsHybridWorker.ps1
+       Get-EpsTrustFolders / Test-EpsPimHostScript). #>
+    param([scriptblock]$Read)
+    if (-not $Read) {
+        $Read = {
+            param($p, $folders)
+            if (-not (Test-Path -LiteralPath $p)) { return $null }
+            $t = Test-EpsAdminOnlyPath -Path (@($folders) + @($p))
+            if (-not $t.Ok) { return $script:EpsMarkerUntrusted }
+            $o = try { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } catch { $null }
+            if ($null -eq $o) { return $script:EpsMarkerUntrusted }
+            $o
+        }
+    }
+    $bad = { param($o) $null -ne $o -and [object]::ReferenceEquals($o, $script:EpsMarkerUntrusted) }
+    $unknown = { param($p) @{ Role = 'unknown'; Reason = "a marker file is not admin-only or cannot be read ($p) - the block is not changed until it is (only administrators and SYSTEM may write it)" } }
+    $reg = 'C:\ProgramData\HybridWorkerHost'
+    $hj = & $Read "$reg\host.json" @($reg)
+    if (& $bad $hj) { return (& $unknown "$reg\host.json") }
+    $hp = if ($hj) { "$($hj.product)".Trim() } else { '' }
+    if ($hp -eq 'entrapolicysuite') { return @{ Role = 'host'; Reason = 'host.json names Entra Policy Suite' } }
+    $gj = & $Read "$reg\guests\eps.json" @($reg, "$reg\guests")
+    if (& $bad $gj) { return (& $unknown "$reg\guests\eps.json") }
+    if ($gj) { return @{ Role = 'guest'; Reason = "Entra Policy Suite is a guest on $(if ($hp) { "$hp's" } else { "another product's" }) worker server" } }
+    if ($hp) { return @{ Role = 'other'; Reason = "host.json names the product '$hp'" } }
+    $pj = & $Read 'C:\PIM\bin\worker.json' @('C:\PIM', 'C:\PIM\bin')
+    if (& $bad $pj) { return (& $unknown 'C:\PIM\bin\worker.json') }
+    if ($pj) { return @{ Role = 'other'; Reason = "PIM's hybrid worker is installed on this server" } }
+    @{ Role = 'host'; Reason = 'Entra Policy Suite''s own worker server (no host.json yet)' }
+}
+# Get-EpsWorkerServerRole's marker for a file that is there but not admin-only / not readable (never a file's own content)
+$script:EpsMarkerUntrusted = [pscustomobject]@{ EpsMarkerUntrusted = $true }
+function Set-EpsMetadataBlock {
+    <# Applies Entra Policy Suite's metadata-service block (see the top of this section). The install AND the hourly update.
+       -> @{ State = applied | missing | failed | '' ('' = not used here: an Azure Arc server); Reason; RuleOk (the rule reads
+       back right); Changed (written in this run) }. It THROWS nothing for a state - a firewall call that fails is 'failed'.
+       -Role: Get-EpsWorkerServerRole's. -HostType Arc | AzureVm. -Fw / -Resolve: seams (tests). -PlanOnly: say, change nothing. #>
+    # -FallbackGmsa: Get-EpsMetadataBlockPlan's (the worker task's own principal when worker.json names no Gmsa)
+    param($Config, [string]$Role = 'host', [string]$RoleReason = '', [string]$HostType = 'AzureVm', [hashtable]$Fw = @{}, [scriptblock]$Resolve,
+          [scriptblock]$Say = { param($m) }, [switch]$PlanOnly, [string]$FallbackGmsa = '')
+    $spec = $script:EpsMetadataBlockRule
+    $f = Get-EpsMetadataBlockFirewall -Fw $Fw
+    $out = { param($st, $why, $ok = $false, $ch = $false) & $Say "metadata service block: $(if ($st) { $st } else { 'not used here' }) - $why"; @{ State = $st; Reason = $why; RuleOk = [bool]$ok; Changed = [bool]$ch } }
+    if ("$HostType" -eq 'Arc') { return (& $out '' 'an Azure Arc server: its identity comes from the local Arc agent, whose key file only the worker''s gMSA group and administrators can read - no metadata-service rule is used') }
+    if ($Role -notin 'host', 'guest', 'other') { return (& $out 'failed' "not changed: the role of this server is not known ($(if ($RoleReason) { $RoleReason } else { $Role }))") }
+    if ($Role -ne 'host') {
+        return (& $out 'missing' "this server is not Entra Policy Suite's own worker server ($(if ($RoleReason) { $RoleReason } else { $Role })) - the block is applied only on a server of its own; install the Entra Policy Suite worker on a server of its own")
+    }
+    $planArgs = @{ Config = $Config; FallbackGmsa = $FallbackGmsa }; if ($Resolve) { $planArgs.Resolve = $Resolve }
+    $plan = Get-EpsMetadataBlockPlan @planArgs
+    $facts = $null; $factErr = ''
+    try { $facts = @(& $f.Facts) } catch { $factErr = "$((("$($_.Exception.Message)") -split "`n")[0])" }
+    if ($factErr) { return (& $out 'failed' "the firewall could not be read ($factErr) - nothing was changed") }
+    $rb0 = Test-EpsMetadataBlockReadBack -Rules $facts -Sids $plan.Sids
+    if (-not $plan.Ok) {
+        # fail closed: no account that does not resolve is exempted, and the rule in place is kept as it is
+        return (& $out 'failed' "not changed: $($plan.Problems -join '; ') - an account that does not resolve is never exempted; $(if ($rb0.Present) { 'the rule in place is kept as it is' } else { 'there is no rule on this server yet' }). Check that this server can read the gMSA in AD (Initialize-EpsHybridWorkerAd.ps1), then the next hourly update applies it")
+    }
+    & $Say "metadata service block ($($spec.RemoteAddress) TCP $($spec.RemotePort)): only $(@($plan.Allowed | ForEach-Object { "$($_.Name) ($($_.Sid))" }) -join ', ') may reach it"
+    $changed = $false
+    if (-not $rb0.Ok) {
+        if ($PlanOnly) { return (& $out $(if ($rb0.Present) { 'failed' } else { 'missing' }) "would write the rule '$($spec.DisplayName)' ($($rb0.Reason))") }
+        # the new rule is written FIRST (a rule in place is replaced only once the new one exists - a failed write never leaves
+        # the server with no rule); beside an old one it takes a name of its own (EPS-HybridWorker-MetadataBlock-<8 hex>)
+        $old = @(foreach ($x in @($facts)) { $xn = if ($x -is [System.Collections.IDictionary]) { "$($x['Name'])" } else { "$($x.Name)" }; if ($xn) { $xn } })
+        $newSpec = $spec
+        if ($old.Count) { $newSpec = [pscustomobject]@{ Name = "$($spec.Name)-$([guid]::NewGuid().ToString('N').Substring(0, 8))"; DisplayName = $spec.DisplayName; Group = $spec.Group; RemoteAddress = $spec.RemoteAddress; Protocol = $spec.Protocol; RemotePort = $spec.RemotePort } }
+        $desc = "Entra Policy Suite hybrid worker: only these accounts may reach the instance metadata service: $(@($plan.Allowed | ForEach-Object { $_.Name }) -join '; ')"
+        try { & $f.New $newSpec $plan.Sddl $desc; $changed = $true }
+        catch { return (& $out 'failed' "the rule '$($spec.DisplayName)' could not be written: $((("$($_.Exception.Message)") -split "`n")[0])$(if ($old.Count) { ' - the rule in place is kept as it is' })") }
+        try { foreach ($on in $old) { if ($on -ne $newSpec.Name) { & $f.Remove $on } } }
+        catch { return (& $out 'failed' "the new rule was written, but the one it replaces could not be removed: $((("$($_.Exception.Message)") -split "`n")[0])" $false $true) }
+        $facts = $null
+        try { $facts = @(& $f.Facts) } catch { return (& $out 'failed' "the rule was written but could not be read back: $((("$($_.Exception.Message)") -split "`n")[0])" $false $true) }
+        $rb1 = Test-EpsMetadataBlockReadBack -Rules $facts -Sids $plan.Sids -FixAdvice
+        if (-not $rb1.Ok) { return (& $out 'failed' "written, but the read-back failed: $($rb1.Reason)" $false $true) }
+        $rbText = "written and read back: $($rb1.Reason)"
+    } else { $rbText = "already in place, nothing changed: $($rb0.Reason)" }
+    # in force? (a domain Group Policy can switch a firewall profile off, or keep local rules out)
+    $en = $null
+    try { $en = & $f.Enforcement } catch { return (& $out 'failed' "$rbText - but whether Windows Firewall applies it could not be read: $((("$($_.Exception.Message)") -split "`n")[0])" $true $changed) }
+    $off = @($en.ProfilesOff | Where-Object { $_ })
+    if ($off.Count) { return (& $out 'failed' "$rbText - but Windows Firewall is OFF for the $($off -join ', ') profile(s) (often a domain Group Policy), so the rule has no effect there; turn the firewall on for that profile" $true $changed) }
+    if (-not $en.Active) { return (& $out 'failed' "$rbText - but the rule is not in the firewall policy in force (a domain Group Policy may keep local firewall rules from applying); allow local rules for this server" $true $changed) }
+    & $out 'applied' $rbText $true $changed
+}
+function Remove-EpsMetadataBlock {
+    # -Remove of the install: every rule under this name / display name goes, read back gone -> @{ Ok; Removed; Reason }
+    param([hashtable]$Fw = @{})
+    $f = Get-EpsMetadataBlockFirewall -Fw $Fw
+    $n = 0
+    foreach ($x in @(& $f.Facts)) { $xn = if ($x -is [System.Collections.IDictionary]) { "$($x['Name'])" } else { "$($x.Name)" }; if ($xn) { & $f.Remove $xn; $n++ } }
+    $left = @(& $f.Facts | Where-Object { $_ })
+    if ($left.Count) { return @{ Ok = $false; Removed = $n; Reason = "$($left.Count) rule(s) '$($script:EpsMetadataBlockRule.DisplayName)' are still there after the removal" } }
+    @{ Ok = $true; Removed = $n; Reason = $(if ($n) { "the rule '$($script:EpsMetadataBlockRule.DisplayName)' was removed (read back gone)" } else { "no rule '$($script:EpsMetadataBlockRule.DisplayName)' was there" }) }
+}
+function Write-EpsWorkerMetadataBlockBeat {
+    <# The state on the worker's heartbeat row (the worker task writes the row itself; none yet = nothing to mark). '' -> NULL.
+       2.1.121 security review L4: ONLY through eps.SetWorkerMetadataBlockFromWorker - bound to the worker's own database identity
+       (WorkerIdentity = USER_NAME()); the worker role holds no UPDATE on these columns. -> 'set' | 'unknown' | 'refused'. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$WorkerName, [AllowEmptyString()][string]$State, [AllowEmptyString()][string]$Reason)
+    $x = Limit-EpsWorkerReasonText -Text "$Reason" -Max 400   # 2.1.123: cut on a word, never mid-word
+    "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ w = $WorkerName; s = $(if ("$State".Trim()) { "$State".Trim() } else { $null }); x = $x } -Query 'EXEC eps.SetWorkerMetadataBlockFromWorker @WorkerName = @w, @State = @s, @Reason = @x')"
+}
+function Invoke-EpsMetadataBlockUpdate {
+    <# The hourly update's step (Update-EpsHybridWorker.ps1, as SYSTEM, on EVERY run): the role of this server, the block
+       (Set-EpsMetadataBlock), the state on the heartbeat. NEVER throws - a failure is the state 'failed' with why, and the
+       update itself goes on. Seams: -Fw, -Resolve, -RoleOf { } -> @{ Role; Reason }, -Beat { param($State, $Reason) }. #>
+    # -FolderLock (2.1.121 security review L2): Test-EpsWorkerFolderLocked's answer at the START of this run. worker.json was read
+    # from that folder: when it was not locked down (anyone else could have written it), nothing it says is trusted - the block
+    # is not applied or changed this run and the state is 'failed' with why. -FallbackGmsa: Set-EpsMetadataBlock's.
+    param($Config, [string]$HostType = 'AzureVm', [hashtable]$Fw = @{}, [scriptblock]$Resolve, [scriptblock]$RoleOf = { Get-EpsWorkerServerRole }, [scriptblock]$Beat, [scriptblock]$Say = { param($m) },
+          [System.Collections.IDictionary]$FolderLock, [string]$FallbackGmsa = '')
+    $r = $null
+    try {
+        if ($FolderLock -and -not $FolderLock['Ok']) {
+            $r = @{ State = 'failed'; Reason = "not changed: the worker's folder was not locked down when this run started ($(if ("$($FolderLock['Reason'])".Trim()) { "$($FolderLock['Reason'])".Trim() } else { 'the permissions could not be checked' })), so its worker.json is not trusted - the next run applies the block once the folder is locked down"; RuleOk = $false; Changed = $false }
+            & $Say "metadata service block: failed - $($r.Reason)"
+            if ($Beat) { try { & $Beat $r.State $r.Reason } catch { & $Say "metadata service block: the state could not be written to the heartbeat ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+            return $r
+        }
+        $ro = & $RoleOf
+        $sa = @{ Config = $Config; Role = "$($ro.Role)"; RoleReason = "$($ro.Reason)"; HostType = $HostType; Fw = $Fw; Say = $Say; FallbackGmsa = $FallbackGmsa }
+        if ($Resolve) { $sa.Resolve = $Resolve }
+        $r = Set-EpsMetadataBlock @sa
+    } catch { $r = @{ State = 'failed'; Reason = "the block could not be applied: $((("$($_.Exception.Message)") -split "`n")[0])"; RuleOk = $false; Changed = $false }; & $Say "metadata service block: failed - $($r.Reason)" }
+    if ($Beat) { try { & $Beat $r.State $r.Reason } catch { & $Say "metadata service block: the state could not be written to the heartbeat ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+    $r
 }
 
 # ------------------------------------------------------------- HYBRID-WORKER-1 G3: the worker reads back its way to SQL

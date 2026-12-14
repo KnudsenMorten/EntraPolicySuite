@@ -117,8 +117,9 @@ function Read-EpsV1Data {
     .PARAMETER UserTaggingScript
         v1's Entra-ID-User-Tagging.ps1, for the attribute per tag type. Default: <root>\Entra-Policy-Suite\.
     #>
-    # -V1Order (V1-ORDER-1): Pwsh7Sorted = v1 runs on PowerShell 7 (its groups sorted - the default); InputOrder = Windows PowerShell 5.1
-    param([Parameter(Mandatory)][string]$Path, [string]$UserTaggingScript, [string]$DefaultVariablesPath, [hashtable]$Catalog, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'Pwsh7Sorted', [string]$V1Culture = '')
+    # -V1Order (V1-ORDER-1): InputOrder = the CSV order, top to bottom, first match wins (the default - owner 2026-12-06,
+    # SUP-2026-00940: "v1 took the csv file from top to bottom, first hit wins"); Pwsh7Sorted = PowerShell 7's sorted groups (opt-in)
+    param([Parameter(Mandatory)][string]$Path, [string]$UserTaggingScript, [string]$DefaultVariablesPath, [hashtable]$Catalog, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'InputOrder', [string]$V1Culture = '')
     $data = if (Test-Path -LiteralPath (Join-Path $Path 'DATA') -PathType Container) { Join-Path $Path 'DATA' } else { $Path }
     if (-not (Test-Path -LiteralPath $data -PathType Container)) { throw "v1 folder not found: $Path" }
     $root = Split-Path -Parent $data
@@ -231,7 +232,7 @@ function Read-EpsV1Upload {
         a private temporary folder in v1's layout (DATA + Entra-Policy-Suite), read there, and the folder is removed. The
         user tagging script is only searched for its attribute lines - never run. Returns @{ Model; Files } or @{ Error }.
     #>
-    param([object[]]$Files, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'Pwsh7Sorted', [string]$V1Culture = '')
+    param([object[]]$Files, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'InputOrder', [string]$V1Culture = '')
     $files = @(@($Files) | Where-Object { $null -ne $_ })
     if (-not $files.Count) { return @{ Error = 'choose the v1 files to read (from v1''s DATA folder)' } }
     if ($files.Count -gt $script:EpsV1UploadNames.Count) { return @{ Error = "at most $($script:EpsV1UploadNames.Count) files" } }
@@ -321,8 +322,43 @@ function Get-EpsV1ImportPlan {
     $off = @(@($Model.TagTypes) | Where-Object { $_.V1Unused -and -not $tt["$($_.ObjectType):$($_.Name)"] -and -not $appUsed["$($_.ObjectType):$($_.Name)".ToLowerInvariant()] } | ForEach-Object { "$($_.ObjectType)/$($_.Name)$(if ($_.FallbackFromProperty) { " (it would copy $($_.FallbackFromProperty))" })" })
     # V1-ORDER-1 (2.1.88): which order of v1's rule groups the plan uses
     $cult = if ("$($Model.V1Culture)".Trim()) { "the culture $("$($Model.V1Culture)".Trim())" } else { 'the invariant culture' }
-    $order = if ("$($Model.V1Order)" -eq 'InputOrder') { 'Windows PowerShell 5.1: the rules keep the order of the CSV rows' } else { "PowerShell 7: the rules are in the order v1's Group-Object gives them there (sorted by persona, tag type, values and ConditionGroup, compared in $cult, ignoring case) - the first matching rule per tag type wins, as in v1" }
+    $order = if ("$($Model.V1Order)" -eq 'Pwsh7Sorted') { "Sorted by persona (PowerShell 7): the rules are in the order v1's Group-Object gives them there (sorted by persona, tag type, values and ConditionGroup, compared in $cult, ignoring case) - the first matching rule per tag type wins" } else { 'Keep the CSV order (the default): the rules keep the order of the CSV rows, top to bottom - the first matching rule per tag type wins, as in v1' }
     [ordered]@{ source = "$($Model.Source)"; areas = @($areas); hints = @(foreach ($h in @($Model.Hints)) { "$($h.Message)" }); notMoved = @($Model.NotMigrated); summary = $sum
-        v1Order = "$(if ($Model.V1Order) { $Model.V1Order } else { 'Pwsh7Sorted' })"; v1Culture = "$($Model.V1Culture)".Trim(); orderText = $order; tagTypesOff = @($off)
+        v1Order = "$(if ($Model.V1Order) { $Model.V1Order } else { 'InputOrder' })"; v1Culture = "$($Model.V1Culture)".Trim(); orderText = $order; tagTypesOff = @($off)
         taggingOff = 'After the import user and device tagging are switched OFF until you check a Preview against your v1 tags.' }
 }
+
+# ---- 2.1.104 V1-PARITY-1 (framework 12.4b, owner 2026-12-04: "it should not write anything, as all users have been tagged
+# with v1 today"): the parity check after every v1 import - per kind (User tagging / Device tagging) the newest whole-tenant
+# PREVIEW that ended after the newest import, and its changes against the tags v1 wrote (Planned, by tag value). 0 changes =
+# equal; a kind with no Preview since the import is 'no-preview' (differences not known); no import ever = 'no-import'.
+# Read from SQL only (eps.ConfigChange V1Import rows, eps.Run) - the web app and the engine both read it.
+
+function ConvertTo-EpsV1ParityKind {
+    <# PURE. One kind's parity from the import time and its newest Preview row (or $null). #>
+    param([Parameter(Mandatory)][string]$Job, $ImportedAtUtc, $Preview)
+    $label = if ($Job -eq 'UserTagging') { 'User tagging' } else { 'Device tagging' }
+    if ($null -eq $ImportedAtUtc -or $ImportedAtUtc -is [DBNull]) { return [ordered]@{ job = $Job; label = $label; state = 'no-import'; differences = 0; byValue = [ordered]@{} } }
+    if (-not $Preview) { return [ordered]@{ job = $Job; label = $label; state = 'no-preview'; differences = $null; byValue = [ordered]@{} } }
+    $by = [ordered]@{}
+    if ($Preview.SummaryJson -and $Preview.SummaryJson -isnot [DBNull]) {
+        try { $bv = ("$($Preview.SummaryJson)" | ConvertFrom-Json -Depth 8).ByValue; if ($bv) { foreach ($p in $bv.PSObject.Properties) { $nv = 0; if ([int]::TryParse("$($p.Value)", [ref]$nv) -and $nv -gt 0) { $by[$p.Name] = $nv } } } } catch { }
+    }
+    $n = 0; [void][int]::TryParse("$($Preview.Planned)", [ref]$n)
+    [ordered]@{ job = $Job; label = $label; state = $(if ($n -eq 0) { 'equal' } else { 'different' }); differences = $n; byValue = $by
+                previewRunId = "$($Preview.RunId)"; previewEndedUtc = $(if ($Preview.EndedAtUtc -is [datetime]) { ([datetime]::SpecifyKind($Preview.EndedAtUtc, 'Utc')).ToString('o') } else { "$($Preview.EndedAtUtc)" }) }
+}
+
+function Get-EpsV1Parity {
+    <# The parity check (V1-PARITY-1): @{ importedAtUtc; kinds = @(2); open (kinds not equal after an import) } #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $imp = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT MAX(AtUtc) FROM eps.ConfigChange WHERE Entity = N'V1Import' AND Action = N'Import'"
+    $q = "SELECT TOP (1) RunId, Planned, EndedAtUtc, SummaryJson FROM eps.Run WHERE Job = @j AND Mode = N'Preview' AND Status IN (N'Succeeded', N'PartlyFailed') AND EndedAtUtc > @t AND ISNULL(JSON_VALUE(SummaryJson, '$.Test'), N'false') <> N'true' ORDER BY EndedAtUtc DESC"
+    $kinds = foreach ($j in 'UserTagging', 'DeviceTagging') {
+        $pv = if ($null -ne $imp -and $imp -isnot [DBNull]) { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $j; t = [datetime]$imp } -Query $q)[0] }
+        ConvertTo-EpsV1ParityKind -Job $j -ImportedAtUtc $imp -Preview $pv
+    }
+    [ordered]@{ importedAtUtc = $(if ($imp -is [datetime]) { ([datetime]::SpecifyKind($imp, 'Utc')).ToString('o') } else { $null }); kinds = @($kinds)
+                open = @($kinds | Where-Object { $_.state -in 'different', 'no-preview' }).Count }
+}
+

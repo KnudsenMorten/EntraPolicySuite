@@ -1,0 +1,26 @@
+{
+  "version": "2.1.93",
+  "date": "2026-12-06",
+  "type": "feature",
+  "summary": "A 60-day trial, and the identity report on large Exchange tenants.",
+  "new": [
+    {
+      "title": "Start a 60-day trial",
+      "text": "You choose the edition when you install: Community, Trial or Pro. A trial asks Invardia for its license right after the install; after 60 days the Pro features switch off and nothing is deleted."
+    },
+    {
+      "title": "Community and trial pages in the docs",
+      "text": "The docs explain the Community edition's scripts and how to start a 60-day trial."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Identity report on large Exchange tenants",
+      "text": "Every page of a large tenant's Exchange recipients is read, so the identity report no longer fails on the second page. The run log names each page."
+    },
+    {
+      "title": "Database auditing without a filter",
+      "text": "Database auditing with no filter is set without an empty filter, which Azure refuses."
+    }
+  ]
+}

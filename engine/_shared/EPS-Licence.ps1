@@ -31,13 +31,15 @@ $script:EpsLicenceCacheSeconds = 60
 # LICENCE-PRODUCT-SIGNED (framework §12.6c): $false = a licence whose SIGNED payload names no product (issued before format
 # revision 2) is still accepted - the transition. Set to $true in the release after Invardia confirms EPS's live licences
 # were re-issued with the product signed in. A payload that names ANOTHER product is refused either way.
-$script:EpsLicenceRequireSignedProduct = $false
+# 2.1.96 (review C M2): Invardia confirmed every live EPS licence carries product "EntraPolicySuite" in its signed payload -
+# the transition ends: a payload with no product (or another one) is refused (owner/reviewers 2026-12-06: this switch only).
+$script:EpsLicenceRequireSignedProduct = $true
 $script:EpsProFeatures = @('api', 'mcp', 'passkey-tracker', 'licence-optimisation', 'stale-identities', 'policy-as-code', 'msp')
 # what the License page calls them, and whether this release ships them (a licensed feature not shipped yet says so)
 $script:EpsProFeatureLabels = @{
     # closed in this release (owner 2026-11-16, §12.35: $script:EpsMcpOpen) - the License page says "comes in a later release"
     'api' = @{ Label = 'API access (scripts)'; InRelease = $false }; 'mcp' = @{ Label = 'MCP server (AI assistants)'; InRelease = $false }
-    'passkey-tracker' = @{ Label = 'Passkey rollout'; InRelease = $true }; 'licence-optimisation' = @{ Label = 'License optimization'; InRelease = $true }
+    'passkey-tracker' = @{ Label = 'Passkey rollout'; InRelease = $true }; 'licence-optimisation' = @{ Label = 'License optimization (disabled users or no sign-in)'; InRelease = $true }
     'stale-identities' = @{ Label = 'Stale identities'; InRelease = $true }; 'policy-as-code' = @{ Label = 'Policy as code'; InRelease = $true }
     'msp' = @{ Label = 'Several tenants (MSP)'; InRelease = $false } }
 
@@ -81,8 +83,8 @@ function Resolve-EpsLicenceStatus {
       signature check - the envelope's `product` sits outside the signed bytes and decides nothing. A payload `product` that is not
       'EntraPolicySuite' (case-sensitive, Invardia's catalogue code) = Invalid, "this licence is for <product>"
       (WrongProduct = $true). A payload without `product` (issued before format revision 2) is accepted during the
-      transition; -RequireProduct (default $script:EpsLicenceRequireSignedProduct, $false until Invardia confirms EPS's live
-      licences were re-issued) then makes it Invalid. Free (Community) behaviour never depends on any of this.
+      transition; -RequireProduct (default $script:EpsLicenceRequireSignedProduct - $true since 2.1.96, review C-M2: Invardia
+      confirmed every live EPS licence names the product) then makes it Invalid. Free (Community) behaviour never depends on any of this.
     #>
     param([AllowNull()][object]$Document, [AllowNull()][string[]]$TrustedCertsB64, [AllowNull()][object]$Now,
           [bool]$RequireProduct = $script:EpsLicenceRequireSignedProduct)
@@ -107,7 +109,7 @@ function Resolve-EpsLicenceStatus {
             $r.Status = 'Invalid'; $r.WrongProduct = $true; $r.Reason = "this licence is for $(if ($shown) { $shown } else { 'another product' }), not for Entra Policy Suite"; return $r
         }
         if (-not $prod -and $RequireProduct) { $r.Status = 'Invalid'; $r.Reason = 'this licence does not name its product in the signed part (issued before the product was signed in) - ask Invardia for a re-issued licence'; return $r }
-        $r.Customer = "$($p.customer)"; $r.Sku = "$($p.sku)"; $r.LicenseId = "$($p.licenseId)"
+        $r.Customer ="$($p.customer)"; $r.Sku = "$($p.sku)"; $r.LicenseId = "$($p.licenseId)"
         $r.Features = @($p.features | Where-Object { $_ }); $r.TenantIds = @($p.tenantIds | Where-Object { $_ })
         if ($p.PSObject.Properties.Name -contains 'limits') { $r.Limits = ConvertTo-EpsLicenceLimits -Value $p.limits }
         $r.ValidFrom = [datetime]::Parse("$($p.validFrom)", [System.Globalization.CultureInfo]::InvariantCulture).Date
@@ -250,18 +252,63 @@ function Get-EpsLicenceView {
         claim = $(if ($s -and $s.ClaimAction) { [ordered]@{ action = $s.ClaimAction; message = $s.ClaimMessage; atUtc = $s.ClaimAtUtc } })
         request = $(if ($s -and $s.RequestStatus) { [ordered]@{ status = $s.RequestStatus; message = $s.RequestMessage; atUtc = $s.RequestAtUtc; nextPollUtc = $s.NextPollUtc } })
         claimAgain = [bool]($s -and ($s.ClaimAction -in 'refused', 'retry' -or $s.RequestStatus -in 'Rejected', 'Error'))
+        # LICENCE-REFUSED-ALERT-1 (2.1.104): a licence the licence step refused here, said at the top of the page
+        refused = $(if ($s) { $rf = Get-EpsLicenceRefusedState -Stored $s -Licence $(if ("$($s.Text)".Trim()) { $lic }); if ($rf) { [ordered]@{ kind = $rf.Kind; text = "$($rf.Text)"; sinceUtc = $rf.SinceUtc; alertId = $script:EpsLicenceRefusedAlertId } } })
         buyUrl = "https://$($script:EpsLicenceUpgradeUrl)"
         howTo = 'The license comes from Invardia: the update job asks for it, checks it and installs it. Nobody pastes or uploads a license. Pro and the 60-day trial are ordered at invardia.com.'
     }
 }
 
+# ---- LICENCE-REFUSED-ALERT-1 (2.1.104): a licence the licence step REFUSED here - a delivered licence NOT installed (Invalid, for
+# another tenant or product, not Pro, a SHA-256 that does not match) or the stored licence no longer verifying - is shown on
+# Administration > License and raised to Invardia as the uplink alert eps.licence.refused. The id is PROPOSED to Invardia: it is
+# not in the closed list ($script:EpsUplinkLists.AlertId) until Invardia's catalogue has it, and an id outside the list is never
+# sent (New-EpsUplinkAlertRecord) - the alert goes out by itself once the id is added there. Invardia's own rejection of a
+# request (RequestStatus Rejected) is Invardia's decision, not this alert.
+$script:EpsLicenceRefusedAlertId = 'eps.licence.refused'
+
+function Get-EpsLicenceRefusedState {
+    <# PURE. -Stored (Get-EpsStoredLicence) + -Licence (Resolve-EpsLicenceStatus of the stored text) -> @{ Kind (delivered |
+       stored); Text; SinceUtc } when the licence step refused a licence here; $null otherwise. #>
+    param($Stored, $Licence)
+    if (-not $Stored) { return $null }
+    if ("$($Stored.RequestStatus)" -eq 'Error' -and "$($Stored.RequestMessage)" -like 'NOT installed:*') {
+        return @{ Kind = 'delivered'; Text = "$($Stored.RequestMessage)"; SinceUtc = $Stored.RequestAtUtc }
+    }
+    if ("$($Stored.Text)".Trim() -and $Licence -and "$($Licence.Status)" -eq 'Invalid') {
+        return @{ Kind = 'stored'; Text = "the installed licence is Invalid: $($Licence.Reason)"; SinceUtc = $Stored.SetAtUtc }
+    }
+    $null
+}
+
+function Get-EpsLicenceRefusedAlert {
+    # PURE. The refused state (Get-EpsLicenceRefusedState) -> the uplink alert (the shape of Get-EpsUplinkAlerts' items) or $null
+    param($Refused, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Refused -or -not "$($Refused.Text)".Trim()) { return $null }
+    @{ AlertId = $script:EpsLicenceRefusedAlertId; Severity = 'warning'; Area = 'update'; Job = 'update'; Measured = [ordered]@{}
+       FirstSeenUtc = $(if ($Refused.SinceUtc -is [datetime]) { $Refused.SinceUtc } else { $NowUtc }); Page = 'license'
+       ActionText = "The licence step refused the licence: $("$($Refused.Text)" -replace '^NOT installed:\s*', 'not installed - '). This installation keeps the edition it had (the Community features stay on); Invardia support re-issues the licence. The alert ends when a valid licence is installed." }
+}
+
+function Get-EpsLicenceRefused {
+    # The refused state as stored now (eps.License; the web app and the update job both read it). Never throws: $null when none or not readable.
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try { $s = Get-EpsStoredLicence -ConnectionString $ConnectionString; Get-EpsLicenceRefusedState -Stored $s -Licence $(if ($s -and "$($s.Text)".Trim()) { Resolve-EpsLicenceStatus -Document "$($s.Text)" }) } catch { $null }
+}
+
 function Get-EpsLicenceUplinkFields {
-    <# PURE. The envelope fields from the verified licence: Edition (community | pro | trial), LicenceState, LicenceId. #>
-    param([AllowNull()][object]$License, [AllowNull()][string]$TenantId)
+    <# PURE. The envelope fields from the verified licence: Edition (community | pro | trial), LicenceState, LicenceId and the
+       SOFT GraceUntil (yyyy-MM-dd, only while in grace). HEARTBEAT-FIELDS (2026-12-07, additive): LicenceState also takes
+       'waiting' (the licence is asked for and not delivered yet - the request state Pending - or not activated yet:
+       NotYetValid) and 'unreadable' (a licence is held that cannot be read: it fails to parse or verify). #>
+    param([AllowNull()][object]$License, [AllowNull()][string]$TenantId, [AllowNull()][object]$RequestState)
     $ed = Get-EpsLicenceEdition -License $License -TenantId $TenantId
     $o = [ordered]@{ Edition = $(if ($ed -eq 'community') { 'community' } elseif ($ed -eq 'trial') { 'trial' } else { 'pro' }) }
     $st = "$($License.Status)"
-    $o.LicenceState = if ($ed -eq 'community') { 'none' } elseif ($st -eq 'Grace') { 'grace' } elseif ($st -eq 'Valid') { 'valid' } else { 'expired' }
+    $o.LicenceState = if ($st -eq 'Invalid') { 'unreadable' } elseif ($st -eq 'NotYetValid') { 'waiting' }
+                      elseif ($ed -eq 'community') { $(if ("$($RequestState.status)" -eq 'Pending') { 'waiting' } else { 'none' }) }
+                      elseif ($st -eq 'Grace') { 'grace' } elseif ($st -eq 'Valid') { 'valid' } else { 'expired' }
+    if ($st -eq 'Grace' -and $License.GraceUntil) { try { $o.GraceUntil = ([datetime]$License.GraceUntil).ToString('yyyy-MM-dd') } catch { } }
     if ($ed -ne 'community' -and "$($License.LicenseId)" -match '^[0-9a-fA-F-]{36}$') { $o.LicenceId = "$($License.LicenseId)".ToLowerInvariant() }
     $o
 }
@@ -419,7 +466,8 @@ function Set-EpsUplinkKey { param([Parameter(Mandatory)][string]$Key) Set-EpsIns
 # ---------------------------------------------------------------------------------------------------- knock / pull (§95.2)
 # PIM-LicenceRequest.ps1 / SI-LicenceRequest.ps1 (Invardia's LICENCE-REQUESTS contract), run by the UPDATE job:
 #   KNOCK  when this install is meant to be Pro (a licence held, an install key, a superseded hint, or the Pro installer's
-#          EPS_INSTALL_EDITION = pro) and no Pro licence is valid here, it ends within 30 days, or Invardia says it is
+#          EPS_INSTALL_EDITION = pro, or trial - 2.1.93 TRIAL-PARITY, PIM's InstallEdition 'trial') and no Pro licence is
+#          valid here, it ends within 30 days, or Invardia says it is
 #          superseded: POST <base>/api/licence-requests { product; version; tenantId; installId; currentLicenceId?;
 #          currentValidTo?; currentLicenceSha256? } (+ X-Invardia-Install-Key / X-Invardia-Install-Id) -> { requestId;
 #          pullToken; status; pollAfterSeconds }. No edition is sent: a trial is just a licence (Invardia decides).
@@ -459,6 +507,12 @@ function Get-EpsLicenceRequestDecision {
     $rejected = @{ action = 'none'; reason = "Invardia rejected the licence request$(if ("$($State.reason)") { ": $($State.reason)" }) - contact Invardia, then use Claim again on the Licence page"; clearHint = $clear }
     if ($st -eq 'Rejected' -and $hint -and -not $clear) { return $rejected }
     if ($hint -and $curId -and -not $clear) { return @{ action = 'knock'; reason = "Invardia re-issued the licence (superseded by $hint)"; clearHint = $false } }
+    # 2.1.104 (Invardia 1.0.1661): Invardia answered 'current' - the installed licence IS the current one; no new knock before
+    # nextPollUtc, and only while a valid Pro licence is installed (none installed = the knock logic below, as before)
+    if ($st -eq 'Current' -and $ProHere -and "$($License.Status)" -eq 'Valid') {
+        $next = $null; try { if ("$($State.nextPollUtc)") { $next = ([datetime]"$($State.nextPollUtc)").ToUniversalTime() } } catch { }
+        if ($next -and $NowUtc -lt $next) { return @{ action = 'none'; reason = "the licence is current at Invardia; asked again $($next.ToString('u'))"; clearHint = $clear } }
+    }
     $validTo = $null; try { if ($License -and $License.ValidTo) { $validTo = ([datetime]$License.ValidTo) } } catch { }
     if ($ProHere -and "$($License.Status)" -eq 'Valid' -and $validTo -and $validTo -gt $NowUtc.AddDays($script:EpsLicenceRenewDays)) {
         return @{ action = 'none'; reason = "the licence is valid until $($validTo.ToString('yyyy-MM-dd'))"; clearHint = $clear }
@@ -532,7 +586,7 @@ function Invoke-EpsLicenceRequestCycle {
     $proHere = [bool]($lic -and (Get-EpsLicenceEdition -License $lic -TenantId $TenantId) -ne 'community')
     $state = & $Store.GetState
     $pull = & $Store.GetPull; $token = "$($pull.Token)".Trim()
-    $proIntended = [bool]("$LicenceText".Trim() -or "$InstallKey".Trim() -match '^inv-' -or "$SupersededBy".Trim() -or "$InstallEdition".Trim() -ieq 'pro')
+    $proIntended = [bool]("$LicenceText".Trim() -or "$InstallKey".Trim() -match '^inv-' -or "$SupersededBy".Trim() -or "$InstallEdition".Trim() -in 'pro', 'trial')   # TRIAL-PARITY (2.1.93): a trial install knocks as Pro does (PIM-LicenceRequest.ps1:286); the body carries NO trial field
     $d = Get-EpsLicenceRequestDecision -License $lic -ProHere $proHere -State $state -HasToken ([bool]$token) -NowUtc $NowUtc -SupersededBy $SupersededBy -ProIntended $proIntended -Connected ("$Connect".Trim() -ieq 'yes')
     if ($d.clearHint) { & $Store.SetHint '' }
     $save = { param($Status, $Msg, $Extra) $o = [ordered]@{ status = $Status; message = $Msg; requestId = "$($state.requestId)"; requestedUtc = "$($state.requestedUtc)"; nextPollUtc = "$($state.nextPollUtc)"; reason = '' }
@@ -551,6 +605,12 @@ function Invoke-EpsLicenceRequestCycle {
             $wait = [Math]::Max(3600, [int]"0$($r.body.pollAfterSeconds)")
             $st = & $save 'Community' "Community: Invardia answered the free set (no licence for this tenant) - asked again $($NowUtc.AddSeconds($wait).ToString('yyyy-MM-dd HH:mm')) UTC" ([ordered]@{ requestId = ''; requestedUtc = $NowUtc.ToString('o'); nextPollUtc = $NowUtc.AddSeconds($wait).ToString('o') })
             return @{ action = 'knock'; ok = $true; state = $st; message = $st.message; stored = $false; community = $true }
+        }
+        if ("$($r.status)" -eq '200' -and "$($r.body.status)" -eq 'current') {
+            # 2.1.104 (Invardia 1.0.1661): the install's licence is already the current one - nothing to do, no request, no pull
+            $wait = [Math]::Max(3600, [int]"0$($r.body.pollAfterSeconds)")
+            $st = & $save 'Current' "the licence is current at Invardia - nothing to do; asked again $($NowUtc.AddSeconds($wait).ToString('yyyy-MM-dd HH:mm')) UTC" ([ordered]@{ requestId = ''; requestedUtc = $NowUtc.ToString('o'); nextPollUtc = $NowUtc.AddSeconds($wait).ToString('o') })
+            return @{ action = 'knock'; ok = $true; state = $st; message = $st.message; stored = $false; current = $true }
         }
         if ("$($r.status)" -notin '200', '201', '202' -or -not "$($r.body.pullToken)") {
             # Invardia's own reason (its error code / message - never a secret: the request carries the install key in a
@@ -734,6 +794,8 @@ function Invoke-EpsLicenceCycle {
             if ($cl.action -ne 'none') { try { Set-EpsLicenceClaimState -ConnectionString $cs -Result $cl } catch { & $Log 'Warning' "the claim state was not stored: $((("$($_.Exception.Message)") -split "`n")[0])" } }
             if ($cl.key) { $out.InstallKey = "$($cl.key)" }
         }
+        # LICENCE-REFUSED-ALERT-1 (2.1.104): the step ended with a licence refused here -> the caller raises eps.licence.refused
+        $out.Refused = try { Get-EpsLicenceRefusedState -Stored (Get-EpsStoredLicence -ConnectionString $cs) -Licence $(if ("$text".Trim()) { $lic }) } catch { $null }
     } catch { & $Log 'Warning' "licence: $((("$($_.Exception.Message)") -split "`n")[0]) - Community features stay on, the next run tries again" }
     $out
 }
@@ -767,12 +829,22 @@ function Get-EpsProUpdateTarget {
     if ("$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') { $res.Reason = 'no install key yet (claimed with the licence): the Community channel'; return $res }
     $base = "$BaseUrl".Trim().TrimEnd('/'); if ($base -notmatch '^(?i)https://') { $res.State = 'refused'; $res.Reason = 'the update address is not https'; return $res }
     $url = "$base/api/updates/$($script:EpsLicenceClaimProduct)/manifest"
-    $r = & $Http 'POST' $url ([ordered]@{ kind = 'code'; licence = "$LicenceText"; ring = $Ring }) @{ 'X-Invardia-Install-Key' = "$InstallKey".Trim() }
+    $pb = [ordered]@{ kind = 'code'; licence = "$LicenceText"; ring = $Ring }
+    $r = & $Http 'POST' $url $pb @{ 'X-Invardia-Install-Key' = "$InstallKey".Trim() }
     $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
     if ($st -eq 204) { $res.State = 'current'; $res.Reason = "nothing Pro is released to ring $Ring yet"; return $res }
     if ($st -ne 200) { $res.State = $(if ($st -in 401, 403, 404, 422) { 'refused' } else { 'unreachable' }); $res.Reason = Get-InvardiaPullReason -Status $st -Body $r.body -ErrorText "$($r.error)"; return $res }
-    $v = Test-InvardiaManifest -Response $r.body -TrustedKeys $TrustedKeys -Kind 'code' -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Product $script:EpsLicenceClaimProduct -Ring $Ring
+    # 2.1.106: the replay-safe check (EPS-Updater.ps1) when loaded - a lower sequence is refused only when it would install something
+    $v = if (Get-Command Test-EpsManifestReplaySafe -ErrorAction SilentlyContinue) { Test-EpsManifestReplaySafe -Response $r.body -TrustedKeys $TrustedKeys -Kind 'code' -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Product $script:EpsLicenceClaimProduct -Ring $Ring }
+         else { Test-InvardiaManifest -Response $r.body -TrustedKeys $TrustedKeys -Kind 'code' -AppliedSequence $AppliedSequence -RunningVersion $RunningVersion -Product $script:EpsLicenceClaimProduct -Ring $Ring }
+    # 2.1.122 VENDOR-ONLY-PART-1 (EPS-Updater.ps1, when loaded; Test-EpsManifestReplaySafe already applies it): the code shape
+    if ($v.ok -and (Get-Command Test-EpsCodeManifestShapeVerdict -ErrorAction SilentlyContinue)) { $shapeV = Test-EpsCodeManifestShapeVerdict -Verdict $v -Response $r.body; if ($shapeV) { $v = $shapeV } }
     if (-not $v.ok) { $res.State = 'refused'; $res.Reason = $v.reason; return $res }
+    # 2.1.110 RELEASE-CONTROL (EPS-Updater.ps1 Test-EpsUpdateVersionsReadable, when loaded): an unreadable version is refused before any compare
+    if (Get-Command Test-EpsUpdateVersionsReadable -ErrorAction SilentlyContinue) {
+        $vr = Test-EpsUpdateVersionsReadable -RunningVersion $RunningVersion -Target "$($v.version)" -MinFrom $(if ($v.manifest -and $v.manifest.PSObject.Properties['minFromVersion']) { "$($v.manifest.minFromVersion)" } else { '' })
+        if ($vr) { $res.State = 'refused'; $res.Reason = $vr; return $res }
+    }
     $res.Version = "$($v.version)"; $res.Sequence = [int]$v.sequence; $res.Size = [int64]$v.size; $res.Sha256 = "$($v.sha256)"; $res.DownloadUrl = "$($v.downloadUrl)"
     if ($v.hold) { $res.State = 'held'; $res.Reason = $v.reason; return $res }
     # PUB-8 (2.1.92): a major jump is held, never installed by the automatic update (Test-EpsUpdateMajorJump, EPS-Updater.ps1)
@@ -781,7 +853,12 @@ function Get-EpsProUpdateTarget {
         if (-not $mj.ok) { $res.State = 'held'; $res.Reason = $mj.reason; return $res }
     }
     $cmp = Compare-InvardiaReleaseVersion $v.version $RunningVersion
-    $res.State = if ($cmp -gt 0) { 'available' } elseif ($cmp -lt 0) { 'ahead' } else { 'current' }
-    $res.Reason = "$($v.reason) (the signed Pro package)"
+    # 2.1.108 ROLLBACK-MARK-1 (framework §12.11e, as Get-EpsUpdateTarget): a LOWER version only with rollback: true in the SIGNED
+    # manifest (the verified bytes, never the outer answer) and a sequence above a STORED applied one (none stored = no rollback); else 'ahead'
+    $marked = ($null -ne $v.manifest -and $v.manifest.rollback -is [bool] -and $v.manifest.rollback -eq $true)
+    $signedRollback = ($cmp -lt 0 -and $marked -and $AppliedSequence -gt 0 -and [int]$v.sequence -gt $AppliedSequence)
+    $res.State = if ($cmp -gt 0 -or $signedRollback) { 'available' } elseif ($cmp -lt 0) { 'ahead' } else { 'current' }
+    $res.Reason = "$($v.reason) (the signed Pro package)$(if ($signedRollback) { " - a signed rollback (rollback: true) from $RunningVersion to $($v.version) (sequence $([int]$v.sequence))" } elseif ($cmp -lt 0) { ' - INFO: a lower version without a signed rollback mark: nothing to fetch' })"
+    if ($signedRollback) { $res.Rollback = $true }
     $res
 }

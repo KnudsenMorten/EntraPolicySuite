@@ -13,6 +13,16 @@ Set-StrictMode -Off
 $script:EpsUserClassGuid = [guid]'bf967aba-0de6-11d0-a285-00aa003049e2'   # schemaIDGUID of the 'user' class (well-known)
 $script:EpsComputerClassGuid = [guid]'bf967a86-0de6-11d0-a285-00aa003049e2'   # schemaIDGUID of the 'computer' class (well-known; device tags)
 
+if (-not (Get-Command New-EpsAdSearcher -ErrorAction SilentlyContinue)) {
+    function New-EpsAdSearcher {
+        # 2.1.96 (review C H1): the time-limited AD search of EPS-AdDirectory.ps1, for when this file is loaded alone
+        param([Parameter(Mandatory)]$Root)
+        $ds = [System.DirectoryServices.DirectorySearcher]::new($Root)
+        $ds.ClientTimeout = [TimeSpan]::FromMinutes(2); $ds.ServerTimeLimit = [TimeSpan]::FromMinutes(2); $ds.ServerPageTimeLimit = [TimeSpan]::FromMinutes(1)
+        $ds
+    }
+}
+
 function Get-EpsAdPermissionGroupName {
     # PURE. framework HYBRID-AD-1 (owner 2026-11-09): every AD right goes to "<gMSA>-PermissionGroup" (the gMSA its only member)
     param([Parameter(Mandatory)][string]$Gmsa)
@@ -139,7 +149,7 @@ function New-EpsAdDelegationDirectory {
     $d | Add-Member ScriptMethod GetSid {
         param([string]$Name)
         $n = $Name.Split('\')[-1].TrimEnd('$') + '$'
-        $ds = [System.DirectoryServices.DirectorySearcher]::new($this.SearchRoot())
+        $ds = New-EpsAdSearcher -Root ($this.SearchRoot())
         $ds.Filter = "(&(objectClass=msDS-GroupManagedServiceAccount)(sAMAccountName=$(ConvertTo-EpsLdapFilterValue $n)))"
         [void]$ds.PropertiesToLoad.Add('objectSid')
         $r = $ds.FindOne(); if (-not $r) { return $null }
@@ -147,7 +157,7 @@ function New-EpsAdDelegationDirectory {
     }
     $d | Add-Member ScriptMethod GetGroupSid {
         param([string]$Name)
-        $ds = [System.DirectoryServices.DirectorySearcher]::new($this.SearchRoot())
+        $ds = New-EpsAdSearcher -Root ($this.SearchRoot())
         $ds.Filter = "(&(objectClass=group)(sAMAccountName=$(ConvertTo-EpsLdapFilterValue $Name)))"
         [void]$ds.PropertiesToLoad.Add('objectSid')
         $r = $ds.FindOne(); if (-not $r) { return $null }
@@ -157,7 +167,7 @@ function New-EpsAdDelegationDirectory {
         param([string]$Ldap)
         $rootDse = [System.DirectoryServices.DirectoryEntry]::new("$($this.Root)RootDSE")
         $schema = [string]$rootDse.Properties['schemaNamingContext'][0]
-        $ds = [System.DirectoryServices.DirectorySearcher]::new($this.Entry($schema))
+        $ds = New-EpsAdSearcher -Root ($this.Entry($schema))
         $ds.Filter = "(lDAPDisplayName=$(ConvertTo-EpsLdapFilterValue $Ldap))"
         [void]$ds.PropertiesToLoad.Add('schemaIDGUID')
         $r = $ds.FindOne(); if (-not $r) { throw "no attribute '$Ldap' in the AD schema" }
@@ -182,7 +192,7 @@ function New-EpsAdDelegationDirectory {
     # HYBRID-AD-1: the gMSA's <gMSA>-PermissionGroup - its members (SIDs), made in the gMSA's own container, the gMSA added
     $d | Add-Member ScriptMethod FindDn {
         param([string]$Filter)
-        $ds = [System.DirectoryServices.DirectorySearcher]::new($this.SearchRoot()); $ds.Filter = $Filter; [void]$ds.PropertiesToLoad.Add('distinguishedName')
+        $ds = New-EpsAdSearcher -Root ($this.SearchRoot()); $ds.Filter = $Filter; [void]$ds.PropertiesToLoad.Add('distinguishedName')
         $r = $ds.FindOne(); if ($r) { [string]$r.Properties['distinguishedname'][0] }
     }
     $d | Add-Member ScriptMethod GetGroupMemberSids {
@@ -211,7 +221,7 @@ function New-EpsAdDelegationDirectory {
     }
     # every OU of the domain (the read-back: no old right left on one)
     $d | Add-Member ScriptMethod GetOuDns {
-        $ds = [System.DirectoryServices.DirectorySearcher]::new($this.SearchRoot()); $ds.Filter = '(objectClass=organizationalUnit)'; $ds.PageSize = 1000; [void]$ds.PropertiesToLoad.Add('distinguishedName')
+        $ds = New-EpsAdSearcher -Root ($this.SearchRoot()); $ds.Filter = '(objectClass=organizationalUnit)'; $ds.PageSize = 1000; [void]$ds.PropertiesToLoad.Add('distinguishedName')
         @(foreach ($r in $ds.FindAll()) { [string]$r.Properties['distinguishedname'][0] })
     }
     $d | Add-Member ScriptMethod GetAdminSdHolderDn { "CN=AdminSDHolder,CN=System,$($this.NamingContext())" }

@@ -1,0 +1,51 @@
+{
+  "version": "2.1.96",
+  "date": "2026-12-06",
+  "type": "feature",
+  "summary": "Menus by area with Get Started first, Conditional Access and Intune by package role, a reason for every tenant change, and expected members for almost every Targeting group.",
+  "new": [
+    {
+      "title": "A reason for every change to your tenant",
+      "text": "Every change to your tenant needs a reason, in the app and in the API for scripts. A call without one is refused with \"a reason is needed\".",
+      "action": "If you call the API from scripts, send a reason with every call that changes the tenant."
+    },
+    {
+      "title": "Menus by area",
+      "text": "Get Started comes first with its count of open steps, then Home, Conditional Access, Intune, Tagging, Targeting, Identity, Operations, Administration, Security and Help. Old links open the page in its new place."
+    },
+    {
+      "title": "Conditional Access and Intune by package role",
+      "text": "Conditional Access and Intune pages and actions follow the package role; the lower of the app role and the package role counts. A package with nobody named narrows nothing. Pick people and groups from the directory."
+    },
+    {
+      "title": "Pilot this policy and Intune waiting requests",
+      "text": "Each Conditional Access policy row has Pilot this policy. Intune > Waiting requests lists changes waiting for the one-time write grant; the person who asked runs them once the grant is given."
+    },
+    {
+      "title": "Large exports in the background",
+      "text": "An export of more than 20,000 rows is built by the engine and downloads on the page when ready, so the app keeps answering. Pages and labels use plain words, and tables page through large results."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Expected members for almost every group",
+      "text": "The targeting sync now reads every attribute the shipped group rules use, such as the enrollment profile, management type, device IDs and the extension attributes, so expected member counts are shown for nearly all managed groups."
+    },
+    {
+      "title": "A first sync is not a mass change",
+      "text": "The first read of users and devices, or after new attributes are added, only sets the starting point. A stop such a read raised in 2.1.95 is marked safe to release; a SuperAdmin releases it."
+    },
+    {
+      "title": "A stuck hybrid worker is ended and shown",
+      "text": "A worker cycle stops taking new work after 25 minutes and is ended after 35. The Overview, Jobs and the Hybrid worker page say when a worker task hangs and since when."
+    },
+    {
+      "title": "Safer changes",
+      "text": "A scoped Apply or undo is measured against the last full Apply, a change over the limit needs a SuperAdmin, and a Conditional Access change that was sent but not confirmed can be rolled back."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Jobs added by updates start from their queues, each AD tag change is tied to its AD user, a licence must name Entra Policy Suite, and the changes monitor recovers by itself."
+    }
+  ]
+}

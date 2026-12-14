@@ -97,6 +97,40 @@ function Get-EpsRuleShadowHints {
     }
 }
 
+# ---- PRIORITY-1 (2.1.94, owner 2026-12-06: "remember to make support for the priority to match the order it is processed
+# in the gui + grid mode"; SUP-2026-00940: "v1 took the csv file from top to bottom, first hit wins") --------------------
+# A rule's PRIORITY = its place in the processing order among the rules of its tag type (1 = tried first). The engine
+# (Invoke-EpsTagPlan) sorts the cards by Order and, on an equal Order, keeps the order they came in (Read-EpsTagRules and
+# Read-EpsRuleCardsForEdit both read [Order], RuleId); a First tag type takes the first match, Last the last, Multiple all.
+# ONE helper computes it for the list, the grid and the test run text - from the same two keys as the engine.
+function Get-EpsRulePriority {
+    # -Cards in the order they were read ([Order], RuleId). Returns RuleId (text) -> @{ Priority; Of; TagType; RuleSet }.
+    # Disabled rules keep their place (the page shows them there; switched on, they run there).
+    param([object[]]$Cards)
+    $seq = 0
+    $sorted = @(@($Cards) | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ I = ($seq++); C = $_ } } | Sort-Object { "$($_.C.RuleSet)" }, { [int]$_.C.Order }, { $_.I } | ForEach-Object { $_.C })
+    $n = @{}; $out = @{}
+    foreach ($c in $sorted) { $k = "$($c.RuleSet)|$($c.TagType)".ToLowerInvariant(); $n[$k] = 1 + [int]$n[$k]; $out["$($c.RuleId)"] = @{ Priority = $n[$k]; TagType = "$($c.TagType)"; RuleSet = "$($c.RuleSet)"; Key = $k } }
+    foreach ($v in $out.Values) { $v.Of = $n[$v.Key]; $v.Remove('Key') }
+    $out
+}
+
+function Format-EpsRuleWinText {
+    # the rule that decided a tag, in words, with its priority: "rule 12 Admins (priority 2 of 5 in Classification)".
+    # -Recorded = the priorities the engine wrote into the run's trace (the order AT RUN TIME); else -Priority (the rules
+    # as they are now - only given when the run used exactly these rules). No rule = '' (a fallback or a restore).
+    param($RuleIds, [string]$Persona, [string]$TagType, [hashtable]$Priority, $Recorded)
+    $ids = @(@($RuleIds) | Where-Object { $null -ne $_ -and "$_" -ne '' } | ForEach-Object { "$_" })
+    if (-not $ids.Count) { return '' }
+    $rec = @{}; foreach ($x in @($Recorded | Where-Object { $_ })) { if ([int]$x.Priority -gt 0) { $rec["$($x.RuleId)"] = $x } }
+    $name = if ($Persona -and $Persona -ne $TagType -and $ids.Count -eq 1) { " $Persona" } else { '' }
+    $parts = foreach ($id in $ids) {
+        $p = if ($rec[$id]) { $rec[$id] } elseif ($Priority -and $Priority[$id]) { $Priority[$id] } else { $null }
+        "rule $id$name$(if ($p) { " (priority $([int]$p.Priority) of $([int]$p.Of) in $TagType)" })"
+    }
+    @($parts) -join ', '
+}
+
 # ---- what the editor reads --------------------------------------------------------------------------------------------
 function Get-EpsEditContext {
     # the tag types (with values), the condition catalog (shipped + the customer's, enabled ones only take part)
@@ -197,7 +231,36 @@ function ConvertTo-EpsRuleCard {
 }
 
 # ---- the journal ---------------------------------------------------------------------------------------------------
-function Get-EpsJournalSql { "INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (@ja, @je, @jk, @jact, @jb, @jaf, 'gui');" }
+# 2.1.104 CONFIG-1.1: every journal row carries its CommitId (one per commit: the configuration request's AUDIT-1
+# CorrelationId - Invoke-EpsEngineConfigRequest - or the commit queue's commit id - Invoke-EpsCommitQueue), the ApprovedBy
+# (the committer of a queued change) and UndoOf (the commit an undo reverses). Set for the duration of ONE request in
+# $script:EpsJournalContext; none set = a new id for this statement. Written as checked LITERALS (a GUID; an approver of
+# the sign-in name's characters only) so every caller's parameter set stays as it is.
+$script:EpsJournalContext = $null
+function ConvertTo-EpsJournalLiteral {
+    param($Value, [ValidateSet('guid', 'name')][string]$Kind)
+    $v = "$Value".Trim()
+    if (-not $v) { return 'NULL' }
+    if ($Kind -eq 'guid') { $g = [guid]::Empty; if ([guid]::TryParse($v, [ref]$g)) { return "N'$g'" }; return 'NULL' }
+    if ($v.Length -le 320 -and $v -match '^[A-Za-z0-9@._:+\- ]+$') { return "N'$($v.Replace("'", "''"))'" }
+    'NULL'
+}
+function Get-EpsJournalSql {
+    $x = $script:EpsJournalContext
+    $cid = ConvertTo-EpsJournalLiteral -Kind guid -Value $(if ($x -and $x.CommitId) { $x.CommitId } else { [guid]::NewGuid() })
+    $apr = ConvertTo-EpsJournalLiteral -Kind name -Value $(if ($x) { $x.ApprovedBy })
+    $und = ConvertTo-EpsJournalLiteral -Kind guid -Value $(if ($x) { $x.UndoOf })
+    # 2.1.131 (2.1.130 review low): the support path journals with its own Source (Invoke-EpsEngineConfigRequest sets it); a closed
+    # list of two literals - anything else is 'gui', so no value of the context reaches the statement
+    $src = if ($x -and "$($x.Source)" -ceq 'support') { 'support' } else { 'gui' }
+    "INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source, CommitId, ApprovedBy, UndoOf) VALUES (@ja, @je, @jk, @jact, @jb, @jaf, '$src', $cid, $apr, $und);"
+}
+function Get-EpsJournalUndoOf {
+    # PURE. The commit an undo reverses, from its reason ("... undo of commit <guid> ..." - the GUI's Undo this commit says it)
+    param([string]$Reason)
+    if ("$Reason" -match '(?i)undo of commit ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})') { return $Matches[1].ToLowerInvariant() }
+    ''
+}
 function New-EpsJournalParameters { param([string]$Actor, [string]$Entity, [string]$Key, [string]$Action, $Before, $After) @{ ja = $Actor; je = $Entity; jk = $Key; jact = $Action; jb = $Before; jaf = $After } }
 
 function Get-EpsConfigHistory {
@@ -298,16 +361,55 @@ function Move-EpsRuleCard {
     # an Order), every changed row in one transaction, one journal row
     # -Ids / -To / -Ref (RULES-GRID, owner 2026-11-01 "move"): a SELECTION of cards moves as one block, kept in its run
     # order, to the top, the bottom, or before / after another card - one transaction, one journal row per moved card
+    # -Priority (PRIORITY-1, 2.1.94): the rule gets that place among the rules of ITS tag type (1 = tried first): it goes
+    # right before the rule of its tag type that holds that place now (or right after the last one) - the same renumbering
+    # 10, 20, 30 ... of the set, one transaction, ONE journal row (before and after: priority, of, tag type, run position)
+    # -NewOrder + -RuleSet (V1-ORDER-RESTORE, 2.1.97, owner 2026-12-06 "you can see my order and reorder as it was before"):
+    # the WHOLE rule set in a new run order (every rule of the set once) - the same renumbering 10, 20, 30 ... in one
+    # transaction, ONE journal row per rule whose place changed (before / after: its run position, -Reason), the journal's
+    # Source = -JournalSource (the engine's one-time restore writes 'engine'). Returns @{ Result; Moved }.
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType, [int]$RuleId, [ValidateSet('up', 'down')][string]$Direction,
-          [int[]]$Ids, [ValidateSet('top', 'bottom', 'before', 'after')][string]$To, [int]$Ref, [Parameter(Mandatory)][string]$Actor)
+          [int[]]$Ids, [ValidateSet('top', 'bottom', 'before', 'after')][string]$To, [int]$Ref, [int]$Priority, [Parameter(Mandatory)][string]$Actor,
+          [int[]]$NewOrder, [string]$RuleSet, [string]$Reason, [ValidateSet('gui', 'engine')][string]$JournalSource = 'gui')
     $t = Get-EpsRuleTable $ObjectType
-    $block = $null -ne $Ids -and @($Ids | Where-Object { $null -ne $_ }).Count -gt 0
+    $whole = $null -ne $NewOrder -and @($NewOrder).Count -gt 0
+    $block = -not $whole -and $null -ne $Ids -and @($Ids | Where-Object { $null -ne $_ }).Count -gt 0
     $first = if ($block) { [int]@($Ids)[0] } else { $RuleId }
-    $me = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ id = $first } -Query "SELECT RuleSet, [Order] FROM eps.$t WHERE RuleId = @id")[0]
+    $me = if ($whole) { if (-not "$RuleSet") { return @{ Result = 'missing' } }; @{ RuleSet = $RuleSet } }
+          else { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ id = $first } -Query "SELECT RuleSet, [Order], TagType FROM eps.$t WHERE RuleId = @id")[0] }
     if (-not $me) { return @{ Result = 'missing' } }
-    $list = [System.Collections.Generic.List[int]]::new([int[]]@(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ s = $me.RuleSet } -Query "SELECT RuleId FROM eps.$t WHERE RuleSet = @s ORDER BY [Order], RuleId" | ForEach-Object { [int]$_.RuleId }))
+    $all = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ s = $me.RuleSet } -Query "SELECT RuleId, TagType FROM eps.$t WHERE RuleSet = @s ORDER BY [Order], RuleId")
+    $list = [System.Collections.Generic.List[int]]::new([int[]]@($all | ForEach-Object { [int]$_.RuleId }))
     $old = [System.Collections.Generic.List[int]]::new($list)
-    if ($block) {
+    $prio = $null; $movedIds = @()
+    if ($whole) {
+        # every rule of the set exactly once - a rule added or deleted since the plan was made: refused, nothing written
+        $want = @($NewOrder | ForEach-Object { [int]$_ })
+        if ($want.Count -ne $old.Count -or @($want | Select-Object -Unique).Count -ne $want.Count -or @($want | Where-Object { -not $old.Contains($_) }).Count) { return @{ Result = 'conflict'; Moved = 0 } }
+        $list = [System.Collections.Generic.List[int]]::new([int[]]$want)
+        $movedIds = @(for ($k = 0; $k -lt $list.Count; $k++) { if ($old[$k] -ne $list[$k]) { [int]$list[$k] } })
+        if (-not $movedIds.Count) { return @{ Result = 'same'; Moved = 0 } }
+        # the journal rows as ONE JSON parameter (a rule set of any size: no parameter or VALUES-list limit)
+        $jj = ConvertTo-Json -Compress -Depth 3 -InputObject @(foreach ($id in $movedIds) {
+            [ordered]@{ k = "$id"; b = (@{ order = $old.IndexOf([int]$id) + 1 } | ConvertTo-Json -Compress); a = ([ordered]@{ order = $list.IndexOf([int]$id) + 1; reason = "$Reason" } | ConvertTo-Json -Compress) } })
+        $p = @{ s = $me.RuleSet; cnt = $list.Count; sum = [long](($list | Measure-Object -Sum).Sum); ja = $Actor; je = $t; jsrc = $JournalSource; jj = $jj }
+        $journal = "INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) SELECT @ja, @je, x.k, N'Move', x.b, x.a, @jsrc FROM OPENJSON(@jj) WITH (k NVARCHAR(400) '`$.k', b NVARCHAR(MAX) '`$.b', a NVARCHAR(MAX) '`$.a') AS x;"
+    }
+    elseif (-not $block -and $PSBoundParameters.ContainsKey('Priority')) {
+        $same = @($all | Where-Object { [string]::Equals("$($_.TagType)", "$($me.TagType)", [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [int]$_.RuleId })
+        $prio = @{ Priority = $Priority; From = [array]::IndexOf([int[]]$same, $RuleId) + 1; Of = $same.Count; TagType = "$($me.TagType)" }
+        if ($Priority -lt 1 -or $Priority -gt $same.Count) { return $prio + @{ Result = 'range' } }
+        if ($Priority -eq $prio.From) { return $prio + @{ Result = 'same' } }
+        $others = @($same | Where-Object { $_ -ne $RuleId })
+        [void]$list.Remove($RuleId)
+        $at = if ($Priority -le $others.Count) { $list.IndexOf([int]$others[$Priority - 1]) } else { $list.IndexOf([int]$others[-1]) + 1 }
+        $list.Insert($at, $RuleId)
+        $bj = [ordered]@{ priority = $prio.From; of = $prio.Of; tagType = $prio.TagType; order = $old.IndexOf($RuleId) + 1 } | ConvertTo-Json -Compress
+        $aj = [ordered]@{ priority = $Priority; of = $prio.Of; tagType = $prio.TagType; order = $list.IndexOf($RuleId) + 1 } | ConvertTo-Json -Compress
+        $p = @{ s = $me.RuleSet; cnt = $list.Count; sum = [long](($list | Measure-Object -Sum).Sum) } + (New-EpsJournalParameters -Actor $Actor -Entity $t -Key "$RuleId" -Action 'Move' -Before $bj -After $aj)
+        $journal = Get-EpsJournalSql
+    }
+    elseif ($block) {
         if (-not $To) { return @{ Result = 'edge' } }
         foreach ($x in $Ids) { if (-not $list.Contains([int]$x)) { return @{ Result = 'missing' } } }
         if ($To -in 'before', 'after' -and (-not $list.Contains($Ref) -or @($Ids) -contains $Ref)) { return @{ Result = 'missing' } }
@@ -339,8 +441,73 @@ $journal
 COMMIT;
 SELECT 'ok' AS Result;
 "@)[0]
+    if ($whole) { return @{ Result = $r.Result; Moved = $(if ($r.Result -eq 'ok') { $movedIds.Count } else { 0 }); MovedIds = @($movedIds) } }
+    if ($prio) { return $prio + @{ Result = $r.Result; Position = $list.IndexOf($RuleId) + 1 } }
     if ($block) { return @{ Result = $r.Result; Position = $list.IndexOf([int]$moving[0]) + 1; Moved = $moving.Count } }
     @{ Result = $r.Result; Position = $j + 1 }
+}
+
+# ---- V1-ORDER-RESTORE (2.1.97, owner 2026-12-06: "you can see my order and reorder as it was before" / "it must clear when
+# order is right"): v1 tags first-match-wins from the TOP of the CSV; the v2 import of 2.1.93 and older sorted the rules by
+# persona (Pwsh7Sorted), so a customer's rules ran in another order. The one-time restore (Invoke-EpsV1OrderRestore,
+# EPS-TagJob.ps1) puts the imported rules back in the order a re-import with InputOrder (2.1.94's default) makes. --------
+function Get-EpsV1NotesRef {
+    # PURE. A v1-imported rule's FIRST CSV row from its Notes ("v1: Identity_Tagging.csv:81, Identity_Tagging.csv:82" - the
+    # import writes the rows in CSV order, so the first is the lowest) -> @{ File; Line; Rank } (Rank 0 = the main file
+    # Identity_Tagging.csv / Device_Tagging.csv, read first; 1 = the others, appended after it by name - the import's order).
+    # No CSV row in the Notes (a person edited them, an older import) = $null.
+    param([AllowNull()][AllowEmptyString()][string]$Notes)
+    if ("$Notes" -notmatch '^\s*(?i:v1):\s*([^,\r\n]+?\.(?i:csv)):(\d{1,7})\b') { return $null }
+    $f = $Matches[1].Trim()
+    @{ File = $f; Line = [int]$Matches[2]; Rank = $(if ($f -match '^(?i)(Identity|Device)_Tagging\.csv$') { 0 } else { 1 }) }
+}
+
+function Get-EpsV1OrderRestorePlan {
+    <#
+      PURE. One rule set in its CURRENT run order (-Rules: RuleId, Source, Notes; as read by [Order], RuleId) -> the run order
+      with the v1-imported rules in their CSV order: by file (the main file first, then the others by name), then the CSV
+      line of their first row. Every other rule (made in the app, or imported without a CSV row in its Notes) keeps its place
+      relative to its neighbours: it stays right after the imported rule it follows now (the rules before the first imported
+      rule stay at the top). Returns @{ Order (rule ids); Changed; Imported; Kept; Moved (rules whose place changed) }.
+    #>
+    param([object[]]$Rules = @())
+    $cur = @(@($Rules) | Where-Object { $null -ne $_ })
+    $head = [System.Collections.Generic.List[int]]::new(); $after = @{}; $imp = [System.Collections.Generic.List[object]]::new()
+    $last = $null; $i = 0
+    foreach ($r in $cur) {
+        $id = [int]$r.RuleId
+        $ref = if ("$($r.Source)" -eq 'v1-import') { Get-EpsV1NotesRef -Notes "$($r.Notes)" } else { $null }
+        if ($ref) { $imp.Add([pscustomobject]@{ Id = $id; Rank = $ref.Rank; File = $ref.File.ToLowerInvariant(); Line = $ref.Line; At = $i }); $last = $id; $after[$id] = [System.Collections.Generic.List[int]]::new() }
+        elseif ($null -eq $last) { $head.Add($id) }
+        else { $after[$last].Add($id) }
+        $i++
+    }
+    $new = [System.Collections.Generic.List[int]]::new()
+    foreach ($h in $head) { $new.Add($h) }
+    foreach ($x in @($imp | Sort-Object Rank, File, Line, At)) { $new.Add($x.Id); foreach ($f in $after[$x.Id]) { $new.Add($f) } }
+    $moved = 0; for ($k = 0; $k -lt $cur.Count; $k++) { if ([int]$cur[$k].RuleId -ne $new[$k]) { $moved++ } }
+    @{ Order = [int[]]@($new); Changed = ($moved -gt 0); Imported = $imp.Count; Kept = $cur.Count - $imp.Count; Moved = $moved }
+}
+
+# Principle 0 (2.1.97 release review A-B1): an order a person CHOSE is never overridden. 2.1.94 made the CSV order the
+# import's default and the person's choice (Pwsh7Sorted is opt-in from then on, and the choice is not recorded) - so only
+# rules imported BEFORE 2.1.94 are restored; and a set where a person moved an imported rule by hand is kept as it is.
+# The cut-off is the 2.1.94 build (2026-12-06 12:06:58Z): nothing imported before it can have run 2.1.94's import.
+$script:EpsV1OrderChoiceSinceUtc = [datetime]::new(2026, 12, 6, 12, 6, 58, [DateTimeKind]::Utc)
+function Get-EpsV1OrderRestoreSkip {
+    <#
+      PURE. Why one rule set must be KEPT as it is, or $null when it may be restored. -Rules: the set's rules with Source,
+      HandMoved (a 'Move' journal row with Source gui for the rule) and CreatedAtUtc (the rule's Create journal row, else the
+      v1 import's journal row, else its UpdatedAtUtc). Kept: no v1-imported rule at all; an imported rule moved by hand; an
+      imported rule created on / after the 2.1.94 build (that import offered the order choice).
+    #>
+    param([object[]]$Rules = @(), [datetime]$ChoiceSinceUtc = $script:EpsV1OrderChoiceSinceUtc)
+    $v1 = @(@($Rules) | Where-Object { $_ -and "$($_.Source)" -eq 'v1-import' })
+    if (-not $v1.Count) { return 'no rule imported from v1' }
+    if (@($v1 | Where-Object { "$($_.HandMoved)" -in 'True', '1' }).Count) { return 'kept: the order was set by hand (an imported rule was moved in the app)' }
+    $late = @($v1 | Where-Object { $_.CreatedAtUtc -is [datetime] -and [datetime]::SpecifyKind($_.CreatedAtUtc, 'Utc') -ge $ChoiceSinceUtc })
+    if ($late.Count) { return 'kept: the order was chosen at import (imported with 2.1.94 or newer, where the order is a choice)' }
+    $null
 }
 
 # ---- the grid: batches, CSV, the v1 upload (RULES-GRID, owner 2026-11-01: "does the rules support things like multi
@@ -654,8 +821,8 @@ function ConvertFrom-EpsV1Upload {
     # 2026-10-29) -> the v1 cards (v1's grouping 1:1, ConvertTo-EpsRuleCards), their hints, the values this install's tag
     # types do not list yet, and a batch that adds them (append, or replace the rules an earlier v1 import made)
     param([object[]]$Files, [Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType, [Parameter(Mandatory)]$Context, [object[]]$Current, [ValidateSet('append', 'replace-imported')][string]$Mode = 'append', [switch]$AddValues,
-          # V1-ORDER-1 (review B): the SAME v1 order as the Import v1 page - PowerShell 7 sorted (default) or the CSV order (5.1), in the v1 server's culture
-          [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'Pwsh7Sorted', [string]$V1Culture = '')
+          # V1-ORDER-1 (review B): the SAME v1 order as the Import v1 page - the CSV order (default, owner 2026-12-06) or PowerShell 7 sorted, in the v1 server's culture
+          [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'InputOrder', [string]$V1Culture = '')
     $files =@(@($Files) | Where-Object { $null -ne $_ })
     if (-not $files.Count) { return @{ Error = 'choose the v1 CSV file(s) to read' } }
     if ($files.Count -gt 4) { return @{ Error = 'at most 4 files at a time' } }
@@ -753,11 +920,11 @@ function Get-EpsV1OrderedCards {
       Group-Object -Property Persona,TagType,TagValueAD,TagValueCloud,ConditionGroup (users) / TagType,TagValue,ConditionGroup
       (devices) and, per object, the FIRST matching group of a tag type wins. On PowerShell 7 Group-Object hands its groups
       back SORTED by those values (each compared in turn, as text, case-insensitive); on Windows PowerShell 5.1 in the order
-      they first appear. -V1Order Pwsh7Sorted (the default: what v1 on PowerShell 7 does) sorts the cards so; InputOrder keeps
+      they first appear. -V1Order Pwsh7Sorted (opt-in: what v1 on PowerShell 7 does) sorts the cards so; InputOrder (the default since 2.1.94, owner 2026-12-06: "v1 took the csv file from top to bottom, first hit wins") keeps
       the CSV order (5.1). A blank ConditionGroup is a random name in v1, so its place among groups that are otherwise equal is
       random there: the CSV order is kept for those and a hint says so. PURE. Returns @{ Cards; Hints }.
     #>
-    param([object[]]$Cards, [ValidateSet('User', 'Device')][string]$ObjectType, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'Pwsh7Sorted', [string]$V1Culture = '')
+    param([object[]]$Cards, [ValidateSet('User', 'Device')][string]$ObjectType, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'InputOrder', [string]$V1Culture = '')
     $list = @(@($Cards) | Where-Object { $_ })
     $hints = [System.Collections.Generic.List[object]]::new()
     if ($V1Order -eq 'Pwsh7Sorted' -and $list.Count -gt 1) {
@@ -966,6 +1133,15 @@ function Remove-EpsConditionType {
 }
 
 # ---- scopes (DESIGN §5.8): test on one user or a subset -------------------------------------------------------------
+function Test-EpsScopePatternTooBroad {
+    # PURE (2.1.96 review A-H1). A wildcard pattern whose fixed text (without * ? and the usual separators @ . - _ space) is
+    # shorter than 3 characters matches (almost) every object: *@*, *.*, ?*, *a*, a*. A pattern without a wildcard is exact.
+    param([string]$Pattern)
+    $p = "$Pattern".Trim()
+    if ($p -notmatch '[*?]') { return $false }
+    ($p -replace '[*?@._\- ]', '').Length -lt 3
+}
+
 function ConvertTo-EpsScope {
     # the scopes the engine runs (Get-EpsScopedObjects): Objects (ids / UPNs / names), Filter (a property pattern), and
     # since TAG-TEST (2.0.82) Group (the direct members of up to 5 Entra groups, by name - the engine reads them) and OU
@@ -986,6 +1162,10 @@ function ConvertTo-EpsScope {
         if ($prop -notmatch '^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*){0,3}$') { return @{ Ok = $false; Error = 'the filter property: a property path, e.g. userPrincipalName or department' } }
         if (-not $pat -or (Test-EpsPlainText -Text $pat -Max 400 -What 'x')) { return @{ Ok = $false; Error = 'the filter pattern, e.g. *@pilot.contoso.com' } }
         if ($pat -match '^\*+$') { return @{ Ok = $false; Error = 'a filter of only * is everyone - run it without a scope' } }
+        # 2.1.96 review A-H1: a pattern that matches (almost) everything is refused too - *@*, *.*, ?*, *a* ... (fewer than 3
+        # fixed characters besides the separators around wildcards): a scope is a subset, everyone runs without one (measured
+        # by the mass-change guard as a run on everyone)
+        if (Test-EpsScopePatternTooBroad -Pattern $pat) { return @{ Ok = $false; Error = "the filter '$pat' matches (almost) everyone - name at least 3 fixed characters (e.g. *@pilot.contoso.com), or run it without a scope" } }
         return @{ Ok = $true; Scope = [ordered]@{ Kind = 'Filter'; Property = $prop; Pattern = $pat } }
     }
     if ($kind -in 'Group', 'OU') {

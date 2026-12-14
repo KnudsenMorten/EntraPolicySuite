@@ -34,7 +34,7 @@ Invoke-WebRequest https://github.com/KnudsenMorten/EntraPolicySuite/releases/lat
 ```
 
 This is the Community install. Pro customers install from invardia.com: <https://invardia.com/support/eps/>.
-The 60-day trial uses the same Pro lines; the license then arrives by itself. Pro and the trial are ordered at
+The 60-day trial uses the same Pro lines with `-Edition Trial` at the end of line 2; the license then arrives by itself. Pro and the trial are ordered at
 invardia.com. Everything in Community stays in Community.
 Community and Pro install, update and run the same way - the same installer, sign-in, jobs and settings, and every
 installation updates itself at its nightly run; only the licensed features differ.
@@ -49,6 +49,7 @@ created. A stopped install continues where it stopped when you run the same comm
 | `-SubscriptionId` | (required) | The subscription to install in |
 | `-Location` | westeurope | The Azure region |
 | `-ResourceGroup` | rg-eps | The resource group to install into (an install made before 2.0.55 in rg-entrapolicysuite is found and kept) |
+| `-Edition` | what the downloaded copy installs (here: Community) | Community, Trial or Pro. Trial = the 60-day trial of Pro; the license arrives by itself, and after the trial the Pro features switch off - nothing is deleted. A re-run keeps the edition. |
 | `-Version` | the release of your ring | Only the release approved for your ring installs; another version is refused |
 | `-ConnectToInvardia` | asked once (no) | `yes` connects this installation to Invardia: health reports (numbers and states only) and updates on request. `no` keeps it anonymous: it then sends nothing but the nightly question which release is approved. |
 
@@ -69,8 +70,10 @@ registry are created with public access off and reached through private endpoint
 | `-PrivateDnsZonesResourceGroupId` | Use your central private DNS zones instead of zones in Entra Policy Suite's resource group |
 | `-HubVnetId`, `-PeerToHub`, `-LinkZonesToHub` | Peer with your hub network and link the zones to it (both off by default) |
 
-Run a private install from a machine inside your network: it checks DNS before it touches any data, prints the DNS
-records your network needs when a name does not resolve, and continues where it stopped when you run it again. It also
+A private install runs from any machine that reaches Azure Resource Manager: the DNS check and the database setup run
+inside your network as one-time jobs. It checks DNS inside your network before it touches any data, prints the DNS
+records your network needs when a name does not resolve (and what your network blocks, source to destination and
+port), and continues where it stopped when you run it again. It also
 writes a hand-off list (and a ready-to-run script for your hub network's owner). An existing public install moves to
 the private network with the same command and `-PrivateNetwork`.
 

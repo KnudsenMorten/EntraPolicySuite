@@ -21,6 +21,19 @@ Set-StrictMode -Off
 
 $script:EpsBackupKeepDaily = 30        # owner 2026-11-05: "ok go with daily keep 30"
 $script:EpsBackupKeepDays = 30         # a snapshot before a change, and "Back up now", are kept 30 days
+# 2.1.104 CONFIG-1.3 (framework: "save length must be configurable"): the retention is the setting Backup.RetentionDays
+# (default 30 = the owner's EPS decision 2026-11-05 above; 7 .. 3650) - Get-EpsBackupRetentionDays; a PINNED set is never removed
+$script:EpsBackupRetentionMin = 7; $script:EpsBackupRetentionMax = 3650
+function Get-EpsBackupRetentionDays {
+    # PURE apart from the one setting read. A value that is not a whole number in range = the default (never a failure)
+    param([string]$ConnectionString, $Value)
+    if ($PSBoundParameters.ContainsKey('ConnectionString') -and -not $PSBoundParameters.ContainsKey('Value')) {
+        $Value = try { Get-EpsSetting -ConnectionString $ConnectionString -Name 'Backup.RetentionDays' -Default "$script:EpsBackupKeepDays" } catch { "$script:EpsBackupKeepDays" }
+    }
+    $n = 0
+    if ("$Value".Trim() -match '^\d{1,5}$' -and [int]::TryParse("$Value".Trim(), [ref]$n) -and $n -ge $script:EpsBackupRetentionMin -and $n -le $script:EpsBackupRetentionMax) { return $n }
+    $script:EpsBackupKeepDays
+}
 $script:EpsBackupSecretName = '(?i)secret|password|passwd|token|apikey|api\.key|connectionstring|thumbprint|privatekey|credential'
 
 # ---- pure helpers ---------------------------------------------------------------------------------------------------
@@ -136,9 +149,17 @@ function Get-EpsCaUndoTarget {
 function Get-EpsBackupList {
     # every backup set (CA and configuration), newest first, with what it holds
     param([Parameter(Mandatory)][string]$ConnectionString)
-    $ca = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP 200 BackupId, Kind, TakenAtUtc, TakenBy, Cause, Policies, NamedLocations, AuthStrengths FROM eps.CaBackup ORDER BY BackupId DESC')
-    $cf = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP 200 BackupId, Kind, TakenAtUtc, TakenBy, Cause, RefId, CountsJson FROM eps.ConfigBackup ORDER BY BackupId DESC')
+    $ca = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP 200 BackupId, Kind, TakenAtUtc, TakenBy, Cause, Policies, NamedLocations, AuthStrengths, Pinned FROM eps.CaBackup ORDER BY BackupId DESC')
+    $cf = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP 200 BackupId, Kind, TakenAtUtc, TakenBy, Cause, RefId, CountsJson, Pinned FROM eps.ConfigBackup ORDER BY BackupId DESC')
     @{ Ca = $ca; Config = $cf }
+}
+
+function Set-EpsBackupPinned {
+    <# 2.1.104 CONFIG-1.3: pin / unpin one backup set (kept past the retention). The ENGINE's write (the route's Apply =
+       Engine, from an Admin's signed request). -> the rows changed (0 = no such set). #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('ca', 'config')][string]$Kind, [Parameter(Mandatory)][long]$BackupId, [Parameter(Mandatory)][bool]$Pinned)
+    $q = if ($Kind -eq 'ca') { 'UPDATE eps.CaBackup SET Pinned = @p WHERE BackupId = @b' } else { 'UPDATE eps.ConfigBackup SET Pinned = @p WHERE BackupId = @b' }
+    [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ b = $BackupId; p = [int]$Pinned } -Query $q)
 }
 
 function Get-EpsCaBackupDetail {
@@ -470,9 +491,22 @@ function Get-EpsTagRunUndoPreview {
     $why = Test-EpsTagRunUndoable -ConnectionString $ConnectionString -Run $run
     $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $RunId } -Query "SELECT TOP 500 ObjectName, Directory, TagType, Attribute, OldValue, NewValue FROM eps.TagChange WHERE RunId = @r AND Status = 'Applied' ORDER BY ObjectName")
     $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ r = $RunId } -Query "SELECT COUNT(*) FROM eps.TagChange WHERE RunId = @r AND Status = 'Applied'")
-    [ordered]@{ ok = -not $why; reason = $why; runId = "$RunId"; job = $run.Job; startedAtUtc = $run.StartedAtUtc; applied = $n
+    # 2.1.104 (review leftover (e), GUARD-1.6): the plan hash of EVERY applied change (not only the 500 shown) - the undo is sent
+    # with it and refused when the run's changes are not the ones this preview showed
+    $all = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $RunId } -Query "SELECT ChangeId, ObjectId, Attribute, OldValue, NewValue FROM eps.TagChange WHERE RunId = @r AND Status = 'Applied' ORDER BY ChangeId")
+    [ordered]@{ ok = -not $why; reason = $why; runId = "$RunId"; job = $run.Job; startedAtUtc = $run.StartedAtUtc; applied = $n; planHash = (Get-EpsTagRunUndoPlanHash -RunId "$RunId" -Rows $all)
         changes = @($rows | ForEach-Object { [ordered]@{ object = $_.ObjectName; directory = $_.Directory; tagType = $_.TagType; attribute = $_.Attribute; now = $_.NewValue; back = $_.OldValue } })
         notes = @('Each object is read again first: a tag someone changed after this run is left as it is (never overwritten).', 'AD-synced users are written by the hybrid worker, as tagging does.', 'The mass-change guard measures the undo like a run; a held undo is approved by sending it again with Approve.') }
+}
+
+function Get-EpsTagRunUndoPlanHash {
+    <# PURE. GUARD-1.6 (2.1.104, review leftover (e) of 2.1.103: "the run-undo carries a plan hash like other writes"): the SHA-256
+       of what "Undo this run" puts back - the run, and every change it APPLIED in ChangeId order (id, object, attribute, the value
+       it wrote, the value put back). The preview carries it; the engine computes it again from the same rows and refuses on a
+       difference. #>
+    param([string]$RunId, [object[]]$Rows = @())
+    $lines = @("run|$("$RunId".ToLowerInvariant())") + @($Rows | Where-Object { $_ } | Sort-Object { [long]"0$($_.ChangeId)" } | ForEach-Object { "$($_.ChangeId)|$("$($_.ObjectId)".ToLowerInvariant())|$($_.Attribute)|$($_.NewValue)|$($_.OldValue)" })
+    -join ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))) | ForEach-Object { $_.ToString('x2') })
 }
 
 function Test-EpsTagRunUndoable {
@@ -482,11 +516,13 @@ function Test-EpsTagRunUndoable {
     if ("$($Run.Mode)" -ne 'Apply') { return "a $($Run.Mode) run wrote nothing - nothing to undo" }
     # UPDATE-NOW-FORCE-1 review round 2 R6: a run a forced update CANCELLED may have applied changes before it was stopped -
     # it is undone like a finished one; whether there is anything to undo is decided by its APPLIED changes
-    if ("$($Run.Status)" -notin 'Succeeded', 'PartlyFailed', 'Cancelled') { return "the run is $($Run.Status) - it applied nothing to undo" }
-    # (round 5 T L3: the applied-change check only for a Cancelled run - a finished one keeps the old rule)
-    if ("$($Run.Status)" -eq 'Cancelled') {
+    # 2.1.119 review D re-pass M: a partly held tagging run is Held but WROTE its first-time tags (owner GUARD-BUSINESS-1 1b:
+    # "written, journaled and undoable") - a Held run is undone like a Cancelled one when it has APPLIED changes
+    if ("$($Run.Status)" -notin 'Succeeded', 'PartlyFailed', 'Cancelled', 'Held') { return "the run is $($Run.Status) - it applied nothing to undo" }
+    # (round 5 T L3: the applied-change check only for a Cancelled or Held run - a finished one keeps the old rule)
+    if ("$($Run.Status)" -in 'Cancelled', 'Held') {
         $nApplied = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ r = $Run.RunId } -Query "SELECT COUNT(*) FROM eps.TagChange WHERE RunId = @r AND Status = 'Applied'")
-        if ($nApplied -lt 1) { return "the run is Cancelled and applied no change - nothing to undo" }
+        if ($nApplied -lt 1) { return "the run is $($Run.Status) and applied no change - nothing to undo" }
     }
     $done = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $Run.RunId } -Query "SELECT TOP 1 RunId, Status FROM eps.Run WHERE UndoOfRunId = @r AND Mode = 'Undo' AND Status IN ('Succeeded', 'PartlyFailed') ORDER BY StartedAtUtc DESC")[0]
     if ($done) { return "it was undone already (run $($done.RunId))" }
@@ -578,9 +614,44 @@ $script:EpsConfigEntities = @('Rules', 'TagType', 'TagValue', 'ConditionType', '
 $script:EpsConfigMaxItems = 20000
 $script:EpsConfigMaxBytes = 900KB   # the web app takes a request of at most 1 MB
 
+$script:EpsConfigGuidRx = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+$script:EpsConfigProduct = 'entrapolicysuite'
+
+function Get-EpsConfigSecretRows {
+    <# 2.1.104 CONFIG-IO-1: a secret is exported as set | not set + its Key Vault secret NAME (only when the setting holds a
+       name, never a value) - from the settings Test-EpsBackupSecret keeps out of every file. PURE over the rows. #>
+    param([object[]]$Rows = @())
+    @(foreach ($r in $Rows) {
+        $n = "$($r.Name)"; $v = "$($r.Value)"
+        if (-not (Test-EpsBackupSecret -Name $n -Value $v)) { continue }
+        $o = [ordered]@{ setting = $n; state = $(if ($v.Trim()) { 'set' } else { 'not set' }) }
+        # a setting that NAMES a Key Vault secret (…Secret / …SecretName) and whose value is a valid secret name, not a value
+        # 2.1.104 gate: ONLY the catalog's Key Vault secret REFERENCE settings - any other "...Secret" setting may hold the
+        # value itself (a value can look like a name), so it is listed as set / not set and nothing more
+        if ($n -cin 'Mail.SmtpCredentialSecret', 'ProPolicyCode.TokenSecret' -and $v -match '^[A-Za-z0-9-]{1,127}$' -and -not (Test-EpsBackupSecret -Name 'x' -Value $v)) { $o.secretName = $v }
+        $o
+    })
+}
+
+function Get-EpsConfigIdNames {
+    <# 2.1.104 CONFIG-IO-1: the tenant-specific ids an export's items name (users, groups, devices, applications from the
+       people-search store; Conditional Access policies), each with its kind and NAME - the import remaps by name. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$Ids = @())
+    $ids = @($Ids | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique | Select-Object -First 2000)
+    if (-not $ids.Count) { return @() }
+    $j = ConvertTo-Json -InputObject @($ids) -Compress
+    @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $j } -Query @'
+SELECT LOWER(d.ObjectId) AS Id, d.Kind, d.DisplayName AS Name FROM eps.DirectoryObject d WHERE d.Kind <> N'domain' AND d.DisplayName IS NOT NULL AND LOWER(d.ObjectId) IN (SELECT value FROM OPENJSON(@j))
+UNION ALL
+SELECT LOWER(CONVERT(NVARCHAR(36), p.PolicyId)), N'caPolicy', p.DisplayName FROM eps.CaPolicy p WHERE LOWER(CONVERT(NVARCHAR(36), p.PolicyId)) IN (SELECT value FROM OPENJSON(@j))
+'@ | ForEach-Object { [ordered]@{ id = "$($_.Id)"; kind = "$($_.Kind)"; name = "$($_.Name)" } })
+}
+
 function Get-EpsConfigExport {
     # the export file (an ordered object; the route sends it as JSON)
-    param([Parameter(Mandatory)][string]$ConnectionString, [string]$ExportedBy, [string]$Version)
+    # 2.1.104 CONFIG-IO-1: + the framework header { product, version, schemaVersion, tenantId, environment, exportedUtc,
+    # exportedBy, sections[] }, -Sections (export only these entities), secrets as set | not set + name, the ids' names
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$ExportedBy, [string]$Version, [string]$TenantId = $env:EPS_TENANT_ID, [string[]]$Sections = @())
     $s = Get-EpsConfigSnapshot -ConnectionString $ConnectionString
     $items = [System.Collections.Generic.List[object]]::new()
     foreach ($i in $s.Items) { $items.Add([ordered]@{ entity = $i.e; key = $i.k; body = ($i.b | ConvertFrom-Json -Depth 20) }) }
@@ -590,11 +661,65 @@ function Get-EpsConfigExport {
     foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Name, Definition, Schedule, Enabled FROM eps.CaMonitor ORDER BY Name')) {
         $items.Add([ordered]@{ entity = 'Monitor'; key = "$($r.Name)"; body = [ordered]@{ Name = "$($r.Name)"; Definition = ("$($r.Definition)" | ConvertFrom-Json -Depth 20); Schedule = "$($r.Schedule)"; Enabled = [bool]$r.Enabled } })
     }
+    $want = @($Sections | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() })
+    if ($want.Count) { $items = @(@($items) | Where-Object { $want -contains $_.entity }) }
     $counts = [ordered]@{}; foreach ($g in @($items | Group-Object { $_.entity })) { $counts[$g.Name] = $g.Count }
     if ($s.Counts.SecretsLeftOut) { $counts.SecretsLeftOut = $s.Counts.SecretsLeftOut }
-    [ordered]@{ format = $script:EpsConfigFormat; formatVersion = 1; productVersion = $Version; exportedAtUtc = [datetime]::UtcNow.ToString('o'); exportedBy = $ExportedBy
-        note = 'Entra Policy Suite configuration (CONFIG-IO-1). Secrets, approvals, records and the audit trail are never in it. Import it on Administration > Settings: every change is shown first.'
-        counts = $counts; items = @($items) }
+    $secrets = if (-not $want.Count -or $want -contains 'Setting') { @(Get-EpsConfigSecretRows -Rows @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Name, Value FROM eps.Setting')) } else { @() }
+    $guids = @([regex]::Matches((ConvertTo-Json -InputObject @($items) -Depth 30 -Compress), $script:EpsConfigGuidRx) | ForEach-Object { $_.Value })
+    $names = @(try { Get-EpsConfigIdNames -ConnectionString $ConnectionString -Ids $guids } catch { @() })
+    $schema = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT MAX(Version) FROM eps.SchemaVersion')" } catch { '' }
+    $envName = try { "$(((Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = N'environment'") | ConvertFrom-Json).handle)" } catch { '' }
+    $now = [datetime]::UtcNow.ToString('o')
+    [ordered]@{ format = $script:EpsConfigFormat; formatVersion = 1
+        product = $script:EpsConfigProduct; version = $Version; schemaVersion = $schema; tenantId = "$TenantId".ToLowerInvariant(); environment = $envName; exportedUtc = $now; exportedBy = $ExportedBy
+        sections = @(@($items | ForEach-Object { $_.entity }) | Select-Object -Unique)
+        productVersion = $Version; exportedAtUtc = $now
+        note = 'Entra Policy Suite configuration (CONFIG-IO-1). Secrets, approvals, records and the audit trail are never in it - a secret is listed as set / not set with its Key Vault secret name only. Import it on Administration > Settings: every change is shown first.'
+        counts = $counts; secrets = @($secrets); idNames = @($names); items = @($items) }
+}
+
+function Test-EpsConfigVersionNewer {
+    # PURE. Is the file's product version newer than the running one? (a newer file is refused - CONFIG-IO-1)
+    param([string]$FileVersion, [string]$RunningVersion)
+    $a = $null; $b = $null
+    if (-not [version]::TryParse("$FileVersion".Trim(), [ref]$a) -or -not [version]::TryParse("$RunningVersion".Trim(), [ref]$b)) { return $false }
+    $a -gt $b
+}
+
+function Convert-EpsConfigImportIds {
+    <#
+      2.1.104 CONFIG-IO-1: "tenant-specific ids are remapped by name or flagged for a decision - never applied blindly". For a
+      file from ANOTHER tenant: every id the file's idNames list names is looked up BY NAME (same kind, exactly one match) in
+      this installation's store and replaced; an id with no single match FLAGS its item (left out, named in the notes - set
+      it by hand). Ids the file does not name (e.g. Microsoft's role template ids) are the same in every tenant and stay.
+      -Lookup { param($kind, $name) -> @(ids) } is the test seam. -> @{ Items; Notes; Flagged; Remapped }
+    #>
+    param([object[]]$Items = @(), [object[]]$IdNames = @(), [scriptblock]$Lookup)
+    $map = @{}; foreach ($n in $IdNames) { if ("$($n.id)" -match "^$($script:EpsConfigGuidRx)$") { $map["$($n.id)".ToLowerInvariant()] = $n } }
+    $out = [System.Collections.Generic.List[object]]::new(); $notes = [System.Collections.Generic.List[string]]::new(); $flagged = 0; $remapped = 0
+    $cache = @{}
+    foreach ($i in $Items) {
+        $body = "$($i.BodyJson)"; $bad = @()
+        foreach ($g in @([regex]::Matches($body, $script:EpsConfigGuidRx) | ForEach-Object { $_.Value.ToLowerInvariant() } | Select-Object -Unique)) {
+            $n = $map[$g]; if (-not $n) { continue }
+            $ck = "$($n.kind)|$($n.name)"
+            if (-not $cache.ContainsKey($ck)) { $cache[$ck] = @(& $Lookup "$($n.kind)" "$($n.name)") }
+            $hit = @($cache[$ck])
+            if ($hit.Count -eq 1) { $body = [regex]::Replace($body, [regex]::Escape($g), "$($hit[0])".ToLowerInvariant(), 'IgnoreCase'); $remapped++ }
+            else { $bad += "$($n.name) ($($n.kind)$(if ($hit.Count -gt 1) { ', more than one here' } else { ', not found here' }))" }
+        }
+        if ($bad.Count) { $flagged++; $notes.Add("$($i.Entity) '$($i.ItemKey)' names $($bad -join ', ') - flagged for your decision: left out of the import, set it by hand"); continue }
+        $out.Add(@{ Entity = $i.Entity; ItemKey = $i.ItemKey; BodyJson = $body })
+    }
+    @{ Items = @($out); Notes = @($notes); Flagged = $flagged; Remapped = $remapped }
+}
+
+function Find-EpsConfigIdByName {
+    # this installation's ids for a name of a kind (the people-search store; Conditional Access policies) - for the remap
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Kind, [string]$Name)
+    if ($Kind -eq 'caPolicy') { return @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ n = $Name } -Query 'SELECT TOP (2) LOWER(CONVERT(NVARCHAR(36), PolicyId)) AS Id FROM eps.CaPolicy WHERE DisplayName = @n' | ForEach-Object { "$($_.Id)" }) }
+    @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ k = $Kind; n = $Name } -Query 'SELECT TOP (2) LOWER(ObjectId) AS Id FROM eps.DirectoryObject WHERE Kind = @k AND DisplayName = @n' | ForEach-Object { "$($_.Id)" })
 }
 
 function Read-EpsConfigImportFile {
@@ -603,7 +728,9 @@ function Read-EpsConfigImportFile {
       shape Get-EpsConfigRestorePlan takes); Refused (count); Notes }. Refused, never imported: an entity this file format
       does not carry (records, approvals, the journal, ...), a setting that looks like a secret.
     #>
-    param($File)
+    # 2.1.104 CONFIG-IO-1: -RunningVersion refuses a file from a NEWER version; -TenantId + -ConnectionString remap the ids of
+    # a file from another tenant by name or flag them (Convert-EpsConfigImportIds); a listed secret is a note (set by hand)
+    param($File, [string]$RunningVersion = '', [string]$TenantId = '', [string]$ConnectionString = '', [string[]]$Sections = @())
     $f = $File
     if ($f -is [string]) {
         if ([Text.Encoding]::UTF8.GetByteCount($f) -gt $script:EpsConfigMaxBytes) { return @{ Ok = $false; Error = "the file is larger than $($script:EpsConfigMaxBytes / 1KB) KB - export a part (the rules CSV on the Tagging page) or ask support" } }
@@ -611,7 +738,12 @@ function Read-EpsConfigImportFile {
     }
     if (-not $f -or "$($f.format)" -ne $script:EpsConfigFormat) { return @{ Ok = $false; Error = "not an Entra Policy Suite configuration file - export one from Administration > Settings" } }
     if ([int]"$($f.formatVersion)" -ne 1) { return @{ Ok = $false; Error = "format version $($f.formatVersion) is not known to this version - export it again" } }
+    $fv = if ("$($f.version)") { "$($f.version)" } else { "$($f.productVersion)" }
+    if ($RunningVersion -and (Test-EpsConfigVersionNewer -FileVersion $fv -RunningVersion $RunningVersion)) { return @{ Ok = $false; Error = "the file is from version $fv, newer than this installation ($RunningVersion) - update this installation first, or export again from $RunningVersion or older" } }
+    if ("$($f.product)" -and "$($f.product)" -ne $script:EpsConfigProduct) { return @{ Ok = $false; Error = "the file is from '$($f.product)', not Entra Policy Suite" } }
     $all = @($f.items)
+    $want = @($Sections | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() })
+    if ($want.Count) { $all = @($all | Where-Object { $want -contains "$($_.entity)" }) }
     if ($all.Count -gt $script:EpsConfigMaxItems) { return @{ Ok = $false; Error = "$($all.Count) items - at most $($script:EpsConfigMaxItems)" } }
     $items = [System.Collections.Generic.List[object]]::new(); $notes = [System.Collections.Generic.List[string]]::new(); $refused = 0
     foreach ($i in $all) {
@@ -621,8 +753,18 @@ function Read-EpsConfigImportFile {
         if ($e -eq 'Setting' -and (Test-EpsBackupSecret -Name "$($i.body.Name)" -Value "$($i.body.Value)")) { $refused++; $notes.Add("setting $($i.body.Name) looks like a secret - never imported"); continue }
         $items.Add(@{ Entity = $e; ItemKey = "$($i.key)"; BodyJson = (ConvertTo-Json -InputObject $i.body -Depth 20 -Compress) })
     }
-    @{ Ok = $true; Items = @($items); Refused = $refused; Notes = @($notes | Select-Object -Unique)
-       From = [ordered]@{ productVersion = "$($f.productVersion)"; exportedAtUtc = "$($f.exportedAtUtc)"; exportedBy = "$($f.exportedBy)" } }
+    foreach ($sx in @($f.secrets)) { if ($sx -and "$($sx.setting)") { $notes.Add("secret $($sx.setting) is $($sx.state) in the source$(if ($sx.secretName) { " (Key Vault secret '$($sx.secretName)')" }) - a secret is never in a file: set it here by hand") } }
+    $ft = "$($f.tenantId)".ToLowerInvariant(); $other = $ft -and $TenantId -and $ft -ne "$TenantId".ToLowerInvariant()
+    $remapped = 0
+    if ($other -and $ConnectionString) {
+        $cs = $ConnectionString
+        $cv = Convert-EpsConfigImportIds -Items @($items) -IdNames @($f.idNames) -Lookup ({ param($k, $n) Find-EpsConfigIdByName -ConnectionString $cs -Kind $k -Name $n })
+        $items = [System.Collections.Generic.List[object]]::new(); foreach ($x in $cv.Items) { $items.Add($x) }
+        foreach ($n in $cv.Notes) { $notes.Add($n) }; $refused += $cv.Flagged; $remapped = $cv.Remapped
+        $notes.Add("the file is from another tenant ($ft): $($cv.Remapped) id(s) remapped by name, $($cv.Flagged) item(s) flagged for your decision")
+    } elseif ($other) { $notes.Add("the file is from another tenant ($ft): its ids are checked by name when the import plan is made") }
+    @{ Ok = $true; Items = @($items); Refused = $refused; Notes = @($notes | Select-Object -Unique); Remapped = $remapped
+       From = [ordered]@{ productVersion = $fv; exportedAtUtc = "$(if ($f.exportedUtc) { $f.exportedUtc } else { $f.exportedAtUtc })"; exportedBy = "$($f.exportedBy)"; tenantId = $ft; environment = "$($f.environment)"; sections = @($f.sections) } }
 }
 
 function Save-EpsConfigBackupSet {
@@ -657,8 +799,8 @@ function Remove-EpsExpiredBackups {
 SET XACT_ABORT ON; SET NOCOUNT ON; BEGIN TRAN;
 DECLARE @x TABLE (Id BIGINT PRIMARY KEY);
 INSERT INTO @x (Id) SELECT BackupId FROM eps.CaBackup
- WHERE (Kind = 'Daily' AND BackupId NOT IN (SELECT TOP (@k) BackupId FROM eps.CaBackup WHERE Kind = 'Daily' ORDER BY BackupId DESC))
-    OR (Kind <> 'Daily' AND TakenAtUtc < DATEADD(day, -@d, SYSUTCDATETIME()));
+ WHERE Pinned = 0 AND ((Kind = 'Daily' AND BackupId NOT IN (SELECT TOP (@k) BackupId FROM eps.CaBackup WHERE Kind = 'Daily' ORDER BY BackupId DESC))
+    OR (Kind <> 'Daily' AND TakenAtUtc < DATEADD(day, -@d, SYSUTCDATETIME())));
 DELETE FROM eps.CaBackupItem WHERE BackupId IN (SELECT Id FROM @x);
 DELETE FROM eps.CaBackup WHERE BackupId IN (SELECT Id FROM @x);
 COMMIT;
@@ -668,8 +810,8 @@ SELECT COUNT(*) FROM @x;
 SET XACT_ABORT ON; SET NOCOUNT ON; BEGIN TRAN;
 DECLARE @x TABLE (Id BIGINT PRIMARY KEY);
 INSERT INTO @x (Id) SELECT BackupId FROM eps.ConfigBackup
- WHERE (Kind = 'Daily' AND BackupId NOT IN (SELECT TOP (@k) BackupId FROM eps.ConfigBackup WHERE Kind = 'Daily' ORDER BY BackupId DESC))
-    OR (Kind <> 'Daily' AND TakenAtUtc < DATEADD(day, -@d, SYSUTCDATETIME()));
+ WHERE Pinned = 0 AND ((Kind = 'Daily' AND BackupId NOT IN (SELECT TOP (@k) BackupId FROM eps.ConfigBackup WHERE Kind = 'Daily' ORDER BY BackupId DESC))
+    OR (Kind <> 'Daily' AND TakenAtUtc < DATEADD(day, -@d, SYSUTCDATETIME())));
 DELETE FROM eps.ConfigBackupItem WHERE BackupId IN (SELECT Id FROM @x);
 DELETE FROM eps.ConfigBackup WHERE BackupId IN (SELECT Id FROM @x);
 COMMIT;
@@ -694,8 +836,11 @@ function Invoke-EpsBackupJob {
     $items = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ b = $cfId } -Query 'SELECT COUNT(*) FROM eps.ConfigBackupItem WHERE BackupId = @b')
     $counts = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ b = $cfId } -Query 'SELECT CountsJson FROM eps.ConfigBackup WHERE BackupId = @b'
     & $Log 'Info' "configuration backup $cfId`: $items item(s) $counts (read back; secrets are never stored)"
-    $rm = Remove-EpsExpiredBackups -ConnectionString $ConnectionString
-    & $Log 'Info' "retention: $rm old set(s) removed (the newest $script:EpsBackupKeepDaily daily sets kept; others $script:EpsBackupKeepDays days)"
+    # 2.1.104 CONFIG-1.3: the retention from Backup.RetentionDays; a pinned set is kept; a prune is audited (config.backup.prune)
+    $days = Get-EpsBackupRetentionDays -ConnectionString $ConnectionString
+    $rm = Remove-EpsExpiredBackups -ConnectionString $ConnectionString -KeepDaily $days -KeepDays $days
+    & $Log 'Info' "retention: $rm old set(s) removed (the newest $days daily sets kept; others $days days; pinned sets always kept)"
+    if ($rm -gt 0 -and (Get-Command Write-EpsAuditEvent -ErrorAction SilentlyContinue)) { try { [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'config.backup.prune' -Actor $Actor -ActorSource 'job' -Target 'Backups' -Outcome 'ok' -OutcomeText "$rm set(s) older than the retention ($days days) removed; pinned sets kept") } catch { & $Log 'Warning' "the prune could not be audited: $($_.Exception.Message)" } }
     @{ CaBackupId = $caId; ConfigBackupId = $cfId; Policies = $c.Policies.Count; NamedLocations = $c.NamedLocations.Count; AuthStrengths = $c.AuthStrengths.Count; ConfigItems = $items; Removed = $rm }
 }
 
@@ -722,7 +867,10 @@ function Invoke-EpsTagRunUndo {
       Returns @{ Result = ok | held | refused | missing; Reason; RunId; Planned; Applied; Failed; Queued; Skipped }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$RunId, [Parameter(Mandatory)][string]$Actor, [string]$Reason, [switch]$Approve,
-          [string]$TenantId = $env:EPS_TENANT_ID, [hashtable]$GuardSettings = @{}, [object[]]$Objects)
+          [string]$TenantId = $env:EPS_TENANT_ID, [hashtable]$GuardSettings = @{}, [object[]]$Objects, [string]$Role, [string]$ActorObjectId,
+          # 2.1.104 GUARD-1.6: the preview's planHash (Get-EpsTagRunUndoPreview) - given (the web route always gives it) = it must match
+          # the run's applied changes read now; empty = the preview was not seen, refused
+          [AllowEmptyString()][string]$ExpectedPlanHash)
     $run = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $RunId } -Query 'SELECT RunId, Job, Mode, Status FROM eps.Run WHERE RunId = @r')[0]
     if (-not $run) { return @{ Result = 'missing'; Reason = 'no such run' } }
     $why = Test-EpsTagRunUndoable -ConnectionString $ConnectionString -Run $run
@@ -730,6 +878,10 @@ function Invoke-EpsTagRunUndo {
     $ot = if ($run.Job -eq 'UserTagging') { 'User' } else { 'Device' }
     $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $RunId } -Query "SELECT ChangeId, ObjectType, ObjectId, ObjectName, Directory, TagType, Attribute, OldValue, NewValue, Persona, RuleIds FROM eps.TagChange WHERE RunId = @r AND Status = 'Applied' ORDER BY ChangeId")
     if (-not $rows.Count) { return @{ Result = 'refused'; Reason = 'the run applied no change - nothing to undo' } }
+    if ($PSBoundParameters.ContainsKey('ExpectedPlanHash')) {
+        if (-not "$ExpectedPlanHash".Trim()) { return @{ Result = 'refused'; Reason = 'the undo is sent from its preview: open "Undo this run", which shows what it puts back first, and send it from there' } }
+        if ("$ExpectedPlanHash".Trim().ToLowerInvariant() -ne (Get-EpsTagRunUndoPlanHash -RunId "$RunId" -Rows $rows)) { return @{ Result = 'refused'; Reason = 'the run''s changes are not the ones your preview showed any more - open "Undo this run" again and check what it puts back' } }
+    }
     # every object read again (15 ids per filter, Graph's limit)
     if (-not $Objects) {
         $ids = @($rows | ForEach-Object { "$($_.ObjectId)" } | Select-Object -Unique); $sel = @(Get-EpsTagBaseSelect -ObjectType $ot); $got = [System.Collections.Generic.List[object]]::new()
@@ -756,6 +908,20 @@ function Invoke-EpsTagRunUndo {
             OldValue = $now; NewValue = $back; Reason = 'Undo'; Persona = $r.Persona; RuleIds = @("$($r.RuleIds)" -split ',' | Where-Object { $_ }); Status = 'Planned'
             OnPremisesSecurityIdentifier = $o.onPremisesSecurityIdentifier; OnPremisesUserPrincipalName = $o.onPremisesUserPrincipalName })
     }
+    # 2.1.129 BG-TAG-GUARD-1 (EPS-TagJob.ps1): an undo never changes a break-glass account's tags either - read LIVE, skipped and
+    # named by key; an unresolved account holds a change of Classification away from Break_Glass_Account; unreadable = refused
+    if ($ot -eq 'User' -and $changes.Count) {
+        $bgIds = try { Get-EpsTagBreakGlassIds -ConnectionString $ConnectionString -Objects $Objects } catch { return @{ Result = 'refused'; Reason = "the break-glass accounts could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - nothing was put back (a break-glass account's tags are never changed); try again shortly" } }
+        # fix round 1 (review LOW): the install's own Classification / Authentication attributes, as the tag job looks them up
+        $bgAttrs = Get-EpsTagBreakGlassAttributes -ConnectionString $ConnectionString
+        $bgSel = Select-EpsTagBreakGlassSafe -Changes @($changes) -BreakGlassIds $bgIds -Attribute $bgAttrs.Classification -AuthAttribute $bgAttrs.Authentication
+        if (@($bgSel.Rows).Count) {
+            $changes = [System.Collections.Generic.List[object]]::new(); foreach ($c in $bgSel.Keep) { $changes.Add($c) }
+            foreach ($c in $bgSel.Rows) { $skips.Add("$($c.Attribute): $($c.Error)") }
+            $overwrites = @($changes | Where-Object { $_.OldValue -and $_.NewValue }).Count
+            $byRule = @{}; if ($changes.Count) { $byRule["undo of $RunId"] = $changes.Count }
+        }
+    }
     # review S/P (2.1.90): the LONG reads (the objects above, Exchange's recipients here) happen BEFORE the undo's run row exists -
     # a run is judged by its progress only once it is written, so a long read never makes a healthy undo look quiet
     $mbx = $null; $mbxErr = ''
@@ -769,8 +935,11 @@ function Invoke-EpsTagRunUndo {
     foreach ($s in $skips | Select-Object -First 200) { & $log 'Info' "  skipped: $s" }
     $objs = @($changes | ForEach-Object { $_.ObjectId } | Select-Object -Unique).Count
     $sum = @{ Objects = $objs; Changes = $changes.Count; Overwrites = $overwrites; ByRule = $byRule }
-    $prev = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $job; id = $newRun } -Query "SELECT TOP 1 Planned, Overwrites FROM eps.Run WHERE Job = @j AND Mode = 'Apply' AND Status IN ('Succeeded', 'PartlyFailed') AND Scope IS NULL AND RunId <> @id ORDER BY StartedAtUtc DESC")[0]
-    $g = Test-EpsMassChangeGuard -Summary $sum -Previous $prev -Settings $GuardSettings -Job $job -ApprovedBy $(if ($Approve) { $Actor } else { $null })
+    $prev = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $job; id = $newRun } -Query "SELECT TOP 1 Planned, Overwrites, Objects FROM eps.Run WHERE Job = @j AND Mode = 'Apply' AND Status IN ('Succeeded', 'PartlyFailed') AND Scope IS NULL AND RunId <> @id ORDER BY StartedAtUtc DESC")[0]
+    # 2.1.96 review A-H1: an undo is guarded like a scoped Apply - against the last full Apply AND the absolute limits (percent of
+    # the tenant), and an undo over MaxChanges objects needs a SuperAdmin (the actor's role NOW; an Admin's Approve is not enough)
+    $role = if ($PSBoundParameters.ContainsKey('Role')) { $Role } elseif (Get-Command Get-EpsWebRole -ErrorAction SilentlyContinue) { Get-EpsWebRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId } else { '' }
+    $g = Test-EpsMassChangeGuard -Summary $sum -Previous $prev -Settings $GuardSettings -Job $job -ApprovedBy $(if ($Approve) { $Actor } else { $null }) -Scoped -TenantObjects ([int]$(if ($prev) { $prev.Objects } else { 0 })) -Role "$role"
     # Invardia 2026-11-12 (b), as TRUST-1 Q4: an APPLYING undo writes its change rows FIRST (each built Planned), then the tenant is
     # changed, then each row gets its outcome - a failed last write leaves Planned rows the tamper monitor reads as EPS's own
     $status = 'Succeeded'; $applied = 0; $failed = 0; $queued = 0; $held = $null

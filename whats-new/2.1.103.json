@@ -1,0 +1,34 @@
+{
+  "version": "2.1.103",
+  "date": "2026-12-07",
+  "type": "feature",
+  "summary": "Entra Policy Suite works out of the box and moves your groups from Entra dynamic to EPS-filled, step by step.",
+  "new": [
+    {
+      "title": "Works out of the box",
+      "text": "Tagging (Preview), the tamper monitor, the CA analyzer and monitor, the identity report and targeting reads and reports are on by default; your own settings stay. Automatic restore starts on new installs only; Get Started recommends it."
+    },
+    {
+      "title": "One switch: EPS fills groups",
+      "text": "Off by default, so Entra dynamic rules fill your groups. Switched on, EPS fills its assigned groups from conditions, protected by one guard set: holds on big changes, never empty, first fill previewed, break-glass kept, undo."
+    },
+    {
+      "title": "Move to EPS groups",
+      "text": "A new page takes you from Entra dynamic groups to EPS-filled groups in four clicked steps: build the twins, verify the members match, move CA and Intune, pause the old groups. One-click rollback."
+    },
+    {
+      "title": "Manage groups",
+      "text": "Delete, pause and resume groups, several at once, and rename them to the new prefix, each with a plan first and a read-back."
+    },
+    {
+      "title": "Work starts when there is work",
+      "text": "A save, commit, Run now or a finished job wakes the engine at once; the timer only remains for scheduled starts and the check for new users and devices."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Smaller fixes",
+      "text": "A throttled run is shown as throttled, not failed, and a failed AD write is tried again once its cause is fixed. The hybrid worker page says when the worker updates itself and only warns when it missed."
+    }
+  ]
+}

@@ -389,7 +389,7 @@ CREATE TABLE eps.TamperEvent (
     InitiatorKind NVARCHAR(20)   NULL,                   -- user | app | sync | unknown
     FoundBy       NVARCHAR(20)   NOT NULL,               -- delta | fullCompare
     Detail        NVARCHAR(2000) NULL,                   -- what it means ("is now outside ...")
-    Status        NVARCHAR(20)   NOT NULL CONSTRAINT DF_TamperEvent_Status DEFAULT 'Open',   -- Open | Restored | Accepted | Allowed
+    Status        NVARCHAR(20)   NOT NULL CONSTRAINT DF_TamperEvent_Status DEFAULT 'Open',   -- Open | Restored | Accepted | Allowed | Superseded | Replaced
     ResolvedBy    NVARCHAR(320)  NULL,
     ResolvedAtUtc DATETIME2      NULL
 );
@@ -1676,3 +1676,1309 @@ GO
 -- eps.TagValue at the top of this file); a database below v48 gets the full setup run, never grants only
 IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 48)
 INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (48, '2.1.92');
+GO
+-- ==== v49 (2.1.94) TARGETING PACKAGES (internal/specs/targeting-release-a-contract.md "FULL scope"; the agreed design
+-- internal/TARGETING-ADJUSTMENTS.md v5 items 1-41 + Principle 0). ADDITIVE only: new eps.Tgt* tables + eps.GroupMemberChange,
+-- no existing table changes. Who writes what (Principle 0 - operator actions only for every major change):
+--   CORE  (EPS-TgtModel / EPS-TgtSync, the engine): the shipped content (TgtPackage .. TgtRingSet, Shipped = 1, 3-way merge,
+--         item 7), the read snapshots (Tgt*Snap), the object cache + delta links (TgtObject, TgtDeltaLink), TgtSyncState.
+--   WRITE (EPS-TgtMembership / -TgtSwitch / -TgtReports / -TgtDelegation, the engine, from signed eps.JobRequest rows): the
+--         ledger eps.GroupMemberChange, TgtGroupInstance, TgtParity, TgtStop, TgtKillSwitch, TgtRunPartition, TgtSwitch,
+--         TgtIntuneChange, TgtReportSchedule / TgtReportFile, TgtPackageRole / TgtPackageApprover.
+--   WEB   reads only (eps_web SELECT); every write is a signed request the engine applies (SEC-AUDIT-1 S1).
+-- Every write feature ships OFF / dry-run (TgtPackage.WritesEnabled = 0, DryRun = 1): deploying changes nothing in the tenant.
+
+-- ---- built-in + customer package content (item 7: Shipped + ShippedJson + CustomerEdited = the 3-way merge inputs) ----
+IF OBJECT_ID('eps.TgtPackage') IS NULL
+CREATE TABLE eps.TgtPackage (
+    PackageId       NVARCHAR(40)   NOT NULL PRIMARY KEY,   -- CA | Intune | <custom, Pro>
+    Name            NVARCHAR(200)  NOT NULL,
+    Product         NVARCHAR(20)   NOT NULL,               -- CA | Intune | Custom
+    Separator       NVARCHAR(4)    NOT NULL,
+    AltSeparators   NVARCHAR(20)   NULL,                   -- JSON array: names parsed with these read as the separator
+    Template        NVARCHAR(400)  NOT NULL,               -- {Prefix}-{Product}-{PolicyRef}-{Target}-{Dimensions...}-{Lifecycle}-{Role}-{GroupType}
+    Enabled         BIT            NOT NULL CONSTRAINT DF_TgtPackage_Enabled DEFAULT 1,
+    Edition         NVARCHAR(20)   NOT NULL CONSTRAINT DF_TgtPackage_Edition DEFAULT 'Community',   -- Community (built-in, both) | Pro (custom packages)
+    AllowedGroupTypes NVARCHAR(100) NULL,                  -- JSON array: Dynamic, Assigned (spec "Allowed group types")
+    DryRun          BIT            NOT NULL CONSTRAINT DF_TgtPackage_DryRun DEFAULT 1,      -- spec working rule: dry-run until switched live
+    WritesEnabled   BIT            NOT NULL CONSTRAINT DF_TgtPackage_Writes DEFAULT 0,      -- feature flag, OFF by default
+    SecondApprover  BIT            NOT NULL CONSTRAINT DF_TgtPackage_Second DEFAULT 0,      -- item 27 per package (owner 2026-12-06)
+    ContentVersion  INT            NOT NULL CONSTRAINT DF_TgtPackage_CVer DEFAULT 1,        -- item 15: a stale save is refused
+    ContentJson     NVARCHAR(MAX)  NULL,                   -- the package object as the model reads it (no dimensions)
+    Shipped         BIT            NOT NULL CONSTRAINT DF_TgtPackage_Shipped DEFAULT 0,
+    ShippedJson     NVARCHAR(MAX)  NULL,                   -- the content this release shipped (3-way merge base)
+    CustomerEdited  BIT            NOT NULL CONSTRAINT DF_TgtPackage_Edited DEFAULT 0,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtPackage_At DEFAULT SYSUTCDATETIME(),
+    UpdatedBy       NVARCHAR(320)  NULL
+);
+IF OBJECT_ID('eps.TgtDimension') IS NULL
+CREATE TABLE eps.TgtDimension (
+    PackageId       NVARCHAR(40)   NOT NULL,
+    DimensionId     NVARCHAR(60)   NOT NULL,
+    Name            NVARCHAR(200)  NOT NULL,
+    Slot            NVARCHAR(20)   NOT NULL CONSTRAINT DF_TgtDimension_Slot DEFAULT 'Dimensions',   -- a template slot (Prefix, Product, PolicyRef, Target, Lifecycle, Role, GroupType) or Dimensions
+    AppliesTo       NVARCHAR(10)   NOT NULL CONSTRAINT DF_TgtDimension_Applies DEFAULT 'User',      -- User | Device
+    SourceAttribute NVARCHAR(200)  NULL,                   -- user.extensionAttribute6, device.extensionAttribute6, eps.<tag> ...
+    Operator        NVARCHAR(20)   NULL,                   -- -eq | -ne | -startsWith | -contains | -in | -match | token (anchored, item 4)
+    Position        INT            NOT NULL CONSTRAINT DF_TgtDimension_Pos DEFAULT 0,
+    ShownInName     BIT            NOT NULL CONSTRAINT DF_TgtDimension_Shown DEFAULT 1,
+    DefaultColumn   BIT            NOT NULL CONSTRAINT DF_TgtDimension_Col DEFAULT 0,
+    ContentJson     NVARCHAR(MAX)  NULL,
+    Shipped         BIT            NOT NULL CONSTRAINT DF_TgtDimension_Shipped DEFAULT 0,
+    ShippedJson     NVARCHAR(MAX)  NULL,
+    CustomerEdited  BIT            NOT NULL CONSTRAINT DF_TgtDimension_Edited DEFAULT 0,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtDimension_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_TgtDimension PRIMARY KEY (PackageId, DimensionId)
+);
+IF OBJECT_ID('eps.TgtDimensionValue') IS NULL
+CREATE TABLE eps.TgtDimensionValue (
+    PackageId       NVARCHAR(40)   NOT NULL,
+    DimensionId     NVARCHAR(60)   NOT NULL,
+    ValueId         NVARCHAR(100)  NOT NULL,
+    Display         NVARCHAR(200)  NOT NULL,
+    NameToken       NVARCHAR(100)  NULL,                   -- empty = left out of the name (Prod, Include)
+    MatchValues     NVARCHAR(MAX)  NULL,                   -- JSON array on the source attribute
+    SortOrder       INT            NOT NULL CONSTRAINT DF_TgtDimensionValue_Sort DEFAULT 0,
+    ContentJson     NVARCHAR(MAX)  NULL,                   -- aliases, attr map, ring, compose ...
+    Shipped         BIT            NOT NULL CONSTRAINT DF_TgtDimensionValue_Shipped DEFAULT 0,
+    ShippedJson     NVARCHAR(MAX)  NULL,
+    CustomerEdited  BIT            NOT NULL CONSTRAINT DF_TgtDimensionValue_Edited DEFAULT 0,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtDimensionValue_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_TgtDimensionValue PRIMARY KEY (PackageId, DimensionId, ValueId)
+);
+-- item 2: VariableName = the immutable definition id, unique per package (and across the built-in ones)
+IF OBJECT_ID('eps.TgtDefinition') IS NULL
+CREATE TABLE eps.TgtDefinition (
+    DefinitionId    NVARCHAR(200)  NOT NULL PRIMARY KEY,
+    PackageId       NVARCHAR(40)   NOT NULL,
+    Purpose         NVARCHAR(1000) NULL,
+    Target          NVARCHAR(10)   NOT NULL CONSTRAINT DF_TgtDefinition_Target DEFAULT 'User',   -- User | Device | Both (Intune Assigned, owner 2026-12-06)
+    Role            NVARCHAR(10)   NOT NULL CONSTRAINT DF_TgtDefinition_Role DEFAULT 'Include', -- Include | Exclude
+    Lifecycle       NVARCHAR(20)   NOT NULL CONSTRAINT DF_TgtDefinition_Life DEFAULT 'Prod',    -- Pilot1 | Pilot2 | Pilot3 | Pilot | Prod
+    Dims            NVARCHAR(MAX)  NULL,                   -- JSON { dimensionId: valueId }
+    PolicyRef       NVARCHAR(20)   NULL,                   -- CA251 (an optional dimension)
+    GroupTypes      NVARCHAR(60)   NOT NULL CONSTRAINT DF_TgtDefinition_Types DEFAULT '["Dynamic"]',
+    AssignmentMode  NVARCHAR(20)   NULL,                   -- AutoReport | AutoEnforce | AutoAllowManual | Manual (Assigned groups)
+    RingSetId       NVARCHAR(100)  NULL,
+    RingOrder       INT            NULL,
+    Basis           NVARCHAR(20)   NULL,                   -- attributes | profile | fixed | none
+    DesignedRule    NVARCHAR(MAX)  NULL,                   -- the v1 rule, compared with the generated one (differences listed)
+    Enabled         BIT            NOT NULL CONSTRAINT DF_TgtDefinition_Enabled DEFAULT 1,
+    Version         INT            NOT NULL CONSTRAINT DF_TgtDefinition_Ver DEFAULT 1,           -- item 15
+    ContentJson     NVARCHAR(MAX)  NULL,
+    Shipped         BIT            NOT NULL CONSTRAINT DF_TgtDefinition_Shipped DEFAULT 0,
+    ShippedJson     NVARCHAR(MAX)  NULL,
+    CustomerEdited  BIT            NOT NULL CONSTRAINT DF_TgtDefinition_Edited DEFAULT 0,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtDefinition_At DEFAULT SYSUTCDATETIME(),
+    UpdatedBy       NVARCHAR(320)  NULL
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtDefinition_Package' AND object_id = OBJECT_ID('eps.TgtDefinition'))
+CREATE INDEX IX_TgtDefinition_Package ON eps.TgtDefinition (PackageId, RingSetId);
+-- item 1: one purpose with an ordered list of rings, cumulative by default (owner 2026-12-06 Q1: "pilot2 includes pilot1")
+IF OBJECT_ID('eps.TgtRingSet') IS NULL
+CREATE TABLE eps.TgtRingSet (
+    RingSetId       NVARCHAR(100)  NOT NULL PRIMARY KEY,
+    PackageId       NVARCHAR(40)   NOT NULL,
+    Purpose         NVARCHAR(400)  NULL,
+    Cumulative      BIT            NOT NULL CONSTRAINT DF_TgtRingSet_Cum DEFAULT 1,
+    Members         NVARCHAR(MAX)  NULL,                   -- JSON array of DefinitionIds in ring order
+    Shipped         BIT            NOT NULL CONSTRAINT DF_TgtRingSet_Shipped DEFAULT 0,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtRingSet_At DEFAULT SYSUTCDATETIME()
+);
+
+-- ---- read snapshots (TargetingSync, read only towards the tenant; one transaction per part) ---------------------------
+IF OBJECT_ID('eps.TgtGroupSnap') IS NULL
+CREATE TABLE eps.TgtGroupSnap (
+    ObjectId        UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+    DisplayName     NVARCHAR(256)  NOT NULL,
+    Description     NVARCHAR(1024) NULL,
+    DefinitionId    NVARCHAR(200)  NULL,
+    PackageId       NVARCHAR(40)   NULL,
+    GroupType       NVARCHAR(10)   NULL,                   -- Dynamic | Assigned (from groupTypes, not the name)
+    Lifecycle       NVARCHAR(20)   NULL,
+    Role            NVARCHAR(10)   NULL,
+    Target          NVARCHAR(10)   NULL,
+    PolicyRef       NVARCHAR(20)   NULL,
+    Dims            NVARCHAR(MAX)  NULL,                   -- JSON { dimensionId: valueId }
+    MembershipRule  NVARCHAR(MAX)  NULL,
+    ProcessingState NVARCHAR(20)   NULL,                   -- On | Paused (item 12: a paused group is never green)
+    RoleAssignable  BIT            NOT NULL CONSTRAINT DF_TgtGroupSnap_Role DEFAULT 0,
+    MemberCount     INT            NULL,                   -- transitive count (item 17); NULL = not read
+    ExpectedCount   INT            NULL,                   -- the EPS evaluation (membership engine); NULL = not evaluated
+    Unmanaged       BIT            NOT NULL CONSTRAINT DF_TgtGroupSnap_Unm DEFAULT 0,
+    ParseReason     NVARCHAR(400)  NULL,                   -- why a name did not parse (the unmanaged list)
+    EpsTag          NVARCHAR(200)  NULL,                   -- the EPS:<id> description tag, when present (item 22)
+    Prefix          NVARCHAR(40)   NULL,                   -- the accepted name prefix the group uses (Entra-CA-, EPS-Entra-CA-, Intune_ ...); NULL = none
+    SeenAtUtc       DATETIME2      NOT NULL CONSTRAINT DF_TgtGroupSnap_At DEFAULT SYSUTCDATETIME()
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtGroupSnap_Def' AND object_id = OBJECT_ID('eps.TgtGroupSnap'))
+CREATE INDEX IX_TgtGroupSnap_Def ON eps.TgtGroupSnap (PackageId, DefinitionId);
+-- item 6: links observed + expected (ExpectedBy = wizard | switch | none) so a portal change is drift
+IF OBJECT_ID('eps.TgtLinkSnap') IS NULL
+CREATE TABLE eps.TgtLinkSnap (
+    LinkId          BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    ObjectId        UNIQUEIDENTIFIER NOT NULL,             -- the group
+    TargetKind      NVARCHAR(10)   NOT NULL,               -- CA | Intune
+    TargetId        NVARCHAR(100)  NOT NULL,
+    TargetName      NVARCHAR(400)  NULL,
+    TargetType      NVARCHAR(100)  NULL,                   -- policy | configurationPolicy | deviceCompliancePolicy | mobileApp ...
+    Role            NVARCHAR(10)   NOT NULL,               -- Include | Exclude
+    FilterId        NVARCHAR(100)  NULL,
+    FilterMode      NVARCHAR(20)   NULL,                   -- include | exclude
+    Intent          NVARCHAR(40)   NULL,                   -- app intent: required | available | uninstall
+    ExpectedBy      NVARCHAR(20)   NULL,
+    SeenAtUtc       DATETIME2      NOT NULL CONSTRAINT DF_TgtLinkSnap_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT CK_TgtLinkSnap_Kind CHECK (TargetKind IN ('CA', 'Intune')),
+    CONSTRAINT CK_TgtLinkSnap_Role CHECK (Role IN ('Include', 'Exclude'))
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtLinkSnap_Group' AND object_id = OBJECT_ID('eps.TgtLinkSnap'))
+CREATE INDEX IX_TgtLinkSnap_Group ON eps.TgtLinkSnap (ObjectId, TargetKind);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtLinkSnap_Target' AND object_id = OBJECT_ID('eps.TgtLinkSnap'))
+CREATE INDEX IX_TgtLinkSnap_Target ON eps.TgtLinkSnap (TargetKind, TargetId);
+IF OBJECT_ID('eps.TgtCaSnap') IS NULL
+CREATE TABLE eps.TgtCaSnap (
+    PolicyId        NVARCHAR(100)  NOT NULL PRIMARY KEY,
+    Number          NVARCHAR(20)   NULL,                   -- CA251 (from the display name)
+    DisplayName     NVARCHAR(400)  NOT NULL,
+    State           NVARCHAR(40)   NULL,                   -- enabled | disabled | enabledForReportingButNotEnforced
+    GrantControls   NVARCHAR(MAX)  NULL,                   -- JSON
+    AuthStrength    NVARCHAR(200)  NULL,
+    Guidance        NVARCHAR(20)   NULL,                   -- the DEFAULT from the grant controls: Minimum | Recommended | Optional
+    GuidanceSource  NVARCHAR(10)   NULL,                   -- default (an override is the setting Targeting.CaGuidance.<policyId>)
+    BreakGlass      NVARCHAR(10)   NULL,                   -- ok | missing | n/a (off)
+    SeenAtUtc       DATETIME2      NOT NULL CONSTRAINT DF_TgtCaSnap_At DEFAULT SYSUTCDATETIME()
+);
+IF OBJECT_ID('eps.TgtIntuneSnap') IS NULL
+CREATE TABLE eps.TgtIntuneSnap (
+    ObjectId        NVARCHAR(100)  NOT NULL PRIMARY KEY,
+    Name            NVARCHAR(400)  NULL,
+    ObjectType      NVARCHAR(60)   NOT NULL,               -- configurationPolicy | deviceConfiguration | deviceCompliancePolicy | intent | ...
+    Platform        NVARCHAR(60)   NULL,
+    LastModifiedUtc DATETIME2      NULL,
+    Assignments     INT            NULL,
+    Readable        BIT            NOT NULL CONSTRAINT DF_TgtIntuneSnap_Read DEFAULT 1,
+    Reason          NVARCHAR(400)  NULL,
+    SeenAtUtc       DATETIME2      NOT NULL CONSTRAINT DF_TgtIntuneSnap_At DEFAULT SYSUTCDATETIME()
+);
+IF OBJECT_ID('eps.TgtFilterSnap') IS NULL
+CREATE TABLE eps.TgtFilterSnap (
+    FilterId        NVARCHAR(100)  NOT NULL PRIMARY KEY,   -- Intune assignment filters (beta deviceManagement/assignmentFilters)
+    Name            NVARCHAR(400)  NULL,
+    Platform        NVARCHAR(60)   NULL,
+    ManagementType  NVARCHAR(40)   NULL,                   -- devices | apps
+    FilterRule      NVARCHAR(MAX)  NULL,
+    SeenAtUtc       DATETIME2      NOT NULL CONSTRAINT DF_TgtFilterSnap_At DEFAULT SYSUTCDATETIME()
+);
+IF OBJECT_ID('eps.TgtMemberSnap') IS NULL
+CREATE TABLE eps.TgtMemberSnap (
+    GroupObjectId   UNIQUEIDENTIFIER NOT NULL,
+    MemberId        UNIQUEIDENTIFIER NOT NULL,
+    DisplayName     NVARCHAR(400)  NULL,
+    MemberType      NVARCHAR(10)   NOT NULL,               -- user | device | group (a nested group = one member, item 17)
+    SeenAtUtc       DATETIME2      NOT NULL CONSTRAINT DF_TgtMemberSnap_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_TgtMemberSnap PRIMARY KEY (GroupObjectId, MemberId)
+);
+-- the attribute cache the EPS filter evaluates (item 37: kept by users/delta + devices/delta, the daily reconcile rebuilds it)
+IF OBJECT_ID('eps.TgtObject') IS NULL
+CREATE TABLE eps.TgtObject (
+    ObjectId        UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+    ObjectType      NVARCHAR(10)   NOT NULL,               -- user | device
+    DisplayName     NVARCHAR(400)  NULL,
+    AttrJson        NVARCHAR(MAX)  NULL,                   -- the attributes the dimensions read (Get-EpsTgtReadAttributes)
+    Deleted         BIT            NOT NULL CONSTRAINT DF_TgtObject_Del DEFAULT 0,   -- @removed in a delta (counts as a removal, item 37)
+    ChangedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtObject_Chg DEFAULT SYSUTCDATETIME(),
+    SeenAtUtc       DATETIME2      NOT NULL CONSTRAINT DF_TgtObject_At DEFAULT SYSUTCDATETIME()
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtObject_Type' AND object_id = OBJECT_ID('eps.TgtObject'))
+CREATE INDEX IX_TgtObject_Type ON eps.TgtObject (ObjectType, ChangedAtUtc);
+-- item 37 mass-wipe: each dimension-attribute change a delta saw (rolling 24 h per object type)
+IF OBJECT_ID('eps.TgtObjectChange') IS NULL
+CREATE TABLE eps.TgtObjectChange (
+    ChangeId        BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    ObjectId        UNIQUEIDENTIFIER NOT NULL,
+    ObjectType      NVARCHAR(10)   NOT NULL,
+    Attribute       NVARCHAR(100)  NOT NULL,               -- '@removed' for a deleted object
+    OldValue        NVARCHAR(400)  NULL,
+    NewValue        NVARCHAR(400)  NULL,
+    RunId           UNIQUEIDENTIFIER NULL,
+    AtUtc           DATETIME2      NOT NULL CONSTRAINT DF_TgtObjectChange_At DEFAULT SYSUTCDATETIME()
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtObjectChange_At' AND object_id = OBJECT_ID('eps.TgtObjectChange'))
+CREATE INDEX IX_TgtObjectChange_At ON eps.TgtObjectChange (ObjectType, AtUtc);
+-- item 37: one delta link per resource (users | devices | groups); a page failure never advances it (item 8)
+IF OBJECT_ID('eps.TgtDeltaLink') IS NULL
+CREATE TABLE eps.TgtDeltaLink (
+    Resource        NVARCHAR(20)   NOT NULL PRIMARY KEY,
+    DeltaLink       NVARCHAR(MAX)  NULL,
+    SelectHash      NVARCHAR(64)   NULL,                   -- the selected attribute set: a change = a full run
+    LastDeltaUtc    DATETIME2      NULL,
+    LastFullUtc     DATETIME2      NULL,
+    LastResult      NVARCHAR(400)  NULL,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtDeltaLink_At DEFAULT SYSUTCDATETIME()
+);
+-- per part of the sync job (groups, members, ca, intune.<type>, filters, users, devices, content): fail closed per part (item 8)
+IF OBJECT_ID('eps.TgtSyncState') IS NULL
+CREATE TABLE eps.TgtSyncState (
+    Part            NVARCHAR(60)   NOT NULL PRIMARY KEY,
+    LastRunUtc      DATETIME2      NULL,
+    Result          NVARCHAR(20)   NULL,                   -- ok | refused | failed | skipped
+    Reason          NVARCHAR(1000) NULL,
+    Items           INT            NULL,
+    RunId           UNIQUEIDENTIFIER NULL
+);
+
+-- ---- the membership engine (WRITE builder; every table here is written by the engine only) ---------------------------
+-- item 2: group instances by objectId (renames safe); the twin pair = the same DefinitionId, two GroupTypes
+IF OBJECT_ID('eps.TgtGroupInstance') IS NULL
+CREATE TABLE eps.TgtGroupInstance (
+    ObjectId        UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+    DefinitionId    NVARCHAR(200)  NOT NULL,
+    GroupType       NVARCHAR(10)   NOT NULL,               -- Dynamic | Assigned
+    CurrentName     NVARCHAR(256)  NULL,
+    AssignmentMode  NVARCHAR(20)   NULL,
+    ExpectedCount   INT            NULL,
+    ActualCount     INT            NULL,
+    ParityStatus    NVARCHAR(10)   NULL,                   -- green | yellow | red | syncing
+    GreenStreak     INT            NOT NULL CONSTRAINT DF_TgtGroupInstance_Green DEFAULT 0,   -- counts RECONCILES (item 39)
+    LastSyncUtc     DATETIME2      NULL,
+    AdoptedAtUtc    DATETIME2      NULL,
+    AdoptedBy       NVARCHAR(320)  NULL,
+    CONSTRAINT CK_TgtGroupInstance_Type CHECK (GroupType IN ('Dynamic', 'Assigned'))
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtGroupInstance_Def' AND object_id = OBJECT_ID('eps.TgtGroupInstance'))
+CREATE INDEX IX_TgtGroupInstance_Def ON eps.TgtGroupInstance (DefinitionId);
+-- item 5: the engine's member writes - the "EPS added" ledger is DERIVED from Status = 'Applied' rows (a failed write never counts)
+IF OBJECT_ID('eps.GroupMemberChange') IS NULL
+CREATE TABLE eps.GroupMemberChange (
+    ChangeId        BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    RunId           UNIQUEIDENTIFIER NULL,
+    RequestId       UNIQUEIDENTIFIER NULL,                 -- the signed request, when an operator started it
+    GroupObjectId   UNIQUEIDENTIFIER NOT NULL,
+    DefinitionId    NVARCHAR(200)  NULL,
+    MemberId        UNIQUEIDENTIFIER NOT NULL,
+    MemberType      NVARCHAR(10)   NOT NULL,               -- user | device
+    MemberName      NVARCHAR(400)  NULL,
+    Action          NVARCHAR(10)   NOT NULL,               -- Add | Remove
+    Reason          NVARCHAR(400)  NULL,                   -- in scope | out of scope | enforce: manual member | expired hand-pick ...
+    Mode            NVARCHAR(10)   NOT NULL CONSTRAINT DF_GroupMemberChange_Mode DEFAULT 'DryRun',   -- DryRun | Live
+    Status          NVARCHAR(12)   NOT NULL CONSTRAINT DF_GroupMemberChange_Status DEFAULT 'Planned', -- Planned | Applied | Failed | Skipped | Stopped
+    Chunk           INT            NULL,                   -- item 40: a run resumes from the last applied chunk
+    Error           NVARCHAR(1000) NULL,
+    Actor           NVARCHAR(320)  NULL,                   -- 'engine' or the operator
+    ExpiresUtc      DATETIME2      NULL,                   -- item 32: a hand-picked member until a date
+    AtUtc           DATETIME2      NOT NULL CONSTRAINT DF_GroupMemberChange_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT CK_GroupMemberChange_Action CHECK (Action IN ('Add', 'Remove'))
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_GroupMemberChange_Group' AND object_id = OBJECT_ID('eps.GroupMemberChange'))
+CREATE INDEX IX_GroupMemberChange_Group ON eps.GroupMemberChange (GroupObjectId, MemberId, AtUtc);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_GroupMemberChange_Run' AND object_id = OBJECT_ID('eps.GroupMemberChange'))
+CREATE INDEX IX_GroupMemberChange_Run ON eps.GroupMemberChange (RunId, Chunk);
+-- 2.1.117 (review D M2, PERF-REGRESS-1): the hand-picks with an end date (item 32) - the membership run finds the ones past it by a
+-- seek on this small filtered index (only rows with an end date), never by a sort of every journal row. Idempotent, ADD ONLY.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_GroupMemberChange_Expires' AND object_id = OBJECT_ID('eps.GroupMemberChange'))
+CREATE INDEX IX_GroupMemberChange_Expires ON eps.GroupMemberChange (ExpiresUtc) INCLUDE (GroupObjectId, MemberId, Status, Mode, Action) WHERE ExpiresUtc IS NOT NULL;
+-- item 12 / 39: parity per definition pair per sync (3 green RECONCILES before a switch)
+IF OBJECT_ID('eps.TgtParity') IS NULL
+CREATE TABLE eps.TgtParity (
+    ParityId        BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    DefinitionId    NVARCHAR(200)  NOT NULL,
+    RunId           UNIQUEIDENTIFIER NULL,
+    IsReconcile     BIT            NOT NULL CONSTRAINT DF_TgtParity_Rec DEFAULT 0,
+    Expected        INT            NULL,
+    DynamicActual   INT            NULL,
+    AssignedActual  INT            NULL,
+    Missing         INT            NULL,
+    Extra           INT            NULL,
+    DetailJson      NVARCHAR(MAX)  NULL,                   -- missing / extra by name, per object type
+    Status          NVARCHAR(10)   NOT NULL,               -- green | yellow | red
+    AtUtc           DATETIME2      NOT NULL CONSTRAINT DF_TgtParity_At DEFAULT SYSUTCDATETIME()
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtParity_Def' AND object_id = OBJECT_ID('eps.TgtParity'))
+CREATE INDEX IX_TgtParity_Def ON eps.TgtParity (DefinitionId, AtUtc);
+-- items 9, 16, 37: every stop that fired (per group / package / tenant); released ONLY by a SuperAdmin's signed request
+IF OBJECT_ID('eps.TgtStop') IS NULL
+CREATE TABLE eps.TgtStop (
+    StopId          BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    Scope           NVARCHAR(10)   NOT NULL,               -- Group | Package | Tenant
+    ScopeKey        NVARCHAR(200)  NOT NULL,               -- the group objectId | the package id | 'tenant'
+    Kind            NVARCHAR(20)   NOT NULL,               -- Threshold | Rolling | MassWipe | EmptyInclude | ExcludeRemoval | ExcludeAdd | Unavailable | LinkAppeared
+    DetailJson      NVARCHAR(MAX)  NULL,
+    RunId           UNIQUEIDENTIFIER NULL,
+    Status          NVARCHAR(10)   NOT NULL CONSTRAINT DF_TgtStop_Status DEFAULT 'Open',   -- Open | Released
+    Reason          NVARCHAR(1000) NULL,                   -- why it fired, in plain words (the alert and the GUI)
+    RaisedAtUtc     DATETIME2      NOT NULL CONSTRAINT DF_TgtStop_At DEFAULT SYSUTCDATETIME(),
+    AlertedAtUtc    DATETIME2      NULL,
+    ReleasedBy      NVARCHAR(320)  NULL,
+    ReleasedAtUtc   DATETIME2      NULL,
+    ReleaseReason   NVARCHAR(1000) NULL,
+    ReleaseRequestId UNIQUEIDENTIFIER NULL,
+    ApprovedAdds    INT            NULL,                   -- a released GROUP stop: the next run may apply up to these counts
+    ApprovedRemoves INT            NULL,
+    ConsumedAtUtc   DATETIME2      NULL,                   -- the run that used the approved counts
+    CONSTRAINT CK_TgtStop_Scope CHECK (Scope IN ('Group', 'Package', 'Tenant'))
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtStop_Open' AND object_id = OBJECT_ID('eps.TgtStop'))
+CREATE INDEX IX_TgtStop_Open ON eps.TgtStop (Status, Scope, ScopeKey);
+-- item 16: per package ('Package:<id>') and the global 'Global' freeze of membership writes
+IF OBJECT_ID('eps.TgtKillSwitch') IS NULL
+CREATE TABLE eps.TgtKillSwitch (
+    Scope           NVARCHAR(60)   NOT NULL PRIMARY KEY,
+    Engaged         BIT            NOT NULL CONSTRAINT DF_TgtKillSwitch_On DEFAULT 0,
+    Reason          NVARCHAR(1000) NULL,
+    SetBy           NVARCHAR(320)  NULL,
+    SetAtUtc        DATETIME2      NULL,
+    RequestId       UNIQUEIDENTIFIER NULL
+);
+-- item 41: partitioned runs read + evaluate per partition, ONE writer per group; item 39: progress for the "Syncing" view
+IF OBJECT_ID('eps.TgtRunPartition') IS NULL
+CREATE TABLE eps.TgtRunPartition (
+    RunId           UNIQUEIDENTIFIER NOT NULL,
+    PartitionNo     INT            NOT NULL,
+    Lane            NVARCHAR(20)   NULL,
+    Status          NVARCHAR(12)   NOT NULL CONSTRAINT DF_TgtRunPartition_Status DEFAULT 'Pending',   -- Pending | Running | Done | Failed | Throttled
+    ObjectsTotal    INT            NULL,
+    ObjectsDone     INT            NULL,
+    WritesPlanned   INT            NULL,
+    WritesDone      INT            NULL,
+    ResumeToken     NVARCHAR(MAX)  NULL,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtRunPartition_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_TgtRunPartition PRIMARY KEY (RunId, PartitionNo)
+);
+-- items 13, 28, 34: switch / rollback / Intune assign - each an operator's signed request, stage-move pattern, compensated
+IF OBJECT_ID('eps.TgtSwitch') IS NULL
+CREATE TABLE eps.TgtSwitch (
+    SwitchId        BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    Kind            NVARCHAR(20)   NOT NULL,               -- Switch | Rollback | IntuneAssign | IntuneUnassign
+    PackageId       NVARCHAR(40)   NULL,
+    TargetKind      NVARCHAR(10)   NOT NULL,               -- CA | Intune
+    TargetId        NVARCHAR(100)  NOT NULL,
+    TargetName      NVARCHAR(400)  NULL,
+    TargetType      NVARCHAR(100)  NULL,                   -- the Intune collection (configurationPolicies, mobileApps ...)
+    Slot            NVARCHAR(10)   NULL,                   -- Include | Exclude
+    FromObjectId    UNIQUEIDENTIFIER NULL,
+    ToObjectId      UNIQUEIDENTIFIER NULL,
+    FilterId        NVARCHAR(100)  NULL,
+    FilterMode      NVARCHAR(20)   NULL,
+    ExpectedHash    NVARCHAR(64)   NULL,                   -- item 13: refuse when the live object changed since the preview
+    BackupRef       NVARCHAR(100)  NULL,                   -- Backup-EpsCaBeforeWrite / the Intune before-image
+    PreviewJson     NVARCHAR(MAX)  NULL,                   -- affected people by name (item 12)
+    BeforeJson      NVARCHAR(MAX)  NULL,
+    AfterJson       NVARCHAR(MAX)  NULL,
+    RequestJson     NVARCHAR(MAX)  NULL,                   -- the operator's request as prepared (the engine runs exactly this)
+    Status          NVARCHAR(20)   NOT NULL CONSTRAINT DF_TgtSwitch_Status DEFAULT 'Requested',   -- Prepared | AwaitingApproval | NeedsDelegation | Applying | Applied | Failed | RolledBack | Refused
+    Reason          NVARCHAR(1000) NULL,
+    RequestId       UNIQUEIDENTIFIER NULL,
+    RequestedBy     NVARCHAR(320)  NULL,
+    ApprovedBy      NVARCHAR(320)  NULL,                   -- item 27: the second approver (per package)
+    RollbackOfId    BIGINT         NULL,
+    RequestedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_TgtSwitch_At DEFAULT SYSUTCDATETIME(),
+    AppliedAtUtc    DATETIME2      NULL,
+    ResultText      NVARCHAR(1000) NULL
+);
+-- item 35: package delegation (Viewer | Operator | Manager); only a SuperAdmin edits it, by a journaled signed request
+IF OBJECT_ID('eps.TgtPackageRole') IS NULL
+CREATE TABLE eps.TgtPackageRole (
+    PackageId       NVARCHAR(40)   NOT NULL,
+    PrincipalId     UNIQUEIDENTIFIER NOT NULL,
+    PrincipalType   NVARCHAR(10)   NOT NULL,               -- User | Group (transitive membership from the people store)
+    PrincipalName   NVARCHAR(400)  NULL,
+    Role            NVARCHAR(10)   NOT NULL,               -- Viewer | Operator | Manager
+    GrantedBy       NVARCHAR(320)  NULL,
+    GrantedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtPackageRole_At DEFAULT SYSUTCDATETIME(),
+    RequestId       UNIQUEIDENTIFIER NULL,
+    CONSTRAINT PK_TgtPackageRole PRIMARY KEY (PackageId, PrincipalId),
+    CONSTRAINT CK_TgtPackageRole_Role CHECK (Role IN ('Viewer', 'Operator', 'Manager'))
+);
+-- the second approvers PER PACKAGE (owner 2026-12-06: "the seconnd approver must be possible to define per package")
+IF OBJECT_ID('eps.TgtPackageApprover') IS NULL
+CREATE TABLE eps.TgtPackageApprover (
+    PackageId       NVARCHAR(40)   NOT NULL,
+    PrincipalId     UNIQUEIDENTIFIER NOT NULL,
+    PrincipalType   NVARCHAR(10)   NOT NULL,
+    PrincipalName   NVARCHAR(400)  NULL,
+    AddedBy         NVARCHAR(320)  NULL,
+    AddedAtUtc      DATETIME2      NOT NULL CONSTRAINT DF_TgtPackageApprover_At DEFAULT SYSUTCDATETIME(),
+    RequestId       UNIQUEIDENTIFIER NULL,
+    CONSTRAINT PK_TgtPackageApprover PRIMARY KEY (PackageId, PrincipalId)
+);
+-- the six reports + the coverage gap (phase 8): schedule per report, each run kept as a stored file (owner Q7: mail AND a file)
+IF OBJECT_ID('eps.TgtReportSchedule') IS NULL
+CREATE TABLE eps.TgtReportSchedule (
+    Kind            NVARCHAR(40)   NOT NULL PRIMARY KEY,   -- CaInPilot | CaGuidanceGaps | CaWrongTargeting | CaBreakGlass | IntuneInPilot | IntuneUnassigned | CoverageGap
+    Schedule        NVARCHAR(40)   NULL,                   -- daily HH:mm | weekly <day> HH:mm | monthly <d> HH:mm (ConvertFrom-EpsSchedule)
+    Recipients      NVARCHAR(MAX)  NULL,                   -- JSON array
+    Enabled         BIT            NOT NULL CONSTRAINT DF_TgtReportSchedule_On DEFAULT 0,
+    LastRunUtc      DATETIME2      NULL,
+    LastResult      NVARCHAR(400)  NULL,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtReportSchedule_At DEFAULT SYSUTCDATETIME()
+);
+IF OBJECT_ID('eps.TgtReportFile') IS NULL
+CREATE TABLE eps.TgtReportFile (
+    FileId          BIGINT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    Kind            NVARCHAR(40)   NOT NULL,
+    RunId           UNIQUEIDENTIFIER NULL,
+    FileName        NVARCHAR(200)  NOT NULL,
+    Format          NVARCHAR(10)   NOT NULL,               -- csv | html
+    RowsFlagged     INT            NULL,
+    Content         NVARCHAR(MAX)  NULL,                   -- text (CSV / HTML) - personal data: filtered by the Viewer role on read (item 35 k)
+    Html            NVARCHAR(MAX)  NULL,                   -- the mail body of the run (Content = the CSV)
+    MailResult      NVARCHAR(400)  NULL,
+    RequestedBy     NVARCHAR(320)  NULL,                   -- 'schedule' or the operator
+    CreatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtReportFile_At DEFAULT SYSUTCDATETIME()
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtReportFile_Kind' AND object_id = OBJECT_ID('eps.TgtReportFile'))
+CREATE INDEX IX_TgtReportFile_Kind ON eps.TgtReportFile (Kind, CreatedAtUtc);
+-- ---- the WRITE side's working tables that have no CORE equivalent (folded in from EPS-TgtMembership.ps1 at the merge) ---
+-- (the assignment mode lives in TgtGroupInstance.AssignmentMode; the attribute changes in TgtObjectChange)
+-- item 40: what a run left unwritten per group (a kill switch or throttling) - resumed by the next run within the hour
+IF OBJECT_ID('eps.TgtResume') IS NULL
+CREATE TABLE eps.TgtResume (
+    GroupObjectId   NVARCHAR(64)   NOT NULL PRIMARY KEY,
+    RunId           UNIQUEIDENTIFIER NOT NULL,
+    PackageId       NVARCHAR(40)   NULL,
+    Mode            NVARCHAR(20)   NULL,
+    AddsJson        NVARCHAR(MAX)  NOT NULL,
+    RemovesJson     NVARCHAR(MAX)  NOT NULL,
+    Reason          NVARCHAR(400)  NULL,
+    CreatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtResume_At DEFAULT SYSUTCDATETIME()
+);
+-- the last plan per group (dry-run or live): the GUI's preview of what the engine would add / remove and why
+IF OBJECT_ID('eps.TgtMembershipPlan') IS NULL
+CREATE TABLE eps.TgtMembershipPlan (
+    GroupObjectId   NVARCHAR(64)   NOT NULL PRIMARY KEY,
+    RunId           UNIQUEIDENTIFIER NOT NULL,
+    PlanJson        NVARCHAR(MAX)  NOT NULL,
+    AtUtc           DATETIME2      NOT NULL CONSTRAINT DF_TgtMembershipPlan_At DEFAULT SYSUTCDATETIME()
+);
+-- item 41 (c): ONE adaptive Graph write budget shared by every lane
+IF OBJECT_ID('eps.TgtThrottle') IS NULL
+CREATE TABLE eps.TgtThrottle (
+    Name            NVARCHAR(40)   NOT NULL PRIMARY KEY,   -- 'graph'
+    Concurrency     INT            NOT NULL,
+    ThrottledUntilUtc DATETIME2    NULL,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtThrottle_At DEFAULT SYSUTCDATETIME()
+);
+-- item 35 (c, i): the transitive USER members of each group that holds a package role, as the engine last read them
+IF OBJECT_ID('eps.TgtPrincipalGroup') IS NULL
+CREATE TABLE eps.TgtPrincipalGroup (
+    GroupId         UNIQUEIDENTIFIER NOT NULL,
+    UserId          UNIQUEIDENTIFIER NOT NULL,
+    SeenAtUtc       DATETIME2      NOT NULL CONSTRAINT DF_TgtPrincipalGroup_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_TgtPrincipalGroup PRIMARY KEY (GroupId, UserId)
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtPrincipalGroup_User' AND object_id = OBJECT_ID('eps.TgtPrincipalGroup'))
+CREATE INDEX IX_TgtPrincipalGroup_User ON eps.TgtPrincipalGroup (UserId);
+-- item 34: the per-change Intune write grant (never standing) for ONE eps.TgtSwitch row
+IF OBJECT_ID('eps.TgtWriteGrant') IS NULL
+CREATE TABLE eps.TgtWriteGrant (
+    GrantId         UNIQUEIDENTIFIER NOT NULL PRIMARY KEY,
+    OperationId     BIGINT         NOT NULL,               -- eps.TgtSwitch.SwitchId
+    RightName       NVARCHAR(80)   NOT NULL,
+    GrantedBy       NVARCHAR(320)  NOT NULL,
+    GrantedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtWriteGrant_At DEFAULT SYSUTCDATETIME(),
+    ExpiresAtUtc    DATETIME2      NOT NULL,
+    UsedAtUtc       DATETIME2      NULL
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 49)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (49, '2.1.94');
+GO
+-- ==== v50 (2.1.96) review C M1: the AD user of a change is bound to its change record. Add-EpsWorkPackages writes the user's
+-- on-premises SID on the change (ObjectSid) when it queues the package; the worker compares it when present and refuses a
+-- package for another AD user. A change without it (queued before the upgrade) still runs; refusing a missing one comes in the
+-- next release (reviewers + owner 2026-12-06). ADDITIVE: one NULL column.
+IF COL_LENGTH('eps.TagChange', 'ObjectSid') IS NULL
+ALTER TABLE eps.TagChange ADD ObjectSid NVARCHAR(200) NULL;
+GO
+-- 2.1.96 review A-M4 (agreed form): a request is BOUND to what it asks. The DATABASE computes a hash of Job + Mode + Scope at
+-- insert (TR_JobRequest_Stamp, below) - never the writer; nobody may UPDATE those columns or the hash afterwards (DENY to
+-- public; the trigger's own update runs under the table owner), and the engine recomputes the hash before it acts
+-- (Test-EpsSignedRequest). The web role may not READ a request's token (sql/eps-grants.json "deny"). ADDITIVE: one NULL column.
+IF COL_LENGTH('eps.JobRequest', 'RequestHash') IS NULL
+ALTER TABLE eps.JobRequest ADD RequestHash CHAR(64) NULL;   -- SHA-256 as upper-case hex
+GO
+CREATE OR ALTER TRIGGER eps.TR_JobRequest_Stamp ON eps.JobRequest AFTER INSERT AS
+BEGIN
+    SET NOCOUNT ON;
+    -- S1 (2.0.7): the times are the database's; A-M4 (2.1.96): the hash of what the request asks, the database's too.
+    -- NCHAR(31) (unit separator) between the parts; a NULL Scope hashes as an empty one. UTF-16LE (NVARCHAR) bytes.
+    UPDATE q SET RequestedAtUtc = SYSUTCDATETIME(),
+                 SignedVerifiedAtUtc = CASE WHEN q.SignedToken IS NULL THEN NULL ELSE SYSUTCDATETIME() END,
+                 RequestHash = CONVERT(CHAR(64), HASHBYTES('SHA2_256', CONCAT(CAST(q.Job AS NVARCHAR(MAX)), NCHAR(31), q.Mode, NCHAR(31), ISNULL(q.Scope, N''))), 2)
+    FROM eps.JobRequest q JOIN inserted i ON i.RequestId = q.RequestId;
+END
+GO
+DENY UPDATE (Job, Mode, Scope, RequestHash) ON eps.JobRequest TO public;
+GO
+-- A-M4: a closed request keeps no token (every closing path clears it from 2.1.96; this clears what older releases left)
+UPDATE eps.JobRequest SET SignedToken = NULL WHERE SignedToken IS NOT NULL AND Status NOT IN (N'Pending', N'Dispatched', N'Running');
+GO
+-- 2.1.96 review A-M6: the group-member delta's batches keep a FIXED membership (the group ids in the batch's filter), so a
+-- new group goes to the open batch and a removed one leaves a hole - the other batches keep their links
+IF COL_LENGTH('eps.TgtDeltaLink', 'Members') IS NULL
+ALTER TABLE eps.TgtDeltaLink ADD Members NVARCHAR(MAX) NULL;
+GO
+-- 2.1.96 review B-M6: the member search / trace finds a person or device by MemberId (TRY_CONVERT on the indexed column)
+-- without scanning every group's members - the primary key leads with GroupObjectId, so MemberId gets its own index
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtMemberSnap_Member' AND object_id = OBJECT_ID('eps.TgtMemberSnap'))
+CREATE NONCLUSTERED INDEX IX_TgtMemberSnap_Member ON eps.TgtMemberSnap (MemberId) INCLUDE (MemberType, DisplayName);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 50)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (50, '2.1.96');
+GO
+-- ==== v51 (2.1.99) WORKER-FAILED-CARD-1: an Admin marks a failed AD tag change as handled (a reason, audited
+-- worker.package.handled, applied by the engine - eps_engine may UPDATE only these three columns). A handled package stays
+-- Failed in the history and leaves the "failed" card, the Overview count and the Operations badge. ADDITIVE: three NULL
+-- columns. (WORKER-REMOVE-1 needs no schema: the engine gets DELETE on eps.WorkerHeartbeat in sql/eps-grants.json.)
+IF COL_LENGTH('eps.WorkPackage', 'HandledAtUtc') IS NULL
+ALTER TABLE eps.WorkPackage ADD HandledAtUtc DATETIME2 NULL, HandledBy NVARCHAR(320) NULL, HandledReason NVARCHAR(1000) NULL;
+-- ==== v51 (2.1.99) ADDITIVE: two new Pro tables and one new table, nothing existing changes.
+-- PASSKEY-SCOPE-1 (owner 2026-12-07): who the passkey rollout counts. A persona row says in / out with the Admin's reason; a
+-- persona without a row takes the default (IN: Internal_User, External_User, Internal_Admin, External_Admin,
+-- Break_Glass_Account - every other persona OUT). A person row takes ONE person out of (or into) the rollout whatever the
+-- persona says, with a reason. Written by the web app (an Admin, audited pro.passkey.scope / pro.passkey.person); the engine
+-- reads them when it counts the day's progress.
+IF OBJECT_ID('eps.ProPasskeyScope') IS NULL
+CREATE TABLE eps.ProPasskeyScope (
+    Persona       NVARCHAR(200)  NOT NULL PRIMARY KEY,
+    InScope       BIT            NOT NULL,
+    Reason        NVARCHAR(1000) NOT NULL,
+    UpdatedBy     NVARCHAR(320)  NOT NULL,
+    UpdatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_ProPasskeyScope_At DEFAULT SYSUTCDATETIME()
+);
+IF OBJECT_ID('eps.ProPasskeyPerson') IS NULL
+CREATE TABLE eps.ProPasskeyPerson (
+    ObjectId      NVARCHAR(64)   NOT NULL PRIMARY KEY,
+    Upn           NVARCHAR(320)  NULL,
+    InScope       BIT            NOT NULL,               -- 1 = put in (an out-of-scope persona), 0 = taken out
+    Active        BIT            NOT NULL CONSTRAINT DF_ProPasskeyPerson_Active DEFAULT 1,   -- 0 = the choice removed (the persona decides again); the web app never DELETEs
+    Reason        NVARCHAR(1000) NOT NULL,
+    UpdatedBy     NVARCHAR(320)  NOT NULL,
+    UpdatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_ProPasskeyPerson_At DEFAULT SYSUTCDATETIME()
+);
+-- REPORT-MAIL-1 (owner 2026-12-07): "Mail this" - one row per subscription. Kind report = a grid's export (Source = its
+-- export path, Filter = the saved view / filter) mailed as a summary + an .xlsx attachment; Kind alerts = the open alerts of
+-- the kinds named (AlertKinds) at the level named (AlertLevel: critical | standard | everything), one mail per problem
+-- (ALERT-MAIL-1 / ALERT-QUIET-1). Recipients: people with an Entra Policy Suite role - each gets only what HIS role may see.
+-- Written by the engine from an Admin's signed request (report.mail.change / report.mail.delete); the hourly
+-- TargetingReports job sends what is due and keeps the state (LastSentUtc, LastHash, State).
+IF OBJECT_ID('eps.ReportMail') IS NULL
+CREATE TABLE eps.ReportMail (
+    Id            INT IDENTITY(1,1) NOT NULL PRIMARY KEY,
+    Name          NVARCHAR(200)  NOT NULL,
+    Kind          NVARCHAR(10)   NOT NULL,               -- report | alerts
+    Source        NVARCHAR(200)  NULL,                   -- report: the grid's export path (/api/.../export)
+    Filter        NVARCHAR(MAX)  NULL,                   -- report: the grid's query (JSON object of strings)
+    Frequency     NVARCHAR(10)   NOT NULL,               -- daily | weekly | changes (alerts: changes)
+    Recipients    NVARCHAR(MAX)  NOT NULL,               -- JSON array of UPNs (each with an Entra Policy Suite role)
+    AlertKinds    NVARCHAR(400)  NULL,                   -- alerts: JSON array (runs, tamper, worker, ca, grant, outofstep)
+    AlertLevel    NVARCHAR(12)   NULL,                   -- alerts: critical | standard | everything
+    Enabled       BIT            NOT NULL CONSTRAINT DF_ReportMail_On DEFAULT 1,
+    CreatedBy     NVARCHAR(320)  NOT NULL,
+    UpdatedBy     NVARCHAR(320)  NOT NULL,
+    UpdatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_ReportMail_At DEFAULT SYSUTCDATETIME(),
+    LastSentUtc   DATETIME2      NULL,
+    LastCheckUtc  DATETIME2      NULL,
+    LastHash      NVARCHAR(64)   NULL,                   -- report "when it changes": the rows' hash last mailed
+    LastResult    NVARCHAR(1000) NULL,
+    State         NVARCHAR(MAX)  NULL,                   -- alerts: the open problems mailed (JSON { alertId: { first, last } })
+    CONSTRAINT CK_ReportMail_Kind CHECK (Kind IN ('report', 'alerts')),
+    CONSTRAINT CK_ReportMail_Freq CHECK (Frequency IN ('daily', 'weekly', 'changes'))
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 51)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (51, '2.1.99');
+GO
+-- ==== v52 (2.1.101) OFFSWITCH-STORED-1: the engine stores the switched-off list for the web app in eps.UplinkState
+-- 'offswitches' (the web reads that one row and never computes it) - the list is longer than 4,000 characters, so Value
+-- becomes NVARCHAR(MAX). WIDENING ONLY: every stored value stays as it is.
+IF COL_LENGTH('eps.UplinkState', 'Value') <> -1
+ALTER TABLE eps.UplinkState ALTER COLUMN Value NVARCHAR(MAX) NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 52)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (52, '2.1.101');
+
+GO
+-- ==== 2.1.104 part C, JOB-PROGRESS (framework 12.20, owner 2026-10-11 "i am blind regarding the phases (completion %)"):
+-- the running job's phase record next to the watchdog's Progress - what it does now (Phase), how far (PhaseDone of
+-- PhaseTotal, NULL = not known), since when that phase runs (PhaseSinceUtc) and when it was last written (PhaseAtUtc).
+-- Written best-effort by Set-EpsRunPhase (EPS-Scheduler.ps1), at most every 15 s and on every phase change; never a failure
+-- signal. ADD ONLY, NULL = no phase written (older image or a job that writes none). The engine role holds UPDATE on eps.Run.
+IF COL_LENGTH('eps.Run', 'Phase') IS NULL ALTER TABLE eps.Run ADD Phase NVARCHAR(80) NULL;
+IF COL_LENGTH('eps.Run', 'PhaseDone') IS NULL ALTER TABLE eps.Run ADD PhaseDone INT NULL;
+IF COL_LENGTH('eps.Run', 'PhaseTotal') IS NULL ALTER TABLE eps.Run ADD PhaseTotal INT NULL;
+IF COL_LENGTH('eps.Run', 'PhaseSinceUtc') IS NULL ALTER TABLE eps.Run ADD PhaseSinceUtc DATETIME2 NULL;
+IF COL_LENGTH('eps.Run', 'PhaseAtUtc') IS NULL ALTER TABLE eps.Run ADD PhaseAtUtc DATETIME2 NULL;
+GO
+-- ==== 2.1.104 part C, ENV-REPORT-1 (framework 12.8, owner 2026-10-09; name "System Documentation" owner 2026-11-25): the
+-- document the UPDATE job makes (Save-EpsSystemDocSnapshot, EPS-SystemDoc.ps1: GET / SELECT reads only) - the newest 5 kept;
+-- the web app only SELECTs the newest (GET /api/systemdoc). No secret value is ever in it (Remove-EpsSystemDocSecret).
+IF OBJECT_ID('eps.SystemDoc') IS NULL
+CREATE TABLE eps.SystemDoc (
+    Id             INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_SystemDoc PRIMARY KEY,
+    ReadAtUtc      DATETIME2      NOT NULL CONSTRAINT DF_SystemDoc_At DEFAULT SYSUTCDATETIME(),
+    ProductVersion NVARCHAR(30)   NULL,
+    DocJson        NVARCHAR(MAX)  NOT NULL,
+    Html           NVARCHAR(MAX)  NOT NULL,
+    UnreadJson     NVARCHAR(MAX)  NULL                    -- the parts the update job could not read (health only, never shown as a gap row)
+);
+GO
+-- ==== 2.1.104 part C, CONFIG-1.1 (framework, operator 2026-10-06): the journal's commit id, the approver and the commit an
+-- undo reverses. ADD ONLY, NULL = an older row / a writer that sets none. CommitId = the AUDIT-1 CorrelationId of the
+-- configuration request, or the commit queue's commit id (eps.PendingChange.CommitId) - written by Get-EpsJournalSql.
+IF COL_LENGTH('eps.ConfigChange', 'CommitId') IS NULL ALTER TABLE eps.ConfigChange ADD CommitId NVARCHAR(64) NULL;
+IF COL_LENGTH('eps.ConfigChange', 'ApprovedBy') IS NULL ALTER TABLE eps.ConfigChange ADD ApprovedBy NVARCHAR(320) NULL;
+IF COL_LENGTH('eps.ConfigChange', 'UndoOf') IS NULL ALTER TABLE eps.ConfigChange ADD UndoOf NVARCHAR(64) NULL;
+-- CONFIG-1.3: a backup can be PINNED (kept past the retention, e.g. before a large change) - set by the engine from an
+-- Admin's signed request (backup.pin); Remove-EpsExpiredBackups never removes a pinned set.
+IF COL_LENGTH('eps.ConfigBackup', 'Pinned') IS NULL ALTER TABLE eps.ConfigBackup ADD Pinned BIT NOT NULL CONSTRAINT DF_ConfigBackup_Pinned DEFAULT 0;
+IF COL_LENGTH('eps.CaBackup', 'Pinned') IS NULL ALTER TABLE eps.CaBackup ADD Pinned BIT NOT NULL CONSTRAINT DF_CaBackup_Pinned DEFAULT 0;
+GO
+-- ==== 2.1.104 part C, SECRETS-WRITE (framework 12.25; BEHIND Security.SecretWrite.Enabled, default off): a secret value a
+-- SuperAdmin set in the web app, SEALED for the update job's hand-over key (AES-256-GCM, the data key RSA-OAEP-256-wrapped
+-- by the Key Vault key whose private half never leaves the vault) - never the value. The web app inserts (never deletes,
+-- one row per setting) and reads the state; the update job opens it inside the vault, writes the secret, then DELETES the row (EPS-SecretHandover.ps1).
+IF OBJECT_ID('eps.PendingSecret') IS NULL
+CREATE TABLE eps.PendingSecret (
+    PendingId      INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_PendingSecret PRIMARY KEY,
+    SettingName    NVARCHAR(200)  NOT NULL,
+    VaultItemName  NVARCHAR(127)  NOT NULL,   -- the Key Vault item it is stored as (a name, never a value)
+    KeyVersion     NVARCHAR(64)   NOT NULL,
+    WrappedKey     NVARCHAR(1024) NOT NULL,
+    Nonce          NVARCHAR(32)   NOT NULL,
+    Tag            NVARCHAR(32)   NOT NULL,
+    Ciphertext     NVARCHAR(MAX)  NOT NULL,
+    CreatedAtUtc   DATETIME2(0)   NOT NULL CONSTRAINT DF_PendingSecret_At DEFAULT SYSUTCDATETIME(),
+    CreatedBy      NVARCHAR(320)  NOT NULL,
+    Attempts       INT            NOT NULL CONSTRAINT DF_PendingSecret_Attempts DEFAULT (0),
+    LastAttemptUtc DATETIME2(0)   NULL,
+    FailureText    NVARCHAR(400)  NULL,
+    CONSTRAINT UX_PendingSecret_Setting UNIQUE (SettingName)
+);
+GO
+-- ==== v53 (2.1.104 part C): JOB-PROGRESS eps.Run Phase*, ENV-REPORT-1 eps.SystemDoc, CONFIG-1 journal ids + Pinned, SECRETS-WRITE eps.PendingSecret (all above, idempotent)
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 53)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (53, '2.1.104');
+GO
+-- ==== v54 (2.1.110 part A) HOME-CACHE-1 (owner 2026-12-09 "yes build the cache"): Home's numbers, computed by the ENGINE after
+-- each run that can change them (Save-EpsHomeCache, EPS-WebApi.ps1) - one row per part (facts, overview, getstarted, attention,
+-- license) with the time it was computed and the engine version that computed it. The web app only SELECTs it (GET /api/home);
+-- a part with no row is unknown on the page, never 0. ADDITIVE: one new table, nothing existing changes.
+IF OBJECT_ID('eps.HomeCache') IS NULL
+CREATE TABLE eps.HomeCache (
+    Part           NVARCHAR(40)   NOT NULL CONSTRAINT PK_HomeCache PRIMARY KEY,
+    ValueJson      NVARCHAR(MAX)  NOT NULL,
+    ComputedAtUtc  DATETIME2(0)   NOT NULL CONSTRAINT DF_HomeCache_At DEFAULT SYSUTCDATETIME(),
+    ProductVersion NVARCHAR(30)   NULL
+);
+GO
+-- ==== 2.1.110 part B, BG-FINDING-EXEMPT-1 (B) (owner 2026-12-09 "yes C": "SuperAdmin, a reason required, 90 days, audited";
+-- "the finding comes back when the policy changes"): a SuperAdmin's accept of ONE break-glass finding - a RECORD, nothing in
+-- the tenant changes. It holds only for the policy's body as it was (PolicyHash = the review hash then) and until ExpiresAtUtc;
+-- the engine ends it (EndedAtUtc, EndedWhy) when the policy changed or the 90 days are over. The engine writes it (from the
+-- signed request; Save-EpsCaFindingAccept / Update-EpsCaFindingAccepts); the web app only reads it. ADD ONLY: a new table.
+IF OBJECT_ID('eps.CaFindingAccept') IS NULL
+CREATE TABLE eps.CaFindingAccept (
+    AcceptId       BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CaFindingAccept PRIMARY KEY,
+    PolicyId       UNIQUEIDENTIFIER NOT NULL,
+    Kind           NVARCHAR(20)   NOT NULL,                -- the finding kind accepted (BreakGlass)
+    DisplayName    NVARCHAR(400)  NULL,
+    PolicyHash     NVARCHAR(64)   NOT NULL,                -- the policy's body hash when accepted (a change ends the accept)
+    Reason         NVARCHAR(400)  NOT NULL,
+    AcceptedBy     NVARCHAR(320)  NOT NULL,
+    AcceptedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_CaFindingAccept_At DEFAULT SYSUTCDATETIME(),
+    ExpiresAtUtc   DATETIME2      NOT NULL,                -- AcceptedAtUtc + 90 days
+    EndedAtUtc     DATETIME2      NULL,
+    EndedWhy       NVARCHAR(200)  NULL,
+    CONSTRAINT CK_CaFindingAccept_Kind CHECK (Kind IN ('BreakGlass'))
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CaFindingAccept_Policy' AND object_id = OBJECT_ID('eps.CaFindingAccept'))
+CREATE INDEX IX_CaFindingAccept_Policy ON eps.CaFindingAccept (PolicyId, Kind, EndedAtUtc);
+GO
+-- ==== 2.1.110 part C, TGT-USED-IS-MANAGED-1 (owner 2026-12-09: "it is used so it should be managed"): a group in a targeting
+-- prefix whose name does not parse, that a Conditional Access policy or an Intune assignment USES, is managed: AdoptedBy = 'use'
+-- (taken in by its use, not by its name - the page says so). Set by the engine's targeting sync (Update-EpsTgtAdoptByUse).
+-- ADD ONLY, NULL = taken in by its name (or unmanaged).
+IF COL_LENGTH('eps.TgtGroupSnap', 'AdoptedBy') IS NULL ALTER TABLE eps.TgtGroupSnap ADD AdoptedBy NVARCHAR(10) NULL;
+GO
+-- ==== 2.1.110 part C, TGT-UNUSED-DELETE-1 (owner 2026-12-09: "multiselect delete group option if it is not used anymore"): each
+-- group the engine deletes from "Not linked - can be deleted" is saved here FIRST (name, description, type, rule, member ids) -
+-- Entra security groups have no recycle bin. "Restore ..." makes it again for 30 days (RestoredObjectId = the new group).
+-- The engine writes; the web app only reads.
+IF OBJECT_ID('eps.TgtDeletedGroup') IS NULL
+CREATE TABLE eps.TgtDeletedGroup (
+    DeletedId        INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_TgtDeletedGroup PRIMARY KEY,
+    ObjectId         UNIQUEIDENTIFIER NOT NULL,          -- the deleted group's id
+    DisplayName      NVARCHAR(256)  NOT NULL,
+    Description      NVARCHAR(1024) NULL,
+    GroupType        NVARCHAR(10)   NOT NULL,             -- Dynamic | Assigned
+    PackageId        NVARCHAR(40)   NULL,
+    GroupJson        NVARCHAR(MAX)  NOT NULL,             -- mailNickname, groupTypes, securityEnabled, mailEnabled, membershipRule, processing state
+    MemberIds        NVARCHAR(MAX)  NOT NULL,             -- JSON array of the member object ids
+    MemberCount      INT            NOT NULL,
+    DeletedAtUtc     DATETIME2      NOT NULL CONSTRAINT DF_TgtDeletedGroup_At DEFAULT SYSUTCDATETIME(),
+    DeletedBy        NVARCHAR(320)  NOT NULL,
+    Reason           NVARCHAR(400)  NULL,
+    RestoredAtUtc    DATETIME2      NULL,
+    RestoredBy       NVARCHAR(320)  NULL,
+    RestoredObjectId UNIQUEIDENTIFIER NULL,
+    RestoreText      NVARCHAR(400)  NULL
+);
+GO
+-- ==== 2.1.110 part C, NL-ID-1 (owner 2026-12-09 "can you fix it", eps-rule-0106 name-taken): the id of each service-tag named
+-- location after Entra Policy Suite wrote or first matched it - the job matches by id first, then by name. Duplicates (other
+-- locations of the same name) are listed for "Remove duplicate ..." (a SuperAdmin's click, the engine deletes, read back).
+IF OBJECT_ID('eps.NamedLocationId') IS NULL
+CREATE TABLE eps.NamedLocationId (
+    Tag            NVARCHAR(200)  NOT NULL CONSTRAINT PK_NamedLocationId PRIMARY KEY,
+    DisplayName    NVARCHAR(256)  NOT NULL,
+    LocationId     NVARCHAR(64)   NOT NULL,
+    HowMatched     NVARCHAR(40)   NULL,                   -- written | id | name | used by a policy | oldest
+    DuplicatesJson NVARCHAR(MAX)  NULL,                   -- [{ id, displayName, createdDateTime, usedBy: [policy names] }]
+    MatchedAtUtc   DATETIME2      NOT NULL CONSTRAINT DF_NamedLocationId_At DEFAULT SYSUTCDATETIME()
+);
+GO
+-- ==== 2.1.110 (owner decision 6ac8f69b "A) Yes" - a read-only database performance view for support; Invardia's API security
+-- review of 2d04d5c18): the Support app's database user never gets VIEW DATABASE (PERFORMANCE) STATE itself - cached plans and
+-- Query Store can hold compiled parameter values (the licence pull token, a signed job token). It gets EXECUTE on THIS
+-- procedure only (the support job grants it at troubleshoot / setup). EXECUTE AS OWNER (the eps.SupportJitSweep pattern): it
+-- takes NO parameter and returns AGGREGATES only - the top waits, and per query_hash the execution count and the CPU /
+-- duration / reads totals. No query text, no plan, no plan handle, no parameter value, nothing from Query Store.
+CREATE OR ALTER PROCEDURE eps.SupportPerfStats
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT TOP (20) w.wait_type AS WaitType, w.waiting_tasks_count AS WaitingTasks, w.wait_time_ms AS WaitMs,
+           w.max_wait_time_ms AS MaxWaitMs, w.signal_wait_time_ms AS SignalWaitMs
+    FROM sys.dm_db_wait_stats w
+    WHERE w.wait_time_ms > 0
+    ORDER BY w.wait_time_ms DESC;
+    SELECT TOP (25) CONVERT(VARCHAR(18), q.query_hash, 1) AS QueryHash, SUM(q.execution_count) AS Executions,
+           SUM(q.total_worker_time) / 1000 AS CpuMs, SUM(q.total_elapsed_time) / 1000 AS DurationMs,
+           SUM(q.total_logical_reads) AS LogicalReads, SUM(q.total_physical_reads) AS PhysicalReads,
+           MAX(q.last_execution_time) AS LastExecution
+    FROM sys.dm_exec_query_stats q
+    GROUP BY q.query_hash
+    ORDER BY SUM(q.total_worker_time) DESC;
+END
+GO
+-- ==== v54 (2.1.110): eps.HomeCache (A), eps.CaFindingAccept (B), eps.TgtGroupSnap.AdoptedBy + eps.TgtDeletedGroup + eps.NamedLocationId (C), eps.SupportPerfStats (E) (all above, idempotent)
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 54)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (54, '2.1.110');
+GO
+-- ==== v55 (2.1.111 part G): GUARD-STRICT-WARN-1 - eps.Run.StrictNote: a run that the halved strict-mode limits WOULD have stopped
+-- runs under the limits as set and says so here (the run page and Guards show it). Idempotent; other 2.1.111 parts may add to v55.
+IF COL_LENGTH('eps.Run', 'StrictNote') IS NULL ALTER TABLE eps.Run ADD StrictNote NVARCHAR(1000) NULL;
+GO
+-- ==== v55 (2.1.111 part P) PERF-PREPARED-PAGES-1 (owner 2026-12-09 "eps is so SLOW everywhere" / "go"): the indexes the Runs and
+-- Jobs pages sort and filter eps.Run by - internal holds ~30,000 runs and every read sorted or scanned all of them. ADD ONLY:
+-- two indexes, nothing existing changes. IX_Run_Started: the Runs list, newest first (one page of 100, the count by job /
+-- status). IX_Run_JobReal: each job's newest runs (the Jobs page's last real run, the runs that need attention) with the
+-- columns their filter reads, so neither reads the wide rows of every run.
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Run_Started' AND object_id = OBJECT_ID('eps.Run'))
+CREATE INDEX IX_Run_Started ON eps.Run (StartedAtUtc DESC) INCLUDE (Job, Status, Mode, AckedAtUtc);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_Run_JobReal' AND object_id = OBJECT_ID('eps.Run'))
+CREATE INDEX IX_Run_JobReal ON eps.Run (Job, StartedAtUtc DESC, RunId DESC) INCLUDE (Mode, Status, EndedAtUtc, AckedAtUtc, Scope);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 55)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (55, '2.1.111');
+GO
+-- ==== 2.1.115 SIGNED-EVIDENCE-1 (framework SECURITY-BASELINE-1 v2 point 2): a signed request stores an ID token or the
+-- verified claims + hash, never a token the API accepts. ONCE (its own marker on the column, so no schema number is needed):
+-- every SignedToken an older release stored is cleared. A request still waiting is then refused by the engine (ask again).
+IF NOT EXISTS (SELECT 1 FROM sys.extended_properties WHERE class = 1 AND major_id = OBJECT_ID(N'eps.JobRequest') AND minor_id = COLUMNPROPERTY(OBJECT_ID(N'eps.JobRequest'), N'SignedToken', 'ColumnId') AND name = N'eps_signed_evidence')
+BEGIN
+    UPDATE eps.JobRequest SET SignedToken = NULL WHERE SignedToken IS NOT NULL;
+    EXEC sys.sp_addextendedproperty @name = N'eps_signed_evidence', @value = N'2.1.115: ID token or claims + SHA-256',
+        @level0type = N'SCHEMA', @level0name = N'eps', @level1type = N'TABLE', @level1name = N'JobRequest', @level2type = N'COLUMN', @level2name = N'SignedToken';
+END
+GO
+-- ==== 2.1.116 SIGNED-EVIDENCE-1 (framework SECURITY-BASELINE-1 v3: one ID token per request): an ID token is the proof of
+-- ONE change. eps.SignedTokenUse holds the SHA-256 of every ID token a request row carried (the UTF-16LE text, as HASHBYTES
+-- reads NVARCHAR), its primary key the hash: the first change that carries a token claims it; a row of ANOTHER change
+-- (another CorrelationId) carrying the same token is refused by the database at insert (TR_JobRequest_Stamp below, THROW
+-- 51116 'EPS-PROOF-REPLAY') - atomic: the claim is read with UPDLOCK + HOLDLOCK and the primary key refuses a second insert.
+-- The rows ONE change writes share its CorrelationId (a commit queuing user + device tagging, the engine running a Config
+-- request), so they pass. The hash survives the token's purge; a claim older than 2 days is removed by the ENGINE once per run
+-- (Clear-EpsOldTokenClaims, EPS-WebAuth.ps1 - the schema stays additive; the token expired long before - the web app takes
+-- none with 5 minutes or less left). ADDITIVE: one new table; nothing existing changes.
+-- 2.1.117 (review C H1): the hash is of the SIGNED PART only - the text before the token's last '.' (header.payload): the
+-- signature's last base64url character has spare bits, so one signature has several spellings; the signed part has one.
+-- The same expression in the trigger, the one-time claim below and the web app's check (EPS-WebApi.ps1).
+IF OBJECT_ID('eps.SignedTokenUse') IS NULL
+CREATE TABLE eps.SignedTokenUse (
+    TokenHash       BINARY(32)       NOT NULL CONSTRAINT PK_SignedTokenUse PRIMARY KEY,   -- SHA-256 of the ID token
+    CorrelationId   UNIQUEIDENTIFIER NULL,                                                 -- the change that claimed it
+    FirstRequestId  UNIQUEIDENTIFIER NOT NULL,
+    UsedAtUtc       DATETIME2        NOT NULL CONSTRAINT DF_SignedTokenUse_At DEFAULT SYSUTCDATETIME()
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_SignedTokenUse_At' AND object_id = OBJECT_ID('eps.SignedTokenUse'))
+CREATE INDEX IX_SignedTokenUse_At ON eps.SignedTokenUse (UsedAtUtc);
+GO
+-- the ID tokens rows ALREADY hold (requests written by 2.1.115 still waiting) are claimed once, by their first row; rows of
+-- older data that share a token keep it as they are (never a failed schema step) - only a NEW row with it is refused
+INSERT INTO eps.SignedTokenUse (TokenHash, CorrelationId, FirstRequestId, UsedAtUtc)
+SELECT x.H, x.CorrelationId, x.RequestId, x.RequestedAtUtc
+FROM (SELECT CONVERT(BINARY(32), HASHBYTES('SHA2_256', LEFT(q.SignedToken, DATALENGTH(q.SignedToken) / 2 - CHARINDEX(N'.', REVERSE(q.SignedToken))))) AS H, q.CorrelationId, q.RequestId, q.RequestedAtUtc,
+             ROW_NUMBER() OVER (PARTITION BY HASHBYTES('SHA2_256', LEFT(q.SignedToken, DATALENGTH(q.SignedToken) / 2 - CHARINDEX(N'.', REVERSE(q.SignedToken)))) ORDER BY q.RequestedAtUtc, q.RequestId) AS n
+      FROM eps.JobRequest q WHERE q.SignedToken LIKE N'eyJ%') x
+WHERE x.n = 1 AND NOT EXISTS (SELECT 1 FROM eps.SignedTokenUse u WHERE u.TokenHash = x.H);
+GO
+CREATE OR ALTER TRIGGER eps.TR_JobRequest_Stamp ON eps.JobRequest AFTER INSERT AS
+BEGIN
+    SET NOCOUNT ON;
+    -- S1 (2.0.7): the times are the database's; A-M4 (2.1.96): the hash of what the request asks, the database's too.
+    -- NCHAR(31) (unit separator) between the parts; a NULL Scope hashes as an empty one. UTF-16LE (NVARCHAR) bytes.
+    UPDATE q SET RequestedAtUtc = SYSUTCDATETIME(),
+                 SignedVerifiedAtUtc = CASE WHEN q.SignedToken IS NULL THEN NULL ELSE SYSUTCDATETIME() END,
+                 RequestHash = CONVERT(CHAR(64), HASHBYTES('SHA2_256', CONCAT(CAST(q.Job AS NVARCHAR(MAX)), NCHAR(31), q.Mode, NCHAR(31), ISNULL(q.Scope, N''))), 2)
+    FROM eps.JobRequest q JOIN inserted i ON i.RequestId = q.RequestId;
+    -- 2.1.116 SECURITY-BASELINE-1 v3: one ID token per change (eps.SignedTokenUse above)
+    IF EXISTS (SELECT 1 FROM inserted WHERE SignedToken LIKE N'eyJ%')
+    BEGIN
+        DECLARE @t TABLE (TokenHash BINARY(32) NOT NULL, CorrelationId UNIQUEIDENTIFIER NULL, RequestId UNIQUEIDENTIFIER NOT NULL);
+        INSERT INTO @t (TokenHash, CorrelationId, RequestId)
+        SELECT CONVERT(BINARY(32), HASHBYTES('SHA2_256', LEFT(i.SignedToken, DATALENGTH(i.SignedToken) / 2 - CHARINDEX(N'.', REVERSE(i.SignedToken))))), i.CorrelationId, i.RequestId FROM inserted i WHERE i.SignedToken LIKE N'eyJ%';
+        IF EXISTS (SELECT 1 FROM @t t JOIN eps.SignedTokenUse u WITH (UPDLOCK, HOLDLOCK) ON u.TokenHash = t.TokenHash
+                   WHERE u.CorrelationId IS NULL OR t.CorrelationId IS NULL OR u.CorrelationId <> t.CorrelationId)
+           OR EXISTS (SELECT 1 FROM @t GROUP BY TokenHash HAVING COUNT(DISTINCT CorrelationId) > 1 OR (COUNT(*) > 1 AND COUNT(CorrelationId) < COUNT(*)))
+            THROW 51116, N'EPS-PROOF-REPLAY: this sign-in proof was already used for another change', 1;
+        INSERT INTO eps.SignedTokenUse (TokenHash, CorrelationId, FirstRequestId)
+        SELECT x.TokenHash, x.CorrelationId, x.RequestId
+        FROM (SELECT t.TokenHash, t.CorrelationId, t.RequestId, ROW_NUMBER() OVER (PARTITION BY t.TokenHash ORDER BY t.RequestId) AS n FROM @t t) x
+        WHERE x.n = 1 AND NOT EXISTS (SELECT 1 FROM eps.SignedTokenUse u WITH (UPDLOCK, HOLDLOCK) WHERE u.TokenHash = x.TokenHash);
+    END
+END
+GO
+-- ==== 2.1.116 part dz (TARGETING-ADJUSTMENTS v5 items 18 and 3). ADD ONLY, idempotent, no schema number (other 2.1.116 parts may
+-- number theirs): two read snapshots the TargetingSync job writes and the views read.
+-- item 18: the Intune managed devices mapped to their Entra device by azureADDeviceId (= the Entra device's deviceId) - one row per
+-- Intune record: a device enrolled again has several (Duplicate, the newest is Latest); a record with no Entra device or no id is
+-- said (Status); a device without a primary user is Shared.
+IF OBJECT_ID('eps.TgtDeviceMap') IS NULL
+CREATE TABLE eps.TgtDeviceMap (
+    IntuneDeviceId  NVARCHAR(64)   NOT NULL CONSTRAINT PK_TgtDeviceMap PRIMARY KEY,
+    AzureAdDeviceId NVARCHAR(64)   NULL,
+    EntraObjectId   UNIQUEIDENTIFIER NULL,                 -- the Entra device object (NULL = none has this deviceId)
+    DeviceName      NVARCHAR(400)  NULL,
+    PrimaryUserId   NVARCHAR(64)   NULL,
+    PrimaryUserUpn  NVARCHAR(400)  NULL,
+    Shared          BIT            NOT NULL CONSTRAINT DF_TgtDeviceMap_Shared DEFAULT 0,
+    Duplicate       BIT            NOT NULL CONSTRAINT DF_TgtDeviceMap_Dup DEFAULT 0,
+    Latest          BIT            NOT NULL CONSTRAINT DF_TgtDeviceMap_Latest DEFAULT 1,
+    Status          NVARCHAR(20)   NOT NULL,               -- mapped | noentra | noid | entraduplicate
+    LastSyncUtc     DATETIME2      NULL,
+    SeenAtUtc       DATETIME2      NOT NULL CONSTRAINT DF_TgtDeviceMap_At DEFAULT SYSUTCDATETIME()
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtDeviceMap_Entra' AND object_id = OBJECT_ID('eps.TgtDeviceMap'))
+CREATE INDEX IX_TgtDeviceMap_Entra ON eps.TgtDeviceMap (EntraObjectId);
+-- item 3 (A): Entra's own answer for a SAMPLE of members of a Dynamic group where Entra Policy Suite's evaluation and the group differ
+-- (beta groups/{id}/evaluateDynamicMembership, one member per call, throttled) - the latest check per group and member
+IF OBJECT_ID('eps.TgtSpotCheck') IS NULL
+CREATE TABLE eps.TgtSpotCheck (
+    GroupObjectId   UNIQUEIDENTIFIER NOT NULL,
+    MemberId        UNIQUEIDENTIFIER NOT NULL,
+    MemberName      NVARCHAR(400)  NULL,
+    EpsSays         BIT            NOT NULL,               -- Entra Policy Suite's evaluation: a member
+    EntraSays       BIT            NULL,                   -- Entra's evaluateDynamicMembership answer (NULL = not answered)
+    InGroup         BIT            NOT NULL,               -- a member of the group in the last read
+    CheckedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_TgtSpotCheck_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_TgtSpotCheck PRIMARY KEY (GroupObjectId, MemberId)
+);
+GO
+-- ==== 2.1.119 part b (framework MAIL-2 point 2, Invardia 2026-12-11). ADD ONLY, idempotent, no schema number (other 2.1.119
+-- parts may number theirs): the per-recipient notification settings of Administration > Alerts & reports > Notifications -
+-- one row per mail address: the page the mail's button opens (Audience), the mail types switched off (OffTypes, a JSON array)
+-- and the lowest alert severity mailed (SeverityFloor). NO row = the mails exactly as before. Written by the engine from an
+-- Admin's signed request (mail.pref.change); read by the senders at send time and by the web app's page.
+IF OBJECT_ID('eps.MailRecipientPref') IS NULL
+CREATE TABLE eps.MailRecipientPref (
+    Recipient       NVARCHAR(320)  NOT NULL CONSTRAINT PK_MailRecipientPref PRIMARY KEY,   -- the mail address, lower case
+    Audience        NVARCHAR(20)   NULL,                   -- NULL = the page the mail is about | soc | posture | manager
+    OffTypes        NVARCHAR(400)  NULL,                   -- JSON array of the mail types switched off (NULL / [] = none)
+    SeverityFloor   NVARCHAR(12)   NULL,                   -- NULL = every alert | warning | critical
+    UpdatedBy       NVARCHAR(320)  NOT NULL,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_MailRecipientPref_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT CK_MailRecipientPref_Audience CHECK (Audience IS NULL OR Audience IN ('soc', 'posture', 'manager')),
+    CONSTRAINT CK_MailRecipientPref_Floor CHECK (SeverityFloor IS NULL OR SeverityFloor IN ('warning', 'critical'))
+);
+GO
+-- 2.1.119 part A: SECIMG-1 - each security image release keeps Invardia's imageLabel (the Microsoft image name + version; NULL when
+-- Invardia sends none). Additive and nullable: an older engine leaves it NULL.
+IF COL_LENGTH('eps.SecurityImageRelease', 'ImageLabel') IS NULL ALTER TABLE eps.SecurityImageRelease ADD ImageLabel NVARCHAR(200) NULL;
+GO
+-- ==== 2.1.118 part sr (framework PRIVATE-SUPPORT-READ-1 v2 point 10, owner decision 15f4b90b): the support-query job's own
+-- install values, read from the install's OWN stored state - never from anything a job start could set. ONE row (Id = 1):
+-- InstallId + ReaderClientId (the client id of id-eps-support-read) are written by the database setup job (caj-eps-dbinit,
+-- from what the installer / the updater gave it); EnvironmentId by the support access job (caj-eps-support, from Invardia's
+-- consent answer). Both run as id-eps-dbinit; NO product role holds a grant on this table (sql/eps-grants.json). The job reads
+-- it only through the view epssupportread.v_support_query_install (sql/eps-supportread.sql). ADD ONLY, no schema number.
+IF OBJECT_ID('eps.SupportQueryInstall') IS NULL
+CREATE TABLE eps.SupportQueryInstall (
+    Id              INT            NOT NULL CONSTRAINT PK_SupportQueryInstall PRIMARY KEY CONSTRAINT CK_SupportQueryInstall_One CHECK (Id = 1),
+    InstallId       NVARCHAR(64)   NULL,
+    EnvironmentId   NVARCHAR(36)   NULL,
+    ReaderClientId  NVARCHAR(36)   NULL,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_SupportQueryInstall_At DEFAULT SYSUTCDATETIME()
+);
+GO
+-- ==== 2.1.120 part d (owner decision 1ae9f825, 2026-12-11: "PIM and EPS build a drain switch"). ADD ONLY, idempotent, no
+-- schema number: the hybrid worker's DRAIN switch on its heartbeat row. The first four are written by the ENGINE from an
+-- Admin's signed request (worker.drain; eps_engine may UPDATE only these four): DrainRequestedUtc NOT NULL = drain (the worker
+-- takes no new work package - its claim refuses itself in SQL - and lets what it runs finish), DrainDeadlineUtc = the end of
+-- the bounded wait, DrainChangedUtc / DrainChangedBy = the last drain or undrain. The last three are the WORKER's own report
+-- (its heartbeat role): what it saw at its last check (active | draining), since when, and when it checked. NULL = a worker
+-- that never reported a drain check (an older worker): its drain state is not read.
+IF COL_LENGTH('eps.WorkerHeartbeat', 'DrainRequestedUtc') IS NULL
+ALTER TABLE eps.WorkerHeartbeat ADD
+    DrainRequestedUtc  DATETIME2     NULL,
+    DrainDeadlineUtc   DATETIME2     NULL,
+    DrainChangedUtc    DATETIME2     NULL,
+    DrainChangedBy     NVARCHAR(320) NULL,
+    DrainSeenState     NVARCHAR(12)  NULL,
+    DrainSeenSinceUtc  DATETIME2     NULL,
+    DrainSeenUtc       DATETIME2     NULL;
+GO
+-- 2.1.120 part d, fix round (framework HYBRID-WORKER-1 "drain", Invardia's ruling agreed with PIM). ADD ONLY, idempotent, no
+-- schema number. Who asked (DrainSource admin | patch-flow), when the drain clears itself (DrainHoldUntilUtc), the last clear and
+-- why (DrainClearedUtc / DrainClearedReason - kept visible), and the request the worker SAW at its last check
+-- (DrainSeenRequestUtc: "drained" is acknowledged only when it equals the current DrainRequestedUtc - no clock compared).
+IF COL_LENGTH('eps.WorkerHeartbeat', 'DrainSource') IS NULL
+ALTER TABLE eps.WorkerHeartbeat ADD
+    DrainSource         NVARCHAR(20)  NULL,
+    DrainHoldUntilUtc   DATETIME2     NULL,
+    DrainClearedUtc     DATETIME2     NULL,
+    DrainClearedReason  NVARCHAR(400) NULL,
+    DrainSeenRequestUtc DATETIME2     NULL;
+GO
+-- reviewer D (d): the drain state reads each worker's live claims and its newest finished package - seekable per worker
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_WorkPackage_ClaimedBy' AND object_id = OBJECT_ID('eps.WorkPackage'))
+CREATE INDEX IX_WorkPackage_ClaimedBy ON eps.WorkPackage (ClaimedBy, Status, DoneAtUtc) INCLUDE (ClaimedAtUtc);
+GO
+-- 2.1.121 (Invardia 12.32 L1). ADD ONLY, idempotent, no schema number: the database user (USER_NAME() - the worker's own
+-- managed identity, a contained user whose SID is its client id) that owns this heartbeat row. Set by SQL itself when the
+-- worker's first heartbeat inserts the row (the DEFAULT - the worker's MERGE never names the column, and no role holds UPDATE
+-- on it); a row from before 2.1.121 (NULL) learns it at its first eps.SetWorkerDrainFromWorker call [2.1.122: replaced - the
+-- row is bound only by the worker's own heartbeat, eps.SetWorkerHeartbeatFromWorker, at the end of this file]. The procedure acts only
+-- for the identity on the row. A worker removed on the Hybrid worker page (its row deleted) registers again at its next cycle.
+IF COL_LENGTH('eps.WorkerHeartbeat', 'WorkerIdentity') IS NULL
+ALTER TABLE eps.WorkerHeartbeat ADD WorkerIdentity NVARCHAR(128) NULL CONSTRAINT DF_WorkerHeartbeat_Identity DEFAULT (USER_NAME());
+GO
+-- The worker's OWN way to drain / clear (framework HYBRID-WORKER-1: the patch flow drains before it patches; every drain clears
+-- itself). The worker role cannot write the drain-request columns (its UPDATE is column-level); it holds EXECUTE on this
+-- procedure and nothing more on them. @Action drain: only when no drain is asked (an asked one is kept - the patch flow waits on
+-- it), wait 1-240 min, hold 0-480 min after the wait. @Action clear: only the drain the caller SAW (@Expect = its
+-- DrainRequestedUtc - a newer drain is never cleared) and, for @Source hold, only once DrainHoldUntilUtc has passed (SQL's own
+-- clock). Every change is journaled (eps.ConfigChange) and audited (eps.AuditEvent worker.drain). Returns ONE row.
+-- 2.1.121 (Invardia 12.32 L1 + L2): the procedure acts only for the identity on the row (WorkerIdentity = USER_NAME(); a row
+-- from before 2.1.121 learns it here, at its first call) - another identity is refused. Every call that changes nothing
+-- (refused / unknown / already / nothing) is audited too: worker.drain, Outcome refused, the result in OutcomeText.
+CREATE OR ALTER PROCEDURE eps.SetWorkerDrainFromWorker
+    @WorkerName NVARCHAR(100), @Action NVARCHAR(10), @Source NVARCHAR(20), @WaitMinutes INT = 15, @HoldMinutes INT = 60,
+    @Expect DATETIME2 = NULL, @Reason NVARCHAR(400) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    DECLARE @now DATETIME2 = SYSUTCDATETIME(), @actor NVARCHAR(320) = N'worker:' + ISNULL(@WorkerName, N''), @n INT = 0,
+            @req DATETIME2, @dl DATETIME2, @hold DATETIME2, @src NVARCHAR(20), @result NVARCHAR(20), @before NVARCHAR(400), @after NVARCHAR(400),
+            @me NVARCHAR(128) = USER_NAME(), @bound NVARCHAR(128), @why NVARCHAR(400);
+    IF @Action IS NULL OR @Source IS NULL OR @Action NOT IN (N'drain', N'clear') OR @Source NOT IN (N'patch-flow', N'restart', N'hold')
+       OR (@Action = N'drain' AND (@Source <> N'patch-flow' OR @WaitMinutes IS NULL OR @HoldMinutes IS NULL OR @WaitMinutes NOT BETWEEN 1 AND 240 OR @HoldMinutes NOT BETWEEN 0 AND 480))
+    BEGIN
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Reason, Outcome, OutcomeText)
+        VALUES (N'worker.drain', @actor, N'job', N'HybridWorker|' + ISNULL(@WorkerName, N''), LEFT(@Reason, 1000), N'refused',
+                CONCAT(N'refused: ', LEFT(ISNULL(@Action, N''), 10), N' / ', LEFT(ISNULL(@Source, N''), 20), N' is not a drain the worker may ask (wait 1-240, hold 0-480 minutes)'));
+        SELECT N'refused' AS Result, CAST(NULL AS DATETIME2) AS DrainRequestedUtc, CAST(NULL AS DATETIME2) AS DrainDeadlineUtc, CAST(NULL AS DATETIME2) AS DrainHoldUntilUtc; RETURN;
+    END
+    BEGIN TRAN;
+    SELECT @req = DrainRequestedUtc, @dl = DrainDeadlineUtc, @hold = DrainHoldUntilUtc, @src = DrainSource, @bound = WorkerIdentity FROM eps.WorkerHeartbeat WITH (UPDLOCK, HOLDLOCK) WHERE WorkerName = @WorkerName;
+    IF @@ROWCOUNT = 0
+    BEGIN
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Reason, Outcome, OutcomeText)
+        VALUES (N'worker.drain', @actor, N'job', N'HybridWorker|' + ISNULL(@WorkerName, N''), LEFT(@Reason, 1000), N'refused', N'unknown: no worker of that name has reported');
+        COMMIT; SELECT N'unknown' AS Result, CAST(NULL AS DATETIME2) AS DrainRequestedUtc, CAST(NULL AS DATETIME2) AS DrainDeadlineUtc, CAST(NULL AS DATETIME2) AS DrainHoldUntilUtc; RETURN;
+    END
+    -- 2.1.122: a row is bound by the worker's own heartbeat (eps.SetWorkerHeartbeatFromWorker) - never by the first caller here;
+    -- a row with no identity yet is refused until its worker's next heartbeat binds it
+    IF @me IS NULL OR @bound IS NULL OR @bound <> @me
+    BEGIN
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Reason, Outcome, OutcomeText)
+        VALUES (N'worker.drain', @actor, N'job', N'HybridWorker|' + @WorkerName, LEFT(@Reason, 1000), N'refused',
+                CASE WHEN @bound IS NULL THEN CONCAT(N'refused: worker ', @WorkerName, N' has no bound identity yet (its next heartbeat binds it)')
+                     ELSE CONCAT(N'refused: the caller (database user ', ISNULL(@me, N'?'), N') is not the identity of worker ', @WorkerName) END);
+        COMMIT; SELECT N'refused' AS Result, CAST(NULL AS DATETIME2) AS DrainRequestedUtc, CAST(NULL AS DATETIME2) AS DrainDeadlineUtc, CAST(NULL AS DATETIME2) AS DrainHoldUntilUtc; RETURN;
+    END
+    SET @before = CONCAT(N'{"drain":', CASE WHEN @req IS NULL THEN N'false' ELSE N'true' END, N',"source":"', ISNULL(@src, N''), N'","requestedUtc":"', ISNULL(CONVERT(NVARCHAR(30), @req, 126), N''), N'"}');
+    IF @Action = N'drain'
+    BEGIN
+        IF @req IS NOT NULL SET @result = N'already'
+        ELSE
+        BEGIN
+            SELECT @req = @now, @dl = DATEADD(MINUTE, @WaitMinutes, @now), @hold = DATEADD(MINUTE, @WaitMinutes + @HoldMinutes, @now), @src = N'patch-flow';
+            UPDATE eps.WorkerHeartbeat SET DrainRequestedUtc = @req, DrainDeadlineUtc = @dl, DrainHoldUntilUtc = @hold, DrainSource = @src, DrainChangedUtc = @now, DrainChangedBy = @actor WHERE WorkerName = @WorkerName AND DrainRequestedUtc IS NULL;
+            SET @n = @@ROWCOUNT; SET @result = CASE WHEN @n = 1 THEN N'drain' ELSE N'already' END;
+        END
+    END
+    ELSE
+    BEGIN
+        IF @req IS NULL OR @Expect IS NULL OR @req <> @Expect OR (@Source = N'hold' AND (@hold IS NULL OR @hold > @now)) SET @result = N'nothing'
+        ELSE
+        BEGIN
+            UPDATE eps.WorkerHeartbeat SET DrainRequestedUtc = NULL, DrainDeadlineUtc = NULL, DrainHoldUntilUtc = NULL, DrainSource = NULL, DrainChangedUtc = @now, DrainChangedBy = @actor,
+                DrainClearedUtc = @now, DrainClearedReason = LEFT(ISNULL(@Reason, @Source), 400) WHERE WorkerName = @WorkerName AND DrainRequestedUtc = @Expect;
+            SET @n = @@ROWCOUNT; SET @result = CASE WHEN @n = 1 THEN N'cleared' ELSE N'nothing' END;
+            IF @n = 1 SELECT @req = NULL, @dl = NULL, @hold = NULL;
+        END
+    END
+    IF @n = 1
+    BEGIN
+        SET @after = CONCAT(N'{"drain":', CASE WHEN @Action = N'drain' THEN N'true' ELSE N'false' END, N',"source":"', @Source, N'","by":"worker","deadlineUtc":"', ISNULL(CONVERT(NVARCHAR(30), @dl, 126), N''), N'"}');
+        INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (@actor, N'HybridWorker', @WorkerName, N'Update', @before, @after, @Source);
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Reason, Outcome, OutcomeText, BeforeJson, AfterJson)
+        VALUES (N'worker.drain', @actor, N'job', N'HybridWorker|' + @WorkerName, LEFT(@Reason, 1000), N'ok',
+                CASE WHEN @Action = N'drain' THEN N'drained by the patch flow on the worker server' ELSE CONCAT(N'drain cleared by itself (', @Source, N')') END, @before, @after);
+    END
+    ELSE
+    BEGIN
+        SET @why = CASE WHEN @result = N'already' THEN N'already: a drain is asked already - it is kept'
+                        ELSE CONCAT(N'nothing: no drain to clear for ', @Source, N' (none asked, a newer one, or its hold has not ended)') END;
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Reason, Outcome, OutcomeText, BeforeJson)
+        VALUES (N'worker.drain', @actor, N'job', N'HybridWorker|' + @WorkerName, LEFT(@Reason, 1000), N'refused', @why, @before);
+    END
+    COMMIT;
+    SELECT @result AS Result, @req AS DrainRequestedUtc, @dl AS DrainDeadlineUtc, @hold AS DrainHoldUntilUtc;
+END
+GO
+-- ==== 2.1.121 (framework SUPPORT-CHANGE-SIGNED-1, owner decision 500b88c4 A): the ONE-USE journal of the Invardia Support app's
+-- signed change requests. The ENGINE records each request's requestId AND nonce once, IN THE SAME TRANSACTION as the change's
+-- own writes (point 6 d: the setting write, the fix's work package / job request, the closed support event) - both commit or
+-- neither does: an apply that fails leaves no row (the request is not spent). The engine's gate only READS this table (a seen
+-- request refused early); a second row with either key (a copied request row, an old envelope in a new row, a concurrent apply
+-- hitting the primary key / unique nonce) is refused as a replay and the whole transaction rolls back. Kept at least 24 h past
+-- the request's expiresAt (the engine deletes rows 48 h past it). Only eps_engine holds a grant (SELECT, INSERT, DELETE).
+-- ADD ONLY, idempotent, no schema number.
+IF OBJECT_ID('eps.SupportChangeUse') IS NULL
+CREATE TABLE eps.SupportChangeUse (
+    RequestId       UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_SupportChangeUse PRIMARY KEY,
+    Nonce           CHAR(32)         NOT NULL CONSTRAINT UQ_SupportChangeUse_Nonce UNIQUE,
+    ExpiresAtUtc    DATETIME2        NOT NULL,
+    JobRequestId    UNIQUEIDENTIFIER NULL,
+    UsedAtUtc       DATETIME2        NOT NULL CONSTRAINT DF_SupportChangeUse_At DEFAULT SYSUTCDATETIME()
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_SupportChangeUse_Expires' AND object_id = OBJECT_ID('eps.SupportChangeUse'))
+CREATE INDEX IX_SupportChangeUse_Expires ON eps.SupportChangeUse (ExpiresAtUtc);
+GO
+-- ==== 2.1.121 (Invardia ruling on SUPPORT-CHANGE-SIGNED-1: a support-session close is FINAL per sessionId): each support event
+-- keeps the sessionId Invardia named for it (the heartbeat answer's support / supportConsent sessionId). A sessionId with a
+-- closed row is never opened again - only a NEW sessionId opens a session. ADD ONLY, nullable, idempotent, no schema number.
+IF COL_LENGTH('eps.SupportEvent', 'SessionId') IS NULL ALTER TABLE eps.SupportEvent ADD SessionId NVARCHAR(36) NULL;
+GO
+-- ==== 2.1.121 (SHARED-WORKER / HYBRID-WORKER-1 (no guest exemption, PIM 3.1.90)): the hybrid worker's own metadata-service block, as its hourly
+-- update (as SYSTEM, the worker's heartbeat role) applied and read it back on its last run: MetadataBlock applied | missing |
+-- failed (NULL = not reported: a worker older than 2.1.121, or an Azure Arc server where the rule is not used - the reason
+-- says which), MetadataBlockReason = why, MetadataBlockAtUtc = when. ADD ONLY, nullable, idempotent, no schema number.
+IF COL_LENGTH('eps.WorkerHeartbeat', 'MetadataBlock') IS NULL
+ALTER TABLE eps.WorkerHeartbeat ADD
+    MetadataBlock        NVARCHAR(10)  NULL,
+    MetadataBlockReason  NVARCHAR(400) NULL,
+    MetadataBlockAtUtc   DATETIME2     NULL;
+GO
+-- 2.1.121 (security review L4): the worker writes ITS OWN row's metadata-service block state only through this procedure, bound
+-- like eps.SetWorkerDrainFromWorker: WorkerIdentity = USER_NAME() (a row from before 2.1.121, NULL, learns it at its first
+-- call); another identity is refused and audited (worker.metadatablock). The worker role holds EXECUTE on it and no UPDATE on
+-- the three MetadataBlock columns. @State applied | missing | failed, or NULL (not used here: an Azure Arc server). The time is
+-- SQL's own clock. Returns ONE row: Result = set | unknown | refused.
+CREATE OR ALTER PROCEDURE eps.SetWorkerMetadataBlockFromWorker
+    @WorkerName NVARCHAR(100), @State NVARCHAR(10) = NULL, @Reason NVARCHAR(400) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    DECLARE @me NVARCHAR(128) = USER_NAME(), @bound NVARCHAR(128), @actor NVARCHAR(320) = N'worker:' + ISNULL(@WorkerName, N'');
+    IF @WorkerName IS NULL OR (@State IS NOT NULL AND @State NOT IN (N'applied', N'missing', N'failed'))
+    BEGIN
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Outcome, OutcomeText)
+        VALUES (N'worker.metadatablock', @actor, N'job', N'HybridWorker|' + ISNULL(@WorkerName, N''), N'refused',
+                CONCAT(N'refused: ''', LEFT(ISNULL(@State, N''), 10), N''' is not a metadata-service block state (applied, missing, failed)'));
+        SELECT N'refused' AS Result; RETURN;
+    END
+    BEGIN TRAN;
+    SELECT @bound = WorkerIdentity FROM eps.WorkerHeartbeat WITH (UPDLOCK, HOLDLOCK) WHERE WorkerName = @WorkerName;
+    IF @@ROWCOUNT = 0
+    BEGIN
+        COMMIT; SELECT N'unknown' AS Result; RETURN;
+    END
+    -- 2.1.122: bound by the worker's own heartbeat only; a row with no identity yet is refused (no learn-on-first-call)
+    IF @me IS NULL OR @bound IS NULL OR @bound <> @me
+    BEGIN
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Outcome, OutcomeText)
+        VALUES (N'worker.metadatablock', @actor, N'job', N'HybridWorker|' + @WorkerName, N'refused',
+                CASE WHEN @bound IS NULL THEN CONCAT(N'refused: worker ', @WorkerName, N' has no bound identity yet (its next heartbeat binds it)')
+                     ELSE CONCAT(N'refused: the caller (database user ', ISNULL(@me, N'?'), N') is not the identity of worker ', @WorkerName) END);
+        COMMIT; SELECT N'refused' AS Result; RETURN;
+    END
+    UPDATE eps.WorkerHeartbeat SET MetadataBlock = @State, MetadataBlockReason = LEFT(@Reason, 400), MetadataBlockAtUtc = SYSUTCDATETIME()
+    WHERE WorkerName = @WorkerName AND WorkerIdentity = @me;
+    COMMIT;
+    SELECT N'set' AS Result;
+END
+GO
+-- 2.1.122 (Invardia 12.32 L1 follow-up): the worker's heartbeat goes through this procedure only - the worker role holds no
+-- INSERT on eps.WorkerHeartbeat and no UPDATE on the heartbeat's own columns. The row is bound to the caller's database user
+-- (USER_NAME(), SQL's own value - never one the worker sends): a new row is inserted WITH WorkerIdentity = USER_NAME() (and no
+-- drain or metadata-block values: those come only through eps.SetWorkerDrainFromWorker / eps.SetWorkerMetadataBlockFromWorker);
+-- a row from before 2.1.121 (NULL) is bound here, by its worker's own heartbeat, once (audited worker.heartbeat); a row bound to
+-- another identity is refused and audited - its values unchanged. Returns ONE row: Result = inserted | updated | bound | refused.
+CREATE OR ALTER PROCEDURE eps.SetWorkerHeartbeatFromWorker
+    @WorkerName NVARCHAR(100), @Machine NVARCHAR(256) = NULL, @RunAs NVARCHAR(256) = NULL, @Version NVARCHAR(40) = NULL,
+    @LastSeenUtc DATETIME2, @LastResult NVARCHAR(1000) = NULL, @AdDomain NVARCHAR(256) = NULL, @AdServer NVARCHAR(256) = NULL,
+    @Environment NVARCHAR(50) = NULL, @HostType NVARCHAR(20) = NULL, @TaskState NVARCHAR(20) = NULL, @TaskEnabled BIT = NULL,
+    @TaskLastRunUtc DATETIME2 = NULL, @TaskLastResult NVARCHAR(40) = NULL, @TaskNextRunUtc DATETIME2 = NULL
+AS
+BEGIN
+    SET NOCOUNT ON; SET XACT_ABORT ON;
+    DECLARE @me NVARCHAR(128) = USER_NAME(), @bound NVARCHAR(128), @result NVARCHAR(20), @actor NVARCHAR(320) = N'worker:' + ISNULL(@WorkerName, N'');
+    IF @WorkerName IS NULL OR LTRIM(RTRIM(@WorkerName)) = N'' OR @LastSeenUtc IS NULL OR @me IS NULL
+    BEGIN
+        SELECT N'refused' AS Result; RETURN;
+    END
+    BEGIN TRAN;
+    SELECT @bound = WorkerIdentity FROM eps.WorkerHeartbeat WITH (UPDLOCK, HOLDLOCK) WHERE WorkerName = @WorkerName;
+    IF @@ROWCOUNT = 0
+    BEGIN
+        INSERT INTO eps.WorkerHeartbeat (WorkerName, Machine, RunAs, Version, LastSeenUtc, LastResult, AdDomain, AdServer, Environment, HostType,
+                                         TaskState, TaskEnabled, TaskLastRunUtc, TaskLastResult, TaskNextRunUtc, WorkerIdentity)
+        VALUES (@WorkerName, @Machine, @RunAs, @Version, @LastSeenUtc, @LastResult, @AdDomain, @AdServer, @Environment, @HostType,
+                @TaskState, @TaskEnabled, @TaskLastRunUtc, @TaskLastResult, @TaskNextRunUtc, @me);
+        SET @result = N'inserted';
+    END
+    ELSE IF @bound IS NULL OR @bound = @me
+    BEGIN
+        UPDATE eps.WorkerHeartbeat SET Machine = @Machine, RunAs = @RunAs, Version = @Version, LastSeenUtc = @LastSeenUtc, LastResult = @LastResult,
+            AdDomain = @AdDomain, AdServer = @AdServer, Environment = @Environment, HostType = @HostType, TaskState = @TaskState, TaskEnabled = @TaskEnabled,
+            TaskLastRunUtc = @TaskLastRunUtc, TaskLastResult = @TaskLastResult, TaskNextRunUtc = @TaskNextRunUtc, WorkerIdentity = @me
+        WHERE WorkerName = @WorkerName AND (WorkerIdentity IS NULL OR WorkerIdentity = @me);
+        SET @result = CASE WHEN @bound IS NULL THEN N'bound' ELSE N'updated' END;
+        IF @bound IS NULL
+            INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Outcome, OutcomeText)
+            VALUES (N'worker.heartbeat', @actor, N'job', N'HybridWorker|' + @WorkerName, N'ok',
+                    CONCAT(N'bound to the worker''s own database user ', @me, N' by its heartbeat (a row from before 2.1.121)'));
+    END
+    ELSE
+    BEGIN
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Outcome, OutcomeText)
+        VALUES (N'worker.heartbeat', @actor, N'job', N'HybridWorker|' + @WorkerName, N'refused',
+                CONCAT(N'refused: the caller (database user ', @me, N') is not the identity of worker ', @WorkerName));
+        SET @result = N'refused';
+    END
+    COMMIT;
+    SELECT @result AS Result;
+END
+GO
+-- ==== 2.1.122 (SUPPORT-CHANGE-SIGNED-1, a close is final): who closed a support event. 'support-app' = the Invardia Support
+-- app's close (Invoke-EpsSupportSessionClose) - after it, a heartbeat "open" that names no sessionId is ignored until an answer
+-- names a NEW sessionId (also when the closed session had no sessionId). NULL = closed by Invardia's answer. ADD ONLY, nullable,
+-- idempotent, no schema number.
+IF COL_LENGTH('eps.SupportEvent', 'ClosedBy') IS NULL ALTER TABLE eps.SupportEvent ADD ClosedBy NVARCHAR(20) NULL;
+GO
+-- 2.1.122 (SUPPORT-CHANGE-SIGNED-1 point 5 at the door): the web app's READ-ONLY one-use pre-check. The web role holds EXECUTE on
+-- this procedure and nothing on eps.SupportChangeUse: it answers only how many journal rows carry this requestId or nonce (0 =
+-- free). The one use itself is written by the engine with the apply.
+CREATE OR ALTER PROCEDURE eps.GetSupportChangeUsed
+    @RequestId UNIQUEIDENTIFIER, @Nonce CHAR(32)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SELECT COUNT(*) AS Used FROM eps.SupportChangeUse WHERE RequestId = @RequestId OR Nonce = @Nonce;
+END
+GO
+-- 2.1.122 (item 11 of the 2.1.121 reviews): the worker's last direct writes on eps.WorkerHeartbeat move into procedures bound to
+-- its OWN row (WorkerIdentity = USER_NAME()); the worker role then holds SELECT and EXECUTE only on the table's side - it can no
+-- longer change another worker's columns. A row bound to another identity (or not bound yet) is never changed.
+-- (a) the drain check it SAW (SQL's own clock; the request it saw) -> its DrainSeenState, or no row
+CREATE OR ALTER PROCEDURE eps.SetWorkerDrainSeenFromWorker
+    @WorkerName NVARCHAR(100)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    UPDATE eps.WorkerHeartbeat SET
+        DrainSeenSinceUtc = CASE WHEN DrainSeenSinceUtc IS NULL OR ISNULL(DrainSeenState, N'') <> CASE WHEN DrainRequestedUtc IS NULL THEN N'active' ELSE N'draining' END THEN SYSUTCDATETIME() ELSE DrainSeenSinceUtc END,
+        DrainSeenState = CASE WHEN DrainRequestedUtc IS NULL THEN N'active' ELSE N'draining' END,
+        DrainSeenUtc = SYSUTCDATETIME(),
+        DrainSeenRequestUtc = DrainRequestedUtc
+    OUTPUT INSERTED.DrainSeenState
+    WHERE WorkerName = @WorkerName AND WorkerIdentity = USER_NAME();
+END
+GO
+-- (b) the daily update's outcome (Write-EpsWorkerUpdateBeat) -> Result set | unknown | refused (refused audited)
+CREATE OR ALTER PROCEDURE eps.SetWorkerUpdateResultFromWorker
+    @WorkerName NVARCHAR(100), @Result NVARCHAR(1000), @AtUtc DATETIME2
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @me NVARCHAR(128) = USER_NAME(), @bound NVARCHAR(128), @found INT;
+    SELECT @bound = WorkerIdentity FROM eps.WorkerHeartbeat WHERE WorkerName = @WorkerName;
+    SET @found = @@ROWCOUNT;
+    IF @found = 0 BEGIN SELECT N'unknown' AS Result; RETURN; END
+    IF @me IS NULL OR @bound IS NULL OR @bound <> @me
+    BEGIN
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Outcome, OutcomeText)
+        VALUES (N'worker.heartbeat', N'worker:' + @WorkerName, N'job', N'HybridWorker|' + @WorkerName, N'refused',
+                CONCAT(N'refused: the update result of worker ', @WorkerName, N' from database user ', ISNULL(@me, N'?'), N' - not its identity'));
+        SELECT N'refused' AS Result; RETURN;
+    END
+    UPDATE eps.WorkerHeartbeat SET UpdateResult = @Result, UpdateAtUtc = @AtUtc WHERE WorkerName = @WorkerName AND WorkerIdentity = @me;
+    SELECT N'set' AS Result;
+END
+GO
+-- (c) the hourly update task stopped a hung worker task (Update-EpsHybridWorker.ps1) -> Result set | unknown | refused (refused audited)
+CREATE OR ALTER PROCEDURE eps.SetWorkerTaskStoppedFromWorker
+    @WorkerName NVARCHAR(100), @Result NVARCHAR(1000)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    DECLARE @me NVARCHAR(128) = USER_NAME(), @bound NVARCHAR(128), @found INT;
+    SELECT @bound = WorkerIdentity FROM eps.WorkerHeartbeat WHERE WorkerName = @WorkerName;
+    SET @found = @@ROWCOUNT;
+    IF @found = 0 BEGIN SELECT N'unknown' AS Result; RETURN; END
+    IF @me IS NULL OR @bound IS NULL OR @bound <> @me
+    BEGIN
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Outcome, OutcomeText)
+        VALUES (N'worker.heartbeat', N'worker:' + @WorkerName, N'job', N'HybridWorker|' + @WorkerName, N'refused',
+                CONCAT(N'refused: a task stop of worker ', @WorkerName, N' from database user ', ISNULL(@me, N'?'), N' - not its identity'));
+        SELECT N'refused' AS Result; RETURN;
+    END
+    UPDATE eps.WorkerHeartbeat SET LastResult = @Result, TaskState = N'Stopped' WHERE WorkerName = @WorkerName AND WorkerIdentity = @me;
+    SELECT N'set' AS Result;
+END
+GO
+-- 2.1.123 (PRIVATE-SUPPORT-READ-1 v4 point 6: "the product shows it to the customer in its own portal, so the customer sees every
+-- support read"): the web app's READ-ONLY view of the support-query journal. The web role holds EXECUTE on this procedure and
+-- NOTHING on the journal tables (the shared helper's rule: no permission of any kind on eps.SupportQueryAudit /
+-- eps.SupportQueryNonce) nor on schema epssupportread (its read-back allows the read identity only). It returns the rows of the
+-- helper's customer-facing audit view epssupportread.SupportQueryAuditVisible - ONLY the rows the read identity committed, so a
+-- row anyone else appended never shows - newest first, at most @Top (1-500). Metadata only: who started it, the query, ticket,
+-- reason, consent level, rows, bytes, the result's hash (never a row of the result), outcome, when. EXECUTE AS OWNER: the view's
+-- ledger filter reads sys.database_ledger_transactions, which needs the owner's VIEW LEDGER CONTENT. No journal deployed yet =
+-- no rows (the same columns).
+CREATE OR ALTER PROCEDURE eps.GetSupportQueryJournal
+    @Top INT = 200
+WITH EXECUTE AS OWNER
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF @Top IS NULL OR @Top < 1 SET @Top = 1;
+    IF @Top > 500 SET @Top = 500;
+    IF OBJECT_ID(N'[epssupportread].[SupportQueryAuditVisible]', N'V') IS NULL
+        SELECT CAST(NULL AS BIGINT) AS AuditId, CAST(NULL AS DATETIME2(3)) AS AtUtc, CAST(NULL AS UNIQUEIDENTIFIER) AS RequestId,
+               CAST(NULL AS VARCHAR(8)) AS Phase, CAST(NULL AS NVARCHAR(128)) AS QueryName, CAST(NULL AS NVARCHAR(64)) AS Ticket,
+               CAST(NULL AS NVARCHAR(200)) AS Reason, CAST(NULL AS VARCHAR(16)) AS ConsentLevel, CAST(NULL AS BIGINT) AS RowsRead,
+               CAST(NULL AS BIGINT) AS Bytes, CAST(NULL AS CHAR(64)) AS ResultHash, CAST(NULL AS VARCHAR(32)) AS Outcome,
+               CAST(NULL AS NVARCHAR(64)) AS StartedBy
+        WHERE 1 = 0;
+    ELSE
+        EXEC sys.sp_executesql N'SELECT TOP (@n) AuditId, AtUtc, RequestId, Phase, QueryName, Ticket, Reason, ConsentLevel, RowsRead, Bytes, ResultHash, Outcome, StartedBy FROM [epssupportread].[SupportQueryAuditVisible] ORDER BY AuditId DESC;', N'@n INT', @n = @Top;
+END
+GO

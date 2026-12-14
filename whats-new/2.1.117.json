@@ -1,0 +1,50 @@
+{
+  "version": "2.1.117",
+  "date": "2026-12-10",
+  "type": "feature",
+  "summary": "Pick a person from a list in every person field, safer sign-in proof for each change, and more control over Targeting Packages.",
+  "new": [
+    {
+      "title": "Pick a person everywhere",
+      "text": "Every field that names a person - break-glass account, alert recipients, second approvers, test user, trace - has a search list. You can still type an address."
+    },
+    {
+      "title": "Groups on notice mails",
+      "text": "Alerts about runs and the hybrid worker can go to a mail-enabled group or an outside address. Mails with tenant data still go only to people with a role, and a refused recipient is named with the reason."
+    },
+    {
+      "title": "Hand-picked members with an end date",
+      "text": "In a Targeting Package you can give a hand-picked member an end date; the member is taken out after that date."
+    },
+    {
+      "title": "Your own words in group names",
+      "text": "A SuperAdmin can set the words a Targeting Package uses in group names, for example a Danish name for a language."
+    },
+    {
+      "title": "Devices matched between Intune and Entra",
+      "text": "Targeting matches Intune devices to Entra devices and flags devices enrolled twice and shared devices."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Configuration scripts sign in again",
+      "text": "Export-EpsConfig and Import-EpsConfig failed to sign in with \"Cannot validate argument\" since 2.1.89. Fixed. Until now, import and export in the web app worked."
+    },
+    {
+      "title": "Scripts match your version",
+      "text": "The configuration scripts download the version your installation runs, so an import works before the version is public."
+    },
+    {
+      "title": "Sign-in proof per change",
+      "text": "Each change needs its own sign-in proof. A refused change shows the reason instead of asking you to sign in again."
+    },
+    {
+      "title": "Strict mode only warns",
+      "text": "After an engine update, Strict mode lists unusual changes under Data quality with what to check. It never lowers a limit or stops work."
+    },
+    {
+      "title": "Installer message",
+      "text": "A wrongly formed enrollment key now gets the installer's own message."
+    }
+  ]
+}

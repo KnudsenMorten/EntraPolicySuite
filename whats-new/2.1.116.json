@@ -1,0 +1,13 @@
+{
+  "version": "2.1.116",
+  "date": "2026-12-10",
+  "type": "security",
+  "summary": "The engine image no longer carries unused developer tools from Microsoft's image; one of them held a library with a known security issue.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Smaller, safer engine image",
+      "text": "The engine image no longer carries the developer tools from Microsoft's image. They were never used, and one of them held a library with a known security issue."
+    }
+  ]
+}

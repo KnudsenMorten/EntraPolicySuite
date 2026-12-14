@@ -171,6 +171,12 @@ DELETE FROM eps.DirectoryObject WHERE (Source = 'collect' AND SeenAtUtc < DATEAD
 DELETE FROM eps.DirectoryLookup WHERE RequestedAtUtc < DATEADD(DAY, -7, SYSUTCDATETIME());
 "@)
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ') } -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'directory.collect' AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'directory.collect', @v);")
+        # 2.1.104 HEARTBEAT-FIELDS ScopedDirectory: what this collect read (counts only) and, when it read every key, its time
+        try {
+            $res = @{ atUtc = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ'); keys = $keys.Count; failed = $out.Failed; groups = @($gn | Select-Object -Unique).Count } | ConvertTo-Json -Compress
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $res } -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'directory.collect.result' AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'directory.collect.result', @v);")
+            if (-not $out.Failed) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ') } -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'directory.collect.complete' AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'directory.collect.complete', @v);") }
+        } catch { }
         $out.Lines.Insert(0, "people store: collected $($out.Saved) entr$(if ($out.Saved -eq 1) { 'y' } else { 'ies' }) for $($keys.Count) name(s) EPS's own settings and lists use$(if ($out.Failed) { "; $($out.Failed) could not be read" })")
     } catch { $out.Lines.Add("people store: the collect stopped: $($_.Exception.Message)") }
     $out
@@ -212,6 +218,16 @@ function Send-EpsGetStartedReminder {
         $open = @(Get-EpsGetStartedMailSteps -Steps @($state.steps) -ExistedBefore $inst.ExistedBefore -MarkedAtUtc $inst.AtUtc -NowUtc $NowUtc)
         $mark = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = 'getstarted.reminder'"
         $m = $null; if ($mark -and $mark -isnot [DBNull]) { try { $m = "$mark" | ConvertFrom-Json } catch { $m = $null } }
+        # 2.1.110 mail rate limit FAIL CLOSED: the mark is the once-a-day limit - a stored mark that cannot be read would mail
+        # every hour; no mail instead, said (a read ERROR already stops here: the catch below)
+        # The unreadable mark is replaced by one that counts today as the mailed day (unreadable = true), so the reminder comes
+        # back tomorrow instead of never
+        if ($mark -and $mark -isnot [DBNull] -and "$mark".Trim() -and -not $m) {
+            $out.Lines.Add('Get Started reminder: NOT mailed - its once-a-day limit could not be read (fail closed); it starts again tomorrow')
+            $nowS = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = ([ordered]@{ sentUtc = $nowS; triedUtc = $nowS; unreadable = $true } | ConvertTo-Json -Compress) } -Query "UPDATE eps.UplinkState SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHERE Name = N'getstarted.reminder'") } catch { }
+            return $out
+        }
         $tz = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.TimeZone' -Default 'UTC')"
         $local = try { [TimeZoneInfo]::ConvertTimeFromUtc([datetime]::SpecifyKind($NowUtc, 'Utc'), [TimeZoneInfo]::FindSystemTimeZoneById($tz)) } catch { $NowUtc }
         $plan = Get-EpsGetStartedReminderPlan -RequiredOpen $open.Count -LastSentUtc $(if ($m -and $m.sentUtc) { [datetime]$m.sentUtc }) -LastTriedUtc $(if ($m -and $m.triedUtc) { [datetime]$m.triedUtc }) -NowUtc $NowUtc -LocalHour $local.Hour
@@ -220,10 +236,31 @@ function Send-EpsGetStartedReminder {
         if ($cfg.Mode -eq 'none' -or -not @($cfg.Recipients).Count) { $out.Lines.Add("Get Started reminder: $($open.Count) required step(s) open - not mailed (alert mail is not set up; that is one of the open steps)"); return $out }
         if (-not $Version) { $Version = try { ([IO.File]::ReadAllText((Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION'))).Trim() } catch { '' } }
         $rows = @($open | ForEach-Object { [pscustomobject]@{ Step = "$($_.n). $($_.title)"; 'What is open' = "$($_.why)" } })
-        $html = New-EpsMailBody -Summary "Get Started is not completed in Entra Policy Suite: $($open.Count) required step$(if ($open.Count -ne 1) { 's are' } else { ' is' }) still open. Until they are done, parts of Entra Policy Suite cannot do their work for you." `
-            -Rows $rows -Columns 'Step', 'What is open' -WhatToDo 'Open Get Started and finish the open steps. This mail comes once a day while a required step is open and stops by itself when they are all done.' `
-            -ButtonText 'Open Get Started' -ButtonPage 'start' -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
-        $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What "Get Started not completed: $($open.Count) required step$(if ($open.Count -ne 1) { 's' }) open") -Html $html
+        # 2.1.119 MAIL-2 points 1 + 2: each recipient's Notifications settings - "Get Started not completed" switched off = left
+        # out; the rest grouped by the page their button opens. No settings = ONE mail to every recipient, exactly as before.
+        $sp = Split-EpsMailRecipients -To @($cfg.Recipients) -Prefs $cfg.RecipientPrefs -Type 'getstarted'
+        $subj = New-EpsMailSubject -Environment $cfg.Environment -What "Get Started not completed: $($open.Count) required step$(if ($open.Count -ne 1) { 's' }) open"
+        $r = @{ Sent = $false; Reason = 'every alert recipient switched this mail off on the Notifications page' }
+        $reasons = [System.Collections.Generic.List[string]]::new()
+        foreach ($sg in @($sp.Groups)) {
+            $abtn = Get-EpsMailAudienceButton -Audience "$($sg.Audience)"
+            $c1 = if (@($sp.Groups).Count -eq 1 -and -not @($sp.Dropped).Count) { $cfg } else { $x = $cfg.PSObject.Copy(); $x.Recipients = @($sg.To); $x }
+            $html = New-EpsMailBody -Summary "Get Started is not completed in Entra Policy Suite: $($open.Count) required step$(if ($open.Count -ne 1) { 's are' } else { ' is' }) still open. Until they are done, parts of Entra Policy Suite cannot do their work for you." `
+                -Rows $rows -Columns 'Step', 'What is open' -WhatToDo 'Open Get Started and finish the open steps. This mail comes once a day while a required step is open and stops by itself when they are all done.' `
+                -ButtonText $(if ($abtn) { $abtn.Text } else { 'Open Get Started' }) -ButtonPage $(if ($abtn) { $abtn.Page } else { 'start' }) -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
+            $r1 = Send-EpsMail -Config $c1 -Subject $subj -Html $html
+            $reasons.Add("$($r1.Reason)")
+            if ($r1.Sent) { $r = @{ Sent = $true; Reason = "$($r1.Reason)" } } elseif (-not $r.Sent) { $r = @{ Sent = $false; Reason = "$($r1.Reason)" } }
+        }
+        if (@($sp.Groups).Count -gt 1) { $r.Reason = ($reasons -join '; ') }
+        # every recipient switched it off: nothing sent, and counted as today's mail in the once-a-day mark (not tried every hour)
+        $allOff = -not @($sp.Groups).Count
+        if ($allOff) {
+            $nowA = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = ([ordered]@{ sentUtc = $nowA; triedUtc = $nowA } | ConvertTo-Json -Compress) } -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'getstarted.reminder' AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'getstarted.reminder', @v);")
+            $out.Lines.Add("Get Started reminder: $($open.Count) required step(s) open - not mailed: every alert recipient switched it off on the Notifications page")
+            return $out
+        }
         $now = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
         $val = [ordered]@{ sentUtc = $(if ($r.Sent) { $now } elseif ($m) { $m.sentUtc }); triedUtc = $now } | ConvertTo-Json -Compress
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $val } -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'getstarted.reminder' AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'getstarted.reminder', @v);")

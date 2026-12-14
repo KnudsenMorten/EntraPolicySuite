@@ -5,11 +5,16 @@
 # Dot-source EPS-SqlStore, EPS-Graph, EPS-Arm, EPS-Scheduler first.
 
 Set-StrictMode -Off
+. (Join-Path $PSScriptRoot 'EPS-ArmList.ps1')   # 2.1.125: Get-EpsArmList - every page of an ARM list
 . (Join-Path $PSScriptRoot 'EPS-InstallWeb.ps1')   # the web app's steps (the sign-in front)
 . (Join-Path $PSScriptRoot 'EPS-InstallNetwork.ps1')   # the private network install (NET-1) - used only with -PrivateNetwork
 . (Join-Path $PSScriptRoot 'EPS-JobRename.ps1')   # NAMING-PROGRAMME-1: an older install's two jobs to the standard names (-RenameJobs)
 . (Join-Path $PSScriptRoot 'EPS-DbInit.ps1')   # SEC-08: the database setup job caj-eps-dbinit (the job's run + the installer's side)
-$script:EpsApi = @{ rg = '2021-04-01'; mi = '2023-01-31'; law = '2022-10-01'; acr = '2023-07-01'; sql = '2021-11-01'; aca = '2024-03-01'; acajob = '2025-01-01'; st = '2023-05-01'; rbac = '2022-04-01'; prov = '2021-04-01'; sub = '2022-12-01' }
+. (Join-Path $PSScriptRoot 'EPS-SqlAdminPersons.ps1')   # SUPPORT-APP-DB-1 (2.1.122): the Support app's PIM-for-Groups read at the install's end (reads only)
+. (Join-Path $PSScriptRoot 'EPS-SupportQuery.ps1')   # PRIVATE-SUPPORT-READ-1 v2 (2.1.118): the support query's database side (+ the shared helper)
+. (Join-Path $PSScriptRoot 'EPS-CustomerTrust.ps1')   # CUSTOMER-TRUST-LAYER-1 (2.1.111): the customer's own CA certificates, opt-in (off = nothing changes)
+. (Join-Path $PSScriptRoot 'EPS-ImageUpdate.ps1')   # SHARED-IMAGE-JOB-MERGE-1 (2.1.123): Invardia's shared image-update job caj-eps-image-patch (made by the install and the updater)
+$script:EpsApi = @{ rg = '2021-04-01'; mi = '2023-01-31'; law = '2022-10-01'; acr = '2023-07-01'; sql = '2021-11-01'; aca = '2025-01-01'; acajob = '2025-01-01'; st = '2023-05-01'; rbac = '2022-04-01'; prov = '2021-04-01'; sub = '2022-12-01' }
 $script:EpsRole = @{ AcrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
     # SEC-AUDIT-1 S4 (2.0.9): the tick may only SEND to the job queues; the engine reads + deletes them (and KEDA counts)
     QueueSender = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a'; QueueProcessor = '8a0f0c08-91a1-4084-bc3d-661d67233fed'
@@ -53,7 +58,7 @@ function Grant-EpsUplinkKeyAccess {
 # SEC-02-GRAPH (owner e48f195e, 2026-11-07, 2.0.99): READ users and devices always; the WRITE rights only while a feature
 # that writes is on ($script:EpsEngineGraphWriteRoles, Get-EpsGraphWriteNeed) - granted / removed by the install's graph step
 $script:EpsEngineGraphWriteRoles = @('User.ReadWrite.All', 'Device.ReadWrite.All')
-$script:EpsEngineGraphRoles = @('User.Read.All', 'Device.Read.All', 'GroupMember.Read.All', 'Organization.Read.All', 'AuditLog.Read.All', 'Policy.Read.All', 'RoleManagement.Read.Directory', 'DeviceManagementManagedDevices.Read.All', 'Application.Read.All', 'Policy.ReadWrite.ConditionalAccess', 'Group.ReadWrite.All', 'AdministrativeUnit.ReadWrite.All', 'Policy.ReadWrite.AuthenticationMethod', 'PrivilegedEligibilitySchedule.Read.AzureADGroup', 'PrivilegedAssignmentSchedule.Read.AzureADGroup', 'UserAuthenticationMethod.Read.All')   # PrivilegedEligibility/AssignmentSchedule.Read.AzureADGroup: the identity report's admins through PIM for Groups; UserAuthenticationMethod.Read.All: the per-user sign-in methods, as SI - all READ ONLY (owner 2026-11-09 direct: 'Both, as SI (Recommended)')   # Policy.ReadWrite.AuthenticationMethod: GET-STARTED phase 2 (2.0.82, V1-PARITY P7), the two authentication strengths v1 creates - on a SuperAdmin's request only (owner 2026-11-05 ~14:25Z 'Yes, grant it', framework §4.3 owner exception). Group.ReadWrite.All + AdministrativeUnit.ReadWrite.All: CA-GROUPS (2.0.81), the groups the policies use and their administrative units - created and changed only from a SuperAdmin's request, applied by the engine (owner 2026-11-05: 'Yes, Group.ReadWrite.All')   # Policy.ReadWrite.ConditionalAccess: CA-LIFECYCLE, the stage buttons - a SuperAdmin moves ONE adopted policy ONE stage, applied by the engine from his request; nothing else writes a policy (owner 2026-11-03: 'Write on approval')   # Application.Read.All: application names in the CA documentation, READ ONLY (owner 2026-11-01: "Grant Application.Read.All")   # Policy + RoleManagement: the CA Policy Analyzer, READ ONLY (it never writes a policy); DeviceManagementManagedDevices: the identity report's Intune devices, read only (owner 2026-10-31: "Yes, add both")   # AuditLog: the tamper monitor's "who"
+$script:EpsEngineGraphRoles = @('User.Read.All', 'Device.Read.All', 'GroupMember.Read.All', 'Organization.Read.All', 'AuditLog.Read.All', 'Policy.Read.All', 'RoleManagement.Read.Directory', 'DeviceManagementManagedDevices.Read.All', 'Application.Read.All', 'Policy.ReadWrite.ConditionalAccess', 'Group.ReadWrite.All', 'AdministrativeUnit.ReadWrite.All', 'Policy.ReadWrite.AuthenticationMethod', 'PrivilegedEligibilitySchedule.Read.AzureADGroup', 'PrivilegedAssignmentSchedule.Read.AzureADGroup', 'UserAuthenticationMethod.Read.All', 'DeviceManagementConfiguration.Read.All', 'DeviceManagementApps.Read.All', 'DeviceManagementServiceConfig.Read.All', 'DeviceManagementScripts.Read.All')   # DeviceManagement*.Read.All: TARGETING PACKAGES (2.1.94), the Intune policies / apps / scripts / enrollment profiles and their assignments + filters, READ ONLY, 'always' (owner 2026-12-06 decision, RIGHTS-1 pt 8; writes stay per-operation delegated, never standing)   # PrivilegedEligibility/AssignmentSchedule.Read.AzureADGroup: the identity report's admins through PIM for Groups; UserAuthenticationMethod.Read.All: the per-user sign-in methods, as SI - all READ ONLY (owner 2026-11-09 direct: 'Both, as SI (Recommended)')   # Policy.ReadWrite.AuthenticationMethod: GET-STARTED phase 2 (2.0.82, V1-PARITY P7), the two authentication strengths v1 creates - on a SuperAdmin's request only (owner 2026-11-05 ~14:25Z 'Yes, grant it', framework §4.3 owner exception). Group.ReadWrite.All + AdministrativeUnit.ReadWrite.All: CA-GROUPS (2.0.81), the groups the policies use and their administrative units - created and changed only from a SuperAdmin's request, applied by the engine (owner 2026-11-05: 'Yes, Group.ReadWrite.All')   # Policy.ReadWrite.ConditionalAccess: CA-LIFECYCLE, the stage buttons - a SuperAdmin moves ONE adopted policy ONE stage, applied by the engine from his request; nothing else writes a policy (owner 2026-11-03: 'Write on approval')   # Application.Read.All: application names in the CA documentation, READ ONLY (owner 2026-11-01: "Grant Application.Read.All")   # Policy + RoleManagement: the CA Policy Analyzer, READ ONLY (it never writes a policy); DeviceManagementManagedDevices: the identity report's Intune devices, read only (owner 2026-10-31: "Yes, add both")   # AuditLog: the tamper monitor's "who"
 # framework §4.5 SQL-ADMIN-GROUP G5 (Invardia, DECIDED 2026-11-05; the owner: "both setup and upd"): the UPDATER identity's
 # Graph application roles - exactly these three, granted by THIS setup code, kept by the update job (it converges and
 # renews the database setup identity's membership of the role-assignable SQL admin group through PIM for Groups, G2-G4).
@@ -94,7 +99,7 @@ function Get-EpsRegionCheckTemplate {
         # TLS version' refused the bare one, so the check said nothing) - a policy that the real one passes passes the check too
         @{ type = 'Microsoft.Storage/storageAccounts'; apiVersion = '2023-01-01'; name = "stepsrc$x"; location = $Location; kind = 'StorageV2'; sku = @{ name = 'Standard_LRS' }
            properties = @{ allowSharedKeyAccess = $false; minimumTlsVersion = 'TLS1_2'; allowBlobPublicAccess = $false; supportsHttpsTrafficOnly = $true; defaultToOAuthAuthentication = $true } }
-        @{ type = 'Microsoft.App/managedEnvironments'; apiVersion = '2024-03-01'; name = "cae-eps-rc-$x"; location = $Location; properties = @{} }
+        @{ type = 'Microsoft.App/managedEnvironments'; apiVersion = '2025-01-01'; name = "cae-eps-rc-$x"; location = $Location; properties = @{} }
         @{ type = 'Microsoft.ContainerRegistry/registries'; apiVersion = '2023-07-01'; name = "acrepsrc$x"; location = $Location; sku = @{ name = 'Basic' }; properties = @{} }
         @{ type = 'Microsoft.Sql/servers'; apiVersion = '2023-08-01-preview'; name = "sql-eps-rc-$x"; location = $(if ($SqlLocation) { $SqlLocation } else { $Location })
            properties = @{ minimalTlsVersion = '1.2'; administrators = @{ administratorType = 'ActiveDirectory'; azureADOnlyAuthentication = $true; principalType = 'Group'; login = 'eps-region-check'; sid = '00000000-0000-0000-0000-000000000001'; tenantId = $TenantId } } }) }
@@ -179,10 +184,10 @@ function Test-EpsInstallPreflight {
     # quotas: only for what this run would CREATE (an existing environment / server needs none)
     $rows = [System.Collections.Generic.List[object]]::new()
     $n = $Ctx.Names; $rgp = "$sub/resourceGroups/$ResourceGroup"
-    $envThere = try { [bool](& $Arm "$rgp/providers/Microsoft.App/managedEnvironments/$($n.Environment)" '2024-03-01') } catch { $false }
+    $envThere = try { [bool](& $Arm "$rgp/providers/Microsoft.App/managedEnvironments/$($n.Environment)" '2025-01-01') } catch { $false }
     if (-not $envThere) {
         try {
-            $u = @((& $Arm "$sub/providers/Microsoft.App/locations/$($Ctx.Location)/usages" '2024-03-01').value | Where-Object { "$($_.name.value)" -match '(?i)ManagedEnvironmentCount' })[0]
+            $u = @((& $Arm "$sub/providers/Microsoft.App/locations/$($Ctx.Location)/usages" '2025-01-01').value | Where-Object { "$($_.name.value)" -match '(?i)ManagedEnvironmentCount' })[0]
             $rows.Add(@{ What = 'Container Apps environments'; Current = $(if ($u) { $u.currentValue }); Limit = $(if ($u) { $u.limit }); Needed = 1 })
         } catch { $rows.Add(@{ What = 'Container Apps environments'; Current = $null; Limit = $null }) }
     }
@@ -459,9 +464,13 @@ function Get-EpsInstallNames {
         # UPDATER-1 phase 2: the update job's own identity - Contributor on the resource group + AcrPull (owner 2026-11-03
         # "Contributor, like SI/PIM"); the engine identity keeps no Azure right
         UpdaterIdentity = 'id-eps-updater'
-        # SUP-02 (Invardia 2026-11-07, framework §5.5 'support'): Invardia support's read path into a private install - a fixed
-        # job from its own queue, its own identity (SQL read of what the named reads use + the audit; nothing else)
-        SupportReadIdentity = 'id-eps-support'; SupportReadJob = 'caj-eps-supportread'
+        # framework PRIVATE-SUPPORT-READ-1 v2 (owner decision 15f4b90b, 2.1.118): Invardia support's read path into an install -
+        # the fixed job caj-eps-support-query from its own queue eps-support-query, its own identity id-eps-support-read (SELECT
+        # on the epssupportread views + EXECUTE on the journal procedure + VIEW DEFINITION; nothing else). It replaces SUP-02's
+        # caj-eps-supportread / id-eps-support (the old job is removed by the jobs step and the updater; its database role and
+        # user by the database setup job)
+        SupportReadIdentity = 'id-eps-support-read'; SupportReadJob = 'caj-eps-support-query'
+        LegacySupportReadJob = 'caj-eps-supportread'; LegacySupportReadIdentity = 'id-eps-support'
     }
 }
 
@@ -484,7 +493,7 @@ function Invoke-EpsRetireTickStep {
     $job = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($n.TickJob)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
     if (@(@($job.identity.userAssignedIdentities.PSObject.Properties.Name) | Where-Object { "$_" -eq $miPath }).Count) { throw "the scheduler job $($n.TickJob) still signs in as $($n.LegacyTickIdentity) - not removed (run the install again: the jobs step moves it to $($n.EngineIdentity))" }
     $principal = "$($mi.properties.principalId)"
-    $mine = { @(@((Invoke-EpsArm -Path "$rg/providers/Microsoft.Authorization/roleAssignments?`$filter=principalId eq '$principal'" -ApiVersion $script:EpsApi.rbac).value) | Where-Object { "$($_.properties.principalId)" -eq $principal }) }
+    $mine = { @(@(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Authorization/roleAssignments?`$filter=principalId eq '$principal'" -ApiVersion $script:EpsApi.rbac)) | Where-Object { "$($_.properties.principalId)" -eq $principal }) }
     $ras = & $mine
     foreach ($a in $ras) { [void](Invoke-EpsArm -Method DELETE -Path $a.id -ApiVersion $script:EpsApi.rbac -AllowNotFound) }
     $u = $n.LegacyTickIdentity
@@ -492,6 +501,7 @@ function Invoke-EpsRetireTickStep {
     # SEC-08: the database user goes through the setup job when the job can run (it reads the removal back), else as the admin
     $mode = if ($Ctx.DbJob) { $Ctx.DbJob } else { Initialize-EpsSqlAdminGroup -Ctx $Ctx -NoCreate }
     if ($mode.Use) { [void](Invoke-EpsDbInitJob -Ctx $Ctx -Drop @($u)) }
+    elseif ($Ctx.Network -and $Ctx.Network.Private) { throw "the database user $u of a private install is removed only INSIDE the network, through the job $($n.DbInitJob) - never from this machine; that job cannot be used here: $($mode.Why)" }   # IN-VNET-1
     else { Invoke-EpsSetupSql -Ctx $Ctx -Script "IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$u') DROP USER [$u];" }
     [void](Invoke-EpsArm -Method DELETE -Path $miPath -ApiVersion $script:EpsApi.mi -AllowNotFound)
     # read back: no role assignment of the old principal, no identity
@@ -583,10 +593,12 @@ function Get-EpsPrivateInstallSteps {
         the install (customer policy may refuse a public Key Vault);
       - the web registration before the Key Vault (the vault step reads its facts); the environment (internal, in the
         apps subnet) and its own zone; the optional hub peering / zone links; then the hand-off list;
-      - the DNS check from THIS machine before ANY data-plane read or write (the image upload, SQL) - it stops (exit 1,
-        resumable) with the exact A records when a name does not resolve privately;
+      - the DNS check INSIDE the network (IN-VNET-1, owner 2026-12-07: a one-time job in the environment, started and read
+        back through ARM - never from this machine) before ANY data-plane step (the image build, the database job) - it
+        waits (exit 10, resumable) with the exact A records / the blocked source -> destination:port when not;
       - the registry's build pool inside the network before the image (ACR Tasks cannot reach a closed registry from
-        outside); then the same image, SQL, jobs, grants and web app steps as the public install;
+        outside); then the same image, database (the job caj-eps-dbinit inside the network - never SQL from this machine),
+        jobs, grants and web app steps as the public install;
       - verify (the tick), then the INSIDE CHECK gates success; only then is the old public environment of a converted
         install removed, and LAST public access is read back as Disabled (lockdown) - never before the inside check.
     #>
@@ -612,7 +624,7 @@ function Get-EpsPrivateInstallSteps {
         & $mk 'environmentdns'   "The environment's own DNS zone (@, *, *.internal), linked to the spoke"
         & $mk 'hub'              'Hub peering / zone links to the hub (only with -PeerToHub / -LinkZonesToHub)'
         & $mk 'handoff'          "The network hand-off list (and the hub owner's script)"
-        & $mk 'dnscheck'         'DNS check from this machine: every private name resolves to its endpoint'
+        & $mk 'dnscheck'         'DNS check INSIDE the network (a one-time job, through Azure Resource Manager): every private name resolves to its endpoint'
         & $mk 'agentpool'        "The registry's build pool inside the network"
         & $mk 'image'
         & $mk 'database'
@@ -629,6 +641,31 @@ function Get-EpsPrivateInstallSteps {
         & $mk 'renamejobs'       "An older install's scheduler and update jobs moved to the standard names (only with -RenameJobs)"
         & $mk 'lockdown'         'Lockdown: public access read back as Disabled on SQL, Key Vault, storage and the registry'
     )
+}
+
+# TRIAL-PARITY (2.1.93, SITE-PARITY-1 row 4 + INSTALL-1, owner 2026-12-05 "trial community docs" / "all solutions must support";
+# PIM's -Edition Community|Trial|Pro + its InstallEdition): the edition an install is MADE as - community | trial | pro. Trial
+# = a Pro install recorded as 'trial': it asks Invardia for its licence on the update job's first run exactly as Pro does,
+# and Invardia hands out the tenant's 60-day trial itself (no trial field in the knock - Invardia framework 7a71a95).
+function ConvertTo-EpsInstallEdition {
+    <# PURE. Any given edition text -> community | trial | pro (empty / unknown = community). #>
+    param([AllowNull()][AllowEmptyString()][string]$Edition)
+    $e = "$Edition".Trim().ToLowerInvariant()
+    if ($e -in 'trial', 'pro') { return $e }
+    'community'
+}
+function Resolve-EpsInstallEdition {
+    <#
+      PURE. A re-run keeps the install's edition (as PIM: a Community run never writes over a recorded trial / Pro). -Run =
+      this run's edition, -Existing = what the install carries (the update job's EPS_INSTALL_EDITION, or the resource group's
+      'edition' tag). community + an existing trial / pro -> the existing one; trial on a Pro install -> pro (never back to a
+      trial); pro on a trial install -> pro (Pro is ordered after the trial). Returns community | trial | pro.
+    #>
+    param([AllowNull()][AllowEmptyString()][string]$Run, [AllowNull()][AllowEmptyString()][string]$Existing)
+    $r = ConvertTo-EpsInstallEdition $Run; $x = ConvertTo-EpsInstallEdition $Existing
+    if ($r -eq 'pro' -or $x -eq 'pro') { return 'pro' }
+    if ($r -eq 'trial' -or $x -eq 'trial') { return 'trial' }
+    'community'
 }
 
 function Get-EpsGuidFrom([string]$text) {
@@ -648,8 +685,34 @@ function Get-EpsImagePruneSwitch {
 }
 $script:EpsUpdateJobMaxExecutions = 2   # 2.1.74 SEC-PATCH-PIPELINE-1: the update job's executions at once (a normal + an image-only)
 $script:EpsJobDefaultTimeoutSeconds = 604800   # JOB-RUN-LIMIT (framework 12.24, owner 2026-10-15): every job 7 days - no product run-time cap
+function Get-EpsJobQueueGrants {
+    # PURE (2.1.96, review C H2): the role assignments one work job's queue needs - exactly the install's 'queues' step: the
+    # scheduler (tick) Sender, the engine Processor + Reader, the web app Sender on the wake queue. -Principals: identity key ->
+    # principal id. -> @(@{ Role; Principal; Who })
+    # 2.1.120 (owner decision d9d532f5 "A) Queue start - the existing wake pattern", framework RIGHTS-1 point 7b): the update
+    # job's queue eps-update is read by the update job's OWN identity - id-eps-updater holds Processor + Reader there; the
+    # engine (the scheduler) holds ONLY Sender on it. -Principals.UpdaterIdentity not given = nothing for the reader there.
+    param([Parameter(Mandatory)][string]$Job, [Parameter(Mandatory)][hashtable]$Principals)
+    $out = [System.Collections.Generic.List[object]]::new()
+    if ("$($Principals.TickIdentity)") { $out.Add(@{ Role = 'QueueSender'; Principal = "$($Principals.TickIdentity)"; Who = 'TickIdentity' }) }
+    $reader = if ($Job -eq 'Update') { 'UpdaterIdentity' } else { 'EngineIdentity' }
+    if ("$($Principals[$reader])") { $out.Add(@{ Role = 'QueueProcessor'; Principal = "$($Principals[$reader])"; Who = $reader }); $out.Add(@{ Role = 'QueueReader'; Principal = "$($Principals[$reader])"; Who = $reader }) }
+    if ($Job -eq 'Wake' -and "$($Principals.WebIdentity)") { $out.Add(@{ Role = 'QueueSender'; Principal = "$($Principals.WebIdentity)"; Who = 'WebIdentity' }) }
+    @($out)
+}
+
+function Get-EpsJobDefaultSize {
+    <# PURE. LEARNED-SIZES-1 / CONVERGE-DEFAULTS (2.1.104): the ONE table of a job's starting size - the install writes it
+       (Get-EpsJobBodies) and the updater converges existing installs to it (Get-EpsJobSizePlan, raise-only, a pin wins).
+       The tick and the support read job are short (0.25 vCPU / 0.5 GiB); a work job holds 200,000 users in memory (2.2 GB
+       measured 2026-10-30): 2 vCPU / 4 GiB. -> @{ cpu = <double>; memory = '<n>Gi' } #>
+    param([Parameter(Mandatory)][string]$Job)
+    if ($Job -in 'Tick', 'SupportRead') { return [ordered]@{ cpu = 0.25; memory = '0.5Gi' } }
+    [ordered]@{ cpu = 2.0; memory = '4Gi' }
+}
+
 function Get-EpsJobBodies {
-    # The Container Apps Jobs (DESIGN §2, §4): the tick on a 5-minute schedule, one MANUAL job per implemented work job
+    # The Container Apps Jobs (DESIGN §2, §4): the tick on its timer (5 or 15 minutes, ENGINE-ONDEMAND-1), one job per implemented work job
     # (the tick starts it). No secret anywhere: each job signs in to SQL, Graph and Exchange with its managed identity.
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Image)
     $n = $Ctx.Names
@@ -665,17 +728,24 @@ function Get-EpsJobBodies {
         if (-not $miId) { $miId = "(the $($n[$identity]) identity, created by the install)" }   # a plan before the identities exist
         $config = [ordered]@{ triggerType = $trigger; replicaTimeout = $timeout; replicaRetryLimit = 0
                               registries = @(@{ server = "$($n.Registry).azurecr.io"; identity = $miId }) }
-        if ($trigger -eq 'Schedule') { $config.scheduleTriggerConfig = @{ cronExpression = '*/5 * * * *'; parallelism = 1; replicaCompletionCount = 1 } }
+        # ENGINE-ONDEMAND-1 (2.1.103): the engine job's timer - every 5 minutes for the directory check (on by default since
+        # 2.1.102), else every 15 minutes (Get-EpsEngineTimerCron); every updater run converges it from the settings
+        if ($trigger -eq 'Schedule') { $config.scheduleTriggerConfig = @{ cronExpression = (Get-EpsEngineTimerCron -DirectoryCheck $true).Cron; parallelism = 1; replicaCompletionCount = 1 } }
         elseif ($trigger -eq 'Event') {
             # SEC-AUDIT-1 S4 (2.0.9): started by a message on the job's own queue (the tick may only send to it); KEDA
             # counts the queue as the ENGINE identity - no connection string, no key. A parallel job (the analyzer) may run
             # up to 10 executions side by side; any other one at a time (the tick's overlap guard decides too).
             # 2.1.74 (SEC-PATCH-PIPELINE-1 G3/G5): the update job 2 - its short image-only mode never waits in the queue
             # behind a normal update; who may run is decided by the job itself (Get-EpsUpdateRunInsertSql + the image-only claim)
+            # 2.1.120 (owner decision d9d532f5, RIGHTS-1 point 7b): the update job's queue is counted as ITS OWN identity
+            # id-eps-updater (Processor + Reader on eps-update, granted by the install's queues step before this one)
+            $ruleId = if ($job -eq 'Update' -and $Ctx.Identities.UpdaterIdentity.Id) { "$($Ctx.Identities.UpdaterIdentity.Id)" } else { $miId }
             $config.eventTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1
-                scale = @{ minExecutions = 0; maxExecutions = $(if ($parallelJob) { 10 } elseif ($job -eq 'Update') { [Math]::Max(2, [int]$script:EpsUpdateJobMaxExecutions) } else { 1 }); pollingInterval = 30
-                    rules = @(@{ name = 'queue'; type = 'azure-queue'; identity = $miId
-                        metadata = @{ accountName = $n.Storage; queueName = (Get-EpsJobQueueName $key); queueLength = '1' } }) } }
+                scale = @{ minExecutions = 0; maxExecutions = $(if ($parallelJob) { 10 } elseif ($job -eq 'Update') { [Math]::Max(2, [int]$script:EpsUpdateJobMaxExecutions) } else { 1 }); pollingInterval = (Get-EpsJobPollingInterval -Key $key)
+                    rules = @(@{ name = 'queue'; type = 'azure-queue'; identity = $ruleId
+                        # ENGINE-ONDEMAND-1 / framework EVENTS-WAKE-1 + SEC-PATCH-PIPELINE-1 (2026-11-30): count VISIBLE messages
+                        # only - an expired message left in the approximate count would start an empty run every poll
+                        metadata = @{ accountName = $n.Storage; queueName = (Get-EpsJobQueueName $key); queueLength = '1'; queueLengthStrategy = 'visibleonly' } }) } }
         }
         else { $config.manualTriggerConfig = @{ parallelism = 1; replicaCompletionCount = 1 } }
         # the uplink job (UPLINK-1) also needs the NAME of the install's Key Vault (it reads the secret uplink-key from it
@@ -697,12 +767,15 @@ function Get-EpsJobBodies {
         # INSTALL-PRO (2.0.86, PIM's InstallEdition): an install made with the Pro launcher (invardia.com/support/eps/) asks
         # Invardia for its licence on the update job's first run; a Community install never asks. Only 'pro' is ever written.
         # PRO-COMMUNITY-SAME (2026-11-11): EVERY install's update job carries its REAL edition and asks Invardia the same way
-        if ($job -eq 'Update') { $extra += @{ name = 'EPS_INSTALL_EDITION'; value = $(if ("$($Ctx.Edition)" -eq 'pro') { 'pro' } else { 'community' }) } }
+        # TRIAL-PARITY (2.1.93): 'trial' too (PIM's InstallEdition 'trial') - the licence step knocks for it as for 'pro'
+        if ($job -eq 'Update') { $extra += @{ name = 'EPS_INSTALL_EDITION'; value = (ConvertTo-EpsInstallEdition "$($Ctx.Edition)") } }
         # OWNER 2026-11-11 (opt-in): a Community install sends nothing to Invardia unless its user said yes at install; the
         # yes is EPS_CONNECT_INVARDIA = yes on the update job, written only when this install has it (never by default)
         if ($job -eq 'Update' -and "$($Ctx.ConnectInvardia)" -eq 'yes') { $extra += @{ name = 'EPS_CONNECT_INVARDIA'; value = 'yes' } }
         # IMAGE-PRUNE CONTRACT point 1: the update job keeps the switch Invardia set (read from the job before the re-run)
         if ($job -eq 'Update' -and "$($Ctx.ImagePruneSwitch)") { $extra += @{ name = 'EPS_Updater_ImagePrune'; value = "$($Ctx.ImagePruneSwitch)" } }
+        # CUSTOMER-TRUST-LAYER-1 (2.1.111): the update job keeps the customer trust setting Invardia support set (read before the re-run)
+        if ($job -eq 'Update' -and "$($Ctx.CustomerTrustSwitch)" -ceq 'on') { $extra += @{ name = $script:EpsCustomerTrustSwitch; value = 'on' } }
         # UPLINK-ENROL (framework §8.6, 2.1.92): -EnrollmentKey reaches the update job's first run ONLY as a job SECRET (env
         # secretRef - a plain env value is readable by anyone with read on the job); that run claims, stores the install key
         # and removes the secret (Invoke-EpsEnrollmentFromJobSecret). Never in a plan line or a log.
@@ -711,8 +784,9 @@ function Get-EpsJobBodies {
             $extra += @{ name = 'EPS_ENROLLMENT_KEY'; secretRef = $script:EpsEnrollmentSecretName }
         }
         $ids = @{ $miId = @{} }
-        # UPDATER-1 phase 2: the update job ALSO carries id-eps-updater (Contributor) for the apply; its SQL, its queue and
-        # the install key stay the engine identity's (EPS_ManagedIdentityClientId)
+        # UPDATER-1 phase 2: the update job ALSO carries id-eps-updater (Contributor) for the apply; its SQL and the install
+        # key stay the engine identity's (EPS_ManagedIdentityClientId). 2.1.120 (owner decision d9d532f5): its queue is read
+        # as id-eps-updater (EPS_UPDATER_CLIENT_ID; Read-EpsJobMessage -ReaderClientId), the scale rule counts it as that too
         if ($job -eq 'Update' -and $Ctx.Identities.UpdaterIdentity.Id) {
             $ids[$Ctx.Identities.UpdaterIdentity.Id] = @{}
             $extra += @{ name = 'EPS_UPDATER_CLIENT_ID'; value = "$($Ctx.Identities.UpdaterIdentity.ClientId)" }
@@ -739,10 +813,18 @@ function Get-EpsJobBodies {
     # JOB-RUN-LIMIT (framework 12.24, owner 2026-10-15): EVERY job - the tick, the support read job and every work job -
     # gets Azure's maximum run limit, 7 days (Get-EpsDefaultJobSchedule TimeoutSeconds / EpsJobDefaultTimeoutSeconds); a hang
     # is stopped by the watchdog's no-progress rule (EPS-Watchdog.ps1), never by a product run-time cap
-    # SUP-02 (2.0.101): the support read job - from its own queue (the Support app may only send there)
-    @(& $mk $n.SupportReadJob 'SupportRead' 'SupportReadIdentity' 'Event' $script:EpsJobDefaultTimeoutSeconds '0.25' '0.5Gi' $false 'caj-eps-supportread') +
-    @(& $mk $n.TickJob 'Tick' 'TickIdentity' 'Schedule' $script:EpsJobDefaultTimeoutSeconds '0.25' '0.5Gi') +
-    @(foreach ($d in Get-EpsDefaultJobSchedule | Where-Object Implemented) { & $mk (Get-EpsAcaJobResourceName -Names $n -Key $d.AcaJobName) $d.Job 'EngineIdentity' 'Event' $(if ($d.PSObject.Properties['TimeoutSeconds'] -and [int]$d.TimeoutSeconds -gt 0) { [int]$d.TimeoutSeconds } else { $script:EpsJobDefaultTimeoutSeconds }) '2.0' '4Gi' ([bool]$d.Parallel) $d.AcaJobName })
+    # PRIVATE-SUPPORT-READ-1 v2 (2.1.118): the support query job - from its own queue eps-support-query (the Support app may
+    # only send there), its hard job timeout 120 s (Get-EpsJobRunLimitSeconds; the framework's inline timeout)
+    # (2.1.104: the sizes come from Get-EpsJobDefaultSize - the same table the updater converges to)
+    $sz = { param($j) $s = Get-EpsJobDefaultSize -Job $j; @(([double]$s.cpu).ToString([Globalization.CultureInfo]::InvariantCulture), "$($s.memory)") }
+    $sr = & $sz 'SupportRead'; $tk = & $sz 'Tick'
+    @(& $mk $n.SupportReadJob 'SupportRead' 'SupportReadIdentity' 'Event' (Get-EpsJobRunLimitSeconds -Key 'caj-eps-support-query') $sr[0] $sr[1] $false 'caj-eps-support-query') +
+    # SUP-02 (2.0.101): caj-eps-supportread as id-eps-support - KEPT where the install still has it (-Ctx.KeepLegacySupportRead,
+    # set by the jobs step when the job is there), never made on an install without it; the updater removes it once the
+    # support query proved itself (2.1.119)
+    @(if ($Ctx.KeepLegacySupportRead -and $Ctx.Identities.LegacySupportReadIdentity.Id) { & $mk $n.LegacySupportReadJob 'SupportRead' 'LegacySupportReadIdentity' 'Event' $script:EpsJobDefaultTimeoutSeconds $sr[0] $sr[1] $false 'caj-eps-supportread' }) +
+    @(& $mk $n.TickJob 'Tick' 'TickIdentity' 'Schedule' $script:EpsJobDefaultTimeoutSeconds $tk[0] $tk[1]) +
+    @(foreach ($d in Get-EpsDefaultJobSchedule | Where-Object Implemented) { $wk = & $sz $d.Job; & $mk (Get-EpsAcaJobResourceName -Names $n -Key $d.AcaJobName) $d.Job 'EngineIdentity' 'Event' $(if ($d.PSObject.Properties['TimeoutSeconds'] -and [int]$d.TimeoutSeconds -gt 0) { [int]$d.TimeoutSeconds } else { $script:EpsJobDefaultTimeoutSeconds }) $wk[0] $wk[1] ([bool]$d.Parallel) $d.AcaJobName })
 }
 
 function Add-EpsRoleAssignment {
@@ -753,6 +835,33 @@ function Add-EpsRoleAssignment {
         [void](Invoke-EpsArm -Method PUT -Path "$Scope/providers/Microsoft.Authorization/roleAssignments/$name" -ApiVersion $script:EpsApi.rbac `
             -Body @{ properties = @{ roleDefinitionId = $RoleDefinitionId; principalId = $PrincipalId; principalType = $PrincipalType } })
     } catch { if ("$_" -notmatch 'RoleAssignmentExists|409') { throw } }
+}
+
+function Test-EpsSupportQuerySenderWanted {
+    # PURE. Framework PRIVATE-SUPPORT-READ-1 v4 (point 1): does the Invardia Support app hold Storage Queue Data Message Sender
+    # on eps-support-query at the customer's recorded support level? From the read level up (read = the helper's 'metadata',
+    # troubleshoot, setup) -> $true; none / off -> $false (taken off); empty or an unknown word -> $null (doubt: left as it is)
+    param([AllowEmptyString()][string]$Level)
+    $lv = "$Level".Trim().ToLowerInvariant()
+    if ($lv -in 'read', 'metadata', 'troubleshoot', 'setup') { return $true }
+    if ($lv -in 'none', 'off') { return $false }
+    $null
+}
+
+function Remove-EpsSupportQuerySender {
+    # PRIVATE-SUPPORT-READ-1 v4: takes Message Sender on the queue -Scope off -PrincipalId (the Support app) - only an assignment
+    # made AT that scope, for that principal, with that one role (never an inherited one, another principal or another role).
+    # -> the number removed
+    param([Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][string]$PrincipalId)
+    $gone = 0
+    foreach ($a in @(@(Get-EpsArmList -Path "$Scope/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac))) {
+        $p = $a.properties
+        if (-not "$($a.id)" -or "$($p.principalId)" -ne $PrincipalId) { continue }
+        if ((("$($p.roleDefinitionId)") -split '/')[-1] -ne $script:EpsRole.QueueSender) { continue }
+        if ("$($p.scope)".TrimEnd('/') -ne $Scope.TrimEnd('/')) { continue }
+        [void](Invoke-EpsArm -Method DELETE -Path "$($a.id)" -ApiVersion $script:EpsApi.rbac); $gone++
+    }
+    $gone
 }
 
 function Grant-EpsAppRoles {
@@ -797,6 +906,91 @@ function Get-EpsUndeclaredAppRoles {
 
 function ConvertTo-EpsSqlSid([string]$AppId) { '0x' + (-join (([guid]$AppId).ToByteArray() | ForEach-Object { $_.ToString('X2') })) }
 
+function Get-EpsSqlAdminFallbackRefusal {
+    <#
+      PURE. SUPPORT-APP-DB-1 point 5 ("No path adds it back") + point 1 (never a member of the SQL admin group, never db_owner) and
+      SUPPORT-SQL-JIT-1 point 1 (2.1.122): when the SQL admin group could not be set up, a NEW server's Entra admin falls back to the
+      installing identity - allowed ONLY for a customer admin (a person). An APPLICATION installer is refused: the install's sign-in
+      accepts an application token only from the Invardia Support app (owner decision e05da3df, Test-EpsHandoffToken), so an
+      application installer is the Support app - made the server's admin it would hold a standing SQL admin no hand-back removes.
+      -> '' (allowed: a person) or the plain name of the refused identity.
+    #>
+    param($Person, [string]$SupportAppId = '')
+    if (-not $Person -or "$($Person.PrincipalType)" -notin 'Application', 'ServicePrincipal') { return '' }
+    $sup = "$SupportAppId".Trim().ToLowerInvariant(); $sid = "$($Person.Sid)".Trim().ToLowerInvariant()
+    if (-not $sup -or -not $sid -or $sid -eq $sup) { return "the Invardia Support app$(if ($sid) { " ($sid)" })" }
+    "an application ($sid), not a customer admin"
+}
+
+function Get-EpsSupportSqlStandingProof {
+    <#
+      SUPPORT-APP-DB-1 points 3 + 4 (framework; SUPPORT-SQL-JIT-1 point 1 and its "How to check"; 2.1.122): the END of an install
+      proves, READ ONLY, that the Invardia Support app holds NO standing SQL right:
+        1. it is not the SQL server's Entra admin (ARM);
+        2. it is not a member of the server's admin group - read from ITS side (checkMemberGroups, memberOf when refused);
+        3. it holds no PIM-for-Groups schedule on that group (member / owner, active / eligible - Get-EpsSupportAppPimSchedules);
+        4. its database user holds only the read-only role outside an open just-in-time grant - the database setup job's own read
+           (its line 'SUPPORT-APP-DB-1 database: ...', read through ARM from the install's Log Analytics, Read-EpsJobLogLines).
+      Nothing is changed or removed. A part that cannot be read says so ('could not be checked') - never 'ok'.
+      -> @{ State = ok | missing | unknown; Lines; Text }. Never throws. 2.1.122 walk-through S4: a 'missing' part reads 'found a standing SQL right'.
+    #>
+    param([Parameter(Mandatory)]$Ctx)
+    $n = $Ctx.Names
+    $parts = [System.Collections.Generic.List[object]]::new()
+    $add = { param($s, $t) $parts.Add(@{ State = $s; Text = "$t" }) }
+    $verdict = {
+        $st = if (@($parts | Where-Object { $_.State -eq 'missing' }).Count) { 'missing' } elseif (@($parts | Where-Object { $_.State -eq 'unknown' }).Count) { 'unknown' } else { 'ok' }
+        $first = @($parts | Where-Object { $_.State -eq $st })[0]
+        $head = switch ($st) { 'ok' { 'ok: the Invardia Support app holds no standing SQL right (read only, nothing changed)' } 'missing' { "found a standing SQL right: $($first.Text)" } default { "could not be checked: $($first.Text)" } }
+        @{ State = $st; Text = $head; Lines = @($parts | ForEach-Object { "$(if ($_.State -eq 'unknown') { 'could not be checked' } elseif ($_.State -eq 'missing') { 'found a standing SQL right' } else { $_.State }) - $($_.Text)" }) }
+    }
+    $one = { param($why) "$((("$why") -split "`n")[0])" }
+    $guid = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    $appId = "$($Ctx.SupportSeed.AppId)".Trim().ToLowerInvariant()
+    $sp = try {
+        if ($appId -match $guid) { @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$appId'&`$select=id,appId" -All)[0] }
+        else { $x = Find-EpsSupportAppPrincipal; if ($x) { $appId = "$($x.appId)".Trim().ToLowerInvariant() }; $x }
+    } catch { & $add 'unknown' "the Invardia Support app could not be looked up in the directory ($(& $one $_.Exception.Message))"; return (& $verdict) }
+    if (-not $sp -or "$($sp.id)" -notmatch $guid) { & $add 'ok' 'the Invardia Support app is not in this tenant - it holds no SQL right here'; return (& $verdict) }
+    # 1. the SQL server's Entra admin
+    $gid = ''
+    try {
+        $srv = Invoke-EpsArm -Path "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.Sql/servers/$($n.SqlServer)" -ApiVersion $script:EpsApi.sql -AllowNotFound
+        $a = if ($srv) { $srv.properties.administrators }
+        if (-not $a -or -not "$($a.sid)") { & $add 'unknown' "the SQL server $($n.SqlServer) names no Entra admin" }
+        elseif ("$($a.sid)".Trim().ToLowerInvariant() -in $appId, "$($sp.id)".ToLowerInvariant()) { & $add 'missing' "the Invardia Support app is the SQL server's Entra admin ($($a.login)) - a standing SQL admin; make the SQL admin group the server's admin (the customer's admin or Invardia support)" }
+        else {
+            & $add 'ok' "the SQL server's Entra admin is $($a.login)$(if ("$($a.principalType)") { " ($($a.principalType))" }), not the Invardia Support app"
+            # the admin group: a Group admin, or an older server's admin without a type that carries the group's name
+            $isGrp = "$($a.principalType)" -eq 'Group' -or (-not "$($a.principalType)" -and "$($a.login)" -in @("$($n.SqlAdminGroup)", "$($n.LegacySqlAdminGroup)", "$($Ctx.SqlAdminGroup.Name)" | Where-Object { $_ }))
+            if ($isGrp -and "$($a.sid)" -match $guid) { $gid = "$($a.sid)" }
+        }
+    } catch { & $add 'unknown' "the SQL server's Entra admin could not be read ($(& $one $_.Exception.Message))" }
+    if ($gid) {
+        # 2. the admin group's membership, from the Support app's side
+        try {
+            if (Test-EpsGroupMember -PrincipalId "$($sp.id)" -GroupId $gid) { & $add 'missing' "the Invardia Support app is a member of the SQL admin group ($gid) - a standing SQL admin outside a support session; Invardia support removes it (nothing is removed by this check)" }
+            else { & $add 'ok' 'the Invardia Support app is not a member of the SQL admin group (read from its own side)' }
+        } catch { & $add 'unknown' "the Support app's membership of the SQL admin group could not be read ($(& $one $_.Exception.Message))" }
+        # 3. its PIM-for-Groups schedules on that group
+        $pim = Get-EpsSupportAppPimSchedules -GroupIds @($gid) -SupportSpId "$($sp.id)"
+        & $add $(if (-not $pim.Checked) { 'unknown' } elseif (@($pim.Hits).Count) { 'missing' } else { 'ok' }) ("$($pim.Reason)" -replace '^(WARNING\s+)?SUPPORT-SQL-JIT-1:\s*', '')   # 2.1.122 walk-through: plain words, no rule id
+    }
+    # 4. the database user, as this run's database setup job read it
+    $ex = "$($Ctx.DbJobExecution)"
+    if ($ex -notmatch '^[A-Za-z0-9-]{1,100}$') { & $add 'unknown' "the Support app's database user was not read by this run (the database setup job $($n.DbInitJob) did not run in it) - the support access job reads it every 5 minutes and the heartbeat reports it" }
+    else {
+        $wait = if ($null -ne $Ctx.SupportProofLogWaitSeconds) { [int]$Ctx.SupportProofLogWaitSeconds } elseif ("$($Ctx.PollSeconds)" -eq '0') { 0 } else { 240 }
+        # 2.1.122 walk-through S4: one line before the wait, so a quiet minute is not taken for a hang
+        if ($wait -gt 0) { Write-Host "Checking the Invardia Support app's SQL rights (up to $([math]::Ceiling($wait / 60)) minutes)..." }
+        $jl = @(Read-EpsJobLogLines -Ctx $Ctx -Job $n.DbInitJob -Execution $ex -Match 'SUPPORT-APP-DB-1 database' -WaitSeconds $wait)
+        $hit = @($jl | ForEach-Object { if ("$_" -match 'SUPPORT-APP-DB-1 database: (ok|missing|unknown) - (.+)$') { @{ State = $Matches[1]; Text = $Matches[2].Trim() } } } | Where-Object { $_ })
+        if ($hit.Count) { & $add $hit[-1].State $hit[-1].Text }
+        else { & $add 'unknown' "the database setup job's line ($ex) has not reached Log Analytics ($($n.Logs)) yet - the support access job reads the database user every 5 minutes and the heartbeat reports it" }
+    }
+    & $verdict
+}
+
 function Get-EpsSqlUserScript {
     # A managed identity as a contained database user WITHOUT 'FROM EXTERNAL PROVIDER' (that makes SQL look the name up
     # in Graph as the server's identity - PIM found it fails): the user's SID is its app (client) id.
@@ -807,13 +1001,44 @@ function Get-EpsSqlUserScript {
     if ($Role -notmatch '^eps_[a-z]{2,20}$') { throw "unsafe role name '$Role'" }
     $sid = ConvertTo-EpsSqlSid $ClientId
     $q = "[$Name]"
+    # 2.1.96 (seen live on internal: "The login already has an account with the user name 'id-eps-worker'"; reviewers + owner
+    # 2026-12-06): a user with the SAME SID under ANOTHER name (made by hand or by an older setup) is ACCEPTED as this identity's
+    # user - never renamed (another admin's object), never a second user: only its role membership is made right below
+    # one variable per NAME AND ROLE (2.1.96 review: the engine identity is in the batch twice - eps_engine + eps_schedule - and
+    # one DECLARE per name failed the whole batch with SQL error 134 "variable already declared")
+    $v = '@u_' + ($Role -replace '^eps_', '') + '_' + ($Name -replace '-', '_'); if ($v.Length -gt 128) { $v = $v.Substring(0, 128) }
+    # 2.1.96 review N6: the hybrid worker's user name may be another admin's user (a server person's account named like it) -
+    # a user of that NAME with a DIFFERENT SID is never dropped for the worker: the setup refuses, naming the user. (The
+    # product's own identities - engine, schedule, web - keep the drop: a re-created identity of the same name gets a new SID.)
+    $conflict = if ($Role -eq 'eps_worker') { "IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$Name' AND sid <> $sid) THROW 50001, N'refused: the database user [$Name] already exists for ANOTHER identity (its SID is not the hybrid worker''s) - it may be another admin''s user, so it is not removed. Rename or remove it by hand, then run the setup again.', 1;" } else { "IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$Name' AND sid <> $sid) DROP USER $q;" }
     $lines = @(
-        "IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$Name' AND sid <> $sid) DROP USER $q;"
-        "IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$Name') CREATE USER $q WITH SID = $sid, TYPE = E;"
+        $conflict
+        "IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE sid = $sid) CREATE USER $q WITH SID = $sid, TYPE = E;"
         "IF IS_ROLEMEMBER('$Role', N'$Name') = 0 ALTER ROLE [$Role] ADD MEMBER $q;"
     )
     foreach ($r in 'db_owner', 'db_datareader', 'db_datawriter', 'db_ddladmin') { $lines += "IF IS_ROLEMEMBER('$r', N'$Name') = 1 ALTER ROLE [$r] DROP MEMBER $q;" }
+    # the same-SID user under another name: its role made right the same way (by its own name, quoted)
+    # EXEC takes only variables and literals (not QUOTENAME(...) inside its brackets - "Incorrect syntax near QUOTENAME", found
+    # by compiling the batch on internal with SET NOEXEC ON): the statement is built in its own variable first
+    $c = '@c' + $v.Substring(2); if ($c.Length -gt 128) { $c = $c.Substring(0, 128) }
+    $lines += "DECLARE $v sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = $sid AND name <> N'$Name'); DECLARE $c nvarchar(600);"
+    $lines += "IF $v IS NOT NULL AND IS_ROLEMEMBER('$Role', $v) = 0 BEGIN SET $c = N'ALTER ROLE [$Role] ADD MEMBER ' + QUOTENAME($v); EXEC ($c); END"
+    foreach ($r in 'db_owner', 'db_datareader', 'db_datawriter', 'db_ddladmin') { $lines += "IF $v IS NOT NULL AND IS_ROLEMEMBER('$r', $v) = 1 BEGIN SET $c = N'ALTER ROLE [$r] DROP MEMBER ' + QUOTENAME($v); EXEC ($c); END" }
     $lines -join "`n"
+}
+
+function Get-EpsSqlDropUserScript {
+    # 2.1.96: a database user removed by its NAME and - when its client id is known - by its SID too (a user with that SID under
+    # another name, made by hand or an older setup, goes as well)
+    param([Parameter(Mandatory)][string]$Name, [string]$ClientId)
+    if ($Name -notmatch '^[A-Za-z0-9-]{1,128}$') { throw "unsafe database user name '$Name'" }
+    $s = "IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$Name') DROP USER [$Name];"
+    if ("$ClientId" -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') {
+        $sid = ConvertTo-EpsSqlSid $ClientId; $v = '@d_' + ($Name -replace '-', '_')
+        $c = '@e' + $v.Substring(2)
+        $s += "`nDECLARE $v sysname = (SELECT TOP (1) name FROM sys.database_principals WHERE sid = $sid); DECLARE $c nvarchar(400); IF $v IS NOT NULL BEGIN SET $c = N'DROP USER ' + QUOTENAME($v); EXEC ($c); END"
+    }
+    $s
 }
 
 function Get-EpsGrantList {
@@ -865,6 +1090,19 @@ WHERE p.grantee_principal_id = DATABASE_PRINCIPAL_ID(N'$role') AND p.class = 1 A
 EXEC (@r_$role);
 "@)
         foreach ($x in $grants) { $lines.Add($x) }
+        # 2.1.96 review A-M4: a role's DENY list ("deny": SELECT(cols) / UPDATE(cols)) - issued AFTER its grants on every run, so a
+        # table-wide grant issued again never leaves the column open (a DENY wins over any grant)
+        $deny = $GrantList.roles[$role].deny
+        if ($deny) {
+            foreach ($t in $deny.Keys | Sort-Object) {
+                if ($t -notmatch '^[A-Za-z]{2,60}$') { throw "unsafe table name '$t'" }
+                foreach ($p in $deny[$t]) {
+                    $g = ConvertFrom-EpsGrantEntry $p
+                    if (-not $g -or $g.Permission -notin 'SELECT', 'UPDATE' -or -not $g.Columns.Count) { throw "deny '$p' on $t for $role is not SELECT(cols) / UPDATE(cols)" }
+                    $lines.Add("DENY $($g.Permission) ($(($g.Columns | ForEach-Object { "[$_]" }) -join ', ')) ON eps.$t TO [$role];")
+                }
+            }
+        }
     }
     $lines -join "`n"
 }
@@ -926,6 +1164,22 @@ function Invoke-EpsInstallStep {
         $nm = switch ($kind) { 'registry' { $Ctx.Names.Registry } 'sql' { $Ctx.Names.SqlServer } 'storage' { $Ctx.Names.Storage } 'keyvault' { $Ctx.Names.KeyVault } default { '' } }
         $adv = if ($kind -and $nm) { Get-EpsNameTakenAdvice -Kind $kind -Name "$nm" -Text "$($_.Exception.Message)" }
         if ($adv) { throw "$adv (Azure: $((("$($_.Exception.Message)") -split "`n")[0]))" }
+        # TLS-INSPECTION-1 (owner 2026-12-07): a step whose error looks like TLS inspection (Azure's image check "EOF",
+        # x509, a reset handshake) says the exact ask - allow 443 and exempt the hosts from inspection - after its own text
+        # (an EPS-WAITING message keeps its prefix), and puts the host on the end-of-run blocked list
+        $em = "$($_.Exception.Message)"
+        if ($em -notmatch 'TLS/SSL inspection|Your firewall inspects or drops TLS' -and (Get-Command Get-EpsTlsInspectionHint -ErrorAction SilentlyContinue)) {
+            $tls = Get-EpsTlsInspectionMatch -Text $em
+            if ($tls) {
+                $src = ''
+                if ($Ctx.Network.Private) {
+                    $role = if ($Id -in 'image', 'agentpool') { 'Endpoints' } else { 'Apps' }
+                    $src = try { Get-EpsSubnetSource -Ctx $Ctx -Role $role } catch { '' }
+                    if ($tls.Host -and $src) { Add-EpsBlocked -Ctx $Ctx -Source $src -Destination $tls.Host -Port 443 -Step $Id -Why $script:EpsTlsWhy }
+                }
+                throw "$em`n$(Get-EpsTlsInspectionHint -Text $em -Source $src -TrustLayerOn ("$($Ctx.CustomerTrustSwitch)" -ceq 'on'))"
+            }
+        }
         throw
     }
 }
@@ -937,10 +1191,11 @@ function Invoke-EpsInstallStepCore {
     $tags = @{ product = 'EntraPolicySuite'; version = $Ctx.Version }
     $priv = [bool]$Ctx.Network.Private   # NET-1: the private network install (the public install never sets it)
     $loadMi = {
-        foreach ($k in 'EngineIdentity', 'TickIdentity', 'WebIdentity', 'DbInitIdentity', 'UpdaterIdentity', 'SupportReadIdentity') {
+        foreach ($k in 'EngineIdentity', 'TickIdentity', 'WebIdentity', 'DbInitIdentity', 'UpdaterIdentity', 'SupportReadIdentity', 'LegacySupportReadIdentity') {
             if ($Ctx.Identities[$k]) { continue }   # only what this run does not know yet (a resume, an identity added by a newer release)
-            # SUP-02 (2.0.101): the support read identity is new - an install made before it has none until its identities step
-            $m = Invoke-EpsArm -Path "$rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n[$k])" -ApiVersion $script:EpsApi.mi -AllowNotFound:($k -eq 'SupportReadIdentity')
+            # the support query identity is new (an install made before 2.1.119 has none until its identities step); SUP-02's
+            # id-eps-support is only READ - never made again (kept where it is until the support query proved itself)
+            $m = Invoke-EpsArm -Path "$rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n[$k])" -ApiVersion $script:EpsApi.mi -AllowNotFound:($k -in 'SupportReadIdentity', 'LegacySupportReadIdentity')
             if (-not $m) { continue }
             $Ctx.Identities[$k] = @{ Id = $m.id; ClientId = $m.properties.clientId; PrincipalId = $m.properties.principalId }
         }
@@ -974,7 +1229,8 @@ function Invoke-EpsInstallStepCore {
             foreach ($k in $tags.Keys) { $t[$k] = $tags[$k] }
             # PRO-COMMUNITY-SAME (2026-11-11): the REAL edition (was 'community' for every install, Pro included); a re-run
             # with the Community launcher on a Pro install keeps 'pro' (as the update job's EPS_INSTALL_EDITION does below)
-            $t.edition = if ("$($Ctx.Edition)" -eq 'pro' -or "$($t['edition'])" -eq 'pro') { 'pro' } else { 'community' }; $t.hosting = 'ca'; $t.tenant = "$($Ctx.TenantId)"
+            # TRIAL-PARITY (2.1.93): the tag says 'trial' for a trial install (PIM's tag), kept by a re-run as 'pro' is
+            $t.edition = Resolve-EpsInstallEdition -Run "$($Ctx.Edition)" -Existing "$($t['edition'])"; $t.hosting = 'ca'; $t.tenant = "$($Ctx.TenantId)"
             $t.purpose = 'Entra Policy Suite: Conditional Access, user and device tagging, identity reporting'
             if ("$($Ctx.Ring)" -match '^([0-9]|10)$') { $t.ring = "r$($Ctx.Ring)" }
             if (-not $t.Contains('owner') -and "$($Ctx.Person.Upn)" -match '^[^\x00-\x1f<>%&\\?/]{1,200}$') { $t.owner = "$($Ctx.Person.Upn)" }
@@ -999,15 +1255,28 @@ function Invoke-EpsInstallStepCore {
                 $acrBody.properties.networkRuleBypassOptions = if ($old) { if ("$($old.properties.networkRuleBypassOptions)") { "$($old.properties.networkRuleBypassOptions)" } else { 'AzureServices' } } else { 'None' }
             }
             $acr = Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)" -ApiVersion $script:EpsApi.acr -Body $acrBody
-            foreach ($k in 'EngineIdentity', 'TickIdentity', 'WebIdentity', 'DbInitIdentity', 'UpdaterIdentity', 'SupportReadIdentity') { if (-not $Ctx.Identities[$k].PrincipalId) { continue }; Add-EpsRoleAssignment -Scope $acr.id -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.AcrPull)" -PrincipalId $Ctx.Identities[$k].PrincipalId }
+            foreach ($k in 'EngineIdentity', 'TickIdentity', 'WebIdentity', 'DbInitIdentity', 'UpdaterIdentity', 'SupportReadIdentity', 'LegacySupportReadIdentity') { if (-not $Ctx.Identities[$k].PrincipalId) { continue }; Add-EpsRoleAssignment -Scope $acr.id -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.AcrPull)" -PrincipalId $Ctx.Identities[$k].PrincipalId }
         }
         'image' {
+            $regId = "$rg/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)"
+            if ($priv) {
+                # IN-VNET-1 point 3 (resume): this version's image already built in the registry (its own run record, ARM) is
+                # not built again - the pool is not even started
+                $have = Find-EpsAcrBuiltImage -RegistryId $regId -ImageName "$($n.Image):$($Ctx.Version)"
+                if ($have) { $Ctx.ImageDigest = $have.Digest; return @{ Note = "$($n.Image):$($Ctx.Version) is already built in $($n.Registry) (run $($have.RunId), read through Azure Resource Manager) - not built again" } }
+            }
             $ctxFile = New-EpsBuildContext -SolutionRoot $Ctx.SolutionRoot
             try {
                 # private: the build runs on the pool INSIDE the network; the digest comes from the build's own run record
-                # (ARM), never from reading the registry afterwards - its data plane is closed then (PIM Setup-PimContainers)
-                $b = Invoke-EpsAcrBuild -RegistryId "$rg/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)" -ContextPath $ctxFile -DockerFile 'SOLUTIONS/EntraPolicySuite/tools/eps-engine/Dockerfile' -ImageName "$($n.Image):$($Ctx.Version)" -BuildArgs @{ EPS_CONTENT_HASH = $Ctx.Version } -PollSeconds ($Ctx.PollSeconds ?? 10) -AgentPoolName $(if ($priv) { $n.AgentPool } else { '' })
+                # (ARM), never from reading the registry afterwards - its data plane is closed then (PIM Setup-PimContainers).
+                # IN-VNET-1: this machine only uploads the build context to the registry's task storage (the upload URL ARM
+                # hands out) - it never reaches the registry's private names
+                $b = Invoke-EpsAcrBuild -RegistryId $regId -ContextPath $ctxFile -DockerFile 'SOLUTIONS/EntraPolicySuite/tools/eps-engine/Dockerfile' -ImageName "$($n.Image):$($Ctx.Version)" -BuildArgs (Get-EpsImageBuildArgs -Root $Ctx.SolutionRoot -Version "$($Ctx.Version)") -PollSeconds ($Ctx.PollSeconds ?? 10) -AgentPoolName $(if ($priv) { $n.AgentPool } else { '' })
                 $Ctx.ImageDigest = $b.Digest
+            } catch {
+                # IN-VNET-1 point 4: a build inside the network that could not reach a host - named with the pool's subnet as source
+                if ($priv) { $bs = Get-EpsSubnetSource -Ctx $Ctx -Role Endpoints; foreach ($x in @(Get-EpsBlockedFromText -Text "$($_.Exception.Message)")) { Add-EpsBlocked -Ctx $Ctx -Source "$bs (the build pool $($n.AgentPool))" -Destination $x.Host -Port $x.Port -Step 'image' -Why $x.Why } }
+                throw
             } finally { Remove-Item -LiteralPath $ctxFile -ErrorAction SilentlyContinue }
         }
         'sql' {
@@ -1030,6 +1299,11 @@ function Invoke-EpsInstallStepCore {
             } elseif ($Ctx.SqlAdminGroup) {
                 @{ administratorType = 'ActiveDirectory'; azureADOnlyAuthentication = $true; principalType = 'Group'; login = $Ctx.SqlAdminGroup.Name; sid = $Ctx.SqlAdminGroup.ObjectId; tenantId = $Ctx.TenantId }
             } else {
+                # SUPPORT-APP-DB-1 point 5 (2.1.122): this fallback is for a customer admin (a person) only - the Invardia Support
+                # app is never made the SQL server's admin (no hand-back would take that away); stopped with the customer's step
+                $who = Get-EpsSqlAdminFallbackRefusal -Person $Ctx.Person -SupportAppId "$($Ctx.SupportSeed.AppId)"
+                # 2.1.122 walk-through S5: another team (the customer) must act = a WAITING stop, exit 10 (EPS-WAITING, as the network stops)
+                if ($who) { throw "EPS-WAITING: the SQL admin group could not be set up$(if ($Ctx.DbJob -and "$($Ctx.DbJob.Why)") { " ($($Ctx.DbJob.Why))" }), and this install runs as $who - it is never made the SQL server's admin. Nothing was created for SQL. The customer's step: create the security group $($n.SqlAdminGroup) (role-assignable), or name your own group with -SqlAdminGroupId; or run the install as a customer admin (a person, who then becomes the server's admin)." }
                 @{ administratorType = 'ActiveDirectory'; azureADOnlyAuthentication = $true; principalType = $(if ($Ctx.Person.PrincipalType) { $Ctx.Person.PrincipalType } else { 'User' })
                    login = $Ctx.Person.Upn; sid = $(if ($Ctx.Person.Sid) { $Ctx.Person.Sid } else { $Ctx.Person.ObjectId }); tenantId = $Ctx.TenantId }
             }
@@ -1102,12 +1376,31 @@ function Invoke-EpsInstallStepCore {
             # WEBAPP-ONDEMAND-1 (2.1.89): -WebAppAlwaysOn becomes the setting (the update job applies it from then on); without
             # the switch nothing is written - the setting keeps what it has (default false = on demand)
             $wset = Get-EpsInstallSettingSeed -Ctx $Ctx
+            # IN-VNET-1 (owner 2026-12-07): a PRIVATE install sets up its database ONLY inside the network, through the job -
+            # never as the signed-in person from this machine (its SQL answers only through the private endpoint)
+            if ($priv -and -not $mode.Use) { throw "a private install sets up its database only INSIDE the network, through the job $($n.DbInitJob) (it signs in as $($n.DbInitIdentity), a member of the SQL server's admin group) - never from this machine; that job cannot be used here: $($mode.Why). Make a group that holds $($n.DbInitIdentity) the SQL server's Entra admin (on a new server: -SqlAdminGroupId, or let the install make $($n.SqlAdminGroup)), then run the same command again - it resumes here" }
             if ($mode.Use) {
                 $dbArgs = @{ Ctx = $Ctx; SuperAdmin = $sa; SupportSeed = $Ctx.SupportSeed; DropSignin = $true }
                 if ($wset.Count) { $dbArgs.Settings = $wset; $dbArgs.By = "$(if ($Ctx.Person.Upn) { $Ctx.Person.Upn } else { 'the install' })" }
-                $j = Invoke-EpsDbInitJob @dbArgs   # 2.1.40: the install makes the web app with Microsoft's built-in sign-in - no front
+                $j = try { Invoke-EpsDbInitJob @dbArgs }   # 2.1.40: the install makes the web app with Microsoft's built-in sign-in - no front
+                catch {
+                    $dm = "$($_.Exception.Message)"
+                    # IN-VNET-1 point 4: the job's own lines (ARM -> Log Analytics) name what it could not reach - source the apps subnet
+                    if ($priv -and $dm -match "\(($([regex]::Escape($n.DbInitJob))-[A-Za-z0-9-]+)\)") {
+                        $dl = @(Read-EpsJobLogLines -Ctx $Ctx -Job $n.DbInitJob -Execution $Matches[1] -WaitSeconds ($Ctx.JobLogWaitSeconds ?? 300))
+                        $bs = Get-EpsSubnetSource -Ctx $Ctx -Role Apps
+                        foreach ($x in @(Get-EpsBlockedFromText -Text ($dl -join "`n") -DefaultHost "$($n.SqlServer).database.windows.net" -DefaultPort 1433 -DefaultWhen '(?i)SQL could not be reached|network-related|error: (26|35|40)|Connection Timeout Expired|actively refused')) { Add-EpsBlocked -Ctx $Ctx -Source $bs -Destination $x.Host -Port $x.Port -Step 'database' -Why $x.Why }
+                        if ($dl.Count) { throw "$dm`nIts lines (read through Azure Resource Manager):`n$(@($dl | Select-Object -Last 15 | ForEach-Object { "  $_" }) -join "`n")" }
+                    }
+                    throw
+                }
+                # SUPPORT-APP-DB-1 (2.1.122): the install's end reads this execution's line on the Support app's database user
+                $Ctx.DbJobExecution = "$($j.Execution)"
                 # OPEN-01: the support-access job (every 5 min, as the same identity) - only where the setup job can run
                 $sj = Get-EpsSupportJobBody -Ctx $Ctx -Image "$($n.Registry).azurecr.io/$($n.Image):$($Ctx.Version)"
+                # 2.1.124: the re-put keeps the job's invardia-* tags (invardia-code-version moves to this version)
+                $sjHad = try { Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($sj.Name)" -ApiVersion $script:EpsApi.acajob -AllowNotFound } catch { $null }
+                $sj.Body = Merge-EpsKeptIuTags -Body $sj.Body -Existing $sjHad
                 [void](Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.App/jobs/$($sj.Name)" -ApiVersion $script:EpsApi.acajob -Body $sj.Body)
                 return @{ Note = "the job $($n.DbInitJob) ($($j.Execution)) read every principal back after $($j.Seconds) s - no SQL right for you; $($sj.Name) applies the support consent every 5 min" }
             }
@@ -1119,6 +1412,11 @@ function Invoke-EpsInstallStepCore {
             if ($sa) { $sqlText += "`n" + (Get-EpsFirstSuperAdminSql -Upn $sa.Upn -ObjectId $sa.ObjectId) }
             if ($wset.Count) { $sqlText += "`n" + (Get-EpsDbInitSettingsSql -Settings $wset -By "$(if ($Ctx.Person.Upn) { $Ctx.Person.Upn } else { 'the install' })") }
             Invoke-EpsSetupSql -Ctx $Ctx -Script $sqlText
+            # PRIVATE-SUPPORT-READ-1 v2 (2.1.118): the support query's schema, journal, views and read identity - batch by batch
+            # (the helper's journal script stops at its first error); the read-back runs with the database setup job
+            if ("$($Ctx.Identities.SupportReadIdentity.ClientId)" -match '^[0-9a-fA-F-]{36}$') {
+                foreach ($b in @(Get-EpsSupportQueryDeployPlan -ClientId "$($Ctx.Identities.SupportReadIdentity.ClientId)" -SolutionRoot $Ctx.SolutionRoot)) { Invoke-EpsSetupSql -Ctx $Ctx -Script $b.Sql }
+            }
             return @{ Note = "as you, the server's admin - $($mode.Why)" }
         }
         'environment' {
@@ -1155,25 +1453,40 @@ function Invoke-EpsInstallStepCore {
             $sw = [Diagnostics.Stopwatch]::StartNew()
             do { $sa = Invoke-EpsArm -Path $st -ApiVersion $script:EpsApi.st; if ("$($sa.properties.provisioningState)" -eq 'Succeeded') { break }; Start-Sleep -Seconds ($Ctx.PollSeconds ?? 5) } while ($sw.Elapsed.TotalSeconds -lt 300)
             if ($sa.properties.allowSharedKeyAccess -ne $false) { throw "the storage account $($n.Storage) allows shared keys - refused (Entra only)" }
-            # SUP-02 (2.0.101): the support read job's own queue - id-eps-support reads + deletes it (and KEDA counts with it);
-            # the Invardia Support app may ONLY send to it, and only when the customer gave the install its id (-SupportAppId)
+            # PRIVATE-SUPPORT-READ-1 v2 (owner decision 15f4b90b, 2.1.118): the support query job's own queue eps-support-query -
+            # id-eps-support-read holds Message Processor (read + delete the request) AND Reader (KEDA counts the queue with it)
+            # on THIS queue only; the Invardia Support app may ONLY send to it (Message Sender), and only when the customer gave
+            # the install its id (-SupportAppId). No ARM right on the job for anyone.
+            # PRIVATE-SUPPORT-READ-1 v4 (2.1.122): the Sender follows the support level - given from read (the helper's
+            # 'metadata') up, taken off at none (Test-EpsSupportQuerySenderWanted)
             if ($Ctx.Identities.SupportReadIdentity.PrincipalId) {
-            $sq = "$st/queueServices/default/queues/$(Get-EpsJobQueueName 'caj-eps-supportread')"
+            $sq = "$st/queueServices/default/queues/$(Get-EpsJobQueueName 'caj-eps-support-query')"
             [void](Invoke-EpsArm -Method PUT -Path $sq -ApiVersion $script:EpsApi.st -Body @{ properties = @{} })
             Add-EpsRoleAssignment -Scope $sq -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueProcessor)" -PrincipalId $Ctx.Identities.SupportReadIdentity.PrincipalId
             Add-EpsRoleAssignment -Scope $sq -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueReader)" -PrincipalId $Ctx.Identities.SupportReadIdentity.PrincipalId
             if ($Ctx.SupportSeed -and "$($Ctx.SupportSeed.AppId)" -match '^[0-9a-f-]{36}$') {
                 $ssp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($Ctx.SupportSeed.AppId)'&`$select=id" -All)[0]
-                if ($ssp.id) { Add-EpsRoleAssignment -Scope $sq -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueSender)" -PrincipalId "$($ssp.id)" }
-                else { Write-Host "  note     the Invardia Support app is not in this tenant - it cannot ask for a support read until it is" -ForegroundColor Yellow }
+                $sqSend = Test-EpsSupportQuerySenderWanted -Level "$($Ctx.SupportSeed.Level)"
+                if ($ssp.id -and $sqSend -eq $true) { Add-EpsRoleAssignment -Scope $sq -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueSender)" -PrincipalId "$($ssp.id)" }
+                elseif ($ssp.id -and $sqSend -eq $false) { if (Remove-EpsSupportQuerySender -Scope $sq -PrincipalId "$($ssp.id)") { Write-Host "  note     support access none: the Invardia Support app's Message Sender on the support query queue removed" -ForegroundColor Yellow } }
+                elseif (-not $ssp.id) { Write-Host "  note     the Invardia Support app is not in this tenant - it cannot ask for a support read until it is" -ForegroundColor Yellow }
             }
+            }
+            # SUP-02 (2.0.101): its queue's rights are kept where the queue still is (until the support query proved itself, 2.1.119)
+            $oq = "$st/queueServices/default/queues/$(Get-EpsJobQueueName 'caj-eps-supportread')"
+            if ($Ctx.Identities.LegacySupportReadIdentity.PrincipalId -and (Invoke-EpsArm -Path $oq -ApiVersion $script:EpsApi.st -AllowNotFound)) {
+                Add-EpsRoleAssignment -Scope $oq -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueProcessor)" -PrincipalId $Ctx.Identities.LegacySupportReadIdentity.PrincipalId
+                Add-EpsRoleAssignment -Scope $oq -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueReader)" -PrincipalId $Ctx.Identities.LegacySupportReadIdentity.PrincipalId
             }
             foreach ($d in Get-EpsDefaultJobSchedule | Where-Object Implemented) {
                 $qp = "$st/queueServices/default/queues/$(Get-EpsJobQueueName $d.AcaJobName)"
                 [void](Invoke-EpsArm -Method PUT -Path $qp -ApiVersion $script:EpsApi.st -Body @{ properties = @{} })
-                Add-EpsRoleAssignment -Scope $qp -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueSender)" -PrincipalId $Ctx.Identities.TickIdentity.PrincipalId
-                Add-EpsRoleAssignment -Scope $qp -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueProcessor)" -PrincipalId $Ctx.Identities.EngineIdentity.PrincipalId
-                Add-EpsRoleAssignment -Scope $qp -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueReader)" -PrincipalId $Ctx.Identities.EngineIdentity.PrincipalId
+                # the scheduler's Sender and the reader's Processor + Reader from ONE table (Get-EpsJobQueueGrants): the engine
+                # on a work job's queue, id-eps-updater on the update job's own queue (2.1.120, owner decision d9d532f5: the
+                # engine keeps Sender only there)
+                foreach ($w in @(Get-EpsJobQueueGrants -Job "$($d.Job)" -Principals @{ TickIdentity = "$($Ctx.Identities.TickIdentity.PrincipalId)"; EngineIdentity = "$($Ctx.Identities.EngineIdentity.PrincipalId)"; UpdaterIdentity = "$($Ctx.Identities.UpdaterIdentity.PrincipalId)" })) {
+                    Add-EpsRoleAssignment -Scope $qp -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole[$w.Role])" -PrincipalId $w.Principal
+                }
                 # FAST-START (owner 2026-11-09 "Web may send a wake-up"): the web identity may SEND to the wake queue - nothing else
                 if ($d.Job -eq 'Wake' -and $Ctx.Identities.WebIdentity.PrincipalId) { Add-EpsRoleAssignment -Scope $qp -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueSender)" -PrincipalId $Ctx.Identities.WebIdentity.PrincipalId }
             }
@@ -1197,10 +1510,12 @@ function Invoke-EpsInstallStepCore {
                 if ("$($old.value)" -match '^([0-9]|10)$') { $Ctx.Ring = "$($old.value)" }
             }
             # INSTALL-PRO: a re-run with the Community launcher keeps a Pro install Pro (the update job's EPS_INSTALL_EDITION)
+            # TRIAL-PARITY (2.1.93): ... and a trial install a trial (or Pro, when this run says -Edition Pro) - Resolve-EpsInstallEdition
             if ("$($Ctx.Edition)" -ne 'pro') {
                 # the update job's Azure name differs per install (caj-eps-updater on 2.0.55+ and after -RenameJobs): map its key
                 $upj = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$(Get-EpsAcaJobResourceName -Names $n -Key @(Get-EpsDefaultJobSchedule | Where-Object Job -eq 'Update')[0].AcaJobName)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
-                if (@(@($upj.properties.template.containers | ForEach-Object { $_.env }) | Where-Object { $_.name -eq 'EPS_INSTALL_EDITION' -and "$($_.value)" -eq 'pro' }).Count) { $Ctx.Edition = 'pro' }
+                $oldEd = @(@($upj.properties.template.containers | ForEach-Object { $_.env }) | Where-Object { $_.name -eq 'EPS_INSTALL_EDITION' } | ForEach-Object { "$($_.value)" })[0]
+                $Ctx.Edition = Resolve-EpsInstallEdition -Run "$($Ctx.Edition)" -Existing "$oldEd"
             }
             # opt-in: a re-run keeps the yes this install's user gave (EPS_CONNECT_INVARDIA on the update job); never adds one;
             # an explicit -ConnectToInvardia no takes it back
@@ -1213,20 +1528,31 @@ function Invoke-EpsInstallStepCore {
             $upj3 = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$(Get-EpsAcaJobResourceName -Names $n -Key @(Get-EpsDefaultJobSchedule | Where-Object Job -eq 'Update')[0].AcaJobName)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
             $sw = Get-EpsImagePruneSwitch -Job $upj3
             if ($sw) { $Ctx.ImagePruneSwitch = $sw }
+            # CUSTOMER-TRUST-LAYER-1 (2.1.111): the customer trust setting on the update job is kept, and while it is on every job
+            # body carries the layer (a re-run never drops it); off = the bodies are exactly as before
+            if (Get-EpsCustomerTrustSwitch -Job $upj3) { $Ctx.CustomerTrustSwitch = 'on' }
             # the jobs on 2025-01-01: the first version that takes an identity on a scale rule (2.0.9, S4)
+            # 2.1.119: SUP-02's job is re-put only where it still is (kept until the support query proved itself)
+            $Ctx.KeepLegacySupportRead = [bool]($Ctx.Identities.LegacySupportReadIdentity.Id -and (Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($n.LegacySupportReadJob)" -ApiVersion $script:EpsApi.acajob -AllowNotFound))
             foreach ($j in Get-EpsJobBodies -Ctx $Ctx -Image $image) {
                 # public -> private: a job cannot move to another environment - one in the old environment is deleted and
                 # re-created in the new one (same name, identity, queue and database; a queued message waits for it)
                 if ($priv) { Remove-EpsAppInOtherEnvironment -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -EnvironmentId $j.Body.properties.environmentId }
                 # 2.1.89 (WEBAPP-ALWAYSON-APPLY-1): a re-run keeps the running job's tags and never lowers its size
                 $curJob = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
-                [void](Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -ApiVersion $script:EpsApi.acajob -Body (Merge-EpsKeptJobBody -Body $j.Body -Existing $curJob))
+                $kept = Merge-EpsKeptJobBody -Body $j.Body -Existing $curJob
+                # (2.1.115, CUSTOMER-TRUST-LAYER-1 v4 point 13: the UPDATE job keeps its own copy - the value route, no Key Vault reference)
+                if ("$($Ctx.CustomerTrustSwitch)" -ceq 'on' -and $j.Name -ceq (Get-EpsCustomerTrustUpdateJobName -Names $n)) { $kuj = Add-EpsCustomerTrustKeepUpdateJob -Body $kept -Existing $curJob -JobPath "$rg/providers/Microsoft.App/jobs/$($j.Name)" -VaultName $n.KeyVault; $kept = $kuj.Body; if ($kuj.Line) { Write-Host "  $($kuj.Line)" -ForegroundColor $(if ($kuj.Line -like 'WARNING*') { 'Yellow' } else { 'Gray' }) } }
+                elseif ("$($Ctx.CustomerTrustSwitch)" -ceq 'on') { $kept = Add-EpsCustomerTrustToBody -Body $kept -VaultName $n.KeyVault }
+                [void](Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.App/jobs/$($j.Name)" -ApiVersion $script:EpsApi.acajob -Body $kept)
             }
+            # 2.1.119 (Invardia's plan): SUP-02's job caj-eps-supportread is KEPT (re-put above where it is) until the support query
+            # proved itself; only the UPDATER removes it then (Invoke-EpsSupportQueryConverge) - the install never does
             # UPDATER-1 phase 2: the updater identity (only on the update job) may roll this install - Contributor on ITS
             # resource group, nothing wider; read back
             $up = $Ctx.Identities.UpdaterIdentity.PrincipalId
             Invoke-EpsWithRetry { Add-EpsRoleAssignment -Scope $rg -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.Contributor)" -PrincipalId $up }
-            $has = @((Invoke-EpsArm -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac).value | Where-Object { $_.properties.principalId -eq $up -and "$($_.properties.roleDefinitionId)" -like "*/roleDefinitions/$($script:EpsRole.Contributor)" })
+            $has = @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac) | Where-Object { $_.properties.principalId -eq $up -and "$($_.properties.roleDefinitionId)" -like "*/roleDefinitions/$($script:EpsRole.Contributor)" })
             if (-not $has.Count) { throw "$($n.UpdaterIdentity) does not hold Contributor on $($n.ResourceGroup) after the grant" }
         }
         'jobstarter' {
@@ -1237,10 +1563,15 @@ function Invoke-EpsInstallStepCore {
             & $loadMi
             $defName = Get-EpsGuidFrom "$rg|eps-job-starter"
             $tick = $Ctx.Identities.TickIdentity.PrincipalId
-            $all = @((Invoke-EpsArm -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac).value)
-            foreach ($a in $all | Where-Object { "$($_.properties.roleDefinitionId)" -like "*/roleDefinitions/$defName" }) { [void](Invoke-EpsArm -Method DELETE -Path $a.id -ApiVersion $script:EpsApi.rbac -AllowNotFound) }
-            [void](Invoke-EpsArm -Method DELETE -Path "$rg/providers/Microsoft.Authorization/roleDefinitions/$defName" -ApiVersion $script:EpsApi.rbac -AllowNotFound)
-            $left = @((Invoke-EpsArm -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac).value | Where-Object { $_.properties.principalId -eq $tick -and "$($_.properties.scope)" -eq $rg })
+            # IN-VNET-1 point 3 (a re-run deletes nothing that is not there): the old role is READ first and removed only when an
+            # older install still has it - a new install / a resume sends no DELETE at all
+            $defPath = "$rg/providers/Microsoft.Authorization/roleDefinitions/$defName"
+            if (Invoke-EpsArm -Path $defPath -ApiVersion $script:EpsApi.rbac -AllowNotFound) {
+                $all = @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac))
+                foreach ($a in $all | Where-Object { "$($_.properties.roleDefinitionId)" -like "*/roleDefinitions/$defName" }) { [void](Invoke-EpsArm -Method DELETE -Path $a.id -ApiVersion $script:EpsApi.rbac -AllowNotFound) }
+                [void](Invoke-EpsArm -Method DELETE -Path $defPath -ApiVersion $script:EpsApi.rbac -AllowNotFound)
+            }
+            $left = @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac) | Where-Object { $_.properties.principalId -eq $tick -and "$($_.properties.scope)" -eq $rg })
             if ($left.Count) { throw "the tick still holds $($left.Count) role assignment(s) on $($n.ResourceGroup) - it must hold none (S4)" }
         }
         'graph'    {
@@ -1248,10 +1579,19 @@ function Invoke-EpsInstallStepCore {
             # SEC-02-GRAPH (owner e48f195e, 2.0.99): the READ rights above first (granted + read back), THEN each write right
             # only while a feature that writes is on - granted when needed, KEPT when not (RIGHTS-1.7 option A), left as it is when
             # the settings cannot be read (never on a guess). A database this run created has every feature off.
+            # SUPERSEDED 2.1.103 DEFAULTS-ON-1 (owner 2026-12-07): a database this run created has its features at their DEFAULTS -
+            # user tagging, the tamper monitor (its auto-restore) and device tagging are ON, so both write rights are needed; the stale
+            # identity clean-up's disable stays off (not set)
             $wn = $null
-            if ($Ctx.NewDatabase -eq $true -and (Get-Command Get-EpsGraphWriteNeed -ErrorAction SilentlyContinue)) { $wn = Get-EpsGraphWriteNeed -Row ([pscustomobject]@{ UserTagging = 'false'; TamperMonitor = 'false'; DeviceTagging = 'false' }) }
+            # 2.1.105 (owner DEFAULTS-ON-1 "new inst always starts in preview, newer apply"): a new database's tagging runs in
+            # Preview, which writes nothing - so no tagging write right until an admin chooses Apply (the setting's
+            # WRITE-RIGHT-BEFORE-SAVE-1 step then offers the grant); the tamper monitor's automatic restore is on by default at a
+            # new install and writes users, so User.ReadWrite.All is still needed for it; Device.ReadWrite.All is not
+            if ($Ctx.NewDatabase -eq $true -and (Get-Command Get-EpsGraphWriteNeed -ErrorAction SilentlyContinue)) { $wn = Get-EpsGraphWriteNeed -Row ([pscustomobject]@{ UserTagging = 'true'; UserTaggingMode = 'Preview'; TamperMonitor = 'true'; TamperAutoRestore = 'true'; DeviceTagging = 'true'; DeviceTaggingMode = 'Preview' }) }
             # 2.1.82 HWLAB-2-3: where the database is administered through the setup job's group (SEC-08), the signed-in person holds
             # NO SQL login - the read as that person is refused every time (8 tries, ~3 min). Said plainly at once, nothing changed
+            # IN-VNET-1: a private install reads no setting from this machine (its database answers only inside the network)
+            elseif ($priv -and (Get-Command Get-EpsGraphWriteNeed -ErrorAction SilentlyContinue)) { $wn = @{ Known = $false; Roles = @{}; Why = (Get-EpsPrivateNoSqlWhy) } }
             elseif ((Test-EpsSetupSqlAsPersonRefused -Ctx $Ctx) -and (Get-Command Get-EpsGraphWriteNeed -ErrorAction SilentlyContinue)) { $wn = @{ Known = $false; Roles = @{}; Why = (Get-EpsSetupSqlAsPersonWhy -Ctx $Ctx) } }
             elseif (Get-Command Get-EpsGraphWriteNeed -ErrorAction SilentlyContinue) {
                 try {
@@ -1293,7 +1633,9 @@ function Invoke-EpsInstallStepCore {
             # nothing changes on a guess.
             $need = $null
             # SEC-08: a database this run CREATED has every feature off - known without a SQL read (the person may hold no SQL right)
-            if ($Ctx.NewDatabase -eq $true) { $need = @{ Known = $true; Needed = $false; Why = 'a new database: every feature is off' } }
+            # SUPERSEDED 2.1.103 DEFAULTS-ON-1: a new database has user tagging and the identity report ON by default - the role is needed
+            if ($Ctx.NewDatabase -eq $true) { $need = @{ Known = $true; Needed = $true; Why = 'a new database: user tagging and the identity report are on by default' } }
+            elseif ($priv) { $need = @{ Known = $false; Needed = $false; Why = (Get-EpsPrivateNoSqlWhy) } }   # IN-VNET-1
             elseif ((Test-EpsSetupSqlAsPersonRefused -Ctx $Ctx) -and (Get-Command Get-EpsExchangeNeed -ErrorAction SilentlyContinue)) { $need = @{ Known = $false; Needed = $false; Why = (Get-EpsSetupSqlAsPersonWhy -Ctx $Ctx) } }   # (2.1.82 HWLAB-2-3)
             elseif (Get-Command Get-EpsExchangeNeed -ErrorAction SilentlyContinue) {
                 try {
@@ -1334,6 +1676,20 @@ function Invoke-EpsInstallStepCore {
             # SECAUDIT-1a (Invardia 2026-11-07): the registration's last write of the run is done - the updater becomes its owner,
             # the calling app (the Support app) leaves it; each read back, shown at the end of the run
             $Ctx.OwnerLines = @(Invoke-EpsRegistrationOwnerHandoff -Ctx $Ctx)
+            # CUSTOMER-TRUST-LAYER-1 (2.1.111): while the customer trust setting is on (the update job's), the layer is put back on
+            # every job and the web app this run wrote, each read back (Invoke-EpsCustomerTrustConverge); off = nothing read or written
+            $ctUp = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$(Get-EpsAcaJobResourceName -Names $n -Key @(Get-EpsDefaultJobSchedule | Where-Object Job -eq 'Update')[0].AcaJobName)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
+            if (Get-EpsCustomerTrustSwitch -Job $ctUp) {
+                $ct = Invoke-EpsCustomerTrustConverge -TenantId $Ctx.TenantId -SubscriptionId $Ctx.SubscriptionId -ResourceGroup $n.ResourceGroup -On $true -Names $n -PollSeconds ($Ctx.PollSeconds ?? 15)
+                foreach ($l in $ct.Lines) { Write-Host "  customer trust layer: $l" -ForegroundColor $(if ($l -like 'WARNING*') { 'Yellow' } else { 'Gray' }) }
+            }
+            # SHARED-IMAGE-JOB-MERGE-1 (2.1.123, SEC-LANE-1): Invardia's shared image-update job caj-eps-image-patch - made here (the
+            # jobs, the Key Vault and the web app are there now) and kept by every updater run; the tags it groups by on every job
+            # and the web app. As the person running the install; the job itself runs as the update identity (its existing
+            # rights). A Community install without its yes to Invardia gets no job. Never stops the install.
+            $iuStage = if ("$($Ctx.Ring)" -match '^\d{1,2}$') { ConvertTo-EpsIuStage "$($Ctx.Ring)" } else { '' }
+            $iu = Invoke-EpsImageUpdateConverge -TenantId $Ctx.TenantId -SubscriptionId $Ctx.SubscriptionId -ResourceGroup $n.ResourceGroup -Stage $iuStage -SelfKey (@(Get-EpsDefaultJobSchedule | Where-Object Job -eq 'Update')[0].AcaJobName) -NoPhase
+            foreach ($l in $iu.Lines) { Write-Host "  $l" -ForegroundColor $(if ($l -like 'WARNING*') { 'Yellow' } else { 'Gray' }) }
         }
         # NET-1, the private network install's own steps (EPS-InstallNetwork.ps1)
         'network'          { Invoke-EpsNetworkStep -Ctx $Ctx }
@@ -1345,7 +1701,7 @@ function Invoke-EpsInstallStepCore {
         'environmentdns'   { Invoke-EpsEnvironmentDnsStep -Ctx $Ctx }
         'hub'              { [void](Invoke-EpsHubStep -Ctx $Ctx) }
         'handoff'          { & $loadMi; Invoke-EpsHandoffStep -Ctx $Ctx }
-        'dnscheck'         { [void](Invoke-EpsDnsCheckStep -Ctx $Ctx) }
+        'dnscheck'         { $dc = Invoke-EpsDnsCheckStep -Ctx $Ctx; return @{ Note = $dc.Note } }
         'agentpool'        { Invoke-EpsAgentPoolStep -Ctx $Ctx }
         'insidecheck'      { & $loadMi; & $loadWeb; [void](Invoke-EpsInsideCheckStep -Ctx $Ctx) }
         'retireoldenv'     { & $loadWeb; [void](Invoke-EpsRetireOldEnvStep -Ctx $Ctx) }
@@ -1385,6 +1741,10 @@ function Test-EpsSetupSqlAsPersonRefused {
     param([Parameter(Mandatory)]$Ctx)
     [bool]($Ctx.DbJob -and $Ctx.DbJob.Use -and -not $global:EPS_SetupSqlOverride)
 }
+function Get-EpsPrivateNoSqlWhy {
+    # IN-VNET-1 (owner 2026-12-07): why a private install's graph / exchange steps read no setting
+    'a private install reads no setting from the machine that runs it (its database answers only inside the network), so these rights are left as they are - nothing is granted or removed on a guess'
+}
 function Get-EpsSetupSqlAsPersonWhy {
     param([Parameter(Mandatory)]$Ctx)
     "the settings are read only by the database setup job's identity - you hold no SQL right on this database (its admin is the group $(if ($Ctx.SqlAdminGroup -and $Ctx.SqlAdminGroup.Name) { $Ctx.SqlAdminGroup.Name } else { $Ctx.Names.SqlAdminGroup }), by design), so the write rights are left as they are"
@@ -1395,7 +1755,10 @@ function Invoke-EpsSetupSql {
     # machine is opened when the first login is refused with its address, and closed again on every way out.
     param([Parameter(Mandatory)]$Ctx, [string]$Script, [switch]$Schema, [switch]$Rows)
     $n = $Ctx.Names
-    $cs = "Server=tcp:$($n.SqlServer).database.windows.net,1433;Database=$($n.Database);Encrypt=True;TrustServerCertificate=False;Connection Timeout=30"
+    # IN-VNET-1 (owner 2026-12-07): a PRIVATE install never runs SQL from the machine that runs it - not as the person, not
+    # through a handed-in runner; its database steps run inside the network (the job caj-eps-dbinit, started through ARM)
+    if ($Ctx.Network -and $Ctx.Network.Private) { throw "a private install never runs SQL from this machine: its database steps run INSIDE the network, in the job $($n.DbInitJob), started and read back through Azure Resource Manager" }
+    $cs ="Server=tcp:$($n.SqlServer).database.windows.net,1433;Database=$($n.Database);Encrypt=True;TrustServerCertificate=False;Connection Timeout=30"
     # $global:EPS_SetupSqlOverride = { param($Ctx, $Script, $Schema) }: who runs the SQL - a test, or the Invardia Support
     # app's audited Invoke-InvardiaSupportSql. The firewall rule and the retries below apply to it as well.
     # -Rows: a query whose rows come back (the Azure Monitor deploy reads the product's settings)
@@ -1483,6 +1846,9 @@ function Invoke-EpsInstall {
     $Ctx.Completed = $done   # the steps that gate on an earlier one (lockdown, retireoldenv: only after the inside check) read it
     foreach ($s in Get-EpsInstallSteps -Private:([bool]$Ctx.Network.Private)) {
         if ($done.Contains($s.Id)) { & $OnStep @{ Step = $s; State = 'skipped'; Message = 'already done (resume)' }; continue }
+        # IN-VNET-1 point 3: a private-network step whose whole result Azure already shows (read back through ARM) is skipped -
+        # never made again - also without a journal (another machine, a newer version, the Invardia Support app)
+        if ($Ctx.Network.Private -and (Test-EpsPrivateStepInAzure -Id $s.Id -Ctx $Ctx)) { $done.Add($s.Id); & $OnStep @{ Step = $s; State = 'skipped'; Message = 'exists in Azure (read back) - not made again (resume)'; Completed = @($done) }; continue }
         $t = Test-EpsInstallStep -Id $s.Id -Ctx $Ctx
         if ($WhatIf) { & $OnStep @{ Step = $s; State = 'plan'; Message = "$($t.Action): $($t.Detail)" }; continue }
         & $OnStep @{ Step = $s; State = 'running'; Message = "$($t.Action): $($t.Detail)" }
@@ -1498,6 +1864,15 @@ function Invoke-EpsInstall {
         $done.Add($s.Id)
         $took = " ($([int]$sw.Elapsed.TotalSeconds) s)"
         & $OnStep @{ Step = $s; State = 'ok'; Seconds = [int]$sw.Elapsed.TotalSeconds; Message = $(if ($out -is [hashtable] -and $out.Tick) { "tick $($out.Tick) after $($out.Seconds) s$(if ($out.Web) { "; the web app answers at $($out.Web)" })$took" } elseif ($out -is [hashtable] -and $out.Note) { "done - $($out.Note)$took" } else { "done$took" }); Completed = @($done) }
+    }
+    # SUPPORT-APP-DB-1 points 3 + 4 (framework; 2.1.122): the END of the install proves, READ ONLY, that the Invardia Support app
+    # holds no standing SQL right (Get-EpsSupportSqlStandingProof) - reported as a setup step (ok, or warning with the plain
+    # reason) and kept for the install's last lines. It never fails the install and never removes anything. Not a journal step.
+    if (-not $WhatIf) {
+        $ps = [pscustomobject]@{ Id = 'supportsqlproof'; Title = 'Check: the Invardia Support app''s standing SQL rights (read only)' }
+        $pr = try { Get-EpsSupportSqlStandingProof -Ctx $Ctx } catch { @{ State = 'unknown'; Text = "could not be checked: $((("$($_.Exception.Message)") -split "`n")[0])"; Lines = @() } }
+        $Ctx.SupportSqlProof = $pr
+        & $OnStep @{ Step = $ps; State = $(if ($pr.State -eq 'ok') { 'ok' } else { 'warning' }); Message = "$($pr.Text)$(if (@($pr.Lines).Count) { ' | ' + (@($pr.Lines) -join '; ') })"; Completed = @($done) }
     }
     @($done)
 }

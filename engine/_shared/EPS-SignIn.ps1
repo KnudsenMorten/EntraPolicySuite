@@ -38,14 +38,15 @@ function Get-EpsInteractiveToken {
         return (Save-EpsToken $aud $TenantId $r.access_token $r.expires_on)
     }
     $tokenUrl = "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/token"
-    $scope = if ($Scope) { "$aud/$Scope offline_access openid profile" } else { "$aud/.default offline_access openid profile" }
+    # (2.1.116: $scopeText - PowerShell names are case-insensitive: assigning '$scope' re-ran -Scope's ValidatePattern and threw)
+    $scopeText = if ($Scope) { "$aud/$Scope offline_access openid profile" } else { "$aud/.default offline_access openid profile" }
     $aud = $ck   # the cache key below (Save-EpsToken) names the scope too
     if ($script:EpsRefresh -and $script:EpsRefresh.Tenant -eq $TenantId) {
         try {
             $r = Invoke-RestMethod -Method POST -Uri $tokenUrl -ContentType 'application/x-www-form-urlencoded' -Body @{
-                client_id = $script:EpsCliClientId; grant_type = 'refresh_token'; refresh_token = $script:EpsRefresh.Token; scope = $scope }
+                client_id = $script:EpsCliClientId; grant_type = 'refresh_token'; refresh_token = $script:EpsRefresh.Token; scope = $scopeText }
             if ($r.refresh_token) { $script:EpsRefresh.Token = $r.refresh_token }
-            return (Save-EpsToken $aud $TenantId $r.access_token ([datetime]::UtcNow.AddSeconds([int]$r.expires_in)))
+            return (Save-EpsToken $aud $TenantId $r.access_token ([datetime]::UtcNow.AddSeconds([int]$r.expires_in)) "$($r.id_token)")
         } catch { Write-Verbose "refresh failed, signing in again: $($_.Exception.Message)" }
     }
     # authorization code + PKCE on a loopback port (no device code: framework NO-AZ)
@@ -57,7 +58,7 @@ function Get-EpsInteractiveToken {
         $port = ([Net.IPEndPoint]$listener.LocalEndpoint).Port
         $redirect = "http://localhost:$port/"
         $url = "https://login.microsoftonline.com/$TenantId/oauth2/v2.0/authorize?client_id=$($script:EpsCliClientId)&response_type=code&response_mode=query" +
-               "&redirect_uri=$([uri]::EscapeDataString($redirect))&scope=$([uri]::EscapeDataString($scope))&state=$state" +
+               "&redirect_uri=$([uri]::EscapeDataString($redirect))&scope=$([uri]::EscapeDataString($scopeText))&state=$state" +
                "&code_challenge=$challenge&code_challenge_method=S256&prompt=select_account"
         Write-Host "Sign in in the browser window that opens (or open this address): $url" -ForegroundColor Cyan
         if ($env:EPS_SIGNIN_BROWSER -ne 'none') { try { Start-Process $url } catch { } }
@@ -78,17 +79,45 @@ function Get-EpsInteractiveToken {
     if ($kv.state -ne $state) { throw 'sign-in answer with a wrong state - refused' }
     if (-not $kv.code) { throw "sign-in failed: $($kv.error) $($kv.error_description)" }
     $r = Invoke-RestMethod -Method POST -Uri $tokenUrl -ContentType 'application/x-www-form-urlencoded' -Body @{
-        client_id = $script:EpsCliClientId; grant_type = 'authorization_code'; code = $kv.code; redirect_uri = $redirect; code_verifier = $verifier; scope = $scope }
+        client_id = $script:EpsCliClientId; grant_type = 'authorization_code'; code = $kv.code; redirect_uri = $redirect; code_verifier = $verifier; scope = $scopeText }
     $claims = ConvertFrom-EpsJwt $r.access_token
     if ($claims.tid -ne $TenantId) { throw "signed in to tenant $($claims.tid), not $TenantId - refused" }
     $script:EpsRefresh = @{ Tenant = $TenantId; Token = $r.refresh_token }
-    Save-EpsToken $aud $TenantId $r.access_token ([datetime]::UtcNow.AddSeconds([int]$r.expires_in))
+    Save-EpsToken $aud $TenantId $r.access_token ([datetime]::UtcNow.AddSeconds([int]$r.expires_in)) "$($r.id_token)"
 }
 
-function Save-EpsToken($aud, $tenant, $token, $expires) {
+function Save-EpsToken($aud, $tenant, $token, $expires, $idToken = '') {
     $e = if ($expires -is [datetime]) { $expires } elseif ("$expires" -match '^\d+$') { [DateTimeOffset]::FromUnixTimeSeconds([long]$expires).UtcDateTime } else { [datetime]::UtcNow.AddMinutes(30) }
-    $script:EpsTokens["$aud|$tenant"] = @{ Token = $token; Expires = $e }
+    $script:EpsTokens["$aud|$tenant"] = @{ Token = $token; Expires = $e; IdToken = "$idToken" }
     $token
+}
+
+function Get-EpsInteractiveIdToken {
+    <#
+      2.1.115 SIGNED-EVIDENCE-1: the person's ID token from the SAME sign-in as Get-EpsInteractiveToken (scope openid; audience =
+      the public client the scripts sign in with) - sent to the web app as X-EPS-ID-TOKEN, the proof the engine verifies before
+      it makes a change. One with 10 minutes or less left is renewed through the refresh token first. '' when there is none
+      (Cloud Shell's token broker gives no ID token - such a change is then refused by the engine: ask again from a sign-in).
+    #>
+    # -Fresh (2.1.116, framework SECURITY-BASELINE-1 v3 - one ID token per request): never an ID token this function already
+    # handed out with -Fresh - one already sent is renewed through the refresh token first ('' when none can be had)
+    param([Parameter(Mandatory)][string]$Resource, [Parameter(Mandatory)][string]$TenantId, [string]$Scope = '', [switch]$Fresh)
+    $ck = "$(if ($Scope) { "$($Resource.TrimEnd('/'))/$Scope" } else { $Resource.TrimEnd('/') })|$TenantId"
+    if (-not $script:EpsIdTokensSent) { $script:EpsIdTokensSent = [System.Collections.Generic.HashSet[string]]::new() }
+    $sentKey = { param($v) [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$v"))) }
+    # (named $readId: PowerShell names are case-insensitive - '$fresh' would BE the -Fresh switch)
+    $readId = { if (-not $script:EpsTokens) { return '' }; $c = $script:EpsTokens[$ck]; if (-not $c -or -not "$($c.IdToken)") { return '' }
+        if ($Fresh -and $script:EpsIdTokensSent.Contains((& $sentKey "$($c.IdToken)"))) { return '' }
+        $x = try { ConvertFrom-EpsJwt "$($c.IdToken)" } catch { $null }
+        if ($x -and "$($x.exp)" -match '^\d+$' -and [DateTimeOffset]::FromUnixTimeSeconds([long]$x.exp).UtcDateTime -gt [datetime]::UtcNow.AddMinutes(10)) { "$($c.IdToken)" } else { '' } }
+    [void](Get-EpsInteractiveToken -Resource $Resource -TenantId $TenantId -Scope $Scope)
+    $t = & $readId
+    if (-not $t -and $script:EpsTokens -and $script:EpsTokens.ContainsKey($ck) -and $script:EpsRefresh) {
+        $script:EpsTokens.Remove($ck)   # the cached access token is dropped so the next call renews both through the refresh token
+        [void](Get-EpsInteractiveToken -Resource $Resource -TenantId $TenantId -Scope $Scope); $t = & $readId
+    }
+    if ($Fresh -and $t) { [void]$script:EpsIdTokensSent.Add((& $sentKey $t)) }
+    "$t"
 }
 
 $script:EpsGuidRx = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
@@ -198,6 +227,95 @@ function Resolve-EpsHandoff {
     @{ Use = $true; Person = $p; Kind = 'app'; Reason = "handed-over sign-in accepted: the Invardia Support app ($aid)" }
 }
 
+$script:EpsHandoffEnvName = 'EPS_HANDOFF_TOKENS'   # INSTALL-HANDOFF (framework §8.13): EPS's mirror of PIM_HANDOFF_TOKENS / SI_HANDOFF_TOKENS, the same contract
+
+function ConvertFrom-EpsHandoffExpiry {
+    # PURE. INSTALL-HANDOFF: expires_on = epoch seconds (a number or a digit string) or an ISO date; anything else = $null
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    $t = "$Value".Trim()
+    if ($t -match '^\d{9,11}$') { return [DateTimeOffset]::FromUnixTimeSeconds([int64]$t).UtcDateTime }
+    $d = [datetime]::MinValue
+    if ([datetime]::TryParse($t, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$d)) { return $d }
+    $null
+}
+
+function Read-EpsHandoffEnv {
+    <#
+      INSTALL-HANDOFF (framework §8.13, 2.1.104): the bootstrap's one sign-in, handed over in the process variable
+      EPS_HANDOFF_TOKENS - a JSON object, one entry per audience { access_token, expires_on }. The variable is REMOVED from
+      the process the moment it is read (child processes never inherit it). Per audience (keys compared without the trailing
+      slash, case-insensitively): check 1 tid = the install's tenant, check 2 a person's token (or the recorded Invardia Support
+      app's own app token, owner decision e05da3df), check 3 the earlier of expires_on and the JWT exp more than 5 minutes
+      away. A failed check 2 / 3, an unreadable value or a token of another principal than the first accepted one is refused
+      for THAT audience only (it falls back to the browser sign-in when first needed); a token for ANOTHER tenant on any
+      audience refuses the WHOLE handoff. Never logs a token: only audience names and reasons.
+      -> @{ Present; TenantMismatch; Reason; Accepted (audience -> @{ Token; Expires }); Refused (audience -> reason); Kind; Person }
+      -Raw: a test passes the text instead of the variable (nothing is removed then).
+    #>
+    # [object], not [string]: a [string] parameter turns $null into '' and the variable was never read (2.1.104 gate)
+    param([Parameter(Mandatory)][string]$TenantId, [string]$SupportAppId = '', [AllowNull()][object]$Raw = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    $text = $Raw
+    if ($null -eq $Raw) {
+        $text = [Environment]::GetEnvironmentVariable($script:EpsHandoffEnvName, 'Process')
+        if ($null -ne $text) { [Environment]::SetEnvironmentVariable($script:EpsHandoffEnvName, [NullString]::Value, 'Process') }   # taken out at once ([NullString]: a PowerShell $null becomes '' in a .NET string argument, which leaves the variable set on Linux)
+    }
+    $out = @{ Present = $false; TenantMismatch = $false; Reason = ''; Accepted = @{}; Refused = [ordered]@{}; Kind = ''; Person = $null }
+    if (-not "$text".Trim()) { return $out }
+    $out.Present = $true
+    $j = try { "$text" | ConvertFrom-Json -AsHashtable -Depth 5 } catch { $null }
+    if (-not ($j -is [System.Collections.IDictionary])) { $out.Refused['*'] = 'the handoff is not a JSON object - every audience signs in in the browser'; return $out }
+    $first = $null
+    foreach ($k in @($j.Keys)) {
+        $aud = "$k".Trim().TrimEnd('/').ToLowerInvariant()
+        if ($aud -notmatch '^https://[a-z0-9.-]{3,100}$') { $out.Refused["$k".Substring(0, [Math]::Min(60, "$k".Length))] = 'not an audience address'; continue }
+        $e = $j[$k]
+        $tok = if ($e -is [System.Collections.IDictionary]) { "$($e['access_token'])" } else { '' }
+        if (-not $tok) { $out.Refused[$aud] = 'no access_token'; continue }
+        $v = Test-EpsHandoffToken -Token $tok -TenantId $TenantId -SupportAppId $SupportAppId -NowUtc $NowUtc
+        if ($v.TenantMismatch) { return @{ Present = $true; TenantMismatch = $true; Reason = "$($v.Reason) (audience $aud) - the bootstrap signed in to another tenant than the install names"; Accepted = @{}; Refused = [ordered]@{}; Kind = ''; Person = $null } }
+        if (-not $v.Ok) { $out.Refused[$aud] = "$($v.Reason)"; continue }
+        $c = ConvertFrom-EpsJwt $tok
+        $jwtExp = [DateTimeOffset]::FromUnixTimeSeconds([int64]"$($c.exp)").UtcDateTime
+        $eo = ConvertFrom-EpsHandoffExpiry $(if ($e -is [System.Collections.IDictionary]) { $e['expires_on'] })
+        $exp = if ($eo -and $eo -lt $jwtExp) { $eo } else { $jwtExp }
+        if ($exp -le $NowUtc.ToUniversalTime().AddMinutes(5)) { $out.Refused[$aud] = "expires at $($exp.ToString('u')) - less than 5 minutes from now"; continue }
+        if ($first -and ($first.Kind -ne $v.Kind -or "$($first.AppId)" -ne "$($v.AppId)" -or ($first.ObjectId -and $v.ObjectId -and $first.ObjectId -ne $v.ObjectId))) { $out.Refused[$aud] = 'a token of another principal than the other audiences'; continue }
+        if (-not $first) {
+            $first = $v
+            $out.Kind = $v.Kind
+            $out.Person = if ($v.Kind -eq 'app') { [pscustomobject]@{ TenantId = "$($c.tid)"; ObjectId = "$($c.oid)"; Sid = $v.AppId; Upn = "Invardia Support app ($($v.AppId))"; PrincipalType = 'Application' } }
+                          else { [pscustomobject]@{ TenantId = "$($c.tid)"; ObjectId = "$($c.oid)"; Upn = $(if ($c.upn) { "$($c.upn)" } elseif ($c.preferred_username) { "$($c.preferred_username)" } else { "$($c.unique_name)" }) } }
+        }
+        $out.Accepted[$aud] = @{ Token = $tok; Expires = $exp }
+    }
+    $out
+}
+
+function Get-EpsSetupToken {
+    # INSTALL-HANDOFF: the token source after a handoff - an accepted audience's handed-over token while it has more than 2
+    # minutes left, else the browser sign-in pinned to the tenant (a run nobody can answer stops with the audience named)
+    param([Parameter(Mandatory)][string]$Resource)
+    $aud = "$Resource".Trim().TrimEnd('/').ToLowerInvariant()
+    $h = if ($script:EpsHandoffTokens) { $script:EpsHandoffTokens[$aud] } else { $null }
+    if ($h -and $h.Expires -gt [datetime]::UtcNow.AddMinutes(2)) { return $h.Token }
+    if (Test-EpsNonInteractive) { throw "Refused: no handed-over sign-in for $aud and this run cannot open a browser sign-in (not interactive) - nothing more was changed" }
+    Get-EpsInteractiveToken -Resource $Resource -TenantId $global:EPS_SignInTenant
+}
+
+function Get-EpsSignInEvent {
+    # PURE. INSTALL-HANDOFF: the ONE 'signin' progress event of the tracked install (source + audience names, never a token)
+    param([ValidateSet('ok', 'failed')][string]$State = 'ok', [AllowNull()]$SignIn = $script:EpsLastSignIn, [string]$Why = '')
+    $src = "$($SignIn.Source)"
+    $msg = if ($State -eq 'failed') { "sign-in refused: $Why" } elseif ($src -eq 'handoff') { 'signed in once through Invardia (handoff)' } elseif ($src -eq 'caller') { 'signed in through the Invardia Support session' } else { 'signed in in the browser' }
+    $aud = @(@($SignIn.Audiences) | Where-Object { $_ } | ForEach-Object { ([uri]"$_").Host })
+    $ref = @(if ($SignIn.Refused) { @($SignIn.Refused.Keys) | ForEach-Object { "$_" } })
+    if ($aud.Count) { $msg += " - audiences: $($aud -join ', ')" }
+    if ($ref.Count) { $msg += "; browser for: $(@($ref | ForEach-Object { if ($_ -match '^https://') { ([uri]$_).Host } else { $_ } }) -join ', ')" }
+    @{ StepId = 'signin'; Title = 'Sign-in'; State = $State; Message = $msg }
+}
+
 function Connect-EpsSetupSignIn {
     <#
       The ONE sign-in line of the installer and every setup script (INSTALL-HANDOFF check 2, owner decision e05da3df): a
@@ -208,8 +326,24 @@ function Connect-EpsSetupSignIn {
       no handoff at all. Returns who is signed in.
     #>
     param([Parameter(Mandatory)][string]$TenantId, [string]$SupportAppId = '')
+    # INSTALL-HANDOFF (2.1.104): the bootstrap's EPS_HANDOFF_TOKENS first - read once, removed from the process at once;
+    # another tenant on any audience stops here, a refused audience falls back to the browser for that audience only
+    $env0 = Read-EpsHandoffEnv -TenantId $TenantId -SupportAppId $SupportAppId
+    if ($env0.TenantMismatch) { $script:EpsLastSignIn = @{ Source = 'handoff'; Audiences = @(); Refused = $null }; throw "Refused: $($env0.Reason) - nothing from the handoff is used" }
+    if ($env0.Present) {
+        foreach ($k in @($env0.Refused.Keys)) { Write-Host "Handed-over sign-in for $k refused: $($env0.Refused[$k]) - that audience signs in in the browser when first needed." -ForegroundColor Yellow }
+        if ($env0.Accepted.Count) {
+            $script:EpsHandoffTokens = $env0.Accepted
+            $global:EPS_SignInTenant = $TenantId
+            $global:EPS_TokenProvider = { param($Resource) Get-EpsSetupToken -Resource $Resource }
+            $global:EPS_InstallPerson = $env0.Person
+            $script:EpsLastSignIn = @{ Source = 'handoff'; Audiences = @($env0.Accepted.Keys | Sort-Object); Refused = $env0.Refused }
+            return $env0.Person
+        }
+    }
     $h = Resolve-EpsHandoff -TenantId $TenantId -SupportAppId $SupportAppId
-    if ($h.Use) { return $h.Person }
+    if ($h.Use) { $script:EpsLastSignIn = @{ Source = 'caller'; Audiences = @(); Refused = $null }; return $h.Person }
+    $script:EpsLastSignIn = @{ Source = 'browser'; Audiences = @(); Refused = $(if ($env0.Present) { $env0.Refused }) }
     if ($h.TenantMismatch) { throw "Refused: $($h.Reason) - nothing from that sign-in is used" }
     if ($h.Reason) {
         # gate 9: a run nobody can answer (no user session, redirected input: a job, a runner) never waits on a browser sign-in - it STOPS
@@ -230,7 +364,9 @@ function Get-EpsSupportDeployReportLine {
       prints nothing). The installer holds no publisher identity, no secret and sends nothing itself.
     #>
     param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][ValidateSet('succeeded', 'stopped')][string]$Result,
-        [Nullable[datetime]]$StartedUtc = $null, [Nullable[datetime]]$EndedUtc = $null, [string]$ResourceGroup = '', [string]$Why = '')
+        [Nullable[datetime]]$StartedUtc = $null, [Nullable[datetime]]$EndedUtc = $null, [string]$ResourceGroup = '', [string]$Why = '',
+        # SUPPORT-JIT-SUB-GRANT-1 pt 4 (2.1.104): "the rights the Support app granted ITSELF" (Invardia's helper's lines) -> part 3
+        [string[]]$SupportGrants = @())
     $isa = $global:InvardiaSupportState
     if (-not ($isa -is [hashtable]) -or -not "$TenantId".Trim() -or "$($isa.TenantId)".Trim().ToLowerInvariant() -ne "$TenantId".Trim().ToLowerInvariant()) { return '' }
     $handle = "$($isa.Environment)".Trim()
@@ -243,10 +379,43 @@ function Get-EpsSupportDeployReportLine {
     if ($EndedUtc) { $cmd.Add("-Ended $(& $q ([datetime]$EndedUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))") }
     if ($ResourceGroup -match '^[A-Za-z0-9._()-]{1,80}$') { $cmd.Add("-ResourceGroup $ResourceGroup") }
     if ($Result -eq 'stopped' -and "$Why".Trim()) { $w = "$Why".Trim(); if ($w.Length -gt 200) { $w = $w.Substring(0, 199) + '~' }; $cmd.Add("-Why $(& $q $w)") }
+    $sgl = @($SupportGrants | Where-Object { "$_".Trim() } | Select-Object -First 5 | ForEach-Object { $g = "$_".Trim(); if ($g.Length -gt 300) { $g.Substring(0, 299) + '~' } else { $g } })
+    if ($sgl.Count) { $cmd.Add("-SupportGrants $(& $q ($sgl -join ' | '))") }   # ONE argument (pwsh -File takes no array syntax)
     if ($isa.Production) { $cmd.Add('-Production') }
     $cmd.Add('-Send')
     "Invardia Support session - hand the deploy report to Invardia now (DEPLOY-REPORT-1): $($cmd -join ' ')"
 }
+function Request-EpsSupportSubscriptionGrant {
+    <#
+      SUPPORT-JIT-SUB-GRANT-1 (framework, owner 2026-12-05; 2.1.104): the installer's opt-in -SupportGrantsSubscription. ONLY
+      Invardia's ONE shared helper writes (Grant-InvardiaSupportInstallSubscription in tools/Connect-InvardiaSupport.ps1: under
+      the customer's own User Access Administrator at a PARENT scope, support level setup, Contributor on the subscription only,
+      through the customer's audit log, read back) - EPS writes no role assignment of its own. Refused (throws, nothing written)
+      outside an Invardia Support session for THIS tenant. -> the helper's record, kept in $script:EpsSubGrant for the removal.
+    #>
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [string]$Reason = 'Entra Policy Suite install (SUPPORT-JIT-SUB-GRANT-1)')
+    $isa = $global:InvardiaSupportState
+    if (-not ($isa -is [hashtable]) -or "$($isa.TenantId)".Trim().ToLowerInvariant() -ne "$TenantId".Trim().ToLowerInvariant()) { throw 'Refused: -SupportGrantsSubscription works only inside an Invardia Support session for this tenant (Connect-InvardiaSupport.ps1) - nothing was granted' }
+    if (-not (Get-Command Grant-InvardiaSupportInstallSubscription -ErrorAction SilentlyContinue) -or -not (Get-Command Remove-InvardiaSupportInstallSubscription -ErrorAction SilentlyContinue)) { throw 'Refused: this Invardia Support session has no Grant-InvardiaSupportInstallSubscription (Connect-InvardiaSupport.ps1 2026.12.05 or later) - nothing was granted' }
+    $g = Grant-InvardiaSupportInstallSubscription -SubscriptionId "$SubscriptionId" -Reason $Reason
+    $script:EpsSubGrant = @{ Record = $g; GrantedUtc = [datetime]::UtcNow; Existing = [bool]$g.existing }
+    $g
+}
+
+function Remove-EpsSupportSubscriptionGrant {
+    # SUPPORT-JIT-SUB-GRANT-1 pt 3: the end of the run - succeeded OR stopped - removes this session's grant through the same
+    # helper (read back there; safe twice). Never throws: a removal that failed is said loudly (Invardia's daily Support-app
+    # check finds a grant that outlives its run). Returns the line(s) for the console; $script:EpsSubGrantLines keeps the
+    # deploy report's part-3 lines.
+    if (-not $script:EpsSubGrant) { return '' }
+    $out = ''
+    try { [void](Remove-InvardiaSupportInstallSubscription); $out = 'The Support app''s own subscription grant for this run is removed (read back).' }
+    catch { $out = "WARNING: the Support app's own subscription grant could NOT be removed ($($_.Exception.Message)) - run Remove-InvardiaSupportInstallSubscription in this session now" }
+    $script:EpsSubGrantLines = @(if (Get-Command Get-InvardiaSupportSelfGrantReport -ErrorAction SilentlyContinue) { try { @(Get-InvardiaSupportSelfGrantReport) } catch { } })
+    $script:EpsSubGrant = $null
+    $out
+}
+
 function Test-EpsNonInteractive {
     <# Can nobody answer a browser sign-in here? Exactly PIM's rule (review J S6, PIM-ArmSetup.ps1): no user session
        ([Environment]::UserInteractive false) or its input redirected (a job, a runner). The test seam: $script:EpsNonInteractiveOverride. #>

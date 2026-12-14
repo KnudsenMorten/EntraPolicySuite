@@ -1,0 +1,24 @@
+{
+  "schema": "invardia.image-map/1",
+  "product": "example-product",
+  "job": { "name": "caj-example-imageupdate", "identity": "id-example-updater" },
+  "tool": { "version": "0.2.18" },
+  "archive": { "name": "ExampleProduct-{version}.zip", "inner": "pkg/ExampleProduct-{version}.zip", "root": "SOLUTIONS/ExampleProduct" },
+  "components": [
+    { "component": "engine", "kind": "mixed", "dockerfile": "src/Engine/Dockerfile", "context": "src",
+      "resources": [ { "name": "caj-example-engine", "kind": "job" }, { "name": "caj-example-collect", "kind": "job" },
+                     { "name": "ca-example-engineui", "kind": "app" } ] },
+    { "component": "web", "kind": "app", "dockerfile": "src/Web/Dockerfile", "context": "src",
+      "health": { "path": "/api/me", "ok": [302, 401] },
+      "resources": [ { "name": "ca-example-web", "kind": "app" } ] },
+    { "component": "updater", "kind": "job", "dockerfile": "src/Updater/Dockerfile", "context": "src",
+      "resources": [ { "name": "caj-example-updater", "kind": "job" } ] }
+  ],
+  "proofJob": "engine",
+  "proofJobMayStart": false,
+  "proofMaxMinutes": 25,
+  "updaterComponent": "updater",
+  "runLimits": { "replicaTimeout": 604800, "replicaRetryLimit": 0 },
+  "pruneUntagged": false,
+  "legacyTags": { "code": "example-version" }
+}

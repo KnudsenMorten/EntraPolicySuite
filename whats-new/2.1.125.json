@@ -1,0 +1,38 @@
+{
+  "version": "2.1.125",
+  "date": "2026-12-13",
+  "type": "feature",
+  "summary": "The page says which kind of update ran, AD findings stay visible when AD was not read recently, and switching off the support link sends one last report.",
+  "new": [
+    {
+      "title": "A clear update notice",
+      "text": "After an update, the page says Entra Policy Suite is restarting and, once it is back, which kind of update ran: a feature update to the new version, or a Microsoft base image patch with no feature changes."
+    },
+    {
+      "title": "AD findings stay visible",
+      "text": "When the hybrid worker has not read AD recently, the identity report keeps the AD values from the last read, marked \"not known since <date>\", so findings such as \"Disabled in AD, enabled in Entra\" stay visible."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "No action on held AD values",
+      "text": "While AD values are held, they are not sent to your Log Analytics workspace as current data, and the identity report does not accept an action (disable, delete) on a finding that rests on them until AD is read again."
+    },
+    {
+      "title": "One last report at switch-off",
+      "text": "When you switch off the support link, Entra Policy Suite sends one last status report saying telemetry is off, then sends nothing more while it stays off."
+    },
+    {
+      "title": "Consistent updates",
+      "text": "During an update, every job and the web app get their new image and version label together, so the security image check always sees a consistent installation."
+    },
+    {
+      "title": "Lists read in full",
+      "text": "The security image update uses the newest shared updater. Lists of role assignments, permissions and firewall rules are always read in full."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "The Support reads page, its button and the Home link say the reads were made through the support query. The Settings page doc lists every settings area and the configuration export and import."
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "version": "2.1.123",
+  "date": "2026-12-12",
+  "type": "feature",
+  "summary": "You see every read Invardia made through the support query on a new Support reads page, and What's new and the image update are clearer and sturdier.",
+  "new": [
+    {
+      "title": "Support reads page",
+      "text": "A new Support reads page (Security > Audit > Support reads, linked from Home) shows each read Invardia made through the support query, for every role: when, query, ticket, reason, consent needed, rows, size, outcome, result hash and request id."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Each release listed once",
+      "text": "What's new lists each release once, by its own version. Security updates are named by Microsoft's image on Security > Release timeline."
+    },
+    {
+      "title": "A sturdier image update",
+      "text": "On Pro, trial and opted-in Community installations the image-update job checks every 15 minutes and moves to a newer Microsoft image Invardia signed for your ring and version; job lists are read in full."
+    },
+    {
+      "title": "Clearer Hybrid worker page",
+      "text": "The token protection text names the accounts in words. The page warns that a worker name still belongs to an earlier installation only after the old worker has stopped reporting and the new one has been refused for 30 minutes."
+    },
+    {
+      "title": "More facts for Invardia",
+      "text": "The heartbeat reports your telemetry setting and whether the mail sender's right is limited to its mailbox. \"Send the last run of each version to Invardia\" is now on by default; a SuperAdmin can switch it off in Settings."
+    },
+    {
+      "title": "Support query job state",
+      "text": "A new setting, off by default, is ready for when Invardia's heartbeat takes the support query job's state; this version sends nothing."
+    }
+  ]
+}

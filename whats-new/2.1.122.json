@@ -1,0 +1,50 @@
+{
+  "version": "2.1.122",
+  "date": "2026-12-12",
+  "type": "feature",
+  "summary": "Your Microsoft base images stay current by themselves, and support changes and updates are judged more reliably.",
+  "new": [
+    {
+      "title": "Base images kept current",
+      "text": "An installation connected to Invardia keeps its Microsoft base images current through Invardia's shared image update every 15 minutes, as its existing update identity; the engine identity only reads the install key. No new identity, no new permission."
+    },
+    {
+      "title": "Worker state in the Invardia portal",
+      "text": "Invardia's portal shows each hybrid worker's token protection and drain state, as your installation reports them in its heartbeat."
+    },
+    {
+      "title": "Portal link in alert mails",
+      "text": "The guard hold, targeting safety-stop, tamper and report alert mails end with a link to your environment's details and history in the Invardia portal, when the environment is known."
+    },
+    {
+      "title": "A Get Started documentation page",
+      "text": "The documentation has a Get Started page of its own: the steps, Previous / Save & next, How to fix and the daily reminder mail."
+    },
+    {
+      "title": "A network list for your network team",
+      "text": "A private installation's Get Started page lists the hosts each subnet must reach and the DNS it needs - the installer's own list - with a Copy button."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Clearer worker and guard texts",
+      "text": "The Hybrid worker page explains token protection, and names a worker re-installed under a new identity with its fix. The guard help says when a change waits: a person's Apply or undo over the limit waits for a SuperAdmin."
+    },
+    {
+      "title": "Sturdier support changes and sessions",
+      "text": "A support request for another installation, or one already used, is refused before anything is queued. A close from the Invardia support app is final, and a rolled-back change keeps its audit detail."
+    },
+    {
+      "title": "More reliable feature updates",
+      "text": "The rights a new version adds are read live before it installs, without downloading it again on every check, and the update's waiting state is kept reliably. A Microsoft base-image patch is never held once its package confirms it."
+    },
+    {
+      "title": "Fewer false job failures",
+      "text": "When the settings database briefly does not answer, the support access job tries again in the same run. It shows as failed on the third such run in a row, or when its earlier runs cannot be read either."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "The Release timeline's Base image column never shows an Entra Policy Suite version; script help shows with Get-Help; the installer's waiting stop uses exit code 10; Invardia support sees your sign-in layer and each failure's first error line."
+    }
+  ]
+}

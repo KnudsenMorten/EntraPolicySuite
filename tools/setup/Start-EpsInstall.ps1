@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Downloads Entra Policy Suite 2.1 from its GitHub release and starts the install (the launcher is an asset of every
@@ -14,7 +12,9 @@
         Invoke-WebRequest https://github.com/KnudsenMorten/EntraPolicySuite/releases/latest/download/Start-EpsInstall.ps1 -OutFile Start-EpsInstall.ps1
         ./Start-EpsInstall.ps1 -TenantId <tenant id> -SubscriptionId <subscription id>
     Add -WhatIf at the end of line 2 to see the plan first (nothing is created in Azure).
-    Exit code: the installer's (0 done, 1 a step failed, 2 a check failed, 4 waiting for a step of yours - run again when done), 3 = the download failed or did not match.
+    -Edition Community | Trial | Pro is passed to the installer (empty: this copy installs Community). -Edition Trial
+    installs the 60-day trial of Entra Policy Suite Pro (take it first at invardia.com/trial); the license arrives by itself.
+    Exit code: the installer's (0 done, 1 a step failed, 2 a check failed, 10 waiting for a step of yours - run again when done), 3 = the download failed or did not match.
 .LINK
     https://invardia.com/docs/eps/scripts/Start-EpsInstall
 .NOTES
@@ -68,13 +68,24 @@ param(
     # UPLINK-ENROL / UPLINK-FIX (2.1.92): the enrollment key (handed to the install's updater as a job secret) and the step
     # reporter of an Invardia Support app install run - both the installer's own, passed on
     [string]$EnrollmentKey,
+    # 2.1.96 (review C L5): the key without the command line - a hidden prompt, or a file (EPS_ENROLLMENT_KEY works too); passed on
+    [switch]$AskEnrollmentKey, [string]$EnrollmentKeyFile,
     [scriptblock]$StepReporter,
+    # SUPPORT-JIT-SUB-GRANT-1 (2.1.104): the installer's opt-in - the Support app's just-in-time Contributor on this subscription
+    # through Invardia's shared helper, removed at the end of the run; passed on
+    [switch]$SupportGrantsSubscription,
+    # 2.1.110 MAIL-1 (owner decision 70c8f69b): a new install's alert mail sender - the installer's own, passed on
+    [string]$MailboxName, [string]$MailboxDomain, [string[]]$AlertRecipients, [switch]$SkipMailSender,
+    # TRIAL-PARITY (2.1.93, as PIM's launcher): Community | Trial | Pro, passed to the installer; empty = what this copy installs
+    [ValidateSet('', 'Community', 'Trial', 'Pro')][string]$Edition,
     [ValidatePattern('^$|^2\.\d+\.\d+(\.\d{1,4})?$')][string]$Version,
     # test seams (as PIM's launcher): the release lookup, the download, the hand-over; the signed Community answer + its keys
     [scriptblock]$GetRelease, [scriptblock]$Download, [scriptblock]$RunInstaller, [scriptblock]$GetSigned, [object[]]$TrustedKeys,
     # the Pro copy's seams (INSTALL-PRO): Invardia's package answer, the sign-in, the package download
     [scriptblock]$ProHttp, [scriptblock]$ProToken, [scriptblock]$ProFetch
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 # INSTALL-PRO (2.0.86, PIM's INSTALL-CHANNEL): the GitHub copy says 'community' and takes the release from GitHub; the copy
 # Invardia publishes (invardia.com/support/eps/) says 'pro' and takes the SIGNED Pro package from Invardia - never GitHub.
@@ -166,9 +177,15 @@ function Get-EpsProPackage {
   Framework contract UPDATE-1 (one signer for every product); Invardia docs/DESIGN.md §10 (the manifest + the pull).
 
 .DESCRIPTION
-  Copied BYTE-IDENTICAL into every product that takes updates from Invardia (PIM: engine/_shared/; SecurityInsight:
-  engine/_shared/) and pinned there by a whole-file drift test. So: NO product names, settings, environment variables or
-  layouts in this file -- the product is always PASSED IN (-Product). A change is made here first and copied.
+  SOURCE: the Invardia repo, framework/templates/update-verify/ (VERSION, SHA256SUMS.txt) -- the single source since
+  2026-12-12 (Invardia, products agreed). A change is made HERE first, then copied byte for byte by every product.
+  Copied BYTE-IDENTICAL into every product that takes updates from Invardia (PIM, SecurityInsight, EPS: engine/_shared/)
+  and pinned there by a whole-file drift test. So: NO product names, settings, environment variables or layouts in this
+  file -- the product is always PASSED IN (-Product). A product never edits its copy.
+  1.0.0  the file as PIM wrote it (AutomateIT 7a0109ae0), moved here unchanged.
+  1.0.1  a signed manifest that carries a top-level 'schema' field is REFUSED as a code manifest (framework
+         VENDOR-ONLY-PART-1: a vendor-part manifest, signed with the same key, can never pass as a code manifest).
+  1.0.2  the signed bytes must be one JSON object (an array, number or string is refused); #Requires -Version 5.1.
 
   * the trusted update-signing public keys, EMBEDDED (a key fetched at run time is never trusted);
   * Test-InvardiaManifestSignature  RS256 (PKCS#1 v1.5, SHA-256) over the base64-DECODED manifest bytes;
@@ -258,6 +275,13 @@ function Test-InvardiaManifest {
     if (-not $sv.ok) { return (& $no $sv.reason) }
     # Only the SIGNED bytes are read; the answer's own 'manifest' object is ignored.
     $m = $null; try { $m = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)) | ConvertFrom-Json } catch { return (& $no 'the signed manifest is not JSON') }
+    # 1.0.2: the signed bytes must be ONE JSON object -- an array (PowerShell 7 unrolls a one-element array), a number or a
+    # string is refused.
+    $mText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64))
+    if (-not $mText.TrimStart().StartsWith('{') -or $m -isnot [System.Management.Automation.PSCustomObject]) { return (& $no 'the signed manifest is not a JSON object') }
+    # 1.0.1 (framework VENDOR-ONLY-PART-1): a code manifest never names a schema; one that does (a vendor-part manifest,
+    # signed with the same key) is refused here, whatever its other fields say.
+    if ($m.PSObject.Properties['schema']) { return (& $no "the signed manifest carries a 'schema' field ('$($m.schema)') -- it is not a $Kind manifest") }
     if ("$($m.product)" -cne $Product) { return (& $no "the manifest is for '$($m.product)', not $Product") }
     if ("$($m.kind)" -cne $Kind) { return (& $no "the manifest is kind '$($m.kind)', not $Kind") }
     if ($Ring -ge 0) {
@@ -414,6 +438,16 @@ if ($pass.ContainsKey('UpdateRing') -and -not (Select-String -LiteralPath $insta
 # 2.1.92: an installer made before 2.1.92 takes neither -EnrollmentKey nor -StepReporter - said, and left out (never a failed start)
 foreach ($nw in 'EnrollmentKey', 'StepReporter') {
     if ($pass.ContainsKey($nw) -and -not (Select-String -LiteralPath $installer.FullName -Pattern "\`$$nw\b" -Quiet)) { $pass.Remove($nw); Write-Host "This release's installer does not take -$nw - it is left out$(if ($nw -eq 'EnrollmentKey') { ': the install claims its key with its licence instead' })." -ForegroundColor Yellow }
+}
+# 2.1.96 (review C L5): an installer before 2.1.96 takes neither -AskEnrollmentKey nor -EnrollmentKeyFile - left out the same way
+foreach ($nw in 'AskEnrollmentKey', 'EnrollmentKeyFile', 'SupportGrantsSubscription', 'MailboxName', 'MailboxDomain', 'AlertRecipients', 'SkipMailSender') {   # + 2.1.104 SUPPORT-JIT-SUB-GRANT-1, + 2.1.110 MAIL-1
+    if ($pass.ContainsKey($nw) -and -not (Select-String -LiteralPath $installer.FullName -Pattern "\`$$nw\b" -Quiet)) { $pass.Remove($nw); Write-Host "This release's installer does not take -$nw - it is left out." -ForegroundColor Yellow }
+}
+# TRIAL-PARITY (2.1.93): an installer made before 2.1.93 takes no -Edition - a Trial / Pro answer then goes the way such an
+# installer knows (the Pro channel: its update job asks Invardia for the license; the trial arrives the same way)
+if ($pass.ContainsKey('Edition') -and -not (Select-String -LiteralPath $installer.FullName -Pattern '\$Edition\b' -Quiet)) {
+    if ("$($pass['Edition'])" -in 'Trial', 'Pro') { $env:EPS_INSTALL_CHANNEL = 'pro' }
+    $pass.Remove('Edition'); Write-Host "This release's installer does not take -Edition$(if ($env:EPS_INSTALL_CHANNEL -eq 'pro') { ': it installs as Pro and asks Invardia for its license (a trial arrives the same way)' } else { ' - it is left out' })." -ForegroundColor Yellow
 }
 if ($what) { $pass.WhatIf = $true }
 exit (& $RunInstaller $installer.FullName $pass)

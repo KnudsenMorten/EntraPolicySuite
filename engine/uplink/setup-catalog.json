@@ -1,0 +1,53 @@
+{
+  "_note": "UPLINK-SETUP (framework 8.7): the CLOSED lists of the uplink kind 'setup' - Get Started step ids, finding ids and the control list. Handed over as setup-catalog.json with the docs pack (tools/docs/Export-EpsPublicPack.ps1 stamps the version); the engine sends only ids from this file (engine/_shared/EPS-UplinkKinds.ps1). An id is never removed once handed over.",
+  "product": "entrapolicysuite",
+  "version": "source",
+  "steps": [
+    { "id": "access", "required": true, "title": "Access", "why": "At least two named SuperAdmins, so one can stand in for the other.", "fix": "Get Started > Access: name a second SuperAdmin." },
+    { "id": "tenant", "required": true, "title": "Tenant and rights", "why": "The engine needs its Microsoft Graph rights in the tenant to read and tag.", "fix": "Get Started > Tenant and rights: press Check the tenant; a Global Administrator grants a missing right with Grant-EpsEnginePermissions.ps1." },
+    { "id": "mail", "required": true, "title": "Mail sender and alert recipients", "why": "Without a sender and a recipient no alert reaches anyone.", "fix": "Get Started > Mail: an Exchange admin sets up the sender with Initialize-EpsMailSender.ps1; add the alert recipients." },
+    { "id": "breakglass", "required": true, "title": "Break-glass accounts", "why": "Every Conditional Access policy must leave the emergency accounts out.", "fix": "Get Started > Break-glass accounts: add the accounts to the list." },
+    { "id": "auth", "required": true, "title": "Authentication methods and strengths", "why": "The templates name the FIDO2 and Windows Hello authentication strengths.", "fix": "Get Started > Authentication methods and strengths: create a missing strength." },
+    { "id": "method", "required": true, "title": "Group targeting method and names", "why": "The group names of the policies follow from the targeting method.", "fix": "Get Started > Group targeting method: choose the method." },
+    { "id": "groups", "required": true, "title": "Target, pilot and exclude groups, administrative units", "why": "The templates name these groups and administrative units.", "fix": "Get Started > Groups: see the plan and create the missing ones." },
+    { "id": "locations", "required": true, "title": "Named locations", "why": "The denied-countries location is named by the templates.", "fix": "Get Started > Named locations: create the denied-countries location." },
+    { "id": "v1import", "required": false, "title": "Import v1", "why": "An install coming from v1 keeps its rules and settings.", "fix": "Get Started > Import v1: upload the v1 files, or say there is no v1." },
+    { "id": "tags", "required": true, "title": "Tag attributes and rules", "why": "Tagging needs a tag type switched on and at least one rule.", "fix": "Get Started > Tag attributes and rules: switch a tag type on and add a rule." },
+    { "id": "tagmode", "required": true, "title": "Tagging mode", "why": "Users and devices are tagged only after Off, Preview or Live is chosen.", "fix": "Get Started > Tagging mode: choose Off, Preview or Live." },
+    { "id": "hybrid", "required": false, "title": "Hybrid AD worker", "why": "AD-synced users get their tags only through the hybrid worker.", "fix": "Hybrid worker page: install the worker with the three commands shown." },
+    { "id": "reports", "required": false, "title": "Identity report and its AD OUs", "why": "The identity report runs only once it is switched on or saved off.", "fix": "Get Started > Identity report: switch it on, or save it off." },
+    { "id": "templates", "required": false, "title": "Templates that need an input", "why": "Some templates need a value only the customer can give.", "fix": "Give the value when adopting a policy of the template." },
+    { "id": "support", "required": false, "title": "Support level", "why": "Support works once the Invardia support link has reported.", "fix": "Keep the Invardia support link on; the level is set in the Invardia customer portal." },
+    { "id": "webca", "required": true, "title": "Conditional Access for this app", "why": "Sign-in to the app is protected by the customer's own Conditional Access policy.", "fix": "Get Started > Conditional Access for this app: confirm once the policy exists." },
+    { "id": "alwayson", "required": false, "title": "Always on or on demand", "why": "On demand starts the pages when someone opens them.", "fix": "Get Started > Always on or on demand: choose one." }
+  ],
+  "findings": [
+    { "id": "engine-graph-permission", "title": "The engine misses a Microsoft Graph permission", "why": "A read or a tag write it needs fails without it.", "fix": "A Global Administrator grants it with Grant-EpsEnginePermissions.ps1, or Invardia through the Support app." },
+    { "id": "exchange-role-missing", "title": "The engine misses the Exchange Recipient Administrator role", "why": "A feature that uses Exchange is on.", "fix": "Grant it with Grant-EpsEnginePermissions.ps1 -Exchange." },
+    { "id": "mail-sender-missing", "title": "No alert mail sender is set up", "why": "No alert mail can be sent.", "fix": "An Exchange admin runs Initialize-EpsMailSender.ps1, then Settings > Mail." },
+    { "id": "ad-delegation-missing", "title": "The hybrid worker may not write the tag attributes in AD", "why": "AD-synced users are not tagged.", "fix": "An AD admin runs Initialize-EpsHybridWorkerAd.ps1." },
+    { "id": "db-job-missing", "title": "The database setup job has not set up the database", "why": "The database is not on the version the install runs.", "fix": "Run the install once more; Invardia can do it through the Support app." },
+    { "id": "updater-identity-missing", "title": "The update job has no updater identity", "why": "Approved releases cannot be installed.", "fix": "Run the install once more; Invardia can do it through the Support app.", "productDefect": false },
+    { "id": "keyvault-purge-protection-off", "title": "The Key Vault has purge protection off", "why": "A deleted Key Vault item could be lost for good.", "fix": "Run the install once more: it sets purge protection." },
+    { "id": "keyvault-secret-outside", "title": "A password or key is kept outside Key Vault", "why": "A job or the web app definition holds a password or key in plain text.", "fix": "Move it to a Key Vault reference; the next update run reports it again." },
+    { "id": "identity-rights-missing", "title": "An identity misses a right on its approved list", "why": "A job of that identity fails where it needs the right.", "fix": "Invardia grants it through the Support app." },
+    { "id": "identity-never-right", "title": "An internet-facing identity holds a right it must never hold", "why": "A security finding: the right widens what an attacker could reach.", "fix": "Invardia removes it through the Support app." },
+    { "id": "identity-names-cleanup", "title": "An identity of an earlier version still holds rights", "why": "The clean-up after the identity rename is pending.", "fix": "Invardia removes the old rights through the Support app." },
+    { "id": "jobs-grant-missing", "title": "A work job of this version is missing", "why": "It waits for its one-time queue grant, so it does not run.", "fix": "Invardia grants the queue through the Support app, or Grant-EpsEnginePermissions.ps1 -JobQueues." }
+  ],
+  "controls": [
+    { "id": "updater-deployed", "title": "Updater deployed", "why": "Without the update job no approved release or security patch is installed.", "fix": "Run the install once more." },
+    { "id": "updater-schedule", "title": "Updater schedule enabled", "why": "With Install new versions off no release is installed.", "fix": "Settings > Update: switch Install new versions on.", "enum": ["enabled", "disabled"] },
+    { "id": "update-ring", "title": "Update ring set", "why": "The ring decides which approved release the install takes.", "fix": "Run the install with -UpdateRing.", "enum": ["0", "1", "2", "3"] },
+    { "id": "uplink-key", "title": "Uplink key present", "why": "Without the per-install key nothing reaches Invardia.", "fix": "Invardia writes the key; run the install once more if it is missing." },
+    { "id": "licence-valid", "title": "License valid", "why": "An expired Pro license turns the Pro features off.", "fix": "Renew the license in the Invardia customer portal." },
+    { "id": "mail-sender", "title": "Mail sender works", "why": "An alert that cannot be mailed reaches nobody.", "fix": "An Exchange admin runs Initialize-EpsMailSender.ps1.", "enum": ["off"] },
+    { "id": "alert-recipients", "title": "Alert recipients set", "why": "Without a recipient no alert mail is sent.", "fix": "Settings > Mail: add the alert recipients." },
+    { "id": "identity-permissions", "title": "Engine and job identity permissions complete", "why": "A missing right fails the job that needs it.", "fix": "Invardia grants it through the Support app." },
+    { "id": "last-run-24h", "title": "Last successful run under 24 h", "why": "No successful work run for a day means the data is old.", "fix": "Open the Jobs page and look at the last failed run." },
+    { "id": "backup-configured", "title": "Backup configured", "why": "The nightly configuration backup lets a change be restored.", "fix": "Open the Jobs page: the Backup job must run every night." },
+    { "id": "update-pinned", "title": "Updates held on purpose", "why": "A deliberate hold shows as pinned, never as behind.", "fix": "Settings > Update: switch Install new versions on to take releases again.", "enum": ["yes", "no"], "critical": false },
+    { "id": "breakglass-listed", "title": "Break-glass accounts listed", "why": "Every Conditional Access policy must leave the emergency accounts out.", "fix": "Get Started > Break-glass accounts: add them." },
+    { "id": "run-limits", "title": "Job run limits", "why": "Every job may run up to 7 days, so a large tenant is never cut off. Timer job: the support access check (every 5 minutes, no customer data) stops after 270 seconds, so its runs never pile up.", "fix": "Run the install once more, or let the next update run: both set the run limit of every job.", "critical": false }
+  ]
+}

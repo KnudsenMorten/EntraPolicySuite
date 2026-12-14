@@ -1,0 +1,34 @@
+{
+  "version": "2.1.118",
+  "date": "2026-12-10",
+  "type": "feature",
+  "summary": "Each change uses its own sign-in proof, updates are asked for more reliably, and the Sync wording is used everywhere.",
+  "new": [
+    {
+      "title": "Sync wording everywhere",
+      "text": "The target groups alert, its mail and its check say \"out of sync\", the same words as the Sync status."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Sign-in proof on every change",
+      "text": "Each change uses its own sign-in proof. A request refused for your role can be sent again."
+    },
+    {
+      "title": "Update now",
+      "text": "The engine asks for an \"update now\" on every check while updates are on, and records why when it cannot."
+    },
+    {
+      "title": "Job run limits",
+      "text": "The setup control now shows the measured value instead of \"unknown\"."
+    },
+    {
+      "title": "Lighter spot-check",
+      "text": "The target group spot-check looks at a sample instead of every user and device."
+    },
+    {
+      "title": "Checked downloads",
+      "text": "The configuration scripts and the hybrid worker installer check the release they download before they run it."
+    }
+  ]
+}

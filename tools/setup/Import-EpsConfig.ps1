@@ -1,5 +1,3 @@
-#Requires -Version 7.2
-
 <#
 .SYNOPSIS
     Imports an Entra Policy Suite configuration file - all of it, or the sections and items you pick - through the web
@@ -57,6 +55,8 @@ param(
     [ValidateRange(0, 120)][int]$WaitMinutes = 10,
     [ValidatePattern('^$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')][string]$WebClientId = ''
 )
+#Requires -Version 7.2
+
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Import-EpsConfig'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -109,7 +109,7 @@ foreach ($q in $reqs) {
     if ($ans.Ok) { $okN++; if ($ans.RequestId) { $ids.Add($ans.RequestId) }; Write-Host "  sent: $($q.summary)" -ForegroundColor Green }
     else { $errs.Add("$($q.summary) - $($ans.Error)"); Write-Host "  REFUSED: $($q.summary) - $($ans.Error)" -ForegroundColor Red }
 }
-Write-Host "`n$okN of $($reqs.Count) change(s) accepted$(if ($ids.Count) { ", $($ids.Count) of them applied by the engine (within 5 minutes)" })." -ForegroundColor $(if ($errs.Count) { 'Yellow' } else { 'Green' })
+Write-Host "`n$okN of $($reqs.Count) change(s) accepted$(if ($ids.Count) { ", $($ids.Count) of them applied by the engine (usually within a minute)" })." -ForegroundColor $(if ($errs.Count) { 'Yellow' } else { 'Green' })
 if ($ids.Count -and $WaitMinutes -gt 0) {
     foreach ($w in @(Wait-EpsWebRequests -RequestId @($ids) -Minutes $WaitMinutes)) { Write-Host "  $($w.Status): $($w.StatusText)" -ForegroundColor $(if ("$($w.Status)" -in 'Done', 'Succeeded') { 'Green' } elseif ("$($w.Status)" -eq 'not applied yet') { 'Yellow' } else { 'Red' }) }
 }

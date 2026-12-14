@@ -1,6 +1,3 @@
-#Requires -Version 7.2
-#Requires -RunAsAdministrator
-
 <#
 .SYNOPSIS
     Installs the Entra Policy Suite hybrid worker on a domain-joined Windows server (an Azure VM or an Azure Arc-enabled
@@ -19,7 +16,11 @@
     (every 5 minutes, as the gMSA) and runs it once; registers the task 'EntraPolicySuite Hybrid Worker Update' (every hour, as
     SYSTEM: Update-EpsHybridWorker.ps1 - the worker follows the version the install runs, only from Invardia's signed
     release, switched back automatically when the new version fails its self-test).
-    -WhatIf: every step it would take, nothing changed. -Remove: the two tasks, the group membership, <Root>\app, <Root>\versions, <Root>\host and <Root>\worker.json go
+    On an Azure VM it adds the outbound Windows Firewall rule 'Entra Policy Suite Hybrid Worker - metadata service block':
+    only SYSTEM and the gMSA reach the instance metadata service (the server's managed identity), every other account is
+    blocked; the rule is read back, and the hourly update applies and reads it back again on every run and shows its state on
+    the Hybrid worker page. An account that does not resolve stops the install before anything is changed.
+    -WhatIf: every step it would take, nothing changed. -Remove: the two tasks, the metadata-service block rule, the group membership, <Root>\app, <Root>\versions, <Root>\host and <Root>\worker.json go
     (the logs stay; the gMSA, the machine and its domain membership are not touched).
     Sharing a server with another product's worker is not available: install the Entra Policy Suite worker on a server of
     its own. -Remove always works; on a server that already holds another product's registration it refuses until that one is
@@ -62,6 +63,9 @@ param(
     # HYBRID-WORKER-1 G5: READ ONLY - the guests registered on this host (PIM's -Phase Guests line format)
     [switch]$Guests
 )
+#Requires -Version 7.2
+#Requires -RunAsAdministrator
+
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Install-EpsHybridWorker'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 $task = 'EntraPolicySuite Hybrid Worker'; $taskPath = '\EPS\'   # its own task folder (§12.26: never the host's names)
@@ -246,7 +250,8 @@ function Invoke-EpsHostMetadataAccess {
         if ($res -ne 0) { throw "PIM's -Phase MetadataAccess ended with $res (0x$($res.ToString('X8')); 1 = it threw, 2 = a non-zero exit; log: $log)" }
     } elseif ($Expect -eq 'Present') { throw "PIM's $hs is missing - a guest needs PIM's worker on this host" }
     else { Write-Host "  PIM's worker is no longer on this machine ($hs) - the rule is read back as it is (review P 5)" }
-    if (-not $Sid) { Write-Host "  $GmsaName does not resolve any more (deleted in AD) - PIM's rule cannot name it; nothing to read back"; return }
+    # 2.1.117 (review C L3): the removal names the gMSA it works with ($gmsaUse - the guest's registered one), the install -GmsaName
+    if (-not $Sid) { Write-Host "  $(if ("$gmsaUse") { $gmsaUse } else { $GmsaName }) does not resolve any more (deleted in AD) - PIM's rule cannot name it; nothing to read back"; return }
     $rule = Get-NetFirewallRule -Name $script:EpsHostMetadataRule.RuleName -ErrorAction SilentlyContinue
     $sddl = if ($rule) { "$(($rule | Get-NetFirewallSecurityFilter).LocalUser)" } else { '' }
     $chk = Test-EpsHostMetadataRule -Sddl $sddl -Sid $Sid -Expect $Expect
@@ -349,6 +354,8 @@ if ($Remove) {
     }
     $needRule = $wasGuest -and -not $isArc
     $gSid = ''
+    # 2.1.117 PARAM-REASSIGN guard: the gMSA this removal works with is a local - -GmsaName carries a ValidatePattern
+    $gmsaUse = $GmsaName
     if ($needRule) {
         # everything the rule step needs is checked BEFORE the guest file goes (reviews M B2 / O 3: a failure after it is never stuck)
         $pw = Test-EpsPwshTrusted
@@ -356,24 +363,31 @@ if ($Remove) {
         # review Q nit: the gMSA the guest registered with (its eps.json / left.json), not only what was typed
         $regGmsa = "$(if ($gj) { $gj.gmsa } elseif ($lf.State -eq 'ok') { $lf.Value.gmsa })".Trim()
         if ($regGmsa -and $regGmsa -notmatch '^[^\\]+\\[^\\]+\$$') { throw "the guest's record names the gMSA '$regGmsa' - not DOMAIN\name`$; look at $guestFile / $leftFlag. Nothing was changed." }
-        if ($regGmsa -and $regGmsa -ne $GmsaName) { Write-Warning "the guest registered with $regGmsa, not $GmsaName - the rule is read back for $regGmsa"; $GmsaName = $regGmsa }
+        if ($regGmsa -and $regGmsa -ne $GmsaName) { Write-Warning "the guest registered with $regGmsa, not $GmsaName - the rule is read back for $regGmsa"; $gmsaUse = $regGmsa }
         $lk = Test-EpsWorkerFolderLocked -Root $Root
         $fo = @(Get-EpsForeignOwnedItems -Root $Root)
         if ($fo.Count) { Stop-EpsCheck "$($fo.Count) item(s) under $Root are owned by another account or are links ($(@($fo | Select-Object -First 3 | ForEach-Object { "$($_.Path) - $($_.Owner)" }) -join '; ')) - $(Get-EpsUntrustedAdvice $Root) Nothing was changed." }
         if (-not $lk.Ok) { Stop-EpsCheck "$Root is not locked ($($lk.Reason)) - the rule step would be refused; fix the folder (reinstall), or run C:\PIM\bin\Install-PimHybridWorker.ps1 -Phase MetadataAccess as SYSTEM by hand and delete $guestFile. Nothing was changed." }
         if (Test-Path -LiteralPath $script:EpsHostMetadataRule.HostScript) { $pt = Test-EpsPimHostScript; if (-not $pt.Ok) { Stop-EpsCheck "PIM's script is not trusted ($($pt.Reason)) - nothing is run as SYSTEM. Only the registry folders' permissions were set." } }
-        try { $gSid = ([Security.Principal.NTAccount]$GmsaName).Translate([Security.Principal.SecurityIdentifier]).Value } catch { $gSid = '' }
+        try { $gSid = ([Security.Principal.NTAccount]$gmsaUse).Translate([Security.Principal.SecurityIdentifier]).Value } catch { $gSid = '' }
     }
     Step "unregister the scheduled task '$taskPath$task'" { Unregister-ScheduledTask -TaskName $task -TaskPath $taskPath -Confirm:$false -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName $task -TaskPath '\' -Confirm:$false -ErrorAction SilentlyContinue }
     Step "unregister the scheduled task '$taskPath$updTask'" { Unregister-ScheduledTask -TaskName $updTask -TaskPath $taskPath -Confirm:$false -ErrorAction SilentlyContinue }
-    if ($needRule) { Step "record that this guest is leaving ($leftFlag - a failed rule step is finished by the next -Remove)" { $hd = Initialize-EpsHostDir; Write-EpsTrustedJson (Join-Path $hd 'left.json') ([ordered]@{ product = 'entrapolicysuite'; gmsa = $GmsaName; leftUtc = [datetime]::UtcNow.ToString('o') }) } }
+    # SHARED-WORKER / HYBRID-WORKER-1 (no guest exemption, PIM 3.1.90) (2.1.121): Entra Policy Suite's own metadata-service block goes with the worker (read back gone);
+    # another product's rule is never touched here
+    Step "remove the metadata-service block '$($script:EpsMetadataBlockRule.DisplayName)' (read back gone)" {
+        $rm = Remove-EpsMetadataBlock
+        if (-not $rm.Ok) { throw $rm.Reason }
+        Write-Host "  $($rm.Reason)"
+    }
+    if ($needRule) { Step "record that this guest is leaving ($leftFlag - a failed rule step is finished by the next -Remove)" { $hd = Initialize-EpsHostDir; Write-EpsTrustedJson (Join-Path $hd 'left.json') ([ordered]@{ product = 'entrapolicysuite'; gmsa = $gmsaUse; leftUtc = [datetime]::UtcNow.ToString('o') }) } }
     if ($gj -or $gfUntrusted) { Step "delete the guest registration $guestFile$(if ($gfUntrusted) { ' (untrusted - never read)' }) (the host may then be removed)" { [IO.File]::Delete($guestFile) } }
     # HYBRID-WORKER-1 G1: PIM's metadata-service rule drops this gMSA again (framework §12.26)
     if ($needRule) {
-        Step "re-apply PIM's metadata-service rule (-Phase MetadataAccess as SYSTEM) and read back that $GmsaName is no longer exempt" { Invoke-EpsHostMetadataAccess -Expect Absent -Sid $gSid }
+        Step "re-apply PIM's metadata-service rule (-Phase MetadataAccess as SYSTEM) and read back that $gmsaUse is no longer exempt" { Invoke-EpsHostMetadataAccess -Expect Absent -Sid $gSid }
         Step "the guest has left: delete $leftFlag" { Remove-Item -LiteralPath $leftFlag -Force -ErrorAction SilentlyContinue }
     }
-    if ($isArc) { Step "remove $GmsaName from the local group '$arcGroup'" { Remove-LocalGroupMember -Group $arcGroup -Member $GmsaName -ErrorAction SilentlyContinue } }
+    if ($isArc) { Step "remove $gmsaUse from the local group '$arcGroup'" { Remove-LocalGroupMember -Group $arcGroup -Member $gmsaUse -ErrorAction SilentlyContinue } }
     # (2.1.82 HWLAB-2-2: everything but the logs goes - also <Root>\host and worker.json)
     Step "delete $Root\app, $Root\versions, $Root\host and $Root\worker.json (the logs stay)" {
         if (-not (Test-Path -LiteralPath $Root)) { Write-Host "  $Root is not there - nothing to delete"; return }
@@ -425,6 +439,12 @@ if ($AsGuestOf -eq 'pim') {
     if ($hostProduct -and $hostProduct -ne 'entrapolicysuite') { Stop-EpsCheck "$hostFile names the host product '$hostProduct' - this server already hosts another product's worker - install the Entra Policy Suite worker on a server of its own. Nothing else was changed." }
     # review W round 6: an own worker installed here BEFORE (its worker.json in an EPS root) is still upgraded / repaired
     if ($pimFile -and $hostProduct -ne 'entrapolicysuite' -and -not ((Test-Path -LiteralPath $Root) -and (Test-EpsRootShape $Root))) { Stop-EpsCheck "PIM's hybrid worker is on this server (C:\PIM\bin\worker.json) - install the Entra Policy Suite worker on a server of its own. Nothing else was changed." }
+    # SHARED-WORKER / HYBRID-WORKER-1 (no guest exemption, PIM 3.1.90) (2.1.121): every account the metadata-service block exempts resolves BEFORE anything
+    # changes - one that does not is never exempted, and the install stops (fail closed)
+    if (-not $isArc) {
+        $mbPlan = Get-EpsMetadataBlockPlan -Config @{ Gmsa = $GmsaName }
+        if (-not $mbPlan.Ok) { Stop-EpsCheck "the metadata-service block cannot be set: $($mbPlan.Problems -join '; ') - an account that does not resolve is never exempted. Create the gMSA first (Initialize-EpsHybridWorkerAd.ps1) and check that this server can read it in AD, then run this again. Nothing else was changed." }
+    }
 }
 if (-not (Test-EpsRootPath $Root)) { throw "-Root '$Root' is not a plain local folder below a drive's root" }
 if (-not $SqlServer) { throw '-SqlServer is required (the Entra Policy Suite SQL server: <name>.database.windows.net)' }
@@ -516,6 +536,16 @@ Step "grant $GmsaName 'Log on as a batch job' (the task runs as it)" {
         }
     } finally { Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 }
+# SHARED-WORKER / HYBRID-WORKER-1 (no guest exemption, PIM 3.1.90) (2.1.121): on Entra Policy Suite's OWN worker server, its own metadata-service block - only
+# SYSTEM and the worker's gMSA reach the instance metadata service - BEFORE the worker task exists. The same function the
+# hourly update applies on every run (Set-EpsMetadataBlock); the accounts were resolved before any change (fail closed).
+if (-not $AsGuestOf) {
+    Step "apply the metadata-service block '$($script:EpsMetadataBlockRule.DisplayName)': only SYSTEM and $GmsaName reach $($script:EpsMetadataBlockRule.RemoteAddress) (read back)" {
+        $mb = Set-EpsMetadataBlock -Config $cfg -Role 'host' -HostType $(if ($isArc) { 'Arc' } else { 'AzureVm' }) -Say { param($m) Write-Host "  $m" }
+        if ($mb.State -eq 'failed' -and $mb.RuleOk) { Write-Warning "metadata service block: $($mb.Reason)" }
+        elseif ($mb.State -eq 'failed' -or $mb.State -eq 'missing') { throw "the metadata-service block: $($mb.Reason)" }
+    }
+}
 # HYBRID-WORKER-1 G1 (reviews M/N B1): a guest registers and is exempt from PIM's metadata-service block BEFORE its worker
 # task exists at all - no trigger can start the gMSA while its managed identity token is still blocked
 if ($AsGuestOf) {
@@ -530,7 +560,7 @@ Step "register the task '$task': every 5 minutes as $GmsaName" {
     $action = New-ScheduledTaskAction -Execute $pwsh -Argument "-NoProfile -NonInteractive -File `"$appDir\tools\eps-hybrid-worker\Start-EpsHybridWorker.ps1`" -Root `"$Root`" -Once"
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
     $principal = New-ScheduledTaskPrincipal -UserId $GmsaName -LogonType Password -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 4) -StartWhenAvailable
+    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 40) -StartWhenAvailable
     Register-ScheduledTask -TaskName $task -TaskPath $taskPath -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Entra Policy Suite hybrid worker (DESIGN §6): AD tags + AD group snapshots, through SQL' -Force | Out-Null
 }
 Step "register the task '$updTask': every hour as SYSTEM (the worker follows the install's version, only from Invardia's signed release)" {

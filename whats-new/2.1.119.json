@@ -1,0 +1,34 @@
+{
+  "version": "2.1.119",
+  "date": "2026-12-11",
+  "type": "feature",
+  "summary": "Guards hold only real damage, the menu is simpler, and each person can choose their notifications.",
+  "new": [
+    {
+      "title": "Notifications per person",
+      "text": "Under Alerts & reports, choose per person the page the mail button opens, each mail type on or off, and the lowest alert severity."
+    },
+    {
+      "title": "A simpler menu",
+      "text": "At most four tabs per area. Runs, Guards and Jobs are under Home; Audit and Identity Gaps are under Security. Old links still work."
+    },
+    {
+      "title": "Parts after an update",
+      "text": "Guards shows each part as Testing after an update that changed it, and Stable after 3 good days."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Guards only hold real damage",
+      "text": "A tagging run with many changes runs and warns; large tag overwrites wait for a SuperAdmin while Entra fills the groups. A tenant-wide removal holds only the removals."
+    },
+    {
+      "title": "Your time zone in mails",
+      "text": "Report and alert mails show times in your installation's time zone, with the zone named."
+    },
+    {
+      "title": "Release timeline",
+      "text": "An image-only security update is named by Microsoft's base image."
+    }
+  ]
+}

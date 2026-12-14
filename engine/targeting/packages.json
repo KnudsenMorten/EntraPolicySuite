@@ -1,0 +1,187 @@
+{
+  "_": "TARGETING PACKAGES (2.1.94, internal/specs/targeting-release-a-contract.md; internal/TARGETING-ADJUSTMENTS.md v5): the built-in packages, their naming template and the dimension value dictionary. Derived from the v1 data (Identity_Tagging / Device_Tagging tag values, Entra_Policy_Suite_locked.config, Intune_Targeting_*.config) - no tenant name, no person, no demo value (CLAUDE.md rule 9). Parse = dictionary match, longest token first, never a split on the separator (EPS-TgtModel.ps1). A value's matchValues / attr feed BOTH the Entra dynamic rule and the EPS filter (one source, New-EpsTgtRule). Versioned with the release: an upgrade merges shipped vs customer edits (item 7), customer edits are never overwritten. NAME PREFIXES (owner 2026-12-06): the template's leading {Prefix}/{Product} slots are written by the package's name prefix - every ACCEPTED prefix (setting Targeting.Prefixes.<package>; CA EPS_Entra_CA_, Entra-CA-, Entra-SSPR-; Intune EPS_Intune_, Intune_, Intune-) maps onto the same definitions, and every name EPS builds starts with the TARGET prefix (Targeting.TargetPrefix.<package>; EPS_Entra_CA_, EPS_Intune_). A preset points at a definition id, never a fixed name. NO DASH IN A BUILT NAME (owner 2026-12-06: \"maybe we should make it with underscore also for ca\" / \"so it is consistent\"; Test-EpsTgtNamePart): every package builds with '_' only - the separator and every value token use '_'; the v1 dashed spellings stay as altSeparators / aliases, so a v1 name (Entra-CA-Users-Internal-Req-MFA-All-Dynamic, Intune-Admins-External-All-Dynamic) still parses into the same definition.",
+  "version": 1,
+  "packages": [
+    {
+      "id": "CA",
+      "name": "Conditional Access",
+      "product": "CA",
+      "edition": "Community",
+      "enabled": true,
+      "separator": "_",
+      "altSeparators": ["-"],
+      "template": "{Prefix}_{Product}_{PolicyRef}_{Target}_{Dimensions...}_{Lifecycle}_{Role}_{GroupType}",
+      "allowedGroupTypes": ["Dynamic", "Assigned"],
+      "baseClauses": {
+        "User": [ { "attr": "user.accountEnabled", "op": "-eq", "value": true } ],
+        "Device": [ { "attr": "device.accountEnabled", "op": "-eq", "value": true } ]
+      },
+      "lifecycleAttribute": "user.extensionAttribute8",
+      "dimensions": [
+        { "id": "Prefix", "name": "Prefix", "slot": "Prefix", "appliesTo": "User", "position": 0, "shownInName": true, "defaultColumn": false,
+          "values": [ { "id": "Entra", "display": "Entra", "token": "Entra", "default": true } ] },
+        { "id": "Product", "name": "Product", "slot": "Product", "appliesTo": "User", "position": 0, "shownInName": true, "defaultColumn": false,
+          "values": [
+            { "id": "CA", "display": "Conditional Access", "token": "CA", "default": true },
+            { "id": "SSPR", "display": "Self-service password reset and MFA registration", "token": "SSPR" } ] },
+        { "id": "PolicyRef", "name": "Policy", "slot": "PolicyRef", "appliesTo": "User", "position": 0, "shownInName": true, "defaultColumn": true, "optional": true,
+          "pattern": "CA\\d{3}", "values": [] },
+        { "id": "Target", "name": "Target", "slot": "Target", "appliesTo": "User", "position": 0, "shownInName": false, "defaultColumn": true,
+          "values": [ { "id": "User", "display": "Users", "token": "", "default": true, "target": "User" } ] },
+        { "id": "Persona", "name": "Persona", "slot": "Dimensions", "appliesTo": "User", "sourceAttribute": "user.extensionAttribute6", "operator": "-in", "position": 1, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Global", "display": "All users (global)", "token": "Global", "matchValues": [] },
+            { "id": "Users", "display": "Users", "token": "Users", "matchValues": ["Internal_User", "External_User", "NonManaged_User"] },
+            { "id": "Users-Internal", "display": "Internal users", "token": "Users_Internal", "aliases": ["Users-Internal"],"matchValues": ["Internal_User"] },
+            { "id": "Users-External", "display": "External users", "token": "Users_External", "aliases": ["Users-External"],"matchValues": ["External_User"] },
+            { "id": "Users-NonManaged", "display": "Non-managed users", "token": "Users_NonManaged", "aliases": ["Users-NonManaged"],"matchValues": ["NonManaged_User"] },
+            { "id": "Users-Developers", "display": "Developers", "token": "Users_Developers", "aliases": ["Users-Developers"],"matchValues": ["Internal_Developer", "External_Developer"] },
+            { "id": "Users-Internal-Developers", "display": "Internal developers", "token": "Users_Internal_Developers", "aliases": ["Users-Internal-Developers"],"matchValues": ["Internal_Developer"] },
+            { "id": "Users-External-Developers", "display": "External developers", "token": "Users_External_Developers", "aliases": ["Users-External-Developers"],"matchValues": ["External_Developer"] },
+            { "id": "Admins", "display": "Admins", "token": "Admins", "matchValues": ["Internal_Admin", "External_Admin"] },
+            { "id": "Admins-Internal", "display": "Internal admins", "token": "Admins_Internal", "aliases": ["Admins-Internal"],"matchValues": ["Internal_Admin"] },
+            { "id": "Admins-External", "display": "External admins", "token": "Admins_External", "aliases": ["Admins-External"],"matchValues": ["External_Admin"] },
+            { "id": "Guests", "display": "Guests", "token": "Guests", "matchValues": ["External_Guest"], "requireEnabled": false, "byMethod": { "MFA": ["Guest_MFA"] } },
+            { "id": "ServiceAccounts", "display": "Service accounts", "token": "ServiceAccounts", "matchValues": ["Service_Account"] },
+            { "id": "Shared-Device-Users", "display": "Shared device users", "token": "Shared_Device_Users", "aliases": ["Shared-Device-Users"],"matchValues": ["Shared_Device_User"] },
+            { "id": "Shared-Mail-Users", "display": "Shared mailbox users", "token": "Shared_Mail_Users", "aliases": ["Shared-Mail-Users"],"matchValues": ["Shared_Mail_User"] },
+            { "id": "Teams-Rooms", "display": "Teams rooms", "token": "Teams_Rooms", "aliases": ["Teams-Rooms"],"matchValues": ["Teams_Room"] },
+            { "id": "AppSystem-Test-Users", "display": "App system test users", "token": "AppSystem_Test_Users", "aliases": ["AppSystem-Test-Users"],"matchValues": ["AppSystem_Test_User"] },
+            { "id": "BreakGlassAccounts", "display": "Break-glass accounts", "token": "BreakGlassAccounts", "matchValues": ["Break_Glass_Account"] },
+            { "id": "ADConnect-Accounts", "display": "Directory sync service account", "token": "ADConnect_Accounts", "aliases": ["ADConnect-Accounts"],"requireEnabled": false,
+              "attr": { "user.displayName": ["On-Premises Directory Synchronization Service Account"] }, "matchValues": [] } ] },
+        { "id": "PolicyName", "name": "Policy scope", "slot": "Dimensions", "appliesTo": "User", "position": 2, "shownInName": true, "defaultColumn": false,
+          "freeText": true, "requires": "PolicyRef", "values": [] },
+        { "id": "Method", "name": "Required method", "slot": "Dimensions", "appliesTo": "User", "sourceAttribute": "user.extensionAttribute7", "operator": "-in", "position": 3, "shownInName": true, "defaultColumn": true,
+          "compose": "{Persona}_{Source}_{Method}", "absorbs": ["Persona", "Source"],
+          "values": [
+            { "id": "Pwd", "display": "Password", "token": "Req_Pwd", "aliases": ["Req-Pwd"],"matchValues": ["Pwd"] },
+            { "id": "MFA", "display": "MFA", "token": "Req_MFA", "aliases": ["Req-MFA"],"matchValues": ["MFA"] },
+            { "id": "FIDO", "display": "FIDO2 / passkey", "token": "Req_FIDO", "aliases": ["Req-FIDO"],"matchValues": ["FIDO"] },
+            { "id": "WHfB", "display": "Windows Hello for Business", "token": "Req_WHfB", "aliases": ["Req-WHfB"],"matchValues": ["WHfB"] } ] },
+        { "id": "Source", "name": "Identity source", "slot": "Dimensions", "appliesTo": "User", "position": 4, "shownInName": false, "defaultColumn": false,
+          "values": [
+            { "id": "AD_Synced", "display": "Synced from AD", "token": "", "matchValues": ["AD_Synced"] },
+            { "id": "Cloud", "display": "Cloud only", "token": "", "matchValues": ["Cloud"] } ] },
+        { "id": "Scope", "name": "Scope", "slot": "Dimensions", "appliesTo": "User", "position": 5, "shownInName": true, "defaultColumn": false,
+          "values": [
+            { "id": "All", "display": "All", "token": "All" },
+            { "id": "Registration", "display": "Registration", "token": "Registration" } ] },
+        { "id": "Lifecycle", "name": "Lifecycle", "slot": "Lifecycle", "appliesTo": "User", "position": 0, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Pilot1", "display": "Pilot 1", "token": "Pilot1", "ring": 1, "matchValues": ["_pilot1"] },
+            { "id": "Pilot2", "display": "Pilot 2", "token": "Pilot2", "ring": 2, "matchValues": ["_pilot2"] },
+            { "id": "Pilot3", "display": "Pilot 3", "token": "Pilot3", "ring": 3, "matchValues": ["_pilot3"] },
+            { "id": "Pilot", "display": "Pilot (widened per stage)", "token": "Pilot", "stage": true, "matchValues": [] },
+            { "id": "Prod", "display": "Production", "token": "", "ring": 4, "default": true, "matchValues": [] } ] },
+        { "id": "Role", "name": "Role", "slot": "Role", "appliesTo": "User", "position": 0, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Include", "display": "Include", "token": "", "default": true },
+            { "id": "Exclude", "display": "Exclude", "token": "Excluded" } ] },
+        { "id": "GroupType", "name": "Group type", "slot": "GroupType", "appliesTo": "User", "position": 0, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Dynamic", "display": "Dynamic", "token": "Dynamic" },
+            { "id": "Assigned", "display": "Assigned", "token": "Assigned" } ] }
+      ]
+    },
+    {
+      "id": "Intune",
+      "name": "Intune",
+      "product": "Intune",
+      "edition": "Community",
+      "enabled": true,
+      "separator": "_",
+      "altSeparators": ["-"],
+      "template": "{Product}_{Lifecycle}_{Dimensions...}_{Role}_{GroupType}",
+      "allowedGroupTypes": ["Dynamic", "Assigned"],
+      "baseClauses": {
+        "User": [ { "attr": "user.accountEnabled", "op": "-eq", "value": true } ],
+        "Device": [ { "attr": "device.accountEnabled", "op": "-eq", "value": true } ]
+      },
+      "lifecycleAttribute": "user.extensionAttribute8",
+      "profileAttributes": ["device.enrollmentProfileName", "device.extensionAttribute6"],
+      "presets": [
+        { "id": "StandardWindowsClients", "display": "Standard Windows client PCs", "definitionId": "Intune_ENT_Windows_Client_Tier3", "groupType": "Dynamic" }
+      ],
+      "filterProperties": {
+        "devices": ["deviceName", "manufacturer", "model", "operatingSystemSKU", "osVersion", "deviceOwnership", "enrollmentProfileName", "deviceCategory", "deviceTrustType"],
+        "apps": ["deviceName", "manufacturer", "model", "osVersion", "deviceOwnership", "deviceManagementType", "operatingSystemVersion"]
+      },
+      "dimensions": [
+        { "id": "Product", "name": "Product", "slot": "Product", "appliesTo": "Device", "position": 0, "shownInName": true, "defaultColumn": false,
+          "values": [ { "id": "Intune", "display": "Intune", "token": "Intune", "default": true } ] },
+        { "id": "Lifecycle", "name": "Lifecycle", "slot": "Lifecycle", "appliesTo": "User", "position": 0, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Pilot1", "display": "Pilot 1", "token": "Pilot1", "ring": 1, "matchValues": ["_pilot1"] },
+            { "id": "Pilot2", "display": "Pilot 2", "token": "Pilot2", "ring": 2, "matchValues": ["_pilot2"] },
+            { "id": "Pilot3", "display": "Pilot 3", "token": "Pilot3", "ring": 3, "matchValues": ["_pilot3"] },
+            { "id": "Prod", "display": "Production", "token": "", "ring": 4, "default": true, "matchValues": [] } ] },
+        { "id": "Management", "name": "Management state", "slot": "Dimensions", "appliesTo": "Device", "sourceAttribute": "device.extensionAttribute6", "operator": "token", "profileOrder": 1, "edge": "left", "position": 1, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Autopilot", "display": "Autopilot", "token": "Autopilot", "aliases": ["AutoPilot"] },
+            { "id": "W365", "display": "Windows 365", "token": "W365" },
+            { "id": "Physical", "display": "Physical", "token": "Physical" },
+            { "id": "AzVM", "display": "Azure VM", "token": "AzVM" } ] },
+        { "id": "SecurityTier", "name": "Security tier", "slot": "Dimensions", "appliesTo": "Device", "sourceAttribute": "device.extensionAttribute6", "operator": "token", "profileOrder": 2, "position": 2, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "ENT", "display": "Enterprise", "token": "ENT" },
+            { "id": "SAW", "display": "Secure admin workstation", "token": "SAW" },
+            { "id": "PAW", "display": "Privileged access workstation", "token": "PAW" },
+            { "id": "BYOD", "display": "Bring your own device", "token": "BYOD" } ] },
+        { "id": "DeviceRole", "name": "Workstation role", "slot": "Dimensions", "appliesTo": "Device", "sourceAttribute": "device.extensionAttribute6", "operator": "token", "profileOrder": 3, "position": 3, "shownInName": true, "defaultColumn": false,
+          "values": [
+            { "id": "DEV1", "display": "Developer workstation", "token": "DEV1" },
+            { "id": "INFOPC1", "display": "Information workstation", "token": "INFOPC1" } ] },
+        { "id": "Persona", "name": "Persona", "slot": "Dimensions", "appliesTo": "User", "sourceAttribute": "user.extensionAttribute6", "operator": "-in", "position": 4, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Users", "display": "Users", "token": "Users", "matchValues": ["Internal_User", "Internal_Developer", "External_User", "External_Developer", "NonManaged_User"] },
+            { "id": "Users_Internal", "display": "Internal users", "token": "Users_Internal", "matchValues": ["Internal_User", "Internal_Developer"] },
+            { "id": "Users_External", "display": "External users", "token": "Users_External", "matchValues": ["External_User", "External_Developer"] },
+            { "id": "Admins", "display": "Admins", "token": "Admins", "matchValues": ["Internal_Admin", "External_Admin"] },
+            { "id": "Admins_Internal", "display": "Internal admins", "token": "Admins_Internal", "matchValues": ["Internal_Admin"] },
+            { "id": "Admins_External", "display": "External admins", "token": "Admins_External", "matchValues": ["External_Admin"] },
+            { "id": "Shared_Device_Users", "display": "Shared device users", "token": "Shared_Device_Users", "matchValues": ["Shared_Device_User"] },
+            { "id": "Teams_Rooms", "display": "Teams rooms", "token": "Teams_Rooms", "matchValues": ["Teams_Room"] } ] },
+        { "id": "OS", "name": "Operating system", "slot": "Dimensions", "appliesTo": "Device", "sourceAttribute": "device.extensionAttribute6", "operator": "token", "profileOrder": 4, "position": 5, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Windows_Client", "display": "Windows client", "token": "Windows_Client", "aliases": ["Windows_Clients"], "attr": { "device.deviceOSType": ["Windows"] } },
+            { "id": "Windows_Server", "display": "Windows Server", "token": "Windows_Server", "aliases": ["Windows_Servers"], "attr": { "device.deviceOSType": ["Windows Server"] } },
+            { "id": "iOS_Client", "display": "iOS / iPadOS", "token": "iOS_Client", "aliases": ["iOS"], "attr": { "device.deviceOSType": ["iPhone", "iPad"] } },
+            { "id": "macOS_Client", "display": "macOS", "token": "macOS_Client", "aliases": ["macOS"], "attr": { "device.deviceOSType": ["macOS"] } },
+            { "id": "Android_Client", "display": "Android", "token": "Android_Client", "aliases": ["Android"], "attr": { "device.deviceOSType": ["Android"] } } ] },
+        { "id": "Join", "name": "Join method", "slot": "Dimensions", "appliesTo": "Device", "sourceAttribute": "device.extensionAttribute6", "operator": "token", "profileOrder": 5, "position": 6, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "EntraJoined", "display": "Entra joined", "token": "EntraJoined", "attr": { "device.deviceManagementAppId": ["0000000a-0000-0000-c000-000000000000"], "device.deviceTrustType": ["AzureAD"] } },
+            { "id": "HybridJoined", "display": "Hybrid joined", "token": "HybridJoined", "aliases": ["ADHybridJoined"], "attr": { "device.deviceManagementAppId": ["0000000a-0000-0000-c000-000000000000"], "device.deviceTrustType": ["ServerAD"] } } ] },
+        { "id": "Tier", "name": "Tiering access", "slot": "Dimensions", "appliesTo": "Device", "sourceAttribute": "device.extensionAttribute6", "operator": "token", "profileOrder": 6, "edge": "right", "position": 7, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Tier0", "display": "Tier 0", "token": "Tier0" },
+            { "id": "Tier1", "display": "Tier 1", "token": "Tier1" },
+            { "id": "Tier2", "display": "Tier 2", "token": "Tier2" },
+            { "id": "Tier3", "display": "Tier 3 (standard clients)", "token": "Tier3", "since": "2.1.94" } ] },
+        { "id": "Language", "name": "OS language", "slot": "Dimensions", "appliesTo": "Device", "sourceAttribute": "device.extensionAttribute6", "operator": "token", "profileOrder": 7, "edge": "right", "position": 8, "shownInName": true, "defaultColumn": false,
+          "values": [
+            { "id": "Danish", "display": "Danish", "token": "Danish" },
+            { "id": "English", "display": "English", "token": "English" },
+            { "id": "German", "display": "German", "token": "German" } ] },
+        { "id": "Target", "name": "Target", "slot": "Dimensions", "appliesTo": "Device", "position": 9, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "UserTarget", "display": "Users (policy follows the user)", "token": "UserTarget", "target": "User" },
+            { "id": "DeviceTarget", "display": "Devices", "token": "DeviceTarget", "target": "Device" },
+            { "id": "Devices", "display": "All managed devices", "token": "Devices", "target": "Device", "attr": { "device.managementType": ["MDM"] } } ] },
+        { "id": "Scope", "name": "Scope", "slot": "Dimensions", "appliesTo": "Device", "position": 10, "shownInName": true, "defaultColumn": false,
+          "values": [
+            { "id": "All", "display": "All", "token": "All" },
+            { "id": "Exceptions_Compliance", "display": "Compliance exceptions", "token": "Exceptions_Compliance" } ] },
+        { "id": "Role", "name": "Role", "slot": "Role", "appliesTo": "Device", "position": 0, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Include", "display": "Include", "token": "", "default": true },
+            { "id": "Exclude", "display": "Exclude", "token": "Excluded" } ] },
+        { "id": "GroupType", "name": "Group type", "slot": "GroupType", "appliesTo": "Device", "position": 0, "shownInName": true, "defaultColumn": true,
+          "values": [
+            { "id": "Dynamic", "display": "Dynamic", "token": "Dynamic" },
+            { "id": "Assigned", "display": "Assigned", "token": "Assigned" } ] }
+      ]
+    }
+  ]
+}
