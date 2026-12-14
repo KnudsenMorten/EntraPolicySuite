@@ -2003,6 +2003,8 @@ function Get-EpsTgtMovePlan {
     $onlyPolicy = "$PolicyId".Trim().ToLowerInvariant()
     $ids = @($GroupObjectIds | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
     $why = [System.Collections.Generic.List[string]]::new(); $items = [System.Collections.Generic.List[object]]::new()
+    # 2.1.133 CA-SWITCH-SCOPE-1: the slots of THIS policy being switched (@{ Slot; From; To }), for its users in scope before / after
+    $pairs = [System.Collections.Generic.List[object]]::new(); $allAccepted = $true
     if (-not $ids.Count -or $ids.Count -gt $script:EpsTgtOpsMax) { $why.Add("1 to $script:EpsTgtOpsMax groups at once") }
     $rows = @{}; foreach ($r in @(Get-EpsTgtMoveRows -ConnectionString $ConnectionString)) { $rows["$($r.objectId)"] = $r }
     $g = Get-EpsTgtOpsGroups -ConnectionString $ConnectionString -GroupIds $ids
@@ -2027,6 +2029,7 @@ function Get-EpsTgtMovePlan {
                 if (-not $lk.Count) { $why.Add("$($r.name): this $(if ($TargetKind -eq 'CA') { 'policy' } else { 'Intune object' }) does not use the group any more (read the policies again)"); continue }
             }
             if (-not $lk.Count) { $items.Add(@{ Kind = 'skip'; Group = $id; Name = $r.name; Text = 'used by nothing any more' }); continue }
+            if ($onlyPolicy) { if (-not $r.accepted) { $allAccepted = $false }; foreach ($l in $lk) { $pairs.Add(@{ Slot = "$($l.Slot)".ToLowerInvariant(); From = $id; To = "$($r.twinObjectId)".ToLowerInvariant() }) } }
             foreach ($l in $lk) {
                 $tt = if ($l.Kind -eq 'Intune') { Get-EpsTgtWebIntuneType $l.TargetType } else { $null }
                 if ($l.Kind -eq 'Intune' -and -not $tt) { $why.Add("$($r.name) in $($l.Name): this kind of Intune object cannot be switched by Entra Policy Suite"); continue }
@@ -2047,6 +2050,7 @@ function Get-EpsTgtMovePlan {
             $tg = Get-EpsTgtOpsGroups -ConnectionString $ConnectionString -GroupIds @($r.twinObjectId)
             $lk = @(@($tg["$($r.twinObjectId)"].Links) | Where-Object { $_ -and $_.Kind -eq $TargetKind -and "$($_.TargetId)".ToLowerInvariant() -eq $onlyPolicy })
             if (-not $lk.Count) { $why.Add("$($r.twinName): this $(if ($TargetKind -eq 'CA') { 'policy' } else { 'Intune object' }) does not use the EPS group (read the policies again)"); continue }
+            if (-not $r.accepted) { $allAccepted = $false }; foreach ($l in $lk) { $pairs.Add(@{ Slot = "$($l.Slot)".ToLowerInvariant(); From = "$($r.twinObjectId)".ToLowerInvariant(); To = $id }) }
             foreach ($l in $lk) {
                 $tt = if ($l.Kind -eq 'Intune') { Get-EpsTgtWebIntuneType $l.TargetType } else { $null }
                 if ($l.Kind -eq 'Intune' -and -not $tt) { $why.Add("$($r.twinName) in $($l.Name): this kind of Intune object cannot be switched by Entra Policy Suite"); continue }
@@ -2061,8 +2065,99 @@ function Get-EpsTgtMovePlan {
             }
         }
     }
+    # 2.1.133 CA-SWITCH-SCOPE-1 (owner 2026-12-14: "i feel the users in scope is missing in the switch + confidense that the count is ok
+    # between before with entra dnamics to eps assigned"): the people this policy reaches through these groups now and after the switch
+    # (included minus excluded, from the stored member lists). Not the same people = the switch WAITS (the web's plan and the engine's
+    # check again alike) until the groups hold the same people, unless their differences were accepted on Move to EPS groups.
+    # 2.1.133 build (1) review A (MEDIUM) + review B (BLOCKER, MAJOR): FAIL CLOSED - a member read that fails, or a group whose stored
+    # member list is not whole (Get-EpsTgtScopeCompare -Counts: TgtGroupSnap.MemberCount from the move rows read above, no new query),
+    # WAITS like a difference does; the way out is "Read the members again" on both groups (Verify now does not read the stored lists)
+    $scope = $null
+    if ($onlyPolicy -and $pairs.Count) {
+        $cnt = @{}; $nms = @{}
+        foreach ($rw in @($rows.Values)) { $k0 = "$($rw.objectId)".ToLowerInvariant(); $cnt[$k0] = $rw.members; $nms[$k0] = "$($rw.name)"; if ($rw.twinObjectId) { $k1 = "$($rw.twinObjectId)".ToLowerInvariant(); $cnt[$k1] = $rw.twinMembers; $nms[$k1] = "$($rw.twinName)" } }
+        $readAgain = 'Read the members again on both groups (or wait for the next sync), then open the switch again'
+        $scope = try { Get-EpsTgtMoveScope -ConnectionString $ConnectionString -Pairs @($pairs) -Counts $cnt -Names $nms } catch { $null }
+        if (-not $scope) {
+            $scope = [ordered]@{ known = $false; readFailed = $true; why = 'could not be read'; measure = 'inScope'; before = 0; after = 0; same = $false; more = 0; fewer = 0; moreNames = @(); fewerNames = @(); groups = @(Get-EpsTgtScopeGroups -Pairs @($pairs) -Names $nms) }
+            $why.Add("the users in scope could not be read - it waits until they can: $readAgain")
+        } elseif (-not $scope.known) {
+            $why.Add("the users in scope are $($scope.why) - it waits until they are known: $readAgain")
+        } elseif (-not $scope.same -and -not $allAccepted) {
+            $what = if ($scope.measure -eq 'excluded') { 'excluded people' } else { 'users in scope' }
+            # the stuck case (review B): the last verify found NO difference (so Move to EPS groups has nothing to accept) but the stored
+            # lists differ - reading the members again is then the only way out, and it is said
+            $canAccept = [bool]@($ids | Where-Object { $rows[$_] -and $rows[$_].verifyComputed -and -not $rows[$_].verifyEqual }).Count
+            $acc = if ($canAccept) { ' - or accept the differences on Move to EPS groups' } else { ' (accepting is not offered: the last verify found no difference to accept, so reading the members again is the way out)' }
+            $why.Add("the $what are not the same people: $($scope.before) now, $($scope.after) after ($($scope.more) more / $($scope.fewer) fewer) - it waits until both groups hold the same people: $readAgain$acc")
+        }
+    }
     if (-not $why.Count -and -not @($items | Where-Object { $_.Kind -ne 'skip' }).Count) { $why.Add('nothing to do for these groups') }
-    @{ Ok = -not $why.Count; Reasons = @($why); Items = @($items); Expected = (Get-EpsTgtOpsHash -Lines @($items | ForEach-Object { "$Step|$($_.Kind)|$($_.Group)|$($_.TargetId)|$($_.Slot)|$($_.ChangeId)|$($_.Expected)" })) }
+    @{ Ok = -not $why.Count; Reasons = @($why); Items = @($items); Scope = $scope; Expected = (Get-EpsTgtOpsHash -Lines @($items | ForEach-Object { "$Step|$($_.Kind)|$($_.Group)|$($_.TargetId)|$($_.Slot)|$($_.ChangeId)|$($_.Expected)" })) }
+}
+
+function Get-EpsTgtScopeCompare {
+    <# PURE. 2.1.133 CA-SWITCH-SCOPE-1: the people ONE policy reaches through the groups being switched, now (From) and after (To) - the
+       include slots' members minus the exclude slots' members, as the policy targets them; nested group objects left out. -Pairs:
+       @(@{ Slot = include | exclude; From; To }); -Members: group id (lower case) -> @(@{ Id; Name; Type }). A policy whose switched
+       groups are ALL in exclude slots is measured by the people excluded (measure 'excluded'). Known = every group's member list is
+       there and not all of them are empty (no stored list = not known, never "0 = the same").
+       2.1.133 build (1) review B (MAJOR): -Counts (group id -> TgtGroupSnap.MemberCount) - a group whose count is not there (null: over
+       5,000 members or the count failed) or whose stored rows are not that count is NOT KNOWN (the same test as EPS-CaManage's known
+       group); -Names (group id -> name) names it in why, and groups lists the pairs' groups for "Read the members again".
+       -> [ordered]@{ known; measure (inScope | excluded); before; after; same; more; fewer; moreNames; fewerNames (sorted, -NameMax each); why; groups } #>
+    param([object[]]$Pairs = @(), [hashtable]$Members = @{}, [int]$NameMax = 200, [hashtable]$Counts, [hashtable]$Names = @{})
+    $known = [bool]@($Pairs).Count; $any = $false
+    $short = [System.Collections.Generic.List[string]]::new(); $allZero = [bool]$Counts
+    if ($Counts) {
+        foreach ($gr in @(Get-EpsTgtScopeGroups -Pairs @($Pairs) -Names $Names)) {
+            $c = $Counts[$gr.id]; $n = if ($Members.ContainsKey($gr.id)) { @($Members[$gr.id] | Where-Object { $_ }).Count } else { -1 }
+            if ($null -eq $c -or "$c" -notmatch '^\d+$' -or ([int]"$c" -gt 0 -and $n -ne [int]"$c")) { $short.Add($gr.name) }
+            if ($null -eq $c -or "$c" -ne '0') { $allZero = $false }
+        }
+    }
+    $hasInc = [bool]@($Pairs | Where-Object { "$($_.Slot)" -ne 'exclude' }).Count
+    $sets = @{}
+    foreach ($key in 'From', 'To') {
+        $inc = @{}; $exc = @{}
+        foreach ($p in @($Pairs)) {
+            $gid = "$($p[$key])".ToLowerInvariant()
+            if (-not $Members.ContainsKey($gid)) { $known = $false; continue }
+            foreach ($m in @($Members[$gid])) {
+                if (-not $m -or "$($m.Type)" -eq 'group') { continue }
+                $any = $true; $mid = "$($m.Id)".ToLowerInvariant(); $nm = if ("$($m.Name)") { "$($m.Name)" } else { $mid }
+                if ("$($p.Slot)" -eq 'exclude') { $exc[$mid] = $nm } else { $inc[$mid] = $nm }
+            }
+        }
+        $s = @{}
+        if ($hasInc) { foreach ($k in $inc.Keys) { if (-not $exc.ContainsKey($k)) { $s[$k] = $inc[$k] } } } else { $s = $exc }
+        $sets[$key] = $s
+    }
+    if (-not $any -and -not $allZero) { $known = $false }   # every count 0 (and no row) = truly empty groups: known, the same
+    if ($short.Count) { $known = $false }
+    $b = $sets['From']; $a = $sets['To']
+    $more = @($a.Keys | Where-Object { -not $b.ContainsKey($_) } | ForEach-Object { $a[$_] } | Sort-Object)
+    $fewer = @($b.Keys | Where-Object { -not $a.ContainsKey($_) } | ForEach-Object { $b[$_] } | Sort-Object)
+    $why = if ($short.Count) { "not known yet - a member list is not stored for $($short -join ', ') (over 5,000 members or not read) - read the members again, then open the switch right after reading the members again" } elseif (-not $known) { 'not known yet - no member list is stored for these groups' } else { '' }
+    [ordered]@{ known = $known; measure = $(if ($hasInc) { 'inScope' } else { 'excluded' }); before = $b.Count; after = $a.Count; same = ($known -and -not ($more.Count + $fewer.Count))
+        more = $more.Count; fewer = $fewer.Count; moreNames = @($more | Select-Object -First $NameMax); fewerNames = @($fewer | Select-Object -First $NameMax)
+        why = $why; groups = @(Get-EpsTgtScopeGroups -Pairs @($Pairs) -Names $Names) }
+}
+
+function Get-EpsTgtScopeGroups {
+    # PURE. The groups of the pairs (each From, then each To; lower-case id, once) with their names - "Read the members again" reads each
+    param([object[]]$Pairs = @(), [hashtable]$Names = @{})
+    $seen = @{}
+    @(foreach ($key in 'From', 'To') { foreach ($p in @($Pairs)) { $gid = "$($p[$key])".ToLowerInvariant(); if ($gid -and -not $seen.ContainsKey($gid)) { $seen[$gid] = 1; [ordered]@{ id = $gid; name = $(if ("$($Names[$gid])") { "$($Names[$gid])" } else { $gid }) } } } })
+}
+
+function Get-EpsTgtMoveScope {
+    # SQL READ (the existing stored-member read, Get-EpsTgtSnapMembers - no new query): the member lists of the pairs' groups, compared
+    # (-Counts / -Names: the stored member counts and names of the groups, from the move rows - review B MAJOR, see Get-EpsTgtScopeCompare)
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Pairs = @(), [hashtable]$Counts, [hashtable]$Names = @{})
+    $mem = @{}
+    foreach ($p in @($Pairs)) { foreach ($gid in @("$($p.From)".ToLowerInvariant(), "$($p.To)".ToLowerInvariant())) { if ($gid -and -not $mem.ContainsKey($gid)) { $mem[$gid] = @(Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $gid) } } }
+    Get-EpsTgtScopeCompare -Pairs @($Pairs) -Members $mem -Counts $Counts -Names $Names
 }
 
 function Invoke-EpsTgtMoveTwins {
@@ -2428,7 +2523,17 @@ function Get-EpsTgtGroupOpsPreview {
             $af = switch ($_.Kind) { 'twin' { 'its Assigned twin, used by nothing' } 'resume' { 'rule On' } 'switchback' { "$($_.Name)" } default { "$($_.TwinName) ($($_.Slot))" } }
             [ordered]@{ name = $(if ($_.TargetName) { "$($_.TargetName)" } else { $_.Name }); before = $bf; after = $af; note = "$($_.Text)" } })
         $sum = switch ($step) { 'twins' { 'Step 1: creates the Assigned twins.' } 'migrate' { $(if ($onePol) { 'Uses the EPS groups here: each Entra dynamic group below is replaced by its twin, which Entra Policy Suite fills.' } else { 'Step 3: switches each policy and Intune assignment to the twin.' }) } 'back' { 'Uses the Entra dynamic groups here again: each EPS group below is replaced by its Entra dynamic group.' } default { 'Rollback: the rule resumed and each policy back on the Dynamic group.' } }
-        return @{ Ok = ($pl.Ok -and -not $who -and -not $swOff); Reason = (@(@($pl.Reasons) + @(if ($swOff) { 'TargetingSwitch.Enabled is off - a SuperAdmin switches it on in Settings' })) -join '; '); Expected = $pl.Expected; Checks = $checks; Objects = $objs; Summary = "$sum $tenant" }
+        # 2.1.133 CA-SWITCH-SCOPE-1: the users in scope now and after (Scope), and who gains or loses the policy by name (People) - so the
+        # preview never says "nobody gains or loses" when the groups hold different people
+        $sc = $pl.Scope; $ppl = @()
+        if ($sc -and $sc.known -and -not $sc.same) {
+            $tn = if ($onePol) { "$(@($pl.Items | Where-Object { $_.TargetName } | Select-Object -First 1 | ForEach-Object { $_.TargetName }))" } else { '' }
+            $ex = $sc.measure -eq 'excluded'
+            $ty = if ($tk -eq 'CA') { 'user' } else { '' }
+            $ppl = @(@($sc.moreNames | ForEach-Object { [ordered]@{ name = "$_"; type = $ty; change = $(if ($ex) { 'now excluded' } else { 'gains it' }); what = $tn } }) +
+                     @($sc.fewerNames | ForEach-Object { [ordered]@{ name = "$_"; type = $ty; change = $(if ($ex) { 'no longer excluded' } else { 'loses it' }); what = $tn } }))
+        }
+        return @{ Ok = ($pl.Ok -and -not $who -and -not $swOff); Reason = (@(@($pl.Reasons) + @(if ($swOff) { 'TargetingSwitch.Enabled is off - a SuperAdmin switches it on in Settings' })) -join '; '); Expected = $pl.Expected; Checks = $checks; Objects = $objs; Summary = "$sum $tenant"; Scope = $sc; People = $ppl }
     }
     @{ Ok = $false; Reason = "unknown plan '$Action'"; Checks = @(& $check 'fail' 'Can it be done' "unknown plan '$Action'") }
 }

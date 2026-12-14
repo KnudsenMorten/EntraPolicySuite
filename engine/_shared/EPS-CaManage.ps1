@@ -158,6 +158,17 @@ function ConvertTo-EpsCaTargetingMethod {
     ''
 }
 
+# 2.1.133 (review A LOW): v1's OLD public sample config spelled two target-group roles Users_Non_Managed_All /
+# Users_Non_Managed_MFA_All; v1's scripts, its newest config and the template library say Users_NonManaged_*. An install that
+# imported the old config keeps its groups: the old VariableName is read as the library's role (the new name wins when both exist)
+$script:EpsTargetGroupOldRoles = @{ Users_Non_Managed_All = 'Users_NonManaged_All'; Users_Non_Managed_MFA_All = 'Users_NonManaged_MFA_All' }
+function Test-EpsTargetGroupOldRole { param([string]$VariableName) [bool]($VariableName -and $script:EpsTargetGroupOldRoles.ContainsKey($VariableName)) }
+function ConvertTo-EpsTargetGroupRole {
+    # PURE. A stored VariableName -> the template library's role
+    param([string]$VariableName)
+    if (Test-EpsTargetGroupOldRole $VariableName) { $script:EpsTargetGroupOldRoles[$VariableName] } else { $VariableName }
+}
+
 function Get-EpsCaRoleGroupNames {
     # a v1 target group (VariableName) -> its display name(s) for the targeting method (the customer's imported
     # eps.TargetGroup first, the library's v1 names otherwise)
@@ -1514,9 +1525,12 @@ function Get-EpsCaStoredContext {
     param([Parameter(Mandatory)][string]$ConnectionString)
     $set = { param($n) "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $n -Default '')".Trim() }
     $tg = @{}
-    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT DisplayName, VariableName, Assignment FROM eps.TargetGroup')) {
-        if (-not $tg[$r.VariableName]) { $tg[[string]$r.VariableName] = @{ Dynamic = $null; Assigned = $null } }
-        $tg[[string]$r.VariableName][$(if ($r.Assignment -eq 'Dynamic') { 'Dynamic' } else { 'Assigned' })] = [string]$r.DisplayName
+    # 2.1.133 (review A LOW): v1's OLD sample config names two roles Users_Non_Managed_*; they are the library's Users_NonManaged_*
+    # (ConvertTo-EpsTargetGroupRole) - an old-name row fills its slot only when no row of the new name does (the new name wins)
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT DisplayName, VariableName, Assignment FROM eps.TargetGroup') | Sort-Object { -[int](Test-EpsTargetGroupOldRole ([string]$_.VariableName)) }) {
+        $role = ConvertTo-EpsTargetGroupRole ([string]$r.VariableName); $slot = $(if ($r.Assignment -eq 'Dynamic') { 'Dynamic' } else { 'Assigned' })
+        if (-not $tg[$role]) { $tg[$role] = @{ Dynamic = $null; Assigned = $null } }
+        $tg[$role][$slot] = [string]$r.DisplayName
     }
     $acc = @(foreach ($a in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT UserPrincipalName, AuthenticationMethod, ObjectId FROM eps.BreakGlassAccount WHERE Enabled = 1 AND Directory = 'Entra'")) {
         @{ Upn = ([string]$a.UserPrincipalName).ToLowerInvariant(); Method = $(if ($a.AuthenticationMethod -is [DBNull]) { '' } else { [string]$a.AuthenticationMethod }); Id = $(if ($a.ObjectId -and $a.ObjectId -isnot [DBNull]) { "$($a.ObjectId)" }) } })

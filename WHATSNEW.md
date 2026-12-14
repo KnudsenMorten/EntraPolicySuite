@@ -1,5 +1,24 @@
 # What's new in Entra Policy Suite
 
+## 2.1.133 · 2026-12-14 · Feature update
+
+Switch many policies to EPS groups at once, see the users in scope on every switch, and read the impacted count in its own column.
+
+**Action needed:** Create the new non-managed user groups in Get Started or on Conditional Access > Groups > Create groups.
+
+### New features
+
+- **Switch many policies to EPS groups** - On Conditional Access > Policies, select several policies and choose Use EPS groups or Use Entra dynamic groups. One preview covers them all; a policy that cannot switch yet is left out with the reason.
+- **Users in scope on every switch** - The switch preview on Conditional Access > Policies shows the users in scope now and after, and whether they are the same people. See who lists the people that differ.
+- **Impacted count in its own column** - Conditional Access > Policies has an Impacted column with the count of the last analysis, as a link to it. The Analysis column is hidden at first; show it under Columns.
+- **Pick the groups to create** - In Get Started and on Conditional Access > Groups > Create groups, tick the missing groups or units you want and choose Create selected. Only the ones you picked are made.
+
+### Fixes
+
+- **Switch waits when the people differ** - On Conditional Access > Policies, Use EPS groups and Use Entra dynamic groups now wait when the users in scope before and after are not the same people or cannot be known yet, unless you accepted the differences.
+- **Create the missing groups no longer stops** - In Get Started, Create the missing groups now knows the NonManaged user groups. A group it cannot make is listed with the reason, and the others are made.
+- **New names for the non-managed user groups** - The non-managed user groups now use the names v1 and the templates use. The old groups are not changed or deleted.
+
 ## 2.1.132 · 2026-12-14 · Fix-only
 
 The release checks before wider rollout now handle a newly installed test site.

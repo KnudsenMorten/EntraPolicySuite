@@ -678,3 +678,6 @@ table.grid thead th[hidden], table.grid td[hidden] { display:none; }
 .off-bar button.off-bar-hide { float:right; margin-left:12px; }
 /* 2.1.123 Support reads: the FULL result hash - monospace, wraps anywhere, selectable as one value */
 .sr-hash { font-family:ui-monospace, Consolas, monospace; font-size:12.5px; word-break:break-all; user-select:all; }
+/* 2.1.133 CA-SWITCH-SCOPE-1: the users-in-scope line of a switch (one per policy in the bulk preview) */
+.tgt-scope-line { margin:6px 0; }
+.tgt-scope-pol { border-top:1px solid var(--border); padding:6px 0; }

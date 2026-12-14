@@ -272,16 +272,16 @@
         "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"External_User_AD_Synced_MFA\",\"External_User_Cloud_MFA\"])"
       },
       {
-        "name": "Entra-CA-Users-Non-Managed-All-Dynamic",
-        "role": "Users_Non_Managed_All",
-        "description": "Target Users for Entra-CA-Users-Non-Managed",
-        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute6 -in [\"Non_Managed_User\"])"
+        "name": "Entra-CA-Users-NonManaged-All-Dynamic",
+        "role": "Users_NonManaged_All",
+        "description": "Target Users for Entra-CA-Users-NonManaged",
+        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute6 -in [\"NonManaged_User\"])"
       },
       {
-        "name": "Entra-CA-Users-Non-Managed-Req-MFA-All-Dynamic",
-        "role": "Users_Non_Managed_MFA_All",
-        "description": "Target Users for Entra-CA-Users-Non-Managed-Req-MFA",
-        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Non_Managed_User_AD_Synced_MFA\",\"Non_Managed_User_Cloud_MFA\"])"
+        "name": "Entra-CA-Users-NonManaged-Req-MFA-All-Dynamic",
+        "role": "Users_NonManaged_MFA_All",
+        "description": "Target Users for Entra-CA-Users-NonManaged-Req-MFA",
+        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"NonManaged_User_AD_Synced_MFA\",\"NonManaged_User_Cloud_MFA\"])"
       },
       {
         "name": "Entra-CA-Users-Developers-All-Dynamic",
@@ -526,14 +526,14 @@
         "description": "All External Developers with MFA"
       },
       {
-        "name": "Entra-CA-Users-Non-Managed-All-Assigned",
-        "role": "Users_Non_Managed_All",
-        "description": "All non-managed Users"
+        "name": "Entra-CA-Users-NonManaged-All-Assigned",
+        "role": "Users_NonManaged_All",
+        "description": "All NonManaged Users"
       },
       {
-        "name": "Entra-CA-Users-Non-Managed-Req-MFA-All-Assigned",
-        "role": "Users_Non_Managed_MFA_All",
-        "description": "All Non-Managed Users with MFA"
+        "name": "Entra-CA-Users-NonManaged-Req-MFA-All-Assigned",
+        "role": "Users_NonManaged_MFA_All",
+        "description": "All NonManaged Users with MFA"
       },
       {
         "name": "Entra-CA-AppSystem-Test-Users-All-Assigned",

@@ -32,7 +32,8 @@ function Invoke-EpsGroupChangeItems {
     }
     foreach ($it in @($Plan.items)) {
         $r = @{ name = $it.name; do = $it.do; detail = $it.detail; result = 'skipped' }
-        if ($it.do -in 'skip', 'refused') { $done.Add($r); continue }
+        # 2.1.133: 'leftout' = a name Entra Policy Suite does not manage - never written (no Graph call), only reported
+        if ($it.do -in 'skip', 'refused', 'leftout') { $done.Add($r); continue }
         try {
             switch ($it.do) {
                 'create' {
@@ -116,6 +117,8 @@ function Invoke-EpsGroupChange {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Action, [string[]]$Names = @(), [string[]]$Add = @(), [string[]]$Remove = @(),
           [string]$Template, [string[]]$Templates = @(), [string]$Rule, [switch]$Back, [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
     $m = Get-EpsManagedGroups -ConnectionString $ConnectionString -Templates $Templates
+    # 2.1.133 (review A LOW): each name as the catalog spells it, once - read and planned by that name (never a second group)
+    if ($Action -ne 'au') { $Names = @(Resolve-EpsManagedGroupNames -Managed $m -Names $Names) }
     $read = switch ($Action) { 'forceupdate' { @($m.Groups.Values | Where-Object { @($_.templates) -contains $Template } | ForEach-Object name) } 'au' { @($m.Groups.Keys) } default { @($Names | Where-Object { $m.Groups.Contains($_) }) } }
     $live = @{}; foreach ($x in @(Read-EpsManagedGroupState -Names @($read) -AdminUnits $m.AdminUnits)) { $live["$($x.Name)"] = $x }
     $bg = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT UserPrincipalName FROM eps.BreakGlassAccount' | ForEach-Object { "$($_.UserPrincipalName)" })
@@ -166,7 +169,7 @@ COMMIT;
     $failed = @($items | Where-Object { $_.result -eq 'failed' }); $ok = @($items | Where-Object { $_.result -eq 'done' })
     $res = if (-not $failed.Count) { 'ok' } elseif ($ok.Count) { 'partial' } else { 'failed' }
     @{ Result = $res; Reason = (@($failed | ForEach-Object { "$($_.name): $($_.error)" }) -join '; '); Items = @($items)
-       Text = "$($ok.Count) done$(if ($failed.Count) { ", $($failed.Count) failed: $(@($failed | ForEach-Object { "$($_.name) ($($_.error))" }) -join '; ')" })$(if (@($items | Where-Object { $_.do -eq 'skip' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'skip' }).Count) already as they should be" })." }
+       Text = "$($ok.Count) done$(if ($failed.Count) { ", $($failed.Count) failed: $(@($failed | ForEach-Object { "$($_.name) ($($_.error))" }) -join '; ')" })$(if (@($items | Where-Object { $_.do -eq 'skip' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'skip' }).Count) already as they should be" })$(if (@($items | Where-Object { $_.do -eq 'leftout' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'leftout' }).Count) left out (not in Entra Policy Suite's group list: $(@($items | Where-Object { $_.do -eq 'leftout' } | ForEach-Object name) -join ', '))" })." }
 }
 
 function Set-EpsPilotGroupForStage {

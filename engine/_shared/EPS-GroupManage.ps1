@@ -95,7 +95,11 @@ function Get-EpsManagedGroups {
     # the break-glass group: always, dynamic (E-CM L159-188)
     & $add @{ name = $d.breakGlass.name; kind = 'breakglass'; assignment = 'Dynamic'; description = $d.breakGlass.description; rule = $d.breakGlass.rule; processing = 'On'; au = 'Target'; templates = @(); role = $cat.breakGlassGroupRole }
     # the target groups of the targeting method (E-CM L400-428), the customer's imported definitions first
-    $imp = @{}; foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT DisplayName, VariableName, Assignment, Description, GroupQuery FROM eps.TargetGroup')) { $imp["$($r.Assignment)|$($r.VariableName)"] = $r }
+    # 2.1.133 (review A LOW): an old-config role (Users_Non_Managed_*) is read as the library's (ConvertTo-EpsTargetGroupRole) - the
+    # imported group stays in the catalog; a row of the new name wins over an old-name row
+    $imp = @{}; foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT DisplayName, VariableName, Assignment, Description, GroupQuery FROM eps.TargetGroup')) {
+        $ik = "$($r.Assignment)|$(ConvertTo-EpsTargetGroupRole "$($r.VariableName)")"
+        if (-not $imp.ContainsKey($ik) -or -not (Test-EpsTargetGroupOldRole "$($r.VariableName)")) { $imp[$ik] = $r } }
     $kinds = switch -Wildcard ($Method) { 'Dynamic_Using_Tags' { @('Dynamic') } 'Manual_*' { @('Assigned') } default { @() } }
     foreach ($k in $kinds) {
         foreach ($g in @($d.targetGroups[$k])) {
@@ -233,6 +237,20 @@ function Get-EpsGroupOverview {
     @{ Method = $m.Method; Rows = @($rows); AdminUnits = @($aus); InUse = $m.InUse; CheckedAtUtc = $(if ($at -is [DBNull]) { $null } else { $at }) }
 }
 
+function Resolve-EpsManagedGroupNames {
+    <# PURE. 2.1.133 (review A LOW): each requested name as the catalog spells it (matched without case), each once - a name in
+       another case or asked twice never makes a second group. A name the catalog does not know is kept as asked (once). The plan
+       and the engine (Invoke-EpsGroupChange, before it reads the tenant) both use it. #>
+    param([Parameter(Mandatory)]$Managed, [string[]]$Names = @())
+    $keyOf = @{}; foreach ($k in @($Managed.Groups.Keys)) { $keyOf["$k".ToLowerInvariant()] = "$k" }
+    $seen = @{}
+    @(foreach ($n in @($Names | Where-Object { "$_".Trim() })) {
+        $t = "$n".Trim(); $c = $keyOf[$t.ToLowerInvariant()]; $v = if ($c) { $c } else { $t }
+        if ($seen.ContainsKey($v.ToLowerInvariant())) { continue }
+        $seen[$v.ToLowerInvariant()] = $true; $v
+    })
+}
+
 function Get-EpsGroupPlan {
     <#
       PURE. What a group action would do, from the definitions and a state (the stored one for the preview, the live one
@@ -249,7 +267,8 @@ function Get-EpsGroupPlan {
         forceupdate -Template: v1's GroupForceUpdate - the exclude group's description, the dynamic pilot group back to
                     its Pilot1 rule (On); a missing one is created
         au          the administrative units made, and each managed group placed in its unit
-      A name EntraPolicySuite does not manage is refused - it never touches another group.
+      A name EntraPolicySuite does not manage is never touched: in a create / rule of several groups it is 'leftout' (why and
+      what to do, no body) and the others go ahead; alone, or in a one-group action, the plan is refused (2.1.133).
     #>
     param([Parameter(Mandatory)]$Managed, [hashtable]$State = @{}, [Parameter(Mandatory)][string]$Action, [string[]]$Names = @(), [string[]]$Add = @(), [string[]]$Remove = @(),
           [string]$Template, [string[]]$BreakGlassUpns = @(), [string]$Rule, [switch]$Back)
@@ -258,12 +277,23 @@ function Get-EpsGroupPlan {
     $Names = @($Names | Where-Object { "$_".Trim() }); $Add = @($Add | Where-Object { "$_".Trim() }); $Remove = @($Remove | Where-Object { "$_".Trim() })
     $nv = { param($v) if ($v -is [DBNull]) { $null } else { $v } }
     $found = { param($n) $s = $State[$n]; if ($s) { & $nv $s.Found } else { $null } }
-    $out = { param($ok, $reason) @{ ok = $ok; reason = $reason; action = $Action; items = @($items); summary = (@($items | Group-Object do | ForEach-Object { "$($_.Count) $($_.Name)" }) -join ', ') } }
+    $out = { param($ok, $reason) @{ ok = $ok; reason = $reason; action = $Action; items = @($items); summary = (@($items | Group-Object do | ForEach-Object { "$($_.Count) $(if ($_.Name -eq 'leftout') { 'left out' } else { $_.Name })" }) -join ', ') } }
     if ($Action -notin $script:EpsGroupActions) { return & $out $false "action: one of $($script:EpsGroupActions -join ', ')" }
     $body = { param($g) $b = [ordered]@{ displayName = $g.name; description = $g.description; mailEnabled = $false; mailNickname = (Get-EpsGroupMailNickname -Name $g.name); securityEnabled = $true; groupTypes = @() }
         if ($g.assignment -eq 'Dynamic') { $b.groupTypes = @('DynamicMembership'); $b.membershipRule = $g.rule; $b.membershipRuleProcessingState = $(if ($g.processing) { $g.processing } else { 'On' }) }; $b }
+    # a name EntraPolicySuite does not manage is never touched. 2.1.133 (owner on Get started step 7: "i clicked create the
+    # missing groups and this shows and nothing i can do" - two unknown names refused all 46): in a create or a rule of
+    # SEVERAL groups the unknown ones are LEFT OUT (listed with why and what to do, no body - the engine writes nothing for
+    # them) and the managed ones go ahead; a request of only unknown names, and every one-group action, is still refused
+    $unknownDo = 'create it yourself in Microsoft Entra, or leave the policy that names it out'
+    # 'au' -Names (2.1.133 multi-select, owner "where is the multiselect option"): the administrative units picked (their names,
+    # 'au:' prefix allowed) - only they are made and only groups of theirs placed; none = all, as before
+    $auPick = @(); if ($Action -eq 'au') { $auPick = @($Names | ForEach-Object { "$_" -replace '^au:', '' }); $Names = @() }
+    $Names = @(Resolve-EpsManagedGroupNames -Managed $Managed -Names $Names)
     $unknown = @($Names | Where-Object { $_ -and -not $Managed.Groups.Contains($_) })
-    if ($unknown.Count) { return & $out $false "not a group Entra Policy Suite manages: $($unknown -join ', ') - it changes no other group" }
+    if ($unknown.Count -and ($Action -notin 'create', 'rule' -or $unknown.Count -eq @($Names).Count)) { return & $out $false "not a group Entra Policy Suite manages: $($unknown -join ', ') - it changes no other group: $unknownDo" }
+    foreach ($n in $unknown) { $items.Add(@{ name = $n; do = 'leftout'; detail = "not in Entra Policy Suite's group list, so it is not changed: $unknownDo" }) }
+    $Names = @($Names | Where-Object { $Managed.Groups.Contains($_) })
     switch ($Action) {
         'create' {
             if (-not @($Names).Count) { return & $out $false 'names: the groups to create' }
@@ -344,8 +374,14 @@ function Get-EpsGroupPlan {
             }
         }
         'au' {
+            $known = @($Managed.AdminUnits.Values | ForEach-Object { "$($_.name)" })
+            $auOut = @($auPick | Where-Object { $known -notcontains $_ })
+            if ($auPick.Count -and $auOut.Count -eq $auPick.Count) { return & $out $false "not an administrative unit Entra Policy Suite manages: $($auOut -join ', ') - it changes no other unit: create it yourself in Microsoft Entra" }
+            foreach ($n in $auOut) { $items.Add(@{ name = "au:$n"; do = 'leftout'; detail = "not one of Entra Policy Suite's administrative units, so it is not changed: create it yourself in Microsoft Entra" }) }
             foreach ($k in $Managed.AdminUnits.Keys) {
-                $a = $Managed.AdminUnits[$k]; $f = & $found "au:$($a.name)"
+                $a = $Managed.AdminUnits[$k]
+                if ($auPick.Count -and $auPick -notcontains "$($a.name)") { continue }
+                $f = & $found "au:$($a.name)"
                 if ($null -eq $f) { $items.Add(@{ name = "au:$($a.name)"; do = 'refused'; detail = 'the administrative units could not be read (the engine needs AdministrativeUnit.ReadWrite.All - run the install again)' }); continue }
                 if ($f -eq $false) { $items.Add(@{ name = "au:$($a.name)"; do = 'create'; detail = "administrative unit for the $($k.ToLower()) groups"; body = [ordered]@{ displayName = $a.name; description = $a.description } }) }
             }
@@ -353,13 +389,14 @@ function Get-EpsGroupPlan {
                 $s = $State[$g.name]
                 if ((& $found $g.name) -ne $true) { continue }
                 $want = "$($Managed.AdminUnits[$g.au].name)"; $now = & $nv $s.AdminUnit
+                if ($auPick.Count -and $auPick -notcontains $want) { continue }
                 if ($null -eq $now) { continue }
                 if ("$now" -eq $want) { continue }
                 $items.Add(@{ name = $g.name; do = 'place'; detail = "into $want$(if ("$now") { " (it is in $now - left there too)" })"; au = $want })
             }
         }
     }
-    $refused = @($items | Where-Object { $_.do -eq 'refused' })
-    $todo = @($items | Where-Object { $_.do -notin 'skip', 'refused' })
+    $refused = @($items | Where-Object { $_.do -in 'refused', 'leftout' })
+    $todo = @($items | Where-Object { $_.do -notin 'skip', 'refused', 'leftout' })
     & $out ([bool]$todo.Count) $(if (-not $todo.Count) { if ($refused.Count) { ($refused | ForEach-Object { "$($_.name): $($_.detail)" }) -join '; ' } else { 'nothing to change' } })
 }

@@ -1240,7 +1240,14 @@ function Get-EpsOnboardingWebBody {
     param([Parameter(Mandatory)]$Ctx)
     $cs = $Ctx.ConnectionString
     $o = Get-EpsOnboardingOverview -ConnectionString $cs
-    @{ steps = @($o.Steps); checkedAtUtc = @(ConvertTo-EpsWebValue ([pscustomobject]@{ At = $o.CheckedAtUtc }))[0].At; checkedBy = $o.CheckedBy
+    # 2.1.133 (owner on step 7: "i clicked create the missing groups and this shows and nothing i can do"): the group rows whose
+    # name is NOT in Entra Policy Suite's group list - their Create is greyed with why (the plan leaves them out); SQL only.
+    # A read that fails = $null (unknown: the buttons stay as before, the plan still decides)
+    $unmanaged = try {
+        $mg = Get-EpsManagedGroups -ConnectionString $cs
+        , @(@(foreach ($s in @($o.Steps)) { foreach ($i in @($s.items)) { if ("$($i.item)" -like 'group:*' -and -not $mg.Groups.Contains("$($i.item)".Substring(6))) { "$($i.item)".Substring(6) } } }) | Select-Object -Unique)
+    } catch { $null }
+    @{ steps = @($o.Steps); unmanagedGroups = $(if ($null -ne $unmanaged) { @($unmanaged) } else { $null }); checkedAtUtc = @(ConvertTo-EpsWebValue ([pscustomobject]@{ At = $o.CheckedAtUtc }))[0].At; checkedBy = $o.CheckedBy
         breakGlass = @(ConvertTo-EpsWebValue (Get-EpsBreakGlassAccounts -ConnectionString $cs))
         method = "$(Get-EpsSetting -ConnectionString $cs -Name 'CA.GroupTargetingMethod' -Default '')"; methods = @((Get-EpsCaTemplateCatalog).groupTargetingMethods)
         # ADMIN-WALK-2 N6: the "Fix it" commands, runnable, with this install's values (never "-?")
@@ -2299,6 +2306,10 @@ function Get-EpsWebRoutes {
                 $r | Add-Member -NotePropertyName AnalysisState -NotePropertyValue $(if ($a) { $a.State } else { 'none' }) -Force
                 $r | Add-Member -NotePropertyName AnalysisId -NotePropertyValue $(if ($a) { $a.AnalysisId } else { $null }) -Force
                 $r | Add-Member -NotePropertyName Monitors -NotePropertyValue $(if ($a -and $a.Monitors) { $a.Monitors } else { '' }) -Force
+                # 2.1.133 CA-IMPACTED-COL-1: the Impacted column (null = never analyzed: the page shows "-") and the date of that analysis
+                $r | Add-Member -NotePropertyName Impacted -NotePropertyValue $(if ($a -and $null -ne $a.Impacted) { [int]$a.Impacted } else { $null }) -Force
+                $r | Add-Member -NotePropertyName InScope -NotePropertyValue $(if ($a -and $null -ne $a.InScope) { [int]$a.InScope } else { $null }) -Force
+                $r | Add-Member -NotePropertyName AnalyzedAtUtc -NotePropertyValue $(if ($a -and $a.AtUtc) { "$($a.AtUtc)" } else { $null }) -Force
             }
             New-EpsWebResponse -Body @{ rows = $rowsOut; findings = @(ConvertTo-EpsWebValue $o.Findings)
                 monitoring = "$(Get-EpsSetting -ConnectionString $cs -Name 'CA.Monitoring.Enabled' -Default 'true')" -eq 'true'
@@ -2970,7 +2981,9 @@ FROM eps.PendingChange p WHERE p.Status = 'Applied' AND p.CommitId IS NOT NULL G
             New-EpsWebResponse -Body ([ordered]@{ ready = $true; ok = [bool](Get-EpsWebTgtField $p 'Ok'); reason = (Get-EpsWebTgtField $p 'Reason'); summary = (Get-EpsWebTgtField $p 'Summary'); expected = (Get-EpsWebTgtField $p 'Expected')
                 allowed = (Get-EpsWebTgtField $p 'Allowed'); checks = @(ConvertTo-EpsWebTgtList (Get-EpsWebTgtField $p 'Checks') 'Checks'); people = @(ConvertTo-EpsWebTgtList (Get-EpsWebTgtField $p 'People') 'People')
                 objects = @(ConvertTo-EpsWebTgtList (Get-EpsWebTgtField $p 'Objects') 'Objects'); before = (Get-EpsWebTgtField $p 'Before'); after = (Get-EpsWebTgtField $p 'After'); dryRun = (Get-EpsWebTgtField $p 'DryRun'); needsSecondApprover = (Get-EpsWebTgtField $p 'NeedsSecondApprover')
-                confirmText = (Get-EpsWebTgtField $p 'ConfirmText'); newName = (Get-EpsWebTgtField $p 'NewName'); needs = (Get-EpsWebTgtField $p 'Needs') }) } }
+                confirmText = (Get-EpsWebTgtField $p 'ConfirmText'); newName = (Get-EpsWebTgtField $p 'NewName'); needs = (Get-EpsWebTgtField $p 'Needs')
+                # 2.1.133 CA-SWITCH-SCOPE-1: Use EPS groups / Use Entra dynamic groups - the users in scope now and after, and who differs
+                scope = (Get-EpsWebTgtField $p 'Scope') }) } }
         @{ Method = 'POST'; Pattern = '^/api/targeting/members$'; Summary = 'Add or remove members of one Manual targeting group, after the preview.'; Body = 'package; groupObjectId; add, remove: user principal names or device ids; until: an optional end date (yyyy-MM-dd) for the members added; reason'; Public = $false
            Role = 'Admin'; Apply = 'Engine'; Action = 'targeting.members'; NeedsReason = $true; Precheck = { param($c, $m) Test-EpsWebTgtChange -Context $c -Kind 'members' -Match $m }; Handler = { param($c, $m) Invoke-EpsWebTgtChange -Context $c -Kind 'members' -Match $m } }
         # ---- 2.1.99 (owner 2026-12-07: "we need to be able to create the groups thrugh eps" / "where i define as he design defines" /
@@ -4425,8 +4438,11 @@ function Get-EpsCaPolicyActivity {
             # TRUST-1 points 1 + 2: the newest analysis of a run that FINISHED (Succeeded) is shown, with its date; one of an
             # unfinished / partial run only when the policy has no finished one - and then said so
             $partial = "$($x.RunStatus)" -ne 'Succeeded'
+            # 2.1.133 CA-IMPACTED-COL-1 (owner 2026-12-14: "it would be great to see impacted count in an column the analysis is too wide and
+            # detailed" / "it is just a count + click to view more"): the numbers of the same row, for the Impacted column - no new query
             $out[$k] = @{ State = $(if ([int]$x.Errors -gt 0 -or $partial) { 'failed' } else { 'done' }); AnalysisId = "$($x.AnalysisId)"; Monitors = ''; Partial = $partial
-                Text = "$(& $fmt $x.CreatedAtUtc): $([int]$x.Impacted) impacted of $([int]$x.InScope)$(if ([int]$x.Errors -gt 0) { ", $([int]$x.Errors) error(s)" }) ($(if ($x.Monitor -is [DBNull] -or -not "$($x.Monitor)") { 'ad hoc' } else { "monitor $($x.Monitor)" }))$(if ($partial) { ' - from a partial or unfinished run (no complete analysis yet)' })" }
+                Impacted = [int]$x.Impacted; InScope = [int]$x.InScope; AtUtc = $(try { ([datetime]$x.CreatedAtUtc).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } catch { $null })
+                Text ="$(& $fmt $x.CreatedAtUtc): $([int]$x.Impacted) impacted of $([int]$x.InScope)$(if ([int]$x.Errors -gt 0) { ", $([int]$x.Errors) error(s)" }) ($(if ($x.Monitor -is [DBNull] -or -not "$($x.Monitor)") { 'ad hoc' } else { "monitor $($x.Monitor)" }))$(if ($partial) { ' - from a partial or unfinished run (no complete analysis yet)' })" }
         }
     } catch { }
     try {
@@ -4439,6 +4455,7 @@ function Get-EpsCaPolicyActivity {
         foreach ($x in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT LOWER(j.value) AS P, q.Status, q.RequestedAtUtc FROM eps.JobRequest q CROSS APPLY OPENJSON(q.Scope, '$.policyIds') j WHERE q.Job = 'CAPolicyAnalyzer' AND q.Status IN ('Pending', 'Dispatched', 'Running') AND ISJSON(q.Scope) = 1")) {
             $k = "$($x.P)"; $prev = $out[$k]
             $out[$k] = @{ State = $(if ("$($x.Status)" -eq 'Pending') { 'requested' } else { 'running' }); AnalysisId = $(if ($prev) { $prev.AnalysisId }); Monitors = $(if ($prev) { $prev.Monitors } else { '' })
+                Impacted = $(if ($prev) { $prev.Impacted }); InScope = $(if ($prev) { $prev.InScope }); AtUtc = $(if ($prev) { $prev.AtUtc })
                 Text = "$(if ("$($x.Status)" -eq 'Pending') { 'requested' } else { 'running' }) $(& $fmt $x.RequestedAtUtc)$(if ($prev -and $prev.State -in 'done', 'failed') { " (last: $($prev.Text))" })" }
         }
     } catch { }
