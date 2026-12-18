@@ -32,7 +32,7 @@ Get-ChildItem -LiteralPath $logDir -Filter 'worker-*.log' | Where-Object LastWri
 $lock = Wait-EpsWorkerFolderLocked -Root $Root -Seconds 120
 if ($lock.Ok -and $lock.Waited) { Say "permissions: locked after $($lock.Waited) s (the update set them)" }
 if (-not $lock.Ok) { Say "REFUSED to run: the worker's folder can be written by others than SYSTEM and Administrators - $($lock.Reason). Run Install-EpsHybridWorker.ps1 again (or wait for the update task, which sets the permissions again)."; exit 2 }
-foreach ($f in 'EPS-SqlStore', 'EPS-AdDirectory', 'EPS-AdDelegation', 'EPS-HybridWorker') { . (Join-Path $app "engine\_shared\$f.ps1") }
+foreach ($f in 'EPS-SqlStore', 'EPS-AdDirectory', 'EPS-AdDelegation', 'EPS-HybridWorker', 'EPS-ScriptVersion') { . (Join-Path $app "engine\_shared\$f.ps1") }
 
 $cfgFile = Join-Path $Root 'worker.json'
 if (-not (Test-Path -LiteralPath $cfgFile)) { Say "no $cfgFile - run Install-EpsHybridWorker.ps1"; exit 2 }
@@ -40,6 +40,10 @@ $cfg = Get-Content -LiteralPath $cfgFile -Raw | ConvertFrom-Json
 try { $runAs = Assert-EpsAdWriter } catch { Say "$($_.Exception.Message)"; exit 2 }
 if ($cfg.ManagedIdentityClientId) { $env:EPS_ManagedIdentityClientId = $cfg.ManagedIdentityClientId }
 $version = (Get-Content -LiteralPath (Join-Path $app 'VERSION') -Raw).Trim()
+# 2.1.146: an installation older than this worker works with is refused in plain words (the installer cannot read the version). A
+# version that cannot be read yet stops nothing - the cycle below says itself what is wrong with the database
+$inst = try { Read-EpsWorkerInstallState -ConnectionString $cfg.ConnectionString } catch { $null }
+if ($inst -and $inst.Ok) { $sv = Test-EpsScriptInstallVersion -Script 'Install-EpsHybridWorker' -ScriptVersion $version -InstallVersion $inst.Version; if (-not $sv.Ok) { Say "REFUSED to run: $($sv.Reason)"; exit 2 } }
 # 2.1.96 (item 3, internal's task "Running" for 6 days): a cycle that runs longer than 35 minutes is ended by a watchdog - a
 # second pwsh started here that ends THIS process and writes why in the log. The cycle itself stops taking new work at 25
 # minutes (Invoke-EpsHybridWorkerCycle -DeadlineMinutes); the watchdog is for a call that never returns (AD, SQL).
@@ -56,7 +60,7 @@ try {
     $taskFacts = Get-EpsWorkerTaskFacts
     $r = Invoke-EpsHybridWorkerCycle -ConnectionString $cfg.ConnectionString -Ad $ad -WorkerName $cfg.WorkerName -RunAs $runAs -Version $version `
          -Environment "$($cfg.Environment)" -HostType "$($cfg.HostType)" -TaskFacts $taskFacts -DelegationDirectory (New-EpsAdDelegationDirectory -Server $cfg.AdServer) -DeadlineMinutes 25
-    Say "cycle as $runAs`: groups $($r.Groups) (errors $($r.GroupErrors)), packages $($r.Claimed): done $($r.Done), failed $($r.Failed)$(if ($r.AdUsers) { ", AD users read $(if ($r.AdUsers -lt 0) { 'FAILED' } else { $r.AdUsers })" })$(if ($r.Deadline) { " - stopped at the 25-minute cycle limit, $($r.Released) package(s) back in the queue" })$(if ($r.Drain) { " - DRAINED (Home > Jobs & schedule > Hybrid worker): no new work taken$(if ($r.Released -and -not $r.Deadline) { ", $($r.Released) package(s) back in the queue" })" })$(if ($r.DrainCleared) { " - $($r.DrainCleared)" })"
+    Say "cycle as $runAs`: groups $($r.Groups) (errors $($r.GroupErrors)), packages $($r.Claimed): done $($r.Done), failed $($r.Failed)$(if ($r.AdUsers) { ", AD users read $(if ($r.AdUsers -lt 0) { 'FAILED' } else { $r.AdUsers })" })$(if ($r.Deadline) { " - stopped at the 25-minute cycle limit, $($r.Released) package(s) back in the queue" })$(if ($r.Drain) { " - DRAINED (Operations > Jobs > Hybrid worker): no new work taken$(if ($r.Released -and -not $r.Deadline) { ", $($r.Released) package(s) back in the queue" })" })$(if ($r.DrainCleared) { " - $($r.DrainCleared)" })"
     & $stopWatchdog
     exit 0
 } catch {

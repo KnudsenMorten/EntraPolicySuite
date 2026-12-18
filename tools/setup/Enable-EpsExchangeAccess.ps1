@@ -25,5 +25,6 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Enable-EpsExchangeAccess'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Enable-EpsExchangeAccess' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 & (Join-Path $PSScriptRoot 'Grant-EpsEnginePermissions.ps1') -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -Exchange -WhatIf:$WhatIfPreference
 exit $LASTEXITCODE

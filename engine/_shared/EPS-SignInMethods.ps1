@@ -397,7 +397,7 @@ function Invoke-EpsSignInMethodsFill {
     if (-not $out.Stopped -and -not $out.Refused) { $out.Stopped = "the $mins-minute budget is used - the next run carries on" }
     & $Log 'Info' "done: $($out.Read) user(s) read in $($out.Rounds) round(s), $($out.Unknown) unknown; $($out.Stopped)"
     # the pace, measured (owner 2026-11-09: "as fast as possible and self-healing"): what Microsoft let through this run
-    $c = $script:EpsSignInConcurrency; & $Log 'Info' "pace: $($c.Requests) `$batch request(s) of up to 20 users, up to $($c.MaxSeen) in flight; Microsoft asked to slow down $($c.Throttled) time(s), $($c.Slept) s waited; ended at $([int]$c.Concurrency) in flight; held $($c.Held) wave(s) above 0.8 of the limit; $([math]::Round($c.LatencySec, 2)) s per wave; budget $mins min, backlog $($bk.Due) user(s) at the start"
+    $c = $script:EpsSignInConcurrency; & $Log 'Info' "pace: $($c.Requests) `$batch request(s) of up to 20 users, up to $($c.MaxSeen) in flight; Microsoft asked to slow down or did not answer $($c.Throttled) time(s), $($c.Slept) s waited; ended at $([int]$c.Concurrency) in flight; held $($c.Held) wave(s) above 0.8 of the limit; $([math]::Round($c.LatencySec, 2)) s per wave; budget $mins min, backlog $($bk.Due) user(s) at the start"
     # AUTHMETHODS-1 P2: the next run starts where this one ended (per install, in SQL); a run that sent nothing keeps the last value
     if ($c.Requests -gt 0) { [void](Save-EpsAuthMethodsRamp -ConnectionString $ConnectionString -Concurrency ([int]$c.Concurrency) -LatencySec ([double]$c.LatencySec)) }
     $out

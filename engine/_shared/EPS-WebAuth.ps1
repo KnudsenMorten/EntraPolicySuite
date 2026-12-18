@@ -455,6 +455,8 @@ function Test-EpsJobRequestBinding {
     @{ Ok = $true; Reason = 'bound' }
 }
 
+$script:EpsProofMaxHours = 24   # the same as a Pending request's life
+
 function Test-EpsSignedRequest {
     <#
       §12.11f item 2: a request that leads to an outside change carries the requester's evidence (2.1.115: an ID token or the
@@ -510,6 +512,8 @@ function Test-EpsSignedRequest {
         return $sv
     }
     if ("$RequestedBy" -like 'app:*' -or "$Token".TrimStart().StartsWith('{')) { return @{ valid = $false; noProof = $true; reason = $script:EpsNoProofText } }
+    # 2.1.138 BATCH-PROOF-1: the hard upper limit of a proof - a change never runs more than a day after the person made it
+    if (([datetime]::UtcNow - $v).TotalHours -gt $script:EpsProofMaxHours) { return @{ valid = $false; reason = "the request was made more than $($script:EpsProofMaxHours) hours ago ($($v.ToString('yyyy-MM-dd HH:mm')) UTC) - make the change again" } }
     # $v is the DATABASE's time the row was written (schema 11 trigger), so an old token in a new row is out of its life
     $t = Test-EpsIdTokenEvidence -Token $Token -Jwks $Jwks -Config $Config -NowUtc $v -SkewSeconds 30
     if (-not $t.trusted) { return @{ valid = $false; reason = "the requester's token: $($t.reason)" } }
@@ -524,37 +528,66 @@ function Test-EpsSignedRequest {
     @{ valid = $true; reason = "signed by $($t.identity)"; identity = $t.identity; objectId = $t.objectId; role = $role }
 }
 
+function Get-EpsOuterProofTime {
+    <# SQL READ. 2.1.138 BATCH-PROOF-1 (internal 2026-12-15 14:40Z: in a batch of 35 the switches after the first hour were refused - the person's
+       token had expired although their request was verified at the click): a request the ENGINE writes while it applies another one (the
+       switch inside a Config request) is judged at the time the DATABASE stamped on that OUTER request - when the person clicked - not at
+       the time the inner row was written. Only for the outer request the engine is applying right now: a Config Apply, Running, with its
+       own stamp, the same person, the same CorrelationId (the database ties one ID token to one CorrelationId) and still bound to
+       what was signed. -> @{ Refuse = why } when the outer request was changed; @{ AtUtc } ; @{} = not one (the row's own time stays) #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$OuterId, [Parameter(Mandatory)][string]$InnerId)
+    $g = [guid]::Empty; $i = [guid]::Empty
+    if (-not [guid]::TryParse($OuterId, [ref]$g) -or -not [guid]::TryParse($InnerId, [ref]$i) -or $g -eq $i) { return @{} }
+    $r = try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ o = $g; i = $i } -Query "SELECT o.SignedVerifiedAtUtc AS AtUtc FROM eps.JobRequest o JOIN eps.JobRequest n ON n.RequestId = @i AND n.CorrelationId = o.CorrelationId AND LOWER(n.RequestedBy) = LOWER(o.RequestedBy) WHERE o.RequestId = @o AND o.Job = N'Config' AND o.Mode = N'Apply' AND o.Status = N'Running' AND o.SignedVerifiedAtUtc IS NOT NULL AND o.CorrelationId IS NOT NULL")[0] } catch { $null }
+    if (-not $r -or $r.AtUtc -isnot [datetime]) { return @{} }
+    $b = Test-EpsJobRequestBinding -ConnectionString $ConnectionString -RequestId $OuterId
+    if (-not $b.Ok) { return @{ Refuse = $b.Reason } }
+    @{ AtUtc = [datetime]$r.AtUtc }
+}
+
 function Confirm-EpsJobRequest {
     <#
-      The engine's gate on a request it took (job entry). A request that changes nothing outside (Preview) needs no
-      signature. Otherwise the signature is checked and the setting Security.SignedRequests decides: 'enforce' (the default
-      since 2.0.7, SEC-AUDIT-1) refuses it; 'observe' runs it and says what enforce would have refused. @{ Allow; Text }. -NeedRole: Admin (every request the GUI writes needs Admin).
+      The engine's gate on a request it took (job entry). A request that changes nothing in the tenant (Mode Preview, and the
+      caller says so) needs no signature. Every other request is a CHANGE, an unknown or missing Mode included, and runs only with
+      a VERIFIED proof of a person who still has the needed role - whatever Security.SignedRequests says (2.1.138, agreed with
+      Invardia 2026-12-15: 'observe' used to run a change whose proof did not verify). 'enforce' (the default since 2.0.7,
+      SEC-AUDIT-1) and 'observe' differ in the words only. @{ Allow; Text }. -NeedRole: Admin (every request the GUI writes needs Admin).
     #>
-    param([Parameter(Mandatory)]$Request, [Parameter(Mandatory)][string]$ConnectionString, [switch]$ChangesOutside, [string]$NeedRole = 'Admin', $Config = (Get-EpsWebAuthConfig))
-    if (-not $ChangesOutside) { return @{ Allow = $true; Text = 'no outside change - no signature needed' } }
+    param([Parameter(Mandatory)]$Request, [Parameter(Mandatory)][string]$ConnectionString, [switch]$ChangesOutside, [string]$NeedRole = 'Admin', $Config = (Get-EpsWebAuthConfig),
+          # 2.1.138 BATCH-PROOF-1: the id of the request the engine is applying right now, when THIS one was written by it as a step of that
+          # one (passed in-process only, never read from a row) - the proof is judged at that request's time. Signature, binding and the
+          # person's role NOW are checked as always.
+          [string]$ProofOf = '')
+    # 2.1.138: only a request whose OWN Mode is Preview can change nothing - a missing or unknown one counts as a change
+    $rqMode = if ($Request -is [System.Collections.IDictionary]) { "$($Request['Mode'])" } else { "$($Request.Mode)" }
+    if (-not $ChangesOutside -and $rqMode -ceq 'Preview') { return @{ Allow = $true; Text = 'no outside change - no signature needed' } }
     if (-not $script:EpsStoredBearerSwept) { $script:EpsStoredBearerSwept = $true; [void](Clear-EpsStoredBearerEvidence -ConnectionString $ConnectionString); [void](Clear-EpsOldTokenClaims -ConnectionString $ConnectionString); [void](Clear-EpsSupportChangeUse -ConnectionString $ConnectionString) }
     $mode = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Security.SignedRequests' -Default 'enforce')".ToLowerInvariant()
     $jwks = if ($Request.SignedToken -and $Config.JwksUri) { Get-EpsJwks -Config $Config } else { $null }
     # 2.1.96 review A-M4: the request row's database hash is checked against what this request asks (the claimed Mode / Scope /
     # Job when the claim returned them, else the row's own)
     $bind = @{}; foreach ($k in 'Job', 'Mode', 'Scope') { if ($Request -is [System.Collections.IDictionary]) { if ($Request.Contains($k)) { $bind[$k] = $Request[$k] } } elseif ($Request.PSObject.Properties[$k]) { $bind[$k] = $Request.$k } }
+    $at = $Request.SignedVerifiedAtUtc; $outer = @{}
+    if ($ProofOf -and "$($Request.RequestId)" -and $at) { $outer = Get-EpsOuterProofTime -ConnectionString $ConnectionString -OuterId $ProofOf -InnerId "$($Request.RequestId)"; if ($outer.AtUtc) { $at = $outer.AtUtc } }
     $v = if (-not "$($Request.RequestId)") { @{ valid = $false; reason = 'the request has no id - what it asks cannot be checked' } }
-         else { Test-EpsSignedRequest -Token $Request.SignedToken -VerifiedAtUtc $Request.SignedVerifiedAtUtc -RequestedBy $Request.RequestedBy -NeedRole $NeedRole -Config $Config -Jwks $jwks -ConnectionString $ConnectionString -RequestId "$($Request.RequestId)" @bind }
+         elseif ($outer.Refuse) { @{ valid = $false; reason = $outer.Refuse } }
+         else { Test-EpsSignedRequest -Token $Request.SignedToken -VerifiedAtUtc $at -RequestedBy $Request.RequestedBy -NeedRole $NeedRole -Config $Config -Jwks $jwks -ConnectionString $ConnectionString -RequestId "$($Request.RequestId)" @bind }
     # 2.1.121 SUPPORT-CHANGE-SIGNED-1 point 6(d): a signed support change hands on its one use (SupportUse), which the apply records
     # in the SAME transaction as the change (Invoke-EpsEngineConfigRequest -> Invoke-EpsSupportChangeApply)
     if ($v.valid) { return @{ Allow = $true; Text = "signature ok: $($v.reason)"; Identity = $v.identity; ObjectId = $v.objectId; Verified = $true; Role = $v.role; SupportUse = $v.supportUse } }
     # 2.1.115 SIGNED-EVIDENCE-1 (reviews A HIGH, B LOW): a row with NO proof - no evidence, purged, claims only, or an
-    # application's - never runs a tenant change, in observe too (observe still runs a request whose ID token is there but
-    # does not verify, and says so); counted and said in the log, as observe does
+    # application's - never runs a tenant change, in observe too; counted and said in the log, as observe does
     if ($v.noProof) {
         $script:EpsClaimsOnlyRefused++
         Write-Host "  [auth] REFUSED request $($Request.RequestId) of $($Request.RequestedBy) (Security.SignedRequests = $mode): $($v.reason) ($script:EpsClaimsOnlyRefused in this run)"
         return @{ Allow = $false; Text = "REFUSED$(if ($mode -eq 'enforce') { ' (Security.SignedRequests = enforce)' } else { ' (observed: a tenant change needs a verifiable sign-in proof in every mode)' }): $($v.reason)" }
     }
     if ($mode -eq 'enforce') { return @{ Allow = $false; Text = "REFUSED (Security.SignedRequests = enforce): $($v.reason)" } }
-    # PROOF-START-1: a proof request that does not verify is refused in observe too (observe is for a person's requests)
+    # PROOF-START-1: a proof request that does not verify says so
     if ("$($Request.RequestedBy)" -like 'release:*') { return @{ Allow = $false; Text = "REFUSED (a proof request is never run unverified): $($v.reason)" } }
-    @{ Allow = $true; Text = "OBSERVE: enforce would refuse this request - $($v.reason)" }
+    # 2.1.138: a proof that is there but does not verify, or whose person lost the role, never runs a change - in observe too
+    Write-Host "  [auth] REFUSED request $($Request.RequestId) of $($Request.RequestedBy) (Security.SignedRequests = $mode): $($v.reason)"
+    @{ Allow = $false; Text = "REFUSED (observed: a tenant change needs a verified sign-in proof in every mode): $($v.reason)" }
 }
 
 function Test-EpsStoredBearer {

@@ -165,13 +165,15 @@ function Get-EpsTgtReportData {
         Ca = & $q 'SELECT PolicyId, Number, DisplayName, State, Guidance, GuidanceSource, BreakGlass FROM eps.TgtCaSnap'
         Links = & $q 'SELECT ObjectId, TargetKind, TargetId, TargetName, TargetType, Role, FilterId, FilterMode, Intent FROM eps.TgtLinkSnap'
         Groups = & $q 'SELECT ObjectId, DisplayName, DefinitionId, PackageId, GroupType, Lifecycle, Role, Target, Dims, MemberCount, Unmanaged FROM eps.TgtGroupSnap'
-        Intune = & $q 'SELECT ObjectId, Name, ObjectType, Platform, LastModifiedUtc, Readable FROM eps.TgtIntuneSnap'
+        Intune = @(& $q 'SELECT ObjectId, Name, ObjectType, Platform, LastModifiedUtc, Readable FROM eps.TgtIntuneSnap' | Where-Object { -not (Test-EpsTgtIntuneDefault "$($_.ObjectId)") })   # 2.1.146: never Microsoft's own defaults
         AllowedTypes = @{ CA = @("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.AllowedTypes.CA' -Default 'Dynamic,Assigned')" -split '\s*,\s*' | Where-Object { $_ }) }
     }
     # a Dynamic group's twin parity by counts (the member-level parity is the switch preview's)
-    $tp = @{}
+    $tp = @{}; $pfx = @{}
     foreach ($grp in @($d.Groups | Where-Object { "$($_.GroupType)" -eq 'Dynamic' -and $_.DefinitionId -is [string] })) {
-        $twin = @($d.Groups | Where-Object { "$($_.DefinitionId)" -eq "$($grp.DefinitionId)" -and "$($_.GroupType)" -eq 'Assigned' })[0]
+        # 2.1.146 NEW-NAMES-1: the Assigned group with the chosen prefix first
+        $pkT = "$($grp.PackageId)"; if (-not $pfx.ContainsKey($pkT)) { $pfx[$pkT] = if ($pkT) { "$((Get-EpsTgtPrefixes -ConnectionString $ConnectionString -Package $pkT).Target)" } else { '' } }
+        $twin = Select-EpsTgtOfType -Type 'Assigned' -Prefix $pfx[$pkT] -Groups @($d.Groups | Where-Object { "$($_.DefinitionId)" -eq "$($grp.DefinitionId)" })
         if ($twin -and $grp.MemberCount -is [int] -and $twin.MemberCount -is [int]) {
             $diff = [math]::Abs([int]$grp.MemberCount - [int]$twin.MemberCount); $base = [math]::Max([int]$grp.MemberCount, [int]$twin.MemberCount)
             $tp["$($grp.ObjectId)".ToLowerInvariant()] = $(if ($diff -le $script:EpsTgtParity.GreenAbsolute -or ($base -and 100.0 * $diff / $base -le $script:EpsTgtParity.GreenPercent)) { 'green' } else { 'other' })
@@ -236,7 +238,7 @@ function Invoke-EpsTgtReportRun {
     $csv = ConvertTo-EpsTgtCsv -Rows $r.Rows -Columns $r.Columns
     $mail = 'not sent'
     if (-not $NoMail) {
-        $m = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What "$($r.Title): $(@($r.Rows).Count) finding(s)") -Html $html -Attachments @(@{ Name = "$Report-$([datetime]::UtcNow.ToString('yyyyMMdd')).csv"; Bytes = [Text.Encoding]::UTF8.GetBytes($csv); ContentType = 'text/csv' })
+        $m = Send-EpsMail -PrefType 'report' -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What "$($r.Title): $(@($r.Rows).Count) finding(s)") -Html $html -Attachments @(@{ Name = "$Report-$([datetime]::UtcNow.ToString('yyyyMMdd')).csv"; Bytes = [Text.Encoding]::UTF8.GetBytes($csv); ContentType = 'text/csv' })
         $mail = "$(if ($m.Sent) { 'sent' } else { 'not sent' }): $($m.Reason)"
     }
     # CORE's eps.TgtReportFile: one row per run - Kind = the report, Content = the CSV, Html = the mail body

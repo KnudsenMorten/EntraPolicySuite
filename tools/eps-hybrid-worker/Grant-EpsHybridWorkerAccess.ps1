@@ -56,15 +56,19 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Grant-EpsHybridWorkerAccess'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Grant-EpsHybridWorkerAccess' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-InstallNetwork') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false
 $user = 'eps-hybrid-worker'
 $sql = if ($Remove) { Get-EpsSqlDropUserScript -Name $user -ClientId "$WorkerClientId" } else { ((Get-EpsGrantScript -GrantList (Get-EpsGrantList -SolutionRoot $sol)), (Get-EpsSqlUserScript -Name $user -ClientId "$WorkerClientId" -Role 'eps_worker')) -join "`n" }
-[void](Connect-EpsSetupSignIn -TenantId "$TenantId")   # INSTALL-HANDOFF check 2 (2.1.89): a handed-over APP token only from the recorded Invardia Support app
+$person = Connect-EpsSetupSignIn -TenantId "$TenantId"   # INSTALL-HANDOFF check 2 (2.1.89): a handed-over APP token only from the recorded Invardia Support app
 # framework §5.5 (OPEN-30): rg-eps for an install made since 2.0.55, rg-entrapolicysuite for an older one; the names as the install made them
 if (-not $ResourceGroup) { $rgPick = Resolve-EpsResourceGroup -SubscriptionId "$SubscriptionId"; if (-not $rgPick.Ok) { throw $rgPick.Reason }; $ResourceGroup = $rgPick.Name }
 $names = Resolve-EpsInstallNames -TenantId "$TenantId" -SubscriptionId "$SubscriptionId" -ResourceGroup $ResourceGroup
+# SQLADMIN-SUPPORT-NEVER-1 (2.1.147): signed in as the Invardia Support app the worker's user is made only by the database setup job -
+# an install without that job stops here, before any write
+if ((Test-EpsSignedInApp $person) -and -not (Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$($names.DbInitJob)" -ApiVersion $script:EpsApi.acajob -AllowNotFound)) { throw "$(Get-EpsDbStepsAppLine -Job $names.DbInitJob -Identity $names.DbInitIdentity) Then run this script again." }
 Write-Host "Database: $($names.SqlServer).database.windows.net / $($names.Database)" -ForegroundColor Cyan
 Write-Host $sql -ForegroundColor DarkGray
 # ------------------------------------------------------------------ HYBRID-WORKER-1 G2: the SQL firewall rules of the worker

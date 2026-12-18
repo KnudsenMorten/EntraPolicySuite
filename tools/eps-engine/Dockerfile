@@ -26,7 +26,7 @@
 # tests/Test-EpsContainerImage.ps1 checks every one of these rules.
 
 # ---- stage 1: the pinned SQL driver assembly (no PS module) ----
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:90e7fd8e883c907d946b623372587fbca8c4f89e10823881f38409610c907fde AS sqldriver
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:1c547a334138af68cb39bc40ac7cb312d805818994691ac7bd4548340947a0fa AS sqldriver
 WORKDIR /drv
 RUN dotnet new classlib -n shim -o shim \
  && cd shim \
@@ -37,7 +37,7 @@ RUN dotnet new classlib -n shim -o shim \
 # ---- stage 1b (2.1.42, framework c5704c10): MICROSOFT's token library, pinned - the web app and the engine verify a
 # person's token with Microsoft.IdentityModel.JsonWebTokens (no hand-written JWT code). Its own folder (never mixed with
 # the SQL driver's copies); every file's SHA-256 is checked here, so a different build of the package fails the image.
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:90e7fd8e883c907d946b623372587fbca8c4f89e10823881f38409610c907fde AS idm
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:1c547a334138af68cb39bc40ac7cb312d805818994691ac7bd4548340947a0fa AS idm
 WORKDIR /idm
 RUN dotnet new classlib -n shim -o shim \
  && cd shim \
@@ -51,7 +51,7 @@ RUN dotnet new classlib -n shim -o shim \
  && mkdir -p /idm/keep \
  && cp Microsoft.IdentityModel.JsonWebTokens.dll Microsoft.IdentityModel.Tokens.dll Microsoft.IdentityModel.Logging.dll Microsoft.IdentityModel.Abstractions.dll /idm/keep/
 # ---- stage 2: the solution tree, pruned to what runs in a container ----
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:90e7fd8e883c907d946b623372587fbca8c4f89e10823881f38409610c907fde AS src
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:1c547a334138af68cb39bc40ac7cb312d805818994691ac7bd4548340947a0fa AS src
 # 2.1.123 (SHARED-IMAGE-JOB-MERGE-1): TWO build contexts build this file - the repo root (the install and the update job:
 # SOLUTIONS/EntraPolicySuite in it) and the release archive itself (Invardia's shared image-update job: the solution's files at
 # its root). Both end as the same tree in /src/EntraPolicySuite; this build stage never ships (the runtime copies the pruned tree).
@@ -75,14 +75,13 @@ RUN rm -rf tests internal output docs CLAUDE.md \
  && test -f engine/onboarding/defaults.json \
  && test -f engine/rights/eps-rights.json \
  && test -f engine/uplink/setup-catalog.json && test -f engine/_shared/EPS-UplinkKinds.ps1 && test -f engine/_shared/EPS-Health.ps1 \
- && test -f engine/_shared/EPS-SecretHandover.ps1 \
- && for f in EPS-ApiTiers EPS-WebAppApi EPS-Conditions EPS-TagEngine EPS-FastEval EPS-V1Import EPS-SqlStore EPS-Guard EPS-Graph EPS-Exchange EPS-TagJob EPS-Scheduler EPS-TamperMonitor EPS-HybridWorker EPS-WorkerPage EPS-WorkerDrain EPS-Mail EPS-WebAuth EPS-Audit EPS-Settings EPS-Rules EPS-CaAnalyzer EPS-CaManage EPS-CaWrite EPS-CaOptions EPS-Backup EPS-Onboarding EPS-GroupManage EPS-GroupWrite EPS-OnboardManage EPS-OnboardWrite EPS-IdentityReport EPS-SignInMethods EPS-LogAnalytics EPS-WebApi EPS-ConfigEngine EPS-Uplink EPS-Updater EPS-UpdateApply EPS-SupportAccess EPS-Arm EPS-ArmList EPS-DbInit EPS-Install EPS-InstallWeb EPS-InstallNetwork EPS-JobRename InvardiaUpdate.verify EPS-Licence EPS-SupportRead EPS-SupportQuery EPS-Watchdog EPS-SqlAdminPersons EPS-RightsLive EPS-Wizard EPS-DirectoryEngine EPS-TgtModel EPS-TgtSync EPS-TgtDelegation EPS-TgtMembership EPS-TgtSwitch EPS-TgtReports EPS-TgtWebBridge EPS-UplinkKinds EPS-Health EPS-SecretHandover EPS-CustomerTrust EPS-CustomerTrustText EPS-TlsExempt EPS-SupportChange EPS-ImageUpdate; do test -f engine/_shared/$f.ps1 || exit 1; done \
+ && for f in EPS-ApiTiers EPS-WebAppApi EPS-Conditions EPS-TagEngine EPS-FastEval EPS-V1Import EPS-SqlStore EPS-Guard EPS-Graph EPS-Exchange EPS-TagJob EPS-Scheduler EPS-TamperMonitor EPS-HybridWorker EPS-WorkerPage EPS-WorkerDrain EPS-Mail EPS-WebAuth EPS-Audit EPS-Settings EPS-Rules EPS-CaAnalyzer EPS-DeployReady EPS-CaManage EPS-CaWrite EPS-CaOptions EPS-Backup EPS-Onboarding EPS-GroupManage EPS-GroupWrite EPS-OnboardManage EPS-OnboardWrite EPS-IdentityReport EPS-SignInMethods EPS-LogAnalytics EPS-WebApi EPS-ConfigEngine EPS-Uplink EPS-Updater EPS-UpdateApply EPS-SupportAccess EPS-Arm EPS-ArmList EPS-DbInit EPS-Install EPS-InstallWeb EPS-InstallNetwork EPS-JobRename InvardiaUpdate.verify EPS-Licence EPS-SupportRead EPS-SupportQuery EPS-Watchdog EPS-SqlAdminPersons EPS-RightsLive EPS-Wizard EPS-DirectoryEngine EPS-TgtModel EPS-TgtSync EPS-TgtDelegation EPS-TgtMembership EPS-TgtSwitch EPS-TgtReports EPS-TgtWebBridge EPS-UplinkKinds EPS-Health EPS-CustomerTrust EPS-CustomerTrustText EPS-TlsExempt EPS-SupportChange EPS-ImageUpdate; do test -f engine/_shared/$f.ps1 || exit 1; done \
  && test -f engine/_shared/vendor/customer-trust/CustomerTrust.ps1 \
  && test -f engine/_shared/vendor/image-update/Invoke-SharedImageUpdate.ps1 && test -f engine/_shared/vendor/image-update/VERSION && test -f engine/_shared/vendor/image-update/SHA256SUMS.txt \
  && test -f engine/_shared/vendor/support-query/SupportQuery.ps1 && test -f engine/_shared/vendor/support-query/VERSION && test -f engine/_shared/vendor/support-query/support-signing-keys.json && test -f engine/_shared/vendor/support-query/SHA256SUMS.txt && test -f engine/support-query/eps-support-query-pack.json && test -f sql/eps-supportread.sql
 
 # ---- stage 3: runtime ----
-FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:90e7fd8e883c907d946b623372587fbca8c4f89e10823881f38409610c907fde
+FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:1c547a334138af68cb39bc40ac7cb312d805818994691ac7bd4548340947a0fa
 
 # IMAGE-PATCH-1: the OS security updates at build (the base tag has not moved since it was pinned, its packages have).
 # Upgrade only - no package is added; the package lists are removed so no apt state ships in the layer.

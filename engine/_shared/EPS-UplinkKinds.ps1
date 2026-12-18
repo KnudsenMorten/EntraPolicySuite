@@ -25,8 +25,8 @@ $script:EpsScopedFreshHours = 26         # the people store collects once a day 
 function ConvertTo-EpsUplinkRunningSteps {
     <#
       PURE. The running runs (eps.Run rows: Job, StartedAtUtc, Progress, ProgressAtUtc, PrevMin = the job's last finished
-      run in minutes) -> Pipeline.runningSteps[] in Invardia's shape: step eps-<job>, sinceUtc, prevMin / endUtc when the
-      last run's length is known, estimate known | overdue | unknown (required), lastProgressUtc = when the watchdog last saw
+      run in minutes) -> Pipeline.runningSteps[] in Invardia's shape: step eps-<job>, sinceUtc, prevMin when the last run's
+      length is known, endUtc only while that end is still ahead, estimate known | overdue | unknown (required), lastProgressUtc = when the watchdog last saw
       progress, progress = what it has done ("1234 reads and writes done" - a loop with no known total says what it did).
       At most 12, the tick ('Tick') left out. Empty list = $null.
     #>
@@ -41,16 +41,45 @@ function ConvertTo-EpsUplinkRunningSteps {
         if ($null -ne $prev -and $prev -ge 0) {
             $it.prevMin = $prev
             $end = ([datetime]::SpecifyKind([datetime]$r.StartedAtUtc, 'Utc')).AddMinutes([math]::Max(1, $prev))
-            $it.endUtc = ConvertTo-EpsUplinkIso $end
+            # 2.1.146 (Invardia pipelineprogress.ts: "endUtc null unless known" - one overdue step with an end drops the WHOLE list)
             $it.estimate = if ($NowUtc -gt $end) { 'overdue' } else { 'known' }
+            if ($it.estimate -eq 'known') { $it.endUtc = ConvertTo-EpsUplinkIso $end }
         } else { $it.estimate = 'unknown' }
         $lp = if ($r.ProgressAtUtc -and $r.ProgressAtUtc -isnot [DBNull]) { ConvertTo-EpsUplinkIso $r.ProgressAtUtc }
         if ($lp) { $it.lastProgressUtc = $lp }
-        if ($null -ne $r.Progress -and $r.Progress -isnot [DBNull] -and "$($r.Progress)" -match '^\d{1,15}$') { $it.progress = "$([int64]$r.Progress) reads and writes done" }
+        $pt = ConvertTo-EpsUplinkStepProgress -Job "$($r.Job)" -Phase $r.Phase -Done $r.PhaseDone -Total $r.PhaseTotal -Reads $r.Progress
+        if ($pt) { $it.progress = $pt }
         $out.Add($it)
     }
     if (-not $out.Count) { return $null }
     , @($out)
+}
+
+function ConvertTo-EpsUplinkStepProgress {
+    <#
+      PURE. 2.1.136 JOB-PROGRESS point 3 (framework 12.20: "the same record feeds the run report and the uplink"): the running
+      step's words for Pipeline.runningSteps[].progress - its phase, done of total and stage x of n (Set-EpsJobStep), then the
+      watchdog's reads and writes. Invardia's contract has no separate phase / done / total keys on a running step (an unknown key
+      drops the whole runningSteps list), so they ride in this one field: at most 80 characters of [A-Za-z0-9 .,:%()/_-].
+      "reading sign-in methods: 250 of 1000, stage 2 of 3, 1234 reads and writes". No phase = the reads only, as before
+      ("1234 reads and writes done"); nothing known = $null.
+    #>
+    param([string]$Job, $Phase, $Done, $Total, $Reads)
+    $num = { param($x) if ($null -ne $x -and $x -isnot [DBNull] -and "$x" -match '^\d{1,15}$') { [int64]"$x" } else { $null } }
+    $rd = & $num $Reads; $d = & $num $Done; $t = & $num $Total
+    $ph = if ($null -ne $Phase -and $Phase -isnot [DBNull]) { (("$Phase" -replace '[^A-Za-z0-9 .,:%()/_-]', ' ') -replace '\s+', ' ').Trim() } else { '' }
+    if (-not $ph) { if ($null -ne $rd) { return "$rd reads and writes done" }; return $null }
+    $tail = [System.Collections.Generic.List[string]]::new()
+    if ($null -ne $d -and $null -ne $t) { $tail.Add("$d of $t") }
+    $sg = if (Get-Command Get-EpsJobStage -ErrorAction SilentlyContinue) { Get-EpsJobStage -Job $Job -Phase "$Phase" }
+    if ($sg) { $tail.Add("stage $($sg.stage) of $($sg.stages)") }
+    if ($null -ne $rd) { $tail.Add("$rd reads and writes") }
+    $rest = if ($tail.Count) { ': ' + ($tail -join ', ') } else { '' }
+    # the phase gives way (never the numbers): at most 80 characters in all
+    $room = 80 - $rest.Length
+    if ($room -lt 8) { $rest = ''; $room = 80 }
+    if ($ph.Length -gt $room) { $ph = $ph.Substring(0, $room).TrimEnd() }
+    "$ph$rest"
 }
 
 function Get-EpsUplinkRunningRows {
@@ -58,7 +87,7 @@ function Get-EpsUplinkRunningRows {
     param([Parameter(Mandatory)][string]$ConnectionString)
     try {
         @(Invoke-EpsSql -ConnectionString $ConnectionString -Query @"
-SELECT TOP (12) r.Job, r.StartedAtUtc, r.Progress, r.ProgressAtUtc,
+SELECT TOP (12) r.Job, r.StartedAtUtc, r.Progress, r.ProgressAtUtc, r.Phase, r.PhaseDone, r.PhaseTotal,
        (SELECT TOP (1) DATEDIFF(second, p.StartedAtUtc, p.EndedAtUtc) / 60.0 FROM eps.Run p WHERE p.Job = r.Job AND p.EndedAtUtc IS NOT NULL AND p.Status IN ('Succeeded', 'PartlyFailed') ORDER BY p.StartedAtUtc DESC) AS PrevMin
 FROM eps.Run r WHERE r.Status = 'Running' AND r.Job <> 'Tick' ORDER BY r.StartedAtUtc
 "@)
@@ -102,18 +131,46 @@ function Get-EpsUplinkScopedDirectory {
 }
 
 # ---------------------------------------------------------------------------------------------------- HB-EDGE-1
+$script:EpsEdgeHeartbeatGapMinutes = 15   # framework HB-EDGE-1 (ScheduleIT 2026-12-08): at most ONE edge heartbeat per 15 min per install
+function Get-EpsEdgeHeartbeatGate {
+    <#
+      PURE. 2.1.136 HB-EDGE-1 (framework 8.17, ScheduleIT 2026-12-08: "edges only ... at most ONE edge heartbeat per 15 min per
+      install; a run that starts and ends within 15 min sends only its end"). -> @{ Send; Reason }.
+      'start': only once the run has run 15 min (-RunStartedUtc; the job asks again while it runs) - a shorter run sends no
+      start, only its end. Either edge: not within 15 min of the last edge heartbeat this install sent (-LastEdgeUtc).
+    #>
+    param([ValidateSet('start', 'end')][string]$Edge = 'start', [datetime]$NowUtc = [datetime]::UtcNow, $RunStartedUtc, $LastEdgeUtc, [int]$GapMinutes = $script:EpsEdgeHeartbeatGapMinutes)
+    $now = [datetime]::SpecifyKind($NowUtc, 'Utc')
+    if ($Edge -eq 'start' -and $RunStartedUtc -and $RunStartedUtc -isnot [DBNull]) {
+        $age = ($now - [datetime]::SpecifyKind([datetime]$RunStartedUtc, 'Utc')).TotalMinutes
+        if ($age -lt $GapMinutes) { return @{ Send = $false; Reason = "the start heartbeat waits: the run has run $([int][math]::Floor([math]::Max(0, $age))) of $GapMinutes min (a run that ends sooner sends only its end)" } }
+    }
+    if ($LastEdgeUtc -and $LastEdgeUtc -isnot [DBNull]) {
+        $last = [datetime]::SpecifyKind([datetime]$LastEdgeUtc, 'Utc')
+        $since = ($now - $last).TotalMinutes
+        if ($since -ge 0 -and $since -lt $GapMinutes) { return @{ Send = $false; Reason = "no $Edge heartbeat: one went $([int][math]::Floor($since)) min ago (at most one per $GapMinutes min)" } }
+    }
+    @{ Send = $true; Reason = '' }
+}
+
 function Send-EpsUplinkEdgeHeartbeat {
     <#
       HB-EDGE-1 (framework 8.17, Invardia 2026-11-22): one heartbeat when the identity report run starts and one when it
       ends, through the same uplink (the same key, fields and 2xx rule; a 4xx naming fields is sent once more without them).
       It never moves the 1-hour clock (the regular slot): only 'heartbeat' is recorded. Off with Uplink.Enabled = false or
       EPS_UPLINK_HB_EDGE = 0/off; no key = nothing. Never throws: @{ Sent; Reason }.
+      2.1.136: at most one edge heartbeat per 15 min per install, and a start only once the run has run 15 min
+      (Get-EpsEdgeHeartbeatGate; -RunStartedUtc, the last edge in eps.UplinkState 'heartbeat.edge'). Held = @{ Sent = $false; Held = $true }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [ValidateSet('start', 'end')][string]$Edge = 'start', [string]$Version, [string]$TenantId = $env:EPS_TENANT_ID,
-          [string]$Endpoint = $script:EpsUplinkEndpoint, [datetime]$NowUtc = [datetime]::UtcNow)
+          [string]$Endpoint = $script:EpsUplinkEndpoint, [datetime]$NowUtc = [datetime]::UtcNow, $RunStartedUtc)
     try {
         if ("$([Environment]::GetEnvironmentVariable('EPS_UPLINK_HB_EDGE'))".Trim() -match '^(?i)(0|off|false|no)$') { return @{ Sent = $false; Reason = 'edge heartbeat switched off (EPS_UPLINK_HB_EDGE)' } }
         if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Enabled' -Default 'true')" -ne 'true') { return @{ Sent = $false; Reason = 'the support link is off (Uplink.Enabled)' } }
+        # HB-EDGE-1 limits (a failed read of the last edge = none known: the 2xx rule and Invardia's rate limit still hold)
+        $lastEdge = try { ConvertFrom-EpsUplinkTime "$((Get-EpsUplinkState -ConnectionString $ConnectionString)['heartbeat.edge'])" } catch { $null }
+        $gate = Get-EpsEdgeHeartbeatGate -Edge $Edge -NowUtc $NowUtc -RunStartedUtc $RunStartedUtc -LastEdgeUtc $lastEdge
+        if (-not $gate.Send) { return @{ Sent = $false; Held = $true; Reason = $gate.Reason } }
         $k = Get-EpsUplinkKey
         if (-not $k.Key) { return @{ Sent = $false; Reason = "no install key: $($k.Reason)" } }
         $script:EpsUplinkLicenceFields = $null
@@ -127,6 +184,7 @@ function Send-EpsUplinkEdgeHeartbeat {
         }
         if (-not $r.Ok) { return @{ Sent = $false; Reason = "the $Edge heartbeat was not taken: $($r.Reason)" } }
         try { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'heartbeat' -Value (ConvertTo-EpsUplinkIso $NowUtc) } catch { }
+        try { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'heartbeat.edge' -Value (ConvertTo-EpsUplinkIso $NowUtc) } catch { }   # 2.1.136: the 15-min edge limit
         @{ Sent = $true; Reason = "heartbeat at the run's $Edge sent ($($r.Reason))" }
     } catch { @{ Sent = $false; Reason = "the $Edge heartbeat failed: $(ConvertTo-EpsUplinkRedacted -Text "$($_.Exception.Message)" -Max 200)" } }
 }
@@ -255,6 +313,15 @@ function New-EpsUplinkSetupRecord {
         $ctl.Add($row)
     }
     $o.Controls = @($ctl)
+    # 2.1.142 ENDPOINTS (framework §8.9) + HEARTBEAT-FIELDS v14 (LIVE at Invardia 2026-12-16): the setup report carries the
+    # install's addresses (Invardia's SETUP_FIELDS 'Endpoints', the heartbeat's shape - added to the stored ones) and its own
+    # resource group ('ResourceGroup'); none / not valid = left out
+    if (Get-Command ConvertTo-EpsUplinkEndpoints -ErrorAction SilentlyContinue) {
+        $sep = @(ConvertTo-EpsUplinkEndpoints -Endpoints @($Facts.Endpoints))
+        if ($sep.Count) { $o.Endpoints = @($sep) }
+        $srg = ConvertTo-EpsUplinkResourceGroup -Name "$($Facts.ResourceGroup)"
+        if ($srg) { $o.ResourceGroup = $srg }
+    }
     $o
 }
 
@@ -339,7 +406,8 @@ function Get-EpsSetupRecordHash {
     # PURE. What "a change of state" means for the setup record: every id with its state / value / count (times left out)
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Record)
     $parts = @(@($Record.GetStarted) | ForEach-Object { "s:$($_.step)=$($_.state)" }) + @(@($Record.Findings) | ForEach-Object { "f:$($_.id)=$($_.severity)/$($_.count)" }) +
-             @(@($Record.Controls) | ForEach-Object { "c:$($_.id)=$($_.state)/$($_.value)" }) + @(if ($Record.Permissions) { "p:$($Record.Permissions.expected)/$($Record.Permissions.missing)/$($Record.Permissions.extra)" }) + @(@($Record.MissingIds) | ForEach-Object { "m:$_" })
+             @(@($Record.Controls) | ForEach-Object { "c:$($_.id)=$($_.state)/$($_.value)" }) + @(if ($Record.Permissions) { "p:$($Record.Permissions.expected)/$($Record.Permissions.missing)/$($Record.Permissions.extra)" }) + @(@($Record.MissingIds) | ForEach-Object { "m:$_" }) +
+             @(@($Record.Endpoints) | Where-Object { $_ } | ForEach-Object { "e:$($_.kind)=$($_.url)" }) + @(if ($Record.ResourceGroup) { "rg:$($Record.ResourceGroup)" })   # 2.1.142: a new address / group = a change
     $b = [Text.Encoding]::UTF8.GetBytes(($parts | Sort-Object) -join '|')
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).Substring(0, 16).ToLowerInvariant()
 }
@@ -363,7 +431,9 @@ function Get-EpsUplinkSetupFacts {
     # 2.1.126: whether the heartbeat's Update.supportQuery send is on (the code gate + Uplink.SupportQuery.Enabled) - the feature key
     # 'supportQuery' that proves the switch to Invardia; a failed read = off (never claimed)
     $sqOn = if (Get-Command Get-EpsSupportQueryFeatureOn -ErrorAction SilentlyContinue) { try { [bool](Get-EpsSupportQueryFeatureOn -Enabled "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.SupportQuery.Enabled' -Default 'true')") } catch { $false } } else { $false }
+    # 2.1.142 ENDPOINTS: the same addresses and resource group as the heartbeat's (EPS_WEB_URL / EPS_RESOURCE_GROUP of the job)
     @{ WizardSteps = $ws; SetupSteps = @($SetupSteps); LiveRights = $lrs; ExpectedRights = $exp; Features = $feat; SupportQueryOn = $sqOn
+       Endpoints = $(if (Get-Command Get-EpsUplinkOwnEndpoints -ErrorAction SilentlyContinue) { @(Get-EpsUplinkOwnEndpoints) } else { @() }); ResourceGroup = "$env:EPS_RESOURCE_GROUP"
        Controls =(Get-EpsUplinkSetupControls -ConnectionString $ConnectionString -Edition $Edition -LicenceState $LicenceState -SetupSteps @($SetupSteps) -NowUtc $NowUtc) }
 }
 

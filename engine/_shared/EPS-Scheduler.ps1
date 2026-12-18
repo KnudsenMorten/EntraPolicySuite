@@ -157,6 +157,33 @@ function ConvertFrom-EpsSchedule {
     throw "'$Schedule' is not a schedule: use 'daily HH:mm', 'weekly <mon..sun> HH:mm', 'monthly <1-28> HH:mm', 'every <N>m', 'every <N>h' or 'manual'"
 }
 
+# ---- CA-DAILY-ANALYSIS-1 (2.1.138, DESIGN §15.9; owner decision 32416eb5, 2026-12-15): the daily analysis of every policy that is
+# On or Report-only - one run of the CA Policy Analyzer job. Monitor = the mark on its analyses, never a valid monitor name.
+$script:EpsCaDaily = @{ Monitor = '(daily)'; Schedule = 'daily 05:00'; Setting = 'CAPolicyAnalyzer.Daily.Enabled'; Scope = '{"monitor":null,"request":null,"daily":true}'
+                        RetryMinutes = 60; MaxTries = 3; SeenHours = 24; MaxSignIns = 500000 }
+function Get-EpsCaDailyDue {
+    <# PURE. Is the daily analysis due at -NowUtc? -Rows: its own runs of the last two days (Status, StartedAtUtc, EndedAtUtc). Due once
+       per 05:00 in the install's time zone (caught up within 6 h, as every daily job); never while one runs; a run that FAILED is
+       started again after 60 min, at most 3 tries for the same day. -> @{ Due; Reason } #>
+    param([object[]]$Rows = @(), [Parameter(Mandatory)][datetime]$NowUtc, [string]$TimeZone = 'UTC')
+    $rows0 = @($Rows | Where-Object { $_ -and $_.StartedAtUtc -and $_.StartedAtUtc -isnot [DBNull] } | Sort-Object { [datetime]$_.StartedAtUtc } -Descending)
+    if (@($rows0 | Where-Object { "$($_.Status)" -eq 'Running' }).Count) { return @{ Due = $false; Reason = 'its previous run is still running' } }
+    $d = Test-EpsJobDue -Schedule $script:EpsCaDaily.Schedule -NowUtc $NowUtc -LastStartedUtc $null -TimeZone $TimeZone
+    if (-not $d.Due) { return @{ Due = $false; Reason = $d.Reason } }
+    $today = @($rows0 | Where-Object { [datetime]::SpecifyKind([datetime]$_.StartedAtUtc, 'Utc') -ge $d.OccurrenceUtc })
+    if (-not $today.Count) { return @{ Due = $true; Reason = $d.Reason } }
+    if ("$($today[0].Status)" -ne 'Failed') { return @{ Due = $false; Reason = "already run for today ($($today[0].Status))" } }
+    if ($today.Count -ge $script:EpsCaDaily.MaxTries) { return @{ Due = $false; Reason = "failed $($today.Count) times today - tomorrow's run is the next" } }
+    $end = if ($today[0].EndedAtUtc -and $today[0].EndedAtUtc -isnot [DBNull]) { [datetime]$today[0].EndedAtUtc } else { [datetime]$today[0].StartedAtUtc }
+    $wait = [math]::Ceiling($script:EpsCaDaily.RetryMinutes - ($NowUtc - [datetime]::SpecifyKind($end, 'Utc')).TotalMinutes)
+    if ($wait -gt 0) { return @{ Due = $false; Reason = "the last try failed - tried again in $wait min" } }
+    @{ Due = $true; Reason = "$($d.Reason) - try $($today.Count + 1) of $($script:EpsCaDaily.MaxTries) after a failed run" }
+}
+function Get-EpsCaDailyRunInsertSql {
+    # PURE. The daily run's own row, written only when none runs and none finished in the last 12 h (a second start ends at once)
+    "INSERT INTO eps.Run (RunId, Job, Mode, Scope) SELECT @id, N'CAPolicyAnalyzer', N'Preview', @s WHERE NOT EXISTS (SELECT 1 FROM eps.Run WHERE Job = N'CAPolicyAnalyzer' AND Scope = @s AND (Status = N'Running' OR (Status IN (N'Succeeded', N'PartlyFailed') AND StartedAtUtc > DATEADD(HOUR, -12, SYSUTCDATETIME()))))"
+}
+
 function Test-EpsJobDue {
     <#
     .SYNOPSIS
@@ -311,6 +338,18 @@ function Test-EpsUplinkAfterUpdate {
     @{ Due = $true; Reason = "the update run that ended $($end.ToString('HH:mm')) UTC is reported now (its result and live-rights steps)" }
 }
 
+function Get-EpsUpdateNextTryUtc {
+    <# 2.1.136 RETRY-NEXTTRY-1: when the update job is started next - its schedule row in the install's time zone (the Jobs page's
+       own Next run, Get-EpsNextRunUtc). Off / manual / unreadable = $null. Never throws. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $js = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) Schedule, Enabled, LastStartedUtc FROM eps.JobSchedule WHERE Job = N'Update'")[0]
+        if (-not $js -or -not [bool]$js.Enabled -or -not (Get-Command Get-EpsNextRunUtc -ErrorAction SilentlyContinue)) { return $null }
+        $tzn = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.TimeZone' -Default 'UTC')"
+        Get-EpsNextRunUtc -Schedule "$($js.Schedule)" -NowUtc $NowUtc -LastStartedUtc $(if ($js.LastStartedUtc -and $js.LastStartedUtc -isnot [DBNull]) { [datetime]$js.LastStartedUtc }) -TimeZone $tzn
+    } catch { $null }
+}
+
 function Get-EpsNextRunUtc {
     # ADMIN-WALK (2026-11-05): when the schedule starts the job next (the Jobs page's Next run). $null = manual / off / a
     # schedule it cannot read. An every-N job: the last start + N (now when it never ran or is overdue).
@@ -359,6 +398,55 @@ function Set-EpsRunPhase {
     } catch { $false }
 }
 
+# 2.1.136 JOB-PROGRESS point 1 (framework 12.20): every job's steps, in order - the phase names its run writes (Set-EpsJobStep),
+# so the Jobs page, the run report and the uplink say "stage x of n". Every job starts with 'starting' and ends with 'finishing';
+# the work in between is named in plain words. A job not listed has one work step ('working').
+$script:EpsJobWorkSteps = [ordered]@{
+    UserTagging         = @('reading the users and the rules', 'writing the tags')
+    DeviceTagging       = @('reading the devices and the rules', 'writing the tags')
+    IdentityReport      = @('building the identity report')
+    SignInMethods       = @('reading sign-in methods')
+    CAPolicyAnalyzer    = @('analysing the policies')
+    TamperMonitor       = @('checking the tags for changes made outside')
+    Uplink              = @('sending to Invardia support')
+    Update              = @('checking for a new version')
+    Backup              = @('backing up the policies and the configuration')
+    CaOptions           = @('reading the Conditional Access options')
+    TargetingSync       = @('reading the groups, policies and Intune objects')
+    TargetingMembership = @('working out the group members')
+    TargetingSwitch     = @('switching the groups')
+    TargetingReports    = @('making the reports')
+    NamedLocations      = @('updating the named locations')
+}
+function Get-EpsJobSteps {
+    # PURE. The job's steps in order: 'starting', its work step(s), 'finishing'.
+    param([string]$Job)
+    $w = if ($Job -and $script:EpsJobWorkSteps.Contains($Job)) { @($script:EpsJobWorkSteps[$Job]) } else { @('working') }
+    , @(@('starting') + $w + @('finishing'))
+}
+function Get-EpsJobStage {
+    # PURE. A phase of the job -> @{ stage; stages } (1-based), $null when the phase is not one of its steps.
+    param([string]$Job, [string]$Phase)
+    if (-not "$Phase".Trim()) { return $null }
+    $s = Get-EpsJobSteps -Job $Job
+    $i = [array]::IndexOf([string[]]$s, "$Phase".Trim())
+    if ($i -lt 0) { return $null }
+    @{ stage = $i + 1; stages = $s.Count }
+}
+function Set-EpsJobStep {
+    <#
+      2.1.136 JOB-PROGRESS point 1: the run's step N of the job's steps (Get-EpsJobSteps) as its phase record (Set-EpsRunPhase,
+      with done / total when the step counts items). Best-effort (point 4): never throws, never fails a run. -> $true written.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$RunId, [Parameter(Mandatory)][string]$Job, [Parameter(Mandatory)][int]$Step,
+          [Nullable[int]]$Done = $null, [Nullable[int]]$Total = $null, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $s = Get-EpsJobSteps -Job $Job
+        if ($Step -lt 1 -or $Step -gt $s.Count) { return $false }
+        Set-EpsRunPhase -ConnectionString $ConnectionString -RunId $RunId -Phase $s[$Step - 1] -Done $Done -Total $Total -NowUtc $NowUtc
+    } catch { $false }
+}
+
 function Get-EpsJobUsualMinutes {
     # JOB-PROGRESS: the job's last 10 completed runs' lengths in minutes (the watchdog's Get-EpsJobDurations rule, here so the
     # web app needs no watchdog). A failed read = none (the page then shows 'running' only).
@@ -373,11 +461,14 @@ function Get-EpsRunProgressView {
       (at most 99 while it runs) and the expected end. The step: the phase, done of total, and its ETA from the observed rate
       (remaining x seconds per item since the phase began); no total = no step ETA (the whole-run one still shows). No
       usual length and no total = 'running' only (point 4: as today, never a failure signal).
-      -> @{ phase; done; total; stepPercent; stepEtaUtc; runPercent; runEtaUtc; basis ('items' | 'usual' | 'none') }
+      -> @{ phase; done; total; stepPercent; stepEtaUtc; runPercent; runEtaUtc; basis ('items' | 'usual' | 'none'); stage; stages }
+      2.1.136 JOB-PROGRESS point 2: -Job names the job - a phase that is one of its steps gives stage x of n (null otherwise).
     #>
-    param([Parameter(Mandatory)][datetime]$StartedUtc, [Parameter(Mandatory)][datetime]$NowUtc, [string]$Phase, $Done, $Total, $PhaseSinceUtc, [double[]]$UsualMinutes = @())
+    param([Parameter(Mandatory)][datetime]$StartedUtc, [Parameter(Mandatory)][datetime]$NowUtc, [string]$Phase, $Done, $Total, $PhaseSinceUtc, [double[]]$UsualMinutes = @(), [string]$Job)
     $now = [datetime]::SpecifyKind($NowUtc, 'Utc'); $st = [datetime]::SpecifyKind($StartedUtc, 'Utc')
-    $v = [ordered]@{ phase = $(if ("$Phase".Trim()) { "$Phase".Trim() } else { $null }); done = $null; total = $null; stepPercent = $null; stepEtaUtc = $null; runPercent = $null; runEtaUtc = $null; basis = 'none' }
+    $v = [ordered]@{ phase = $(if ("$Phase".Trim()) { "$Phase".Trim() } else { $null }); done = $null; total = $null; stepPercent = $null; stepEtaUtc = $null; runPercent = $null; runEtaUtc = $null; basis = 'none'; stage = $null; stages = $null }
+    $sg = if ($Job) { Get-EpsJobStage -Job $Job -Phase $Phase }
+    if ($sg) { $v.stage = $sg.stage; $v.stages = $sg.stages }
     $d = if ($null -ne $Done -and $Done -isnot [DBNull]) { [int]$Done }; $t = if ($null -ne $Total -and $Total -isnot [DBNull]) { [int]$Total }
     $v.done = $d; $v.total = $t
     if ($null -ne $d -and $t -gt 0) {
@@ -469,6 +560,12 @@ $script:EpsTimerJobRunLimits = [ordered]@{ 'caj-eps-support' = 270 }   # every 5
 # framework PRIVATE-SUPPORT-READ-1 v2 point 1 (2.1.118): the support query job's HARD job timeout - 120 s for an inline query (EPS
 # ships no export query, so never the 15 min of an export). Not a timer job: a framework-fixed limit of its own.
 $script:EpsFrameworkJobRunLimits = [ordered]@{ 'caj-eps-support-query' = 120 }
+# 2.1.138, kind timer job that BUILDS (framework 12.24, "a timer job that itself builds and applies an image-only security patch keeps a limit
+# long enough for the build"): the shared image update job, every 15 minutes, no customer data. 3600 s as SI - above the tool's own hard
+# stop (55 min), so a patch is never cut; runs never pile up, because each one steps aside while an earlier one runs. Why not 7 days: the
+# tool counts an execution Azure never gave a start time until hard stop + 10 min + THIS limit - with 7 days it blocked image updates
+# for a week, with 3600 s for about 2 hours. An existing install gets it at its next update's roll (Get-EpsJobTimeoutPatch)
+$script:EpsBuildTimerJobRunLimits = [ordered]@{ 'caj-eps-image-patch' = 3600 }
 
 function Get-EpsJobRunLimitSeconds {
     # PURE. -Key = the job's key / resource name (e.g. caj-eps-support) -> its replicaTimeout in seconds
@@ -476,6 +573,7 @@ function Get-EpsJobRunLimitSeconds {
     $k = "$Key".Trim().ToLowerInvariant()
     if ($script:EpsTimerJobRunLimits.Contains($k)) { return [int]$script:EpsTimerJobRunLimits[$k] }
     if ($script:EpsFrameworkJobRunLimits.Contains($k)) { return [int]$script:EpsFrameworkJobRunLimits[$k] }
+    if ($script:EpsBuildTimerJobRunLimits.Contains($k)) { return [int]$script:EpsBuildTimerJobRunLimits[$k] }
     $script:EpsJobDefaultRunLimitSeconds
 }
 
@@ -649,10 +747,18 @@ function Send-EpsJobMessage {
 # the mode + the version + raisedAt, all three). The web app never sends here (it may only send to eps-wake).
 $script:EpsUpdateMessageActions = [ordered]@{
     'run'        = [ordered]@{}
-    'image-only' = [ordered]@{ EPS_UPDATE_MODE = '^ImageOnly$' }
+    # ~~'image-only' = EPS_UPDATE_MODE ImageOnly (the short security-image swap)~~ DROPPED 2.1.141 (SHARED-METHOD-1 v2): the shared
+    # image-update job swaps images; a message asking for that mode is refused and not run
     'force'      = [ordered]@{ EPS_UPDATE_MODE = '^Force$'; EPS_FORCE_VERSION = '^\d{1,4}\.\d{1,4}\.\d{1,6}(\.\d{1,6})?$'; EPS_FORCE_RAISED_AT = '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?Z$' }
     # 2.1.127 (agreed with Invardia 2026-12-13): the tick's once-per-newly-installed-version run that installs nothing
     'converge'   = [ordered]@{ EPS_UPDATE_MODE = '^Converge$' }
+    # 2.1.139 UPDATE-NOW (Invardia 2026-12-15, every use in the audit trail): the 15-minute check's start on Invardia's update signal
+    # names the version, so the update job writes the audit row update.now (the engine check holds no audit right)
+    # (~~'update-now-image', its image-only form~~ dropped 2.1.141, SHARED-METHOD-1 v2)
+    'update-now'       = [ordered]@{ EPS_UPDATE_NOW = '^\d{1,4}\.\d{1,4}\.\d{1,6}(\.\d{1,6})?$' }
+    # 2.1.149 IU-STATE-HOURLY (owner 2026-12-17: security visible at once): the support link's regular heartbeat asks for ONE fresh
+    # read of the shared image-update job's state - a READ only (Invoke-EpsImageStateRefresh): no update, no run row, no write to Azure
+    'image-state'      = [ordered]@{ EPS_UPDATE_MODE = '^ImageState$' }
 }
 $script:EpsUpdateMessageMaxText = 2048   # the base64 message text; the largest allowed action is ~250 characters
 
@@ -685,8 +791,9 @@ function Test-EpsUpdateMessageAction {
         $vals["$k"] = "$v"
     }
     $names = @($vals.Keys | Sort-Object)
-    # 2.1.127: two actions may take the same names (image-only and converge: EPS_UPDATE_MODE only) - a value out of one action's
-    # shape tries the next one with those names; refused only when none takes it
+    # 2.1.127: two actions may take the same names (force and converge both carry EPS_UPDATE_MODE; ~~image-only~~ dropped
+    # 2026-12-16, SHARED-METHOD-1, 2.1.141) - a value out of one action's shape tries the next one with those names; refused
+    # only when none takes it (EPS_UPDATE_MODE=ImageOnly is refused this way)
     $outOfShape = ''
     foreach ($a in $script:EpsUpdateMessageActions.Keys) {
         $want = $script:EpsUpdateMessageActions[$a]
@@ -803,6 +910,7 @@ function Read-EpsJobMessage {
         EPS_REQUEST_ID  = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
         EPS_CA_MONITOR  = '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$'
         EPS_TAG_TRIGGER = '^directory$'
+        EPS_CA_DAILY    = '^1$'   # 2.1.138 CA-DAILY-ANALYSIS-1
     }
     # (the update job's own parameters - its image-only and forced modes - are checked as WHOLE actions by
     # Test-EpsUpdateMessageAction, 2.1.120; never this per-name list)
@@ -911,9 +1019,27 @@ function Invoke-EpsSupportJitSweep {
     ConvertFrom-EpsSupportJitSweepRow -Row $row -Source $Source
 }
 
+# 2.1.147 PERF-TGT-PACKAGES-1: GET /api/targeting/packages read some 20 settings per package, one statement each. The route reads them
+# ONCE, at the start of EACH request, and drops them at its end (try / finally) - nothing is kept between requests, so a saved setting
+# shows at the next call. What outlives the request (Get-EpsTgtContent) is never built from it. Only a route that reads and never writes may use it. A read that fails keeps nothing: every setting is
+# then read by itself, with its own rule for a store that does not answer.
+$script:EpsSettingBatch = $null   # @{ Cs; Map (Name -> Value); Memo }
+function Test-EpsSettingBatched { param([string]$Name) ($Name -match '^Targeting\.' -and $Name -notmatch '^Targeting\.(Fill\.Paused|Move)\.') -or $Name -in 'CA.GroupType', 'Names.Chosen' }
+function Start-EpsSettingBatch {
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $script:EpsSettingBatch = $null
+    try {
+        $map = @{}
+        foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Name, Value FROM eps.Setting WHERE (Name LIKE N'Targeting.%' AND Name NOT LIKE N'Targeting.Fill.Paused.%' AND Name NOT LIKE N'Targeting.Move.%') OR Name IN (N'CA.GroupType', N'Names.Chosen')")) { $map["$($r.Name)"] = $r.Value }
+        $script:EpsSettingBatch = @{ Cs = $ConnectionString; Map = $map; Memo = @{} }
+    } catch { }
+}
+function Stop-EpsSettingBatch { $script:EpsSettingBatch = $null }
+
 function Get-EpsSetting {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Name, $Default)
-    $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $Name } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n'
+    $b = $script:EpsSettingBatch   # one request's settings, read in one statement (Start-EpsSettingBatch); anything else = its own read
+    $v = if ($b -and $b.Cs -ceq $ConnectionString -and (Test-EpsSettingBatched $Name)) { $b.Map[$Name] } else { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $Name } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n' }
     if ($null -eq $v -or "$v" -eq '') {
         # 2.1.103 reviews A/B: a default that WRITES in the tenant is decided at READ time, fail closed (Get-EpsInstallAwareDefault)
         $ia = Get-EpsInstallAwareDefault -ConnectionString $ConnectionString -Name $Name
@@ -1080,6 +1206,16 @@ function Test-EpsForceClaimAlive {
     } catch { return $true }
 }
 
+function Format-EpsUpdateSignalReason {
+    <# PURE. 2.1.134 / 2.1.135 (2.1.134 review A LOW): the words of the tick's UpdateSignal decision - "update signal read (HTTP <s>):
+       <words>" for an answer, "update signal not read: <why>" when there was none (status 0), never "read (HTTP 0)". #>
+    param($Signal)
+    $st = [int]$Signal.Status
+    if ($st -ne 0) { return "update signal read (HTTP $st): $($Signal.Text)" }
+    $why = ("$($Signal.Text)" -replace '^not read:\s*', '').Trim()
+    "update signal not read: $(if ($why) { $why } else { 'no answer' })"
+}
+
 function Test-EpsForceHold {
     <#
       UPDATE-NOW-FORCE-1: a forced update's run holds the order (claimed and alive), or the tick STARTED it in the last 10 minutes and the run the order names has not ended -> nothing new
@@ -1148,6 +1284,18 @@ function Invoke-EpsForceHeldExit {
     @{ Exit = $true; Lines = @($lines) }
 }
 
+# The requests a job took (or was sent) but never finished, 60 minutes without a sign, while no run of that job is running: closed.
+# 2.1.138 BIG-BATCH-1 (owner on internal 2026-12-15: 35 policies in one click, about 85 minutes one after the other): the Config job
+# writes its run row only at its END, so a change still WAITING its turn looked dead after 60 minutes and was closed. A waiting
+# (Dispatched) Config request is left alone while the queue moves: another Config request was taken or answered within the last 15
+# minutes (Failed is no sign of life: this statement writes it itself; only columns the scheduler's role may read). A request that was TAKEN and went
+# silent for 60 minutes is closed as before, and so are the waiting ones once nothing has moved for 15 minutes.
+$script:EpsDeadRequestSql = @'
+UPDATE q SET Status = 'Failed', StatusText = 'the job ended without finishing this request - closed by the engine', SignedToken = NULL, UpdatedAtUtc = SYSUTCDATETIME() FROM eps.JobRequest q WHERE q.Status IN ('Dispatched', 'Running') AND q.UpdatedAtUtc < DATEADD(MINUTE, -60, SYSUTCDATETIME()) AND NOT EXISTS (SELECT 1 FROM eps.Run r WHERE r.Job = q.Job AND r.Status = 'Running')
+  AND NOT (q.Job = N'Config' AND q.Status = 'Dispatched' AND EXISTS (SELECT 1 FROM eps.JobRequest m WHERE m.Job = N'Config' AND m.RequestId <> q.RequestId
+      AND m.Status IN ('Running', 'Done', 'Refused') AND m.UpdatedAtUtc > DATEADD(MINUTE, -15, SYSUTCDATETIME())))
+'@
+
 function Get-EpsForceFullRunDecision {
     <#
       PURE. UPDATE-NOW-FORCE-1 (c): after a forced update that read back, the update job marks eps.Setting
@@ -1174,21 +1322,8 @@ function Get-EpsForceFullRunDecision {
     $r
 }
 
-function Get-EpsImageOnlyGate {
-    <#
-      PURE. 2.1.92 SEC-AUTO-UPDATE-1 (Invardia code audit 2026-12-05; SEC-LANE-1 G5, IMAGE-30MIN-1 point 3): what
-      holds an IMAGE-ONLY security update the 15-minute check found. -Why: the update job's usual guard ($blocked 'Update').
-      Only two things hold it: an install that cannot run the update job ('no schedule row' / 'not in this release') and an
-      image-only swap that runs now (-SwapRunning { } -> count; a failed read counts as running). The master switch
-      (Platform.JobsEnabled), the update job's own switch and Update.Enabled NEVER hold it - their words come back as OffNote so
-      the start says what it ran over. A running NORMAL update never holds it (G3). -> @{ Why; OffNote }
-    #>
-    param([AllowNull()][AllowEmptyString()][string]$Why, [scriptblock]$SwapRunning)
-    if ("$Why" -match 'no schedule row|not in this release') { return @{ Why = "$Why"; OffNote = '' } }
-    $off = if ("$Why".Trim() -and "$Why" -notmatch 'overlap guard|update hold') { "$Why".Trim() } else { '' }
-    $busy = if ($SwapRunning) { try { [int](& $SwapRunning) } catch { 1 } } else { 0 }
-    @{ Why = $(if ($busy -gt 0) { 'an image-only swap runs now' } else { $null }); OffNote = $off }
-}
+# ~~the image-only gate (2.1.92 SEC-AUTO-UPDATE-1: what held the short image-only swap)~~ DROPPED 2.1.141
+# (SHARED-METHOD-1 v2): the shared image-update job swaps images, on its own 15-minute check
 
 function Test-EpsExpediteCheckOn {
     <#
@@ -1217,7 +1352,10 @@ function Invoke-EpsTick {
           # UPDATE-NOW-FORCE-1: the version this tick runs (default: the VERSION file) - a test passes its own
           [string]$RunningVersion,
           # UPDATE-NOW-FORCE-1 round 6 V2: { param($final) } -> @{ Ok; Reason } sends a forced order's final (default Send-EpsForceFinalReport); a test passes its own
-          [scriptblock]$ForceReport)
+          [scriptblock]$ForceReport,
+          # 2.1.135 D10 item 4: the wake job's check (EPS_JOB = Wake) - the directory checks start only when no check started them
+          # in the last 10 minutes (the timer runs them; a save's wake-up never needs them)
+          [switch]$Wake)
     if (-not $Starter) {
         # 2.0.9 (SEC-AUDIT-1 S4): a message on the job's queue, never an ARM start (2.0.10: the tick has no start right)
         $sa = $env:EPS_STORAGE_ACCOUNT
@@ -1250,7 +1388,7 @@ function Invoke-EpsTick {
         # stops blocking the job (found live 2026-10-31: a crashed test mail held the tamper monitor back)
         # (the database's own clock: UpdatedAtUtc is written by it)
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery `
-            -Query "UPDATE q SET Status = 'Failed', StatusText = 'the job ended without finishing this request - closed by the engine', SignedToken = NULL, UpdatedAtUtc = SYSUTCDATETIME() FROM eps.JobRequest q WHERE q.Status IN ('Dispatched', 'Running') AND q.UpdatedAtUtc < DATEADD(MINUTE, -60, SYSUTCDATETIME()) AND NOT EXISTS (SELECT 1 FROM eps.Run r WHERE r.Job = q.Job AND r.Status = 'Running')" | Out-Null
+            -Query $script:EpsDeadRequestSql | Out-Null
         # 2.1.96 review A-M4: a request nobody started within 24 hours is EXPIRED - closed (Refused) and its token cleared, so no
         # token stays readable in a request that will never run (the closing paths above and in the jobs clear it too)
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery `
@@ -1331,11 +1469,46 @@ COMMIT;
                     -Query 'UPDATE eps.JobSchedule SET LastStartedUtc = @now WHERE Job = @j AND ((LastStartedUtc IS NULL AND @old IS NULL) OR LastStartedUtc = @old)'
                 if ($won -ne 1) { return @{ Job = $job; Action = 'Skipped'; Reason = 'another engine check claimed it' } }
             }
-            # (the per-run parameters ride on the message - e.g. the update job's EPS_UPDATE_MODE=ImageOnly, SEC-PATCH-PIPELINE-1)
+            # (the per-run parameters ride on the message - e.g. the update job's EPS_UPDATE_MODE=Force, UPDATE-NOW-FORCE-1)
             $res = if ($envs) { & $Starter $r.AcaJobName $envs } else { & $Starter $r.AcaJobName }
             Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = $job; s = "$(if ($res.Ok) { "started $($res.Execution)" } else { "start failed: $($res.Reason)" })"; old = $r.LastStartedUtc; ok = [bool]$res.Ok } `
                 -Query 'UPDATE eps.JobSchedule SET LastStartResult = @s, LastStartedUtc = CASE WHEN @ok = 1 THEN LastStartedUtc ELSE @old END WHERE Job = @j' | Out-Null
             @{ Job = $job; Action = $(if ($res.Ok) { 'Started' } else { 'StartFailed' }); Reason = $(if ($res.Ok) { $why } else { $res.Reason }); Execution = $res.Execution }
+        }
+        # ONE waiting request (step 1's body; 2.1.135 D10: a scriptblock, so the Config requests go first - step 1-config below)
+        $takeRequest = {
+            param($q)
+            if ($startedNow[$q.Job] -and -not $parallel[$q.Job]) {
+                if ($alwaysOn[$q.Job]) {
+                    # BULK-1 (owner 2026-11-02, 234 adopts at once - "the engine applies them, usually within a minute or
+                    # two" was wrong: one request per 5-minute check = ~19 h): the Config job takes EVERY dispatched request
+                    # in one execution (job-entry.ps1 loops until none is left), so the rest go with the run just started
+                    $won = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId } -Query "UPDATE eps.JobRequest SET Status = 'Dispatched', UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = 'Pending'"
+                    $decisions.Add(@{ Job = $q.Job; Action = $(if ($won -eq 1) { 'Dispatched' } else { 'Skipped' }); Reason = $(if ($won -eq 1) { 'with the run started in this engine check' } else { 'another engine check took this request' }); RequestId = $q.RequestId })
+                    return
+                }
+                $decisions.Add(@{ Job = $q.Job; Action = 'Waiting'; Reason = 'an earlier request for this job was started in this engine check'; RequestId = $q.RequestId }); return
+            }
+            $why = & $blocked $q.Job (& $writesNothing $q.Job $q.Mode)
+            if ($why -and $why -notmatch 'overlap|update hold') {
+                Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId; t = $why } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, SignedToken = NULL, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id" | Out-Null   # 2.1.96 A-M4: a closed request keeps no token
+                $decisions.Add(@{ Job = $q.Job; Action = 'Refused'; Reason = $why; RequestId = $q.RequestId }); return
+            }
+            if ($why) {
+                # 2.1.135 (owner 2026-12-14: "it newer shows as started or succeedd"): the waiting reason is on the request too - the Runs
+                # and Jobs pages show "Waiting - waits: an update is being installed ..." at once (only while it is still Pending)
+                try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId; t = "waits: $why" } -Query "UPDATE eps.JobRequest SET StatusText = @t WHERE RequestId = @id AND Status = 'Pending'" | Out-Null } catch { }   # (the tick's role may set StatusText, not read it; UpdatedAtUtc is left as it is)
+                $decisions.Add(@{ Job = $q.Job; Action = 'Waiting'; Reason = $why; RequestId = $q.RequestId }); return
+            }
+            # the claim: Pending -> Dispatched only once, whichever tick gets there first
+            $won = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId } -Query "UPDATE eps.JobRequest SET Status = 'Dispatched', UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = 'Pending'"
+            if ($won -ne 1) { $decisions.Add(@{ Job = $q.Job; Action = 'Skipped'; Reason = 'another engine check took this request'; RequestId = $q.RequestId }); return }
+            $d = & $start $q.Job "request by $($q.RequestedBy) ($($q.Mode))" $true $(if ($parallel[$q.Job]) { @{ EPS_REQUEST_ID = "$($q.RequestId)" } })
+            # 2.1.96 (review A low): back to Pending ONLY while it is still Dispatched - a job that already took it (Running) or a
+            # cancel that closed it is never put back
+            if ($d.Action -ne 'Started') { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId } -Query "UPDATE eps.JobRequest SET Status = 'Pending', UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = 'Dispatched'" | Out-Null }
+            else { $startedNow[$q.Job] = $true; $byJob[$q.Job].LastStartedUtc = $NowUtc }
+            $d.RequestId = $q.RequestId; $decisions.Add($d)
         }
 
         # 0b. The 15-minute check (UPD-03 "update now", IMAGE-30MIN-1, and UPDATE-NOW-FORCE-1) is ASKED here, before any start:
@@ -1422,6 +1595,10 @@ COMMIT;
                     $un = Invoke-EpsUpdateExpediteCheck -ConnectionString $ConnectionString -InstalledVersion $iv -NowUtc $NowUtc -AlreadyStarted $already -GetLicence $licRead -AlreadyForced $alreadyForced -UpdateRunning $updRunning
                 }
             } catch { $un = $null }
+            # 2.1.135: every due check that read Invardia's update signal says so in Runs - one UpdateSignal decision with the HTTP
+            # status and "no urgent update" / "urgent update for <v>" (a check that is not due reads nothing and records nothing)
+            # 2.1.135 (2.1.134 review A LOW): status 0 = no answer at all - "update signal not read: <why>", never "read (HTTP 0)"
+            if ($un -and $un.Signal) { $decisions.Add(@{ Job = 'UpdateSignal'; Action = 'Checked'; Reason = (Format-EpsUpdateSignalReason $un.Signal) }) }
             # UPDATE-NOW-FORCE-1 (framework §8.18, owner 2026-11-29): the owner's forced update - the update job's Force mode
             # (its message: EPS_UPDATE_MODE=Force + the version + raisedAt; it confirms the order with Invardia itself, claims
             # it on the state row, and only then cancels the running work and the queue), and nothing else starts in this check
@@ -1549,6 +1726,17 @@ COMMIT;
             } catch { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'Skipped'; Reason = "the urgent update check failed: $((("$($_.Exception.Message)") -split "`n")[0]) - the next check decides again" }) }
         }
 
+        # 1-config. 2.1.135 D10 item 4 (DESIGN §15.3): the Config message is posted FIRST of the starts - right after the forced
+        # update is decided (0b: a forced update holds every start of this check, review round 1 B L2 / M2) and before the stall
+        # check, the sweeps, the other requests and the schedules - so the Config job's cold start runs beside the rest of this
+        # check. The same claim, guards and update hold as step 1; step 1 then takes every other request.
+        $configSeen = @{}
+        try {
+            foreach ($q in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT RequestId, Job, Mode, RequestedBy FROM eps.JobRequest WHERE Status = 'Pending' ORDER BY RequestedAtUtc" | Where-Object { "$($_.Job)" -ceq 'Config' })) {
+                $configSeen["$($q.RequestId)"] = $true; & $takeRequest $q
+            }
+        } catch { $decisions.Add(@{ Job = 'Config'; Action = 'Skipped'; Reason = "the early configuration dispatch failed: $((("$($_.Exception.Message)") -split "`n")[0]) - step 1 of this check takes the requests" }); $configSeen = @{} }
+
         # 0. STALL-1 (framework 8.18): a run that keeps going without progress is marked, its execution ends itself, and it
         # is started once more (EPS-Watchdog.ps1). Never fails the tick.
         if (Get-Command Invoke-EpsStallWatch -ErrorAction SilentlyContinue) {
@@ -1565,33 +1753,10 @@ COMMIT;
         }
 
         # 1. requests first: an admin is waiting for them
+        # (2.1.135 D10: the body is $takeRequest above; a Config request step 1-config already handled is not handled twice)
         foreach ($q in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT RequestId, Job, Mode, RequestedBy FROM eps.JobRequest WHERE Status = 'Pending' ORDER BY RequestedAtUtc")) {
-            if ($startedNow[$q.Job] -and -not $parallel[$q.Job]) {
-                if ($alwaysOn[$q.Job]) {
-                    # BULK-1 (owner 2026-11-02, 234 adopts at once - "the engine applies them, usually within a minute or
-                    # two" was wrong: one request per 5-minute check = ~19 h): the Config job takes EVERY dispatched request
-                    # in one execution (job-entry.ps1 loops until none is left), so the rest go with the run just started
-                    $won = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId } -Query "UPDATE eps.JobRequest SET Status = 'Dispatched', UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = 'Pending'"
-                    $decisions.Add(@{ Job = $q.Job; Action = $(if ($won -eq 1) { 'Dispatched' } else { 'Skipped' }); Reason = $(if ($won -eq 1) { 'with the run started in this engine check' } else { 'another engine check took this request' }); RequestId = $q.RequestId })
-                    continue
-                }
-                $decisions.Add(@{ Job = $q.Job; Action = 'Waiting'; Reason = 'an earlier request for this job was started in this engine check'; RequestId = $q.RequestId }); continue
-            }
-            $why = & $blocked $q.Job (& $writesNothing $q.Job $q.Mode)
-            if ($why -and $why -notmatch 'overlap|update hold') {
-                Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId; t = $why } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, SignedToken = NULL, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id" | Out-Null   # 2.1.96 A-M4: a closed request keeps no token
-                $decisions.Add(@{ Job = $q.Job; Action = 'Refused'; Reason = $why; RequestId = $q.RequestId }); continue
-            }
-            if ($why) { $decisions.Add(@{ Job = $q.Job; Action = 'Waiting'; Reason = $why; RequestId = $q.RequestId }); continue }
-            # the claim: Pending -> Dispatched only once, whichever tick gets there first
-            $won = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId } -Query "UPDATE eps.JobRequest SET Status = 'Dispatched', UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = 'Pending'"
-            if ($won -ne 1) { $decisions.Add(@{ Job = $q.Job; Action = 'Skipped'; Reason = 'another engine check took this request'; RequestId = $q.RequestId }); continue }
-            $d = & $start $q.Job "request by $($q.RequestedBy) ($($q.Mode))" $true $(if ($parallel[$q.Job]) { @{ EPS_REQUEST_ID = "$($q.RequestId)" } })
-            # 2.1.96 (review A low): back to Pending ONLY while it is still Dispatched - a job that already took it (Running) or a
-            # cancel that closed it is never put back
-            if ($d.Action -ne 'Started') { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId } -Query "UPDATE eps.JobRequest SET Status = 'Pending', UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = 'Dispatched'" | Out-Null }
-            else { $startedNow[$q.Job] = $true; $byJob[$q.Job].LastStartedUtc = $NowUtc }
-            $d.RequestId = $q.RequestId; $decisions.Add($d)
+            if ($configSeen["$($q.RequestId)"]) { continue }
+            & $takeRequest $q
         }
         # 2. the scheduled jobs
         # (2.1.82 HEARTBEAT-CLOCK-1: the support link's clock = its last SENT heartbeat - read once, a failed read = as before)
@@ -1687,9 +1852,15 @@ COMMIT;
         # or 2 new devices were added it should startthe tagging as delta" / "and then have a full run daily"; replaces the
         # 2026-10-31 opt-in - the daily full run stays). The job reads a Graph delta of the rule properties and tags only
         # what changed; a check that finds nothing records no run. Never moves the schedule's LastStartedUtc.
+        # 2.1.135 D10 item 4: a WAKE-UP check (a save, a lookup) starts them only when no engine check started them in the last
+        # 10 minutes - the timer runs them every 5 minutes; a wake-up check no longer starts two more cold starts beside a save.
+        # A failed read = started as before.
+        $dirRecent = $false
+        if ($Wake) { $dirRecent = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ id = $runId; s = $NowUtc.AddMinutes(-10) } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = N'Tick' AND RunId <> @id AND StartedAtUtc > @s AND SummaryJson LIKE N'%directory changes (RunOnDirectoryChange)%'") -gt 0 } catch { $false } }   # (the check's own clock: a check's StartedAtUtc is its NowUtc)
         foreach ($job in 'UserTagging', 'DeviceTagging') {
             if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$job.RunOnDirectoryChange" -Default 'true')" -eq 'false') { continue }
             $label = "${job}:directory"
+            if ($dirRecent) { $decisions.Add(@{ Job = $label; Action = 'NotDue'; Reason = 'a wake-up check - an engine check started the directory check within the last 10 minutes (the timer runs it)' }); continue }
             if (@($decisions | Where-Object { $_.Job -eq $job -and $_.Action -eq 'Started' }).Count) { $decisions.Add(@{ Job = $label; Action = 'NotDue'; Reason = 'a full run of the job started in this engine check' }); continue }
             $why = & $blocked $job
             if ($why) { $decisions.Add(@{ Job = $label; Action = 'Skipped'; Reason = $why }); continue }
@@ -1716,6 +1887,19 @@ COMMIT;
                 -Query 'UPDATE eps.CaMonitor SET LastStartResult = @s, LastStartedUtc = CASE WHEN @ok = 1 THEN LastStartedUtc ELSE @old END WHERE Name = @n' | Out-Null
             $d.Job = $label; $decisions.Add($d)
         }
+        # 3b. CA-DAILY-ANALYSIS-1 (2.1.138, owner decision 32416eb5): every policy that is On or Report-only, analyzed once a day - one
+        # run, no mail. Its runs' own rows say whether it ran today (no state row); a failed read = the next check decides.
+        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CAPolicyAnalyzer.Daily.Enabled' -Default 'true')" -eq 'true') {
+            $label = 'CAPolicyAnalyzer:daily'
+            $due = try { Get-EpsCaDailyDue -NowUtc $NowUtc -TimeZone $tz -Rows @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ s = $script:EpsCaDaily.Scope; f = $NowUtc.AddDays(-2) } -Query "SELECT TOP (10) Status, StartedAtUtc, EndedAtUtc FROM eps.Run WHERE Job = 'CAPolicyAnalyzer' AND Scope = @s AND StartedAtUtc > @f ORDER BY StartedAtUtc DESC") }
+                   catch { @{ Due = $false; Reason = "its runs could not be read: $($_.Exception.Message)" } }
+            if (-not $due.Due) { $decisions.Add(@{ Job = $label; Action = 'NotDue'; Reason = $due.Reason }) }
+            else {
+                $why = & $blocked 'CAPolicyAnalyzer'
+                if ($why) { $decisions.Add(@{ Job = $label; Action = 'Skipped'; Reason = $why }) }
+                else { $d = & $start 'CAPolicyAnalyzer' "the daily analysis: $($due.Reason)" $false @{ EPS_CA_DAILY = '1' }; $d.Job = $label; $decisions.Add($d) }
+            }
+        }
         # 4. UPD-03 (2.0.97, framework §8.18 "update now"): every 15 minutes Invardia is asked whether this install should
         # update NOW; yes = the update job starts at once (its own queue message, as the nightly start), ONCE per version -
         # an earlier tick's record of it (UpdateNow, "update now for <version>:") is the guard. Off when the update job is off or held
@@ -1729,25 +1913,20 @@ COMMIT;
                 if (-not $un.Start) { $decisions.Add(@{ Job = 'UpdateNow'; Action = 'NotDue'; Reason = "$($un.Reason)" }) }
                 else {
                     $why = & $blocked 'Update'
-                    # SEC-PATCH-PIPELINE-1 G3/G5 (owner 2026-11-26: "all installs upd separately to normal updater"): an IMAGE-ONLY
-                    # head starts the update job's SHORT mode (EPS_UPDATE_MODE=ImageOnly) at once - a running NORMAL update
-                    # never holds it back (the overlap guard is for normal runs); a running image-only swap does
-                    $img = [bool]$un.ImageOnly
-                    # 2.1.92 SEC-AUTO-UPDATE-1 (Invardia code audit 2026-12-05; SEC-LANE-1 G5): a SECURITY
-                    # (image-only) release is applied at EVERY install at once - it is NOT held by the master switch
-                    # (Platform.JobsEnabled), the update job's own switch or Update.Enabled (Get-EpsImageOnlyGate); only an
-                    # install that cannot run the update job, or an image-only swap that runs now, holds it
-                    $imgOff = ''
-                    if ($img) {
-                        $ig = Get-EpsImageOnlyGate -Why $why -SwapRunning { try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query (Get-EpsImageOnlyRunningSql)) } catch { 1 } }
-                        $why = $ig.Why; $imgOff = "$($ig.OffNote)"
-                    }
+                    # ~~SEC-PATCH-PIPELINE-1 G3/G5 + 2.1.92 SEC-AUTO-UPDATE-1: an IMAGE-ONLY head started the update job's SHORT mode
+                    # (EPS_UPDATE_MODE=ImageOnly), past the switches~~ DROPPED 2.1.141 (SHARED-METHOD-1 v2, re-walk 2026-12-14 point 1):
+                    # the shared image-update job swaps images on its own 15-minute check; update now starts the normal update only
+                    # 2.1.136 UPDATE-NOW-SIGNAL-1: a plain (no force) environment signal only waits for the run to end - started at the
+                    # first check where no work run is running; nothing is cancelled (only a force does that)
+                    if (-not $why -and $un.PlainSignal) { $busyN = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query (Get-EpsPlainSignalBusySql)) } catch { 1 }; if ($busyN -gt 0) { $why = "$busyN run(s) running now - the plain update signal waits for them to end" } }
                     if ($why) { $decisions.Add(@{ Job = 'UpdateNow'; Action = 'Skipped'; Reason = "$why ($($un.Version): update now waits)" }) }
                     else {
-                        $d = & $start 'Update' "update now for $($un.Version): $($un.Reason)" $false $(if ($img) { @{ EPS_UPDATE_MODE = 'ImageOnly' } })
+                        # 2.1.139 UPDATE-NOW (Invardia 2026-12-15: every use in the audit trail): the update job writes the row (update.now, the
+                        # same name as PIM) - the engine check holds no audit right
+                        $unEnv = @{ EPS_UPDATE_NOW = "$($un.Version)" }
+                        $d = & $start 'Update' "update now for $($un.Version): $($un.Reason)" $false $unEnv
                         $d.Job = 'UpdateNow'
-                        if ($img) { $d.Mode = 'ImageOnly' }
-                        if ($d.Action -eq 'Started') { $d.Reason = "update now for $($un.Version): $($un.Reason)$(if ($imgOff) { " (a security update - applied although $imgOff, SEC-AUTO-UPDATE-1)" })" }
+                        if ($d.Action -eq 'Started') { $d.Reason = "update now for $($un.Version): $($un.Reason)" }
                         $decisions.Add($d)
                     }
                 }

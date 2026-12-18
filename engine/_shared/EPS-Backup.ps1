@@ -255,6 +255,33 @@ function Get-EpsCaUndoPlanFromStore {
     $p
 }
 
+function Get-EpsCaPutBackTarget {
+    <# SQL READ. 2.1.135 CA-PUTBACK-1: what "Put back" writes for ONE adopted policy - its recorded (adopted) body made into a body
+       for the policy as -Current is (Get-EpsCaPutBackBody). -> @{ Ok; Reason; Body; RecordedHash; Label } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$PolicyId, $Current)
+    $a = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ p = $PolicyId } -Query 'SELECT Status, AdoptedBodyJson, AdoptedBodyHash, AdoptedAtUtc FROM eps.CaAdoption WHERE PolicyId = @p')[0]
+    if (-not $a -or "$($a.Status)" -ne 'Adopted' -or -not $a.AdoptedBodyJson -or $a.AdoptedBodyJson -is [DBNull]) { return @{ Ok = $false; Reason = 'only an adopted policy has a recorded version to put back - adopt it first' } }
+    if ($null -eq $Current) { return @{ Ok = $false; Reason = 'the policy is not in the tenant (or not in the last read) - a policy that is gone is put back from Backups (Put back)' } }
+    $base = "$($a.AdoptedBodyJson)" | ConvertFrom-Json -AsHashtable -Depth 30
+    @{ Ok = $true; Body = (Get-EpsCaPutBackBody -Live $Current -Baseline $base); RecordedHash = "$($a.AdoptedBodyHash)"; Label = 'put back as recorded (changed outside Entra Policy Suite)' }
+}
+
+function Get-EpsCaPutBackPlanFromStore {
+    # the web app's preview of "Put back" (2.1.135 CA-PUTBACK-1), from the last read of the tenant (no Graph): every setting that
+    # changes, the break-glass check on the result; the engine plans again from the LIVE policy before it writes
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$PolicyId)
+    $x = Get-EpsCaRestoreContext -ConnectionString $ConnectionString
+    $k = "$PolicyId".ToLowerInvariant(); $cur = $x.Current[$k]
+    $u = Get-EpsCaPutBackTarget -ConnectionString $ConnectionString -PolicyId $PolicyId -Current $cur
+    if (-not $u.Ok) { return [ordered]@{ ok = $false; reason = $u.Reason; policyId = "$PolicyId"; expected = $x.Hashes[$k]; changes = @() } }
+    $rv = Get-EpsCaReview -Policy $u.Body -Names $x.Names -Ctx $x.Ctx -Catalog $x.Catalog
+    $t = if ($rv -and $rv.templateId) { $x.Catalog.ById["$($rv.templateId)"] }
+    $p = Get-EpsCaRestorePlan -Backup $u.Body -Current $cur -Mode Restore -BreakGlass $x.Ctx.BreakGlass -IsBreakGlassPolicy ([bool]($t -and $t.breakGlassPolicy)) -Names $x.Names -ExistingNames $x.Existing -PolicyId "$PolicyId"
+    if ($p.ok -and $p.action -eq 'none') { $p.reason = 'it is as recorded already - nothing to put back' }
+    $p.expected = $x.Hashes[$k]; $p.label = $u.Label; $p.Remove('patch'); $p.Remove('create')
+    $p
+}
+
 # ---- UNDO-BACKUP left-over: named locations and authentication strengths put back from a backup (create when missing,
 # the backup's definition back when changed - NEVER deleted). The writes are EPS-OnboardWrite.ps1's Restore-EpsCaObjects
 # (engine only, pinned); this part only plans.
@@ -467,19 +494,196 @@ function Get-EpsConfigRestorePlan {
         summary = "$($reqs.Count) change(s) to make: $(@($reqs | Group-Object entity | ForEach-Object { "$($_.Count) $($_.Name)" }) -join ', ') - $($counts.new) new, $($counts.changed) changed, $($counts.same) the same, $($counts.refused) refused" }
 }
 
+function Get-EpsCommitListScope {
+    <# PURE (2.1.142 CONFIG-1 part (a), framework CONFIG-1.2 "Who: SuperAdmin sees and undoes every commit; Admin sees and undoes
+       only their own; delegated / read-only roles none"): which commits the Backups / Undo list shows the caller -> @{ See =
+       all | own | none; Actor }. The same rule as Get-EpsCommitUndoPlan's -Role / -Actor; an Admin without a sign-in name sees none. #>
+    param([string]$Role, [string]$Actor)
+    $a = "$Actor".Trim()
+    if ($Role -ceq 'SuperAdmin') { return @{ See = 'all'; Actor = $a } }
+    if ($Role -ceq 'Admin' -and $a) { return @{ See = 'own'; Actor = $a } }
+    @{ See = 'none'; Actor = $a }
+}
+
+function Select-EpsConfigBackupForScope {
+    <# PURE (2.1.142, review of CONFIG-1 part (a)): the configuration backups the Backups / Undo page shows the caller. A backup
+       taken just before a commit ("before commit <id>", RefId = the commit) shows who committed and when, so it follows the same
+       scope as the commit list: all for a SuperAdmin, only the caller's own commits for an Admin (-VisibleCommits = the commit
+       ids the commit list showed), none for a Reader. Every other backup (daily, before a restore) is listed as before. #>
+    param([object[]]$Rows = @(), [Parameter(Mandatory)][hashtable]$Scope, [string[]]$VisibleCommits = @())
+    if ("$($Scope.See)" -ceq 'all') { return @($Rows) }
+    @($Rows | Where-Object {
+        $isCommit = "$($_.Cause)" -like 'before commit*' -and "$($_.RefId)".Trim()
+        -not $isCommit -or ("$($Scope.See)" -ceq 'own' -and $VisibleCommits -contains "$($_.RefId)".Trim())
+    })
+}
+function ConvertTo-EpsUndoSince {
+    # PURE. The later journal rows of one record -> the plan's "changed since" (who, when last, how many); none = $null
+    param([object[]]$Rows = @())
+    $hit = @($Rows | Where-Object { $_ } | Sort-Object { [long]$_.ChangeId } -Descending); if (-not $hit.Count) { return $null }
+    [ordered]@{ by = (@($hit | ForEach-Object { "$($_.Actor)" } | Select-Object -Unique) -join ', '); atUtc = $(if ($hit[0].AtUtc -is [datetime]) { [datetime]::SpecifyKind($hit[0].AtUtc, 'Utc').ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } else { "$($hit[0].AtUtc)" }); changes = $hit.Count }
+}
+
+function Get-EpsRuleOrderBefore {
+    <# PURE. The run order of one rule set as it was BEFORE the journal rows -Rows (the commit's own and every later one of these
+       rules), worked out backwards from the order now: a created rule goes out, a deleted one comes back in near its order number,
+       and the rules one move moved together (the same statement = the same time) go back to the places the move recorded.
+       -Now: the rule ids in run order; -Order: id -> order number now. -> the ids (a deleted rule under its old id) #>
+    param([string[]]$Now = @(), [hashtable]$Order = @{}, [object[]]$Rows = @())
+    $sim = [System.Collections.Generic.List[string]]::new(); foreach ($x in $Now) { $sim.Add("$x") }
+    $h = @($Rows | Where-Object { $_ } | Sort-Object { [long]$_.ChangeId } -Descending)
+    $was = { param($r, $f = 'order') $o = 0; if ("$($r.BeforeJson)".Trim()) { $b = "$($r.BeforeJson)" | ConvertFrom-Json; [void][int]::TryParse("$($b.$f)", [ref]$o) }; $o }
+    for ($i = 0; $i -lt $h.Count; $i++) {
+        $r = $h[$i]; $k = "$($r.EntityKey)"
+        if ("$($r.Action)" -in 'Create', 'Import') { [void]$sim.Remove($k) }
+        elseif ("$($r.Action)" -eq 'Delete') {
+            if ($sim.Contains($k)) { continue }
+            # its recorded place (2.1.146); a row from before that: near its order number
+            $o = & $was $r; $at = (& $was $r 'position') - 1
+            if ($at -lt 0) { $at = 0; for ($j = 0; $j -lt $sim.Count; $j++) { if ($Order.ContainsKey($sim[$j]) -and [int]$Order[$sim[$j]] -lt $o) { $at = $j + 1 } } }
+            $sim.Insert([Math]::Min($at, $sim.Count), $k); $Order[$k] = $o
+        }
+        elseif ("$($r.Action)" -eq 'Move') {
+            $grp = [System.Collections.Generic.List[object]]::new(); $grp.Add($r)
+            while ($i + 1 -lt $h.Count -and "$($h[$i + 1].Action)" -eq 'Move' -and $h[$i + 1].AtUtc -eq $r.AtUtc -and "$($h[$i + 1].CommitId)" -eq "$($r.CommitId)") { $i++; $grp.Add($h[$i]) }
+            $mv = @($grp | ForEach-Object { @{ Id = "$($_.EntityKey)"; At = (& $was $_) } } | Where-Object { $_.At -gt 0 -and $sim.Contains($_.Id) } | Sort-Object { $_.At })
+            foreach ($m in $mv) { [void]$sim.Remove($m.Id) }
+            foreach ($m in $mv) { $sim.Insert([Math]::Min($m.At - 1, $sim.Count), $m.Id) }
+            for ($j = 0; $j -lt $sim.Count; $j++) { $Order[$sim[$j]] = ($j + 1) * 10 }   # a move renumbers the set
+        }
+    }
+    , @($sim)
+}
+
 function Get-EpsCommitUndoPlan {
-    # "Undo this commit" of the tagging configuration: the backup taken just BEFORE that commit, limited to what the
-    # commit touched (its rules' object type, its tag types / values / condition types). Later commits on the same rules
-    # are undone with it - the plan shows every change before anything is sent.
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$CommitId)
-    $b = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = "$CommitId" } -Query 'SELECT TOP 1 BackupId FROM eps.ConfigBackup WHERE RefId = @r ORDER BY BackupId DESC')[0]
-    if (-not $b) { return [ordered]@{ ok = $false; reason = 'no backup was taken before this commit (it is older than the backups) - restore a daily backup instead'; requests = @() } }
-    $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ c = $CommitId } -Query "SELECT Entity, ObjectType FROM eps.PendingChange WHERE CommitId = @c AND Status = 'Applied'")
-    if (-not $rows.Count) { return [ordered]@{ ok = $false; reason = 'this commit applied nothing'; requests = @() } }
-    $ents = @($rows | ForEach-Object { "$($_.Entity)" } | Select-Object -Unique)
-    $p = Get-EpsConfigRestorePlan -ConnectionString $ConnectionString -BackupId ([long]$b.BackupId) -Entities $ents
-    $p.commitId = "$CommitId"
-    if (-not @($p.requests).Count) { $p.ok = $false; $p.reason = 'nothing to undo: what this commit changed is as it was before it already' }
+    <#
+      "Undo this commit" of the tagging configuration (framework CONFIG-1.2). 2.1.146: the INVERSE OF THE COMMIT'S OWN JOURNAL ROWS
+      (eps.ConfigChange, its CommitId), never a backup: a record it added is removed, one it removed is made again from the record
+      kept before it, one it changed gets its values from before. One request per record, so each can be left out; what anybody else
+      changed is not in the plan. A record changed again by a LATER change is marked (changedSince: by, at, how many) and left
+      unticked on the page - putting it back undoes that later change too, so that is a deliberate tick. A record that is as it was
+      before already is left out. A record whose journal row does not hold enough to put it back is named in the notes.
+      The requests are the ones the pages make (their own routes: checks, journal, audit, the commit queue); the rule requests carry
+      merge = $true: the page sends the ticked ones of one object type as ONE batch. Nothing is written here.
+      -Role / -Actor: a SuperAdmin undoes every commit, an Admin only their own (notYours = refused).
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$CommitId, [string]$Role = 'SuperAdmin', [string]$Actor)
+    if ($Role -cne 'SuperAdmin') {
+        $by = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ c = $CommitId } -Query 'SELECT TOP (1) CommittedBy FROM eps.PendingChange WHERE CommitId = @c')".Trim()
+        if ($Role -cne 'Admin' -or -not $by -or $by -ine "$Actor".Trim()) { return [ordered]@{ ok = $false; notYours = $true; reason = "this commit was made by $(if ($by) { $by } else { 'someone else' }) - an Admin undoes only their own commits, a SuperAdmin any"; requests = @() } }
+    }
+    $mine = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ c = "$CommitId" } -Query 'SELECT ChangeId, AtUtc, Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, CommitId FROM eps.ConfigChange WHERE CommitId = @c ORDER BY ChangeId' | Where-Object { $_ })
+    if (-not $mine.Count) {
+        $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ c = $CommitId } -Query "SELECT COUNT(*) FROM eps.PendingChange WHERE CommitId = @c AND Status = 'Applied'")
+        return [ordered]@{ ok = $false; commitId = "$CommitId"; reason = $(if ($n) { 'this commit has no records of its own in the change journal (it is older than that) - restore a daily backup instead' } else { 'this commit applied nothing' }); requests = @() }
+    }
+    $later = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ c = "$CommitId"; b = [long]$mine[0].ChangeId; e = (ConvertTo-Json -InputObject @($mine | ForEach-Object { "$($_.Entity)" } | Select-Object -Unique) -Compress) } -Query @'
+SELECT j.ChangeId, j.AtUtc, j.Actor, j.Entity, j.EntityKey, j.Action, j.BeforeJson, CASE WHEN j.UndoOf = @c THEN j.AfterJson END AS AfterJson, j.CommitId, j.UndoOf
+FROM eps.ConfigChange j WHERE j.ChangeId > @b AND (j.CommitId IS NULL OR j.CommitId <> @c) AND j.Entity IN (SELECT value FROM OPENJSON(@e)) ORDER BY j.ChangeId
+'@ | Where-Object { $_ })
+    $front = [System.Collections.Generic.List[object]]::new(); $rules = [System.Collections.Generic.List[object]]::new(); $back = [System.Collections.Generic.List[object]]::new(); $notes = [System.Collections.Generic.List[string]]::new()
+    $counts = [ordered]@{ new = 0; changed = 0; removed = 0; same = 0; refused = 0 }
+    $asText = if ((Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')) { @{ DateKind = 'String' } } else { @{} }   # a text that looks like a time stays the text
+    $json = { param($j) if ("$j".Trim()) { "$j" | ConvertFrom-Json @asText } }
+    $since = { param($entity, $key, $from, [string]$what = 'all') ConvertTo-EpsUndoSince -Rows @($later | Where-Object { "$($_.Entity)" -eq "$entity" -and "$($_.EntityKey)" -ieq "$key" -and [long]$_.ChangeId -gt [long]$from -and ($what -eq 'all' -or ($what -eq 'move') -eq ("$($_.Action)" -eq 'Move')) }) }
+    $req = { param($list, $kind, $entity, $key, $method, $path, $body, $summary, $cs, [switch]$merge) $counts[$kind]++; $q = [ordered]@{ id = 0; entity = "$entity"; key = "$key"; method = $method; path = $path; body = $body; summary = $summary; new = ($kind -eq 'new') }; if ($merge) { $q.merge = $true }; if ($cs) { $q.changedSince = $cs }; $list.Add($q) }
+    $same = { param($a, $b, [string[]]$cols) foreach ($x in $cols) { if ("$($a.$x)" -cne "$($b.$x)") { return $false } }; $true }
+    $has = { param($o, [string[]]$props) foreach ($x in $props) { if (-not $o.PSObject.Properties[$x]) { return $false } }; $true }
+
+    # ---- every record but the rules: its rows of this commit folded - the record before the first one, there or not after the last
+    $recs = [ordered]@{}; foreach ($r in @($mine | Where-Object { "$($_.Entity)" -notlike '*TagRule' })) { $k = "$($r.Entity)|$($r.EntityKey)".ToLowerInvariant(); if (-not $recs.Contains($k)) { $recs[$k] = [System.Collections.Generic.List[object]]::new() }; $recs[$k].Add($r) }
+    foreach ($ent in 'ConditionType', 'TagType', 'TagValue', 'Setting') {
+        foreach ($rs in @($recs.Values | Where-Object { "$($_[0].Entity)" -eq $ent })) {
+            $f = $rs[0]; $key = "$($f.EntityKey)"; $before = & $json $f.BeforeJson; $was = "$($f.Action)" -ne 'Create'; $cs = & $since $ent $key $f.ChangeId
+            if ($ent -eq 'Setting') {
+                # (its row keeps { "value": .. }; a value of $null or no row before = it was not set)
+                $old = if ($before -is [string]) { $before } elseif ($before) { $before.value } else { $null }
+                $e = Get-EpsSettingEntry $key; $now = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ n = $key } -Query 'SELECT Name, Value FROM eps.Setting WHERE Name = @n')[0]
+                $unset = $null -eq $old; if ($unset -and $e) { $old = $e.default }
+                if (Test-EpsBackupSecret -Name $key -Value "$old") { $counts.refused++; $notes.Add("setting $key looks like a secret - never put back"); continue }
+                if (-not $e -or $e.editable -eq $false) { $counts.refused++; $notes.Add("setting $key $(if ($e) { "is set by $($e.setBy), not here" } else { 'is not in this version''s catalog' }) - left as it is"); continue }
+                if ($unset -and -not $now) { $counts.same++; continue }
+                if ($null -eq $old -or ($old -isnot [string] -and $old -isnot [ValueType])) { $counts.refused++; $notes.Add("setting $($e.label) was not set before this commit and has no default here - left as it is"); continue }
+                $val = if ($old -is [bool]) { "$old".ToLowerInvariant() } else { "$old" }
+                if ($now -and "$($now.Value)" -ceq $val) { $counts.same++; continue }
+                & $req $back 'changed' $ent $key 'PUT' "/api/settings/$key" ([ordered]@{ value = $val; expected = $(if ($now) { $now.Value } else { $null }) }) "Setting $($e.label): '$(if ($now) { $now.Value } else { '(default)' })' -> '$val'$(if ($unset) { ' (its default: it was not set before)' })" $cs
+                continue
+            }
+            $ot, $nm, $vl = $key -split ':', $(if ($ent -eq 'TagValue') { 3 } else { 2 }); $what = "$("$ot".ToLowerInvariant()) $(@{ ConditionType = 'condition type'; TagType = 'tag type'; TagValue = 'tag value' }[$ent]) $(if ($ent -eq 'TagValue') { "'$vl' of $nm" } else { $nm })"
+            $sql = @{ ConditionType = 'SELECT Id, Property, Operator, Guard, Description, Enabled FROM eps.ConditionType WHERE ObjectType = @o AND Id = @n'
+                      TagType = 'SELECT Name, Description, Attribute, ValueMode, AllowMultiple, FallbackAD, FallbackCloud, Enabled, UpdatedAtUtc FROM eps.TagType WHERE ObjectType = @o AND Name = @n'
+                      TagValue = 'SELECT Value, IsPattern, Description FROM eps.TagValue WHERE ObjectType = @o AND TagType = @n AND Value = @v' }[$ent]
+            $now = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters $(if ($ent -eq 'TagValue') { @{ o = $ot; n = $nm; v = $vl } } else { @{ o = $ot; n = $nm } }) -Query $sql)[0]
+            $path = switch ($ent) { 'ConditionType' { "/api/conditions/$ot/$nm" } 'TagType' { "/api/tagtypes/$ot/$nm" } 'TagValue' { "/api/tagtypes/$ot/$nm/values" } }
+            if (-not $was) {
+                if (-not $now) { $counts.same++; continue }
+                & $req $back 'removed' $ent $key 'DELETE' $path $(if ($ent -eq 'TagValue') { [ordered]@{ value = $vl } } else { [ordered]@{} }) "Remove $what (this commit added it)" $cs; continue
+            }
+            $cols = @{ ConditionType = @('property', 'operator', 'guard', 'description', 'enabled'); TagType = @('attribute', 'valueMode', 'description', 'allowMultiple', 'fallbackAD', 'fallbackCloud', 'enabled'); TagValue = @('isPattern', 'description') }[$ent]
+            if (-not $before -or -not (& $has $before $cols)) { $counts.refused++; $notes.Add("$what`: its journal record does not hold all of it (removed before 2.1.146) - restore a daily backup to get it back"); continue }
+            if ($now -and (& $same $before $now $cols)) { $counts.same++; continue }
+            $body = [ordered]@{}; if ($ent -eq 'TagValue') { $body.value = $vl }; foreach ($x in $cols) { $body[$x] = if ($x -in 'enabled', 'allowMultiple', 'isPattern') { [bool]$before.$x } else { $before.$x } }
+            if ($ent -eq 'TagType' -and $now) { $body.expected = ConvertTo-EpsWebTime $now.UpdatedAtUtc }
+            & $req $front $(if ($now) { 'changed' } else { 'new' }) $ent $key 'PUT' $path $body "$(if ($now) { 'Put back' } else { 'Create again' }) $what" $cs
+        }
+    }
+    # what uses something goes first: the values, then the types, then the condition types
+    $backSorted = @(foreach ($ent in 'TagValue', 'TagType', 'ConditionType', 'Setting') { $back | Where-Object { $_.entity -eq $ent } })
+    foreach ($x in @($recs.Values | Where-Object { "$($_[0].Entity)" -notin 'ConditionType', 'TagType', 'TagValue', 'Setting' })) { $counts.refused++; $notes.Add("$($x[0].Entity) $($x[0].EntityKey) is not put back here") }
+
+    # ---- the rules: one record per rule, its content and its place apart
+    $txt = { param($b) "$(if ($b.persona) { "$($b.persona) " })$($b.tagType) = $(if ($b.tagValueCloud) { $b.tagValueCloud } elseif ($b.tagValueAD) { $b.tagValueAD } else { $b.tagValue })" }
+    foreach ($ot in 'User', 'Device') {
+        $ent = "${ot}TagRule"; $rows = @($mine | Where-Object { "$($_.Entity)" -eq $ent }); if (-not $rows.Count) { continue }
+        $cards = @(Read-EpsRuleCardsForEdit -ConnectionString $ConnectionString -ObjectType $ot); $byId = @{}; foreach ($c in $cards) { $byId["$($c.RuleId)"] = $c }
+        $flat = { param($c) (@((Get-EpsRuleFlat -Card $c -ObjectType $ot).Values) -join "`u{1F}") }
+        $set = @($cards | Where-Object { "$($_.RuleSet)" -eq $script:EpsRuleSet }); $ord = @{}; foreach ($c in $set) { $ord["$($c.RuleId)"] = [int]$c.Order }
+        $old = @(Get-EpsRuleOrderBefore -Now @($set | ForEach-Object { "$($_.RuleId)" }) -Order $ord -Rows @(@($rows) + @($later | Where-Object { "$($_.Entity)" -eq $ent })) | ForEach-Object { $_ })
+        $g = [ordered]@{}; foreach ($r in $rows) { $k = "$($r.EntityKey)"; if (-not $g.Contains($k)) { $g[$k] = [System.Collections.Generic.List[object]]::new() }; $g[$k].Add($r) }
+        $path = "/api/rules/$ot/batch"; $ver = { param($id) ConvertTo-EpsWebTime $byId[$id].UpdatedAtUtc }; $word = $ot.ToLowerInvariant()
+        $gone = [System.Collections.Generic.List[object]]::new(); $fix = @{}; $made = @()
+        $redone = [System.Collections.Generic.List[object]]::new(); foreach ($r in @($later | Where-Object { "$($_.Entity)" -eq $ent -and "$($_.Action)" -eq 'Create' -and "$($_.AfterJson)" -and $byId["$($_.EntityKey)"] })) { $redone.Add($r) }   # a rule an earlier undo of this commit made again
+        foreach ($id in $g.Keys) {
+            $rs = @($g[$id] | Where-Object { "$($_.Action)" -ne 'Move' }); if (-not $rs.Count) { continue }
+            $added = "$($rs[0].Action)" -in 'Create', 'Import'; $b = & $json $rs[0].BeforeJson
+            if ($added) {
+                if (-not $byId[$id]) { $counts.same++; continue }
+                $made += $id
+                & $req $rules 'removed' $ent $id 'POST' $path ([ordered]@{ ops = @([ordered]@{ op = 'delete'; id = [int]$id; expected = (& $ver $id) }) }) "Delete $word rule $id again (this commit added it): $(& $txt (& $json $rs[0].AfterJson))" (& $since $ent $id $rs[0].ChangeId) -merge; continue
+            }
+            if (-not $b) { $counts.refused++; $notes.Add("$word rule $id`: its journal record is empty - left as it is"); continue }
+            if ($byId[$id]) { if ((& $flat $byId[$id]) -ceq (& $flat $b)) { $counts.same++ } else { $fix[$id] = $b }; continue }
+            $again = @($redone | Where-Object { (& $flat (& $json $_.AfterJson)) -ceq (& $flat $b) })[0]
+            if ($again) { [void]$redone.Remove($again); $counts.same++; $pl = [array]::IndexOf([string[]]$old, "$id"); if ($pl -ge 0) { $old[$pl] = "$($again.EntityKey)" }; continue }   # under its new number it stands where the old one stood
+            $gone.Add(@{ Id = $id; Body = $b; Since = $(if ("$($rs[-1].Action)" -eq 'Delete') { $null } else { & $since $ent $id $rs[0].ChangeId }) })
+        }
+        # the places: each rule this commit moved goes back behind the rule it followed before - rules anybody added since stay where they are
+        $t = [System.Collections.Generic.List[string]]::new(); foreach ($c in $set) { if ($made -notcontains "$($c.RuleId)") { $t.Add("$($c.RuleId)") } }
+        $behind = { param($id) $i = [array]::IndexOf([string[]]$old, "$id"); for ($i--; $i -ge 0; $i--) { if ($t.Contains($old[$i])) { return $old[$i] } }; '' }
+        $moved = @($old | Where-Object { $t.Contains($_) -and $g.Contains($_) -and @($g[$_] | Where-Object { "$($_.Action)" -eq 'Move' }).Count })
+        foreach ($id in @($moved) + @($fix.Keys | Where-Object { $moved -notcontains $_ } | Sort-Object { [int]$_ })) {
+            $ops = @(); $say = @(); $cs = $null; $from = [long]$g[$id][0].ChangeId
+            if ($fix[$id]) { $ops += [ordered]@{ op = 'update'; id = [int]$id; expected = (& $ver $id); rule = (ConvertTo-EpsRuleBody -Card $fix[$id] -ObjectType $ot) }; $say += "as it was: $(& $txt $fix[$id])"; $cs = & $since $ent $id $from 'content' }
+            if ($moved -contains $id) {
+                $ref = & $behind $id; $at = $t.IndexOf($id); [void]$t.Remove($id); $to = if ($ref) { $t.IndexOf($ref) + 1 } else { 0 }; $t.Insert($to, $id)
+                if ($to -ne $at) { $ops += if ($ref) { [ordered]@{ op = 'move'; ids = @([int]$id); to = 'after'; ref = [int]$ref } } else { [ordered]@{ op = 'move'; ids = @([int]$id); to = 'top' } }; $say += "to its place before ($(if ($ref) { "after rule $ref" } else { 'first' }))"; $mcs = & $since $ent $id $from 'move'; if ($mcs) { $cs = if ($cs) { & $since $ent $id $from } else { $mcs } } }
+            }
+            if (-not $ops.Count) { $counts.same++; continue }
+            & $req $rules 'changed' $ent $id 'POST' $path ([ordered]@{ ops = @($ops) }) "Put $word rule $id back $($say -join ', and ')" $cs -merge
+        }
+        # the deleted ones last and from the bottom up: two that stood together keep their order
+        $goneSorted = @($gone | Sort-Object { [array]::IndexOf([string[]]$old, "$($_.Id)") } -Descending)
+        foreach ($x in $goneSorted) {
+            $ref = & $behind $x.Id
+            & $req $rules 'new' $ent $x.Id 'POST' $path ([ordered]@{ ops = @([ordered]@{ op = 'create'; rule = (ConvertTo-EpsRuleBody -Card $x.Body -ObjectType $ot); insertAfter = $(if ($ref) { [int]$ref } else { 'top' }) }) }) "Create $word rule $($x.Id) again (with a new number, $(if ($ref) { "after rule $ref" } else { 'first' })): $(& $txt $x.Body)" $x.Since -merge
+        }
+    }
+    $reqs = @(@($front) + @($rules) + @($backSorted) | Where-Object { $_ }); $n = 0; foreach ($q in $reqs) { $n++; $q.id = $n }
+    $nLater = @($reqs | Where-Object { $_.changedSince }).Count
+    if ($nLater) { $notes.Add("$nLater of these were changed again after this commit - not ticked: putting them back undoes those later changes too") }
+    $p = [ordered]@{ ok = [bool]$reqs.Count; commitId = "$CommitId"; requests = $reqs; notes = @($notes); counts = $counts
+        summary = "$($reqs.Count) change(s) undo this commit - $($counts.removed) removed again, $($counts.new) made again, $($counts.changed) put back, $($counts.same) as before already, $($counts.refused) not possible" }
+    if (-not $reqs.Count) { $p.reason = "nothing to undo: what this commit changed is as it was before it already$(if ($notes.Count) { " - $($notes -join '; ')" })" }
     $p
 }
 
@@ -836,6 +1040,8 @@ function Invoke-EpsBackupJob {
     $items = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ b = $cfId } -Query 'SELECT COUNT(*) FROM eps.ConfigBackupItem WHERE BackupId = @b')
     $counts = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ b = $cfId } -Query 'SELECT CountsJson FROM eps.ConfigBackup WHERE BackupId = @b'
     & $Log 'Info' "configuration backup $cfId`: $items item(s) $counts (read back; secrets are never stored)"
+    # 2.1.139 CONFIG-1.3 (d): a backup that was taken is in the audit trail too (config.backup.take), not only a clean-up, a pin or a restore
+    if (Get-Command Write-EpsAuditEvent -ErrorAction SilentlyContinue) { try { [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'config.backup.take' -Actor $Actor -ActorSource 'job' -Target "Backups|$caId/$cfId" -Reason $Cause -Outcome 'ok' -After ([ordered]@{ kind = $Kind; caBackupId = $caId; configBackupId = $cfId; policies = $c.Policies.Count; namedLocations = $c.NamedLocations.Count; authStrengths = $c.AuthStrengths.Count; configItems = $items })) } catch { & $Log 'Warning' "audit: config.backup.take could not be written: $((("$($_.Exception.Message)") -split "`n")[0])" } }
     # 2.1.104 CONFIG-1.3: the retention from Backup.RetentionDays; a pinned set is kept; a prune is audited (config.backup.prune)
     $days = Get-EpsBackupRetentionDays -ConnectionString $ConnectionString
     $rm = Remove-EpsExpiredBackups -ConnectionString $ConnectionString -KeepDaily $days -KeepDays $days

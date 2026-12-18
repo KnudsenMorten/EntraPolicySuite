@@ -191,6 +191,71 @@ function Test-EpsTgtIntuneAssignment {
     @{ Ok = -not $r.Count; Reasons = @($r) }
 }
 
+# ---- 2.1.146 DEPLOY-READY-1: the three things before a new Intune assignment -------------------------------------------------
+function Get-EpsTgtIntuneReady {
+    <#
+      DESIGN 15.2b (owner 2026-12-17: "the ca policy deployment should have a dependency to a) prefix naming, b) type of groups c) actual
+      groups are deployed - same for intune"). Before a group is ADDED to an Intune object (link, stage move, switch): the prefix and the
+      group type are chosen, and each group is the one of its definition with that name and type, in the tenant. The check itself is the
+      shared Get-EpsDeployReady (EPS-DeployReady.ps1); here each group asked for is also compared with the one it found, so an old-name
+      group or one of the other type is refused. -Groups: @(@{ GroupId; DefinitionId; Role }) - GroupId empty = the definition's group is
+      not made yet; DefinitionId is read when left out. -Live: the engine, right before the write. Fails closed. Never asked for a
+      removal or a roll back. -> @{ Ok; Reason; PrefixChosen; TypeChosen; GroupType; Groups; Missing }
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Groups = @(), [switch]$Live, [ValidateSet('Intune', 'CA')][string]$Module = 'Intune')
+    $out = @{ Ok = $false; Reason = ''; PrefixChosen = $false; TypeChosen = $false; GroupType = ''; Groups = @(); Missing = @(); Module = $Module }
+    $why = [System.Collections.Generic.List[string]]::new(); $odd = [System.Collections.Generic.List[object]]::new(); $asked = [System.Collections.Generic.List[object]]::new()
+    try {
+        if (-not (Get-Command Get-EpsDeployReady -ErrorAction SilentlyContinue)) { throw 'the check is not loaded in this process' }
+        $out.GroupType = "$(Get-EpsTgtChosenType -ConnectionString $ConnectionString)"
+        foreach ($g in @($Groups | Where-Object { $_ })) {
+            $gid = "$($g.GroupId)".ToLowerInvariant(); $def = "$($g.DefinitionId)"; $name = ''; $role = $(if ("$($g.Role)" -match '^(?i)exc') { 'exclude' } else { 'include' })
+            if ($gid) {
+                $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $gid } -Query 'SELECT DefinitionId AS ReadyDefinitionId, DisplayName FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g) AND Unmanaged = 0')[0]
+                if ($r) { $name = "$($r.DisplayName)"; if (-not $def) { $def = "$($r.ReadyDefinitionId)" } }
+            }
+            if (-not $def) { $odd.Add([pscustomobject]@{ DefinitionId = ''; Name = $(if ($name) { $name } else { $gid }); Role = $role; ObjectId = $gid; State = 'wrong'; Members = $null; Reason = 'not a group Entra Policy Suite manages' }); continue }
+            $asked.Add(@{ DefinitionId = $def; Role = $role; GroupId = $gid; Name = $name })
+        }
+        $rd = Get-EpsDeployReady -ConnectionString $ConnectionString -Module $Module -Needs @($asked | ForEach-Object { @{ DefinitionId = $_.DefinitionId; Role = $_.Role } }) -Live:$Live
+        if (-not $rd) { throw 'no answer' }
+        $out.PrefixChosen = [bool]$rd.PrefixChosen; $out.TypeChosen = [bool]$rd.TypeChosen; $out.Missing = @($rd.Missing)
+        $list = @($rd.Groups | Where-Object { $_ })
+        foreach ($a in $asked) {
+            $hit = @($list | Where-Object { "$($_.DefinitionId)" -eq $a.DefinitionId })[0]
+            if (-not $hit) { $odd.Add([pscustomobject]@{ DefinitionId = $a.DefinitionId; Name = $(if ($a.Name) { $a.Name } else { $a.DefinitionId }); Role = $a.Role; ObjectId = $a.GroupId; State = 'unknown'; Members = $null; Reason = 'there was no answer for it' }); continue }
+            if ($a.GroupId -and "$($hit.ObjectId)" -ine $a.GroupId) { $odd.Add([pscustomobject]@{ DefinitionId = $a.DefinitionId; Name = $(if ($a.Name) { $a.Name } else { $a.GroupId }); Role = $a.Role; ObjectId = $a.GroupId; State = 'wrong'; Members = $null; Reason = "not the group with the chosen prefix and type - use $($hit.Name)$(if ($out.GroupType -in 'Assigned', 'EpsAssigned' -and $a.Name -match '(?i)[-_]Dynamic$') { '. To go back to the Entra dynamic group, use Roll back in its Actions menu' })" }) }
+        }
+        $out.Groups = @($list) + @($odd)
+        if (-not $rd.Ok) { $why.Add("$(if ($rd.Reason) { $rd.Reason } else { 'the prefix, the group type and the groups are not all in place' })") }
+        foreach ($o in $odd) { $why.Add("$($o.Name): $($o.Reason)") }
+    } catch { $why.Add("the names, the group type and the groups could not be checked ($((("$($_.Exception.Message)") -split '->')[-1].Trim())) - nothing is assigned on a doubt") }
+    $out.Reason = @($why | Select-Object -Unique) -join '; '
+    $out.Ok = -not $why.Count
+    $out
+}
+
+function Get-EpsTgtOldNameWhy {
+    # SQL READ. 2.1.146 NEW-NAMES-1: '' = the group may come into a policy or an Intune object; else why not (a group of a package in
+    # $script:EpsTgtNewNamesOnly without the chosen prefix). Never asked for a roll back.
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$GroupId)
+    $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $GroupId } -Query 'SELECT DisplayName AS ToName, PackageId FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)')[0]
+    if (-not $r -or -not "$($r.ToName)" -or $script:EpsTgtNewNamesOnly -notcontains "$($r.PackageId)") { return '' }
+    $px = "$((Get-EpsTgtPrefixes -ConnectionString $ConnectionString -Package "$($r.PackageId)").Target)"
+    if (Test-EpsTgtNewName -Name "$($r.ToName)" -Prefix $px) { return '' }
+    "$($r.ToName) has an old name - create the group that starts with $px first (Definitions), then switch to that one"
+}
+
+function ConvertTo-EpsTgtDeployView {
+    # PURE. The check as the page shows it (the plan's deploy): the two choices, then each group once with its members ($null = not known)
+    param($Ready)
+    if (-not $Ready) { return $null }
+    $seen = @{}
+    [ordered]@{ module = $(if ("$($Ready.Module)") { "$($Ready.Module)" } else { 'Intune' }); ok = [bool]$Ready.Ok; reason = "$($Ready.Reason)"; prefixChosen = [bool]$Ready.PrefixChosen; typeChosen = [bool]$Ready.TypeChosen; groupType = "$($Ready.GroupType)"
+        groups = @(foreach ($g in @($Ready.Groups | Where-Object { $_ })) { $k = "$($g.DefinitionId)|$($g.ObjectId)|$($g.Role)|$($g.State)"; if ($seen[$k]) { continue }; $seen[$k] = 1
+            [ordered]@{ definitionId = "$($g.DefinitionId)"; name = "$($g.Name)"; type = "$($g.Type)"; role = "$($g.Role)"; objectId = "$($g.ObjectId)"; state = "$($g.State)"; members = $(if ("$($g.Members)" -match '^\d+$') { [int]"$($g.Members)" } else { $null }); reason = "$($g.Reason)" } }) }
+}
+
 # ---- the delegated Intune write grant (owner item 34) -----------------------------------------------------------------------
 function Test-EpsTgtIntuneWriteGrant {
     <#
@@ -258,6 +323,63 @@ function Get-EpsTgtPairProcessingState {
     "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ g = $FromGroupId; t = $ToGroupId } -Query "SELECT TOP (1) ProcessingState FROM eps.TgtGroupSnap WHERE ObjectId IN (TRY_CONVERT(UNIQUEIDENTIFIER, @g), TRY_CONVERT(UNIQUEIDENTIFIER, @t)) AND GroupType = N'Dynamic' ORDER BY CASE WHEN ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g) THEN 0 ELSE 1 END")"
 }
 
+function Get-EpsTgtNameList {
+    # PURE. "anna, bo and 3 more" - the first -Max names
+    param([string[]]$Names = @(), [int]$Max = 20)
+    $n = @($Names | Where-Object { $_ }); "$(@($n | Select-Object -First $Max) -join ', ')$(if ($n.Count -gt $Max) { " and $($n.Count - $Max) more" })"
+}
+
+function Get-EpsTgtPicksLoseText {
+    # PURE. The way back would take the policy from the people added by hand: who, and the two ways out. -Slot exclude: the other way round -
+    # the policy leaves them out now and would apply to them
+    param([string[]]$Names = @(), [string]$Slot = 'include')
+    if ($Slot -eq 'exclude') { return "$(Get-EpsTgtNameList -Names $Names) $(if ($Names.Count -eq 1) { 'was' } else { 'were' }) added by hand to the EPS group this policy excludes; after the switch back the policy would apply to them. Choose one first: a SuperAdmin takes them out on EPS-assigned groups > Groups, or give them the tag that brings them into the Entra dynamic group (if they are the only members, the group is never emptied: then use the tag)" }
+    "$(if ($Names.Count -eq 1) { '1 person was' } else { "$($Names.Count) people were" }) added by hand and would lose this policy: $(Get-EpsTgtNameList -Names $Names). Choose one first: take them out in Pilot members ..., or give them the Pilot tag so the Entra dynamic group brings them in"
+}
+
+function Get-EpsTgtPicksExcludeText {
+    # PURE. People added by hand to the EPS group of an EXCLUDE slot: the switch would leave them OUT of the policy. Never accepted here: who,
+    # what would happen, and what helps. (The verify on Move to EPS groups compares the definition with the Entra dynamic group - the people
+    # added by hand are not in it, so there is nothing to accept there for them, and it is not offered.)
+    param([string[]]$Names = @())
+    "$(Get-EpsTgtNameList -Names $Names) $(if ($Names.Count -eq 1) { 'was' } else { 'were' }) added by hand to the EPS group this policy excludes; after the switch the policy would no longer apply to them. A SuperAdmin takes them out on EPS-assigned groups > Groups first, or give them the tag that brings them into the Entra dynamic group (if they are the only members, the group is never emptied: then use the tag)"
+}
+
+function Get-EpsTgtPickDiff {
+    <# SQL READ. 2.1.138 PILOT-MEMBERS-1: the people in the EPS group (-To) and not in the group it replaces (-From) ONLY because a person
+       added them by hand (an active pick, Get-EpsTgtPicks). Accepted = also in the group's accept record (Targeting.Move.Picks.<group>);
+       Open = not accepted yet. Every other difference stays a difference. -> @{ Ids; Names; Open; Accepted; Rest (-To without them); Hash } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$ToGroupId, [object[]]$From = @(), [object[]]$To = @())
+    $gid = "$ToGroupId".ToLowerInvariant(); $none = @{ Ids = @(); Names = @(); Open = @(); Accepted = @(); Rest = @($To | Where-Object { $_ }); Hash = '' }
+    $mine = (Get-EpsTgtPicks -ConnectionString $ConnectionString -GroupObjectIds @($gid))[$gid]; if (-not $mine -or -not $mine.Count) { return $none }
+    $in = @{}; foreach ($m in @($From)) { if ($m) { $in["$($m.Id)".ToLowerInvariant()] = $true } }
+    $diff = @($To | Where-Object { $_ -and $mine.ContainsKey("$($_.Id)".ToLowerInvariant()) -and -not $in.ContainsKey("$($_.Id)".ToLowerInvariant()) }); if (-not $diff.Count) { return $none }
+    $acc = @{}; $rec = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = "Targeting.Move.Picks.$gid" } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')" | ConvertFrom-Json -AsHashtable } catch { $null }
+    foreach ($i in @(if ($rec) { $rec.ids })) { if ($i) { $acc["$i".ToLowerInvariant()] = $true } }
+    $ids = @($diff | ForEach-Object { "$($_.Id)".ToLowerInvariant() } | Sort-Object)
+    @{ Ids = $ids; Names = @($diff | ForEach-Object { $(if ("$($_.Name)") { "$($_.Name)" } else { "$($_.Id)" }) } | Sort-Object); Open = @($ids | Where-Object { -not $acc.ContainsKey($_) }); Accepted = @($ids | Where-Object { $acc.ContainsKey($_) })
+       Rest = @($To | Where-Object { $_ -and "$($_.Id)".ToLowerInvariant() -notin $ids })
+       Hash = ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes("$gid|$($ids -join ',')")))).Replace('-', '').Substring(0, 24).ToLowerInvariant() }
+}
+
+function Get-EpsTgtEmptyPairWhy {
+    <# SQL READ. 2.1.138 EMPTY-PAIR-1 (owner on internal 2026-12-15: "i selected 75 plicies, but only 35 could be ch, why"; agreed with
+       the coordinator the same day): two groups without a stored member may be switched only when they are TRULY empty - both stored
+       counts exactly 0 and really read (a count that failed is NULL), and the last verify of the Entra dynamic group computed and
+       equal. '' = truly empty; else why not. The engine reads both groups live again right before the write (-SameMembers). #>
+    # -ToPicks (2.1.138 PILOT-MEMBERS-1): the EPS group holds exactly this many people, all added by hand (Get-EpsTgtPickDiff) - else empty
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId, [int]$ToPicks = 0)
+    $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ f = "$FromGroupId"; t = "$ToGroupId" } -Query "SELECT CONVERT(NVARCHAR(36), ObjectId) AS EmptyPairId, DisplayName, GroupType, MemberCount, SeenAtUtc FROM eps.TgtGroupSnap WHERE ObjectId IN (TRY_CONVERT(UNIQUEIDENTIFIER, @f), TRY_CONVERT(UNIQUEIDENTIFIER, @t))" | Where-Object { $_ -and $_.EmptyPairId })
+    $again = 'no member list is stored for {0} yet - read the members again on both groups first'
+    if ($rows.Count -ne 2) { return ($again -f 'these groups') }
+    $bad = @($rows | Where-Object { $_.MemberCount -isnot [int] -or [int]$_.MemberCount -ne $(if ("$($_.EmptyPairId)" -ieq $ToGroupId) { $ToPicks } else { 0 }) -or $_.SeenAtUtc -isnot [datetime] } | ForEach-Object { "$($_.DisplayName)" })
+    if ($bad.Count) { return ($again -f ($bad -join ', ')) }
+    $dyn = @($rows | Where-Object { "$($_.GroupType)" -eq 'Dynamic' }); if ($dyn.Count -ne 1) { return ($again -f 'these groups') }
+    $v = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = "Targeting.Move.Verify.$("$($dyn[0].EmptyPairId)".ToLowerInvariant())" } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')" | ConvertFrom-Json -AsHashtable } catch { $null }
+    if (-not $v -or $v.computed -ne $true -or $v.equal -ne $true) { return "$($dyn[0].DisplayName) and its EPS group are both empty, and the verify has not found them the same yet - verify the group first" }
+    ''
+}
+
 function Test-EpsTgtSwitchLiveRules {
     <#
       ENGINE (review M item 5). The switch rules (Test-EpsTgtSwitchRules: an exclude slot needs ZERO missing, an include slot
@@ -265,15 +387,33 @@ function Test-EpsTgtSwitchLiveRules {
       snapshot. A read that fails = refused (fail closed). Returns @{ Ok; Reasons; Parity }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('CA', 'Intune')][string]$Kind, [Parameter(Mandatory)][ValidateSet('include', 'exclude')][string]$Slot,
-          [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId)
+          [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId,
+          # 2.1.138 EMPTY-PAIR-1: the plan found both groups empty - the two must hold EXACTLY the same members live (the usual rules allow
+          # an include slot 2 members of difference, so one person who came into the dynamic group since would have passed)
+          [switch]$SameMembers)
     try {
         $from = Get-EpsTgtLiveMembers -GroupObjectId $FromGroupId -Transitive
         $to = Get-EpsTgtLiveMembers -GroupObjectId $ToGroupId -Transitive
     } catch { return @{ Ok = $false; Reasons = @("the members of the two groups could not be read live just now ($((("$($_.Exception.Message)") -split '->')[-1].Trim())) - nothing is changed on a doubt"); Parity = $null } }
+    # 2.1.138 PILOT-MEMBERS-1: the people added by hand AND accepted by a person are left out of the compare - they are picks NOW (read
+    # again here); one that is not accepted refuses, and every other difference is judged by the rules as before
+    $pd = $null; $pdWhy = ''
+    try { $pd = Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $ToGroupId -From $from -To $to } catch { $pdWhy = (("$($_.Exception.Message)") -split "`n")[0] }
+    if (-not $pd) { return @{ Ok = $false; Reasons = @("the people added by hand could not be read ($pdWhy) - nothing is changed on a doubt"); Parity = $null } }
+    $lose = $null; try { $lose = Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $FromGroupId -From $to -To $from } catch { $pdWhy = (("$($_.Exception.Message)") -split "`n")[0] }
+    if (-not $lose) { return @{ Ok = $false; Reasons = @("the people added by hand could not be read ($pdWhy) - nothing is changed on a doubt"); Parity = $null } }
+    $to = @($pd.Rest); $from = @($lose.Rest)
     $proc = try { Get-EpsTgtPairProcessingState -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId } catch { '' }
     $par = Get-EpsTgtParity -From $from -To $to -ProcessingState $proc
     $r = Test-EpsTgtSwitchRules -Parity $par -Slot $Slot -Kind $Kind
-    @{ Ok = $r.Ok; Reasons = @($r.Reasons | ForEach-Object { "checked live just now: $_" }); Parity = $par }
+    $why = [System.Collections.Generic.List[string]]::new(); foreach ($x in @($r.Reasons)) { $why.Add("checked live just now: $x") }
+    # an exclude slot: nobody added by hand is ever accepted (also when the same group's people were accepted for an include slot)
+    if ($Slot -eq 'exclude' -and @($pd.Ids).Count) { $why.Add("checked live just now: $(Get-EpsTgtPicksExcludeText -Names @($pd.Names))") }
+    elseif (@($pd.Open).Count) { $why.Add("checked live just now: added by hand to the EPS group and not accepted for this switch: $(Get-EpsTgtNameList -Names @($pd.Names)). Open Use EPS groups ... on the policy again and accept them") }
+    if (@($lose.Ids).Count) { $why.Add("checked live just now: $(Get-EpsTgtPicksLoseText -Names @($lose.Names) -Slot $Slot)") }
+    $nd = @($par.Missing).Count + @($par.Extra).Count
+    if ($SameMembers -and $nd) { $why.Add("checked live just now: the groups were both empty in the plan, and now $nd member(s) are in only one of them - read the members again on both groups, then open the switch again") }
+    @{ Ok = -not $why.Count; Reasons = @($why); Parity = $par }
 }
 
 function Get-EpsTgtSwitchPreview {
@@ -288,16 +428,27 @@ function Get-EpsTgtSwitchPreview {
           [Parameter(Mandatory)][ValidateSet('include', 'exclude')][string]$Slot, [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId, [switch]$FromSnapshot,
           # review M (item 28): the preview of a ROLLBACK - the parity is shown for information only; Ok depends only on the
           # stage-move checks (the target is known and unchanged, the slot still holds what the switch wrote)
-          [switch]$Rollback)
+          [switch]$Rollback,
+          # 2.1.138 PILOT-MEMBERS-1: the caller (Get-EpsTgtMovePlan) names the people added by hand itself and asks for their accept
+          [switch]$PicksApart)
     $from = if ($FromSnapshot) { Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $FromGroupId } else { Get-EpsTgtLiveMembers -GroupObjectId $FromGroupId -Transitive }
     $to = if ($FromSnapshot) { Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $ToGroupId } else { Get-EpsTgtLiveMembers -GroupObjectId $ToGroupId -Transitive }
+    $pd = if ($Rollback) { $null } else { Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $ToGroupId -From $from -To $to }
+    # the way back (coordinator 2026-12-15: losing people silently is worse than one extra step): who would lose the policy, by name
+    $lose = if ($Rollback) { $null } else { Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $FromGroupId -From $to -To $from }
+    if ($pd) { $to = @($pd.Rest) }; if ($lose) { $from = @($lose.Rest) }
     $proc = Get-EpsTgtPairProcessingState -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId
     $par = Get-EpsTgtParity -From $from -To $to -ProcessingState $proc
     $rules = Test-EpsTgtSwitchRules -Parity $par -Slot $Slot -Kind $Kind
-    $reasons = [System.Collections.Generic.List[string]]::new()
+    $reasons = [System.Collections.Generic.List[string]]::new(); $emptyPair = $false
     if (-not $Rollback) {
         foreach ($x in $rules.Reasons) { $reasons.Add($x) }
-        if ($FromSnapshot -and (-not $from.Count -and -not $to.Count)) { $reasons.Add('no member list is stored for these groups yet - refresh their members first') }
+        # a paused or failing rule is never green - said in words, not only as a colour
+        if ($Slot -eq 'include' -and "$proc" -and "$proc" -notin 'On', 'Evaluated' -and $reasons.Count) { $reasons.Add("the rule of the Entra dynamic group is $("$proc".ToLowerInvariant()), so Entra does not keep its members") }
+        if ($FromSnapshot -and (-not $from.Count -and -not $to.Count)) { $ew = Get-EpsTgtEmptyPairWhy -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId -ToPicks @($pd.Ids).Count; if ($ew) { $reasons.Add($ew) } else { $emptyPair = $true } }
+        if (@($lose.Ids).Count -and -not $PicksApart) { $reasons.Add((Get-EpsTgtPicksLoseText -Names @($lose.Names) -Slot $Slot)) }
+        if ($Slot -eq 'exclude') { if (@($pd.Ids).Count -and -not $PicksApart) { $reasons.Add((Get-EpsTgtPicksExcludeText -Names @($pd.Names))) } }
+        elseif (@($pd.Open).Count -and -not $PicksApart) { $reasons.Add("added by hand to the EPS group, so they get it too: $(Get-EpsTgtNameList -Names @($pd.Names)). Use EPS groups ... on the policy lets you accept them") }
     }
     $expected = $null; $name = $null
     if ($Kind -eq 'CA') {
@@ -319,8 +470,8 @@ function Get-EpsTgtSwitchPreview {
             if (-not @($tuples | Where-Object { $_.Role -eq $Slot -and "$($_.GroupId)" -ieq $FromGroupId }).Count) { $reasons.Add("the object's $Slot assignments do not hold the group being replaced") }
         }
     }
-    @{ Ok = -not $reasons.Count; Reasons = @($reasons); Expected = $expected; Parity = $par; TargetName = $name; ParityNotes = @($rules.Reasons)
-       Affected = @{ Missing = @($par.Missing | ForEach-Object { if ($_.Name) { "$($_.Name)" } else { "$($_.Id)" } }); Extra = @($par.Extra | ForEach-Object { if ($_.Name) { "$($_.Name)" } else { "$($_.Id)" } }) } }
+    @{ Ok = -not $reasons.Count; Reasons = @($reasons); Expected = $expected; Parity = $par; EmptyPair = $emptyPair; TargetName = $name; ParityNotes = @($rules.Reasons)
+       Affected = @{ Missing = @($par.Missing | ForEach-Object { if ($_.Name) { "$($_.Name)" } else { "$($_.Id)" } }); Extra = @(@($par.Extra | ForEach-Object { if ($_.Name) { "$($_.Name)" } else { "$($_.Id)" } }) + @(if ($pd) { $pd.Names })) } }
 }
 
 # ---- web side: the operator's request ------------------------------------------------------------------------------------
@@ -333,7 +484,13 @@ function New-EpsTgtSwitchRequest {
       Correlation, Body.reason). Returns @{ Result = queued | awaitingapproval | refused; SwitchId; RequestId; Reason; Preview }.
     #>
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][ValidateSet('CA', 'Intune')][string]$Kind, [Parameter(Mandatory)][string]$TargetId, [string]$TargetType,
-          [Parameter(Mandatory)][ValidateSet('include', 'exclude')][string]$Slot, [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId, [string]$Expected, [string]$RollbackOf)
+          [Parameter(Mandatory)][ValidateSet('include', 'exclude')][string]$Slot, [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId, [string]$Expected, [string]$RollbackOf,
+          # 2.1.138 SWITCH-SPEED-1: the caller (the engine) runs the request at once - Invoke-EpsTgtSwitch reads both groups' members LIVE
+          # right before the write and refuses by the same rules, so they are not read twice within seconds. Never skipped there.
+          [switch]$RunsAtOnce,
+          # 2.1.138 ONE-PATCH-1: -NoQueue = this slot is stored only (Result prepared) and runs with another slot's request of the same
+          # policy; -AlsoSwitchIds = the slots stored before, run together with this one (one signed request, one PATCH)
+          [switch]$NoQueue, [string[]]$AlsoSwitchIds = @())
     $cs = $Ctx.Ctx.ConnectionString; $who = "$($Ctx.Caller.identity)"; $oid = "$($Ctx.Caller.objectId)"; $reason = "$($Ctx.Body.reason)".Trim()
     if (-not $reason) { $reason = 'no reason given' }   # 2.1.111 NO-REASON-1 (owner 2026-12-09): a reason is never required; the audit stores "no reason given"
     foreach ($g in $FromGroupId, $ToGroupId) { if ("$g" -notmatch '^[0-9a-fA-F-]{36}$') { return @{ Result = 'refused'; Reason = 'the groups are given by their object id' } } }
@@ -351,15 +508,19 @@ function New-EpsTgtSwitchRequest {
     # review M item 5: the switch rules on the members as they are NOW (transitive, from Graph) - the switch and its rollback
     # review M delta (item 28): a ROLLBACK is never held by the switch rules (green parity / zero missing) - a red switch must
     # always be rollable; it keeps only the stage-move checks (item 13: unchanged since the switch, backup, write, read back)
-    if (-not $RollbackOf) {
-        $lr = Test-EpsTgtSwitchLiveRules -ConnectionString $cs -Kind $Kind -Slot $Slot -FromGroupId $FromGroupId -ToGroupId $ToGroupId
+    if ($RunsAtOnce) { } elseif (-not $RollbackOf) {
+        $lr = Test-EpsTgtSwitchLiveRules -ConnectionString $cs -Kind $Kind -Slot $Slot -FromGroupId $FromGroupId -ToGroupId $ToGroupId -SameMembers:([bool]($pv -and $pv.EmptyPair))
         if (-not $lr.Ok) { return @{ Result = 'refused'; Reason = ($lr.Reasons -join '; '); Preview = $pv } }
     }
+    # 2.1.146 DEPLOY-READY-1: an Intune switch lands only on the group with the chosen prefix and type (never asked for a roll back)
+    if (-not $RollbackOf) { $on = Get-EpsTgtOldNameWhy -ConnectionString $cs -GroupId $ToGroupId; if ($on) { return @{ Result = 'refused'; Reason = $on; Preview = $pv } } }   # 2.1.146 NEW-NAMES-1
+    if ($Kind -in 'Intune', 'CA' -and -not $RollbackOf) { $rdy = Get-EpsTgtIntuneReady -ConnectionString $cs -Module $Kind -Groups @(@{ GroupId = $ToGroupId; Role = $Slot }); if (-not $rdy.Ok) { return @{ Result = 'refused'; Reason = $rdy.Reason; Preview = $pv } } }
     $pkg = if ($Kind -eq 'CA') { 'CA' } else { 'Intune' }
     $needApproval = Get-EpsTgtSecondApproverOn -ConnectionString $cs -PackageId $pkg
     if ($RollbackOf -and "$RollbackOf" -notmatch '^\d{1,18}$') { return @{ Result = 'refused'; Reason = 'the switch to roll back is given by its number (from its history)' } }
     # requesterId: the requester's object id, kept with the request - the engine re-checks the requester's roles by it (review M)
     $req = [ordered]@{ kind = $Kind; targetId = $TargetId; targetType = $TargetType; slot = $Slot; from = $FromGroupId; to = $ToGroupId; expected = $Expected; rollbackOf = $RollbackOf; package = $pkg; requesterId = $oid }
+    if ($pv -and $pv.EmptyPair) { $req.sameMembers = $true }   # 2.1.138 EMPTY-PAIR-1: the engine's live check is strict for this one
     $id = Invoke-EpsSql -ConnectionString $cs -Scalar -Parameters @{ k = $(if ($RollbackOf) { 'Rollback' } else { 'Switch' }); tk = $Kind; pk = $pkg; t = $TargetId; tt = $(if ($TargetType) { $TargetType } else { [DBNull]::Value }); tn = $(if ($pv) { "$($pv.TargetName)" } else { [DBNull]::Value }); s = $Slot; f = $FromGroupId; to = $ToGroupId
         h = $(if ($Expected) { $Expected } else { [DBNull]::Value }); rj = ($req | ConvertTo-Json -Compress); st = $(if ($needApproval) { 'AwaitingApproval' } else { 'Prepared' }); by = $who; r = $reason; rb = $(if ($RollbackOf) { [long]$RollbackOf } else { [DBNull]::Value }) } -Query @'
 INSERT INTO eps.TgtSwitch (Kind, TargetKind, PackageId, TargetId, TargetType, TargetName, Slot, FromObjectId, ToObjectId, ExpectedHash, RequestJson, Status, RequestedBy, Reason, RollbackOfId)
@@ -367,7 +528,9 @@ OUTPUT INSERTED.SwitchId
 VALUES (@k, @tk, @pk, @t, @tt, @tn, @s, TRY_CONVERT(UNIQUEIDENTIFIER, @f), TRY_CONVERT(UNIQUEIDENTIFIER, @to), @h, @rj, @st, @by, @r, @rb)
 '@
     if ($needApproval) { return @{ Result = 'awaitingapproval'; SwitchId = "$id"; Reason = "this package needs a second approver: another package Manager must approve it before it runs"; Preview = $pv } }
-    $rq = New-EpsSignedJobRequest -Ctx $Ctx -Job 'TargetingSwitch' -Mode 'Apply' -Scope @{ switchId = "$id" }
+    if ($NoQueue) { return @{ Result = 'prepared'; SwitchId = "$id"; Preview = $pv; Reason = 'runs together with the other group of this policy' } }
+    $scq = @{ switchId = "$id" }; if (@($AlsoSwitchIds).Count) { $scq.alsoSwitchIds = @($AlsoSwitchIds | ForEach-Object { "$_" }) }
+    $rq = New-EpsSignedJobRequest -Ctx $Ctx -Job 'TargetingSwitch' -Mode 'Apply' -Scope $scq
     @{ Result = 'queued'; SwitchId = "$id"; RequestId = $rq; Preview = $pv; Reason = 'the engine applies it within minutes; the result shows on the switch history' }
 }
 
@@ -404,7 +567,13 @@ function New-EpsTgtIntuneAssignRequest {
     $out = [System.Collections.Generic.List[object]]::new()
     $off = Get-EpsTgtFeatureOff -ConnectionString $cs -Key 'TargetingSwitch.Enabled' -What 'Linking a group to Intune objects'
     if ($off) { foreach ($o in $Objects) { $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = $off }) }; return , $out.ToArray() }
+    # 2.1.146 DEPLOY-READY-1: a group that is ADDED needs the prefix, the group type and itself in place; a removal never asks
+    if (@($Add).Count) {
+        $rdy = Get-EpsTgtIntuneReady -ConnectionString $cs -Groups @($Add | ForEach-Object { @{ GroupId = "$($_.GroupId)"; Role = "$($_.Role)" } })
+        if (-not $rdy.Ok) { foreach ($o in $Objects) { $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = $rdy.Reason }) }; return , $out.ToArray() }
+    }
     foreach ($o in $Objects) {
+        if (Test-EpsTgtIntuneDefault "$($o.ObjectId)") { $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = $script:EpsTgtIntuneDefaultWhy }); continue }   # 2.1.146
         $col = $script:EpsTgtIntuneCollections["$($o.ObjectType)"]
         if (-not $col) { $out.Add(@{ ObjectId = "$($o.ObjectId)"; Result = 'refused'; Reason = "$($o.ObjectType) is not an Intune object type EPS can assign" }); continue }
         if (-not $reason) { $reason = 'no reason given' }   # 2.1.111 NO-REASON-1 (owner 2026-12-09): a reason is never required; the audit stores "no reason given"
@@ -459,14 +628,21 @@ function Invoke-EpsTgtIntuneWrite {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)][string]$ObjectType, [Parameter(Mandatory)][string]$ObjectId,
           [string]$Expected, [hashtable]$Swap, [object[]]$Add = @(), [string[]]$Remove = @(), [switch]$AllowNone,
           # 2.1.111 review A M5: -Replace = the whole list put back exactly (the roll back of a stage move / unassign: its backup)
-          [object[]]$Replace, [scriptblock]$Log = { param($l, $m) })
+          [object[]]$Replace, [scriptblock]$Log = { param($l, $m) },
+          # 2.1.146: the roll back of a switch - never held by the names / type / groups check below
+          [switch]$WayBack)
     $col = $script:EpsTgtIntuneCollections[$ObjectType]
     if (-not $col) { return @{ Result = 'refused'; Reason = "$ObjectType is not an Intune object type EPS can assign" } }
+    if (Test-EpsTgtIntuneDefault $ObjectId) { return @{ Result = 'refused'; Reason = $script:EpsTgtIntuneDefaultWhy } }   # 2.1.146
     $live = @(Invoke-EpsGraph -Path "$($col.Path)/$ObjectId/assignments" -All)
     $hash = Get-EpsTgtIntuneHash -Tuples @($live | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ })
     if (-not $Expected -or $Expected -ne $hash) { return @{ Result = 'changed'; Reason = 'the object''s assignments are not the ones you looked at (they changed since) - look at the preview again' } }
     $m = if ($null -ne $Replace) { @{ Ok = $true; List = @($Replace | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Changed = 1 } } else { Merge-EpsTgtAssignments -Live $live -Swap $Swap -Add $Add -Remove $Remove -AllowNone:$AllowNone }
     if (-not $m.Ok) { return @{ Result = 'refused'; Reason = $m.Reason } }
+    # 2.1.146 DEPLOY-READY-1: the prefix, the group type and every group that comes IN, read live right before the write (a removal, a
+    # restored backup and a roll back bring nothing new in)
+    $in = @(if ($null -eq $Replace -and -not $WayBack) { if ($Swap) { @{ GroupId = "$($Swap.To)"; Role = "$($Swap.Slot)" } }; foreach ($a in @($Add | Where-Object { $_ })) { @{ GroupId = "$($a.GroupId)"; Role = "$($a.Role)" } } })
+    if ($in.Count) { $rdy = Get-EpsTgtIntuneReady -ConnectionString $ConnectionString -Groups $in -Live; if (-not $rdy.Ok) { return @{ Result = 'refused'; Reason = $rdy.Reason } } }
     $kinds = @{}
     foreach ($a in $m.List) { $g = "$($a.target.groupId)"; if ($g -and -not $kinds.ContainsKey($g.ToLowerInvariant())) { $mt = @(Get-EpsTgtLiveMembers -GroupObjectId $g | ForEach-Object { $_.Type } | Where-Object { $_ -in 'user', 'device' } | Select-Object -Unique); $kinds[$g.ToLowerInvariant()] = $(if ($mt.Count -gt 1) { 'mixed' } elseif ($mt.Count) { $mt[0] }) } }
     $v = Test-EpsTgtIntuneAssignment -List $m.List -GroupKinds $kinds -IsApp:($ObjectType -eq 'mobileApps')
@@ -547,7 +723,9 @@ function Invoke-EpsTgtSwitch {
       with the operator's -Expected; CA through Invoke-EpsTgtCaSlotSwap (EPS-CaWrite.ps1: break-glass check, backup, ONE
       PATCH, read back); Intune through Invoke-EpsTgtIntuneWrite under the per-change grant. Returns @{ Result; Reason }.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)]$Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
+    # -AlsoSwitchIds (2.1.138 ONE-PATCH-1): the other slots of the SAME Conditional Access policy, asked for in the same signed request. All
+    # or nothing: each is checked like the first one (the signer, the live members), then ONE PATCH changes them together
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)]$Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" }, [string[]]$AlsoSwitchIds = @())
     if ("$SwitchId" -notmatch '^\d{1,18}$') { return @{ Result = 'missing'; Reason = 'no such request' } }
     # review M item 1: TargetingSwitch.Enabled (off by default) holds every switch / rollback / link, however it reached the
     # engine (its own job, or the Config job through the bridge) - the request stays prepared, nothing is written
@@ -556,14 +734,30 @@ function Invoke-EpsTgtSwitch {
     $row = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = [long]$SwitchId } -Query "SELECT $script:EpsTgtSwitchCols FROM eps.TgtSwitch WHERE SwitchId = @i")[0]
     if (-not $row) { return @{ Result = 'missing'; Reason = 'no such request' } }
     if ("$($row.Status)" -notin 'Prepared', 'AwaitingApproval', 'NeedsDelegation') { return @{ Result = 'refused'; Reason = "the request is $($row.Status) - nothing to do" } }
+    $also = [System.Collections.Generic.List[object]]::new(); $mine = [System.Collections.Generic.List[object]]::new()   # $mine = the rows this run claimed
+    foreach ($aid in @($AlsoSwitchIds | Where-Object { "$_" })) {
+        $o = if ("$aid" -match '^\d{1,18}$' -and "$aid" -ne "$SwitchId") { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = [long]$aid } -Query "SELECT $script:EpsTgtSwitchCols FROM eps.TgtSwitch WHERE SwitchId = @i")[0] }
+        # 2.1.147 ROLLBACK-TOGETHER-1: a roll back of the groups one switch changed together is one change too (never mixed with a switch)
+        $same = $o -and "$($row.Kind)" -eq 'CA' -and "$($o.Kind)" -eq 'CA' -and "$($row.Action)" -in 'switch', 'rollback' -and "$($o.Action)" -eq "$($row.Action)" -and "$($o.TargetId)" -ieq "$($row.TargetId)" -and "$($o.ExpectedHash)" -ceq "$($row.ExpectedHash)" -and "$($o.RequestedBy)" -ieq "$($row.RequestedBy)" -and "$($o.Status)" -eq 'Prepared'
+        if (-not $same) { return @{ Result = 'refused'; Reason = 'the groups of this policy are not one change any more - open the plan again' } }
+        $also.Add($o)
+    }
+    $saveAll = { param($st, $tx, $af = $null, $ab = '') foreach ($rw in @($mine)) { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($rw.SwitchId)" -Status $st -Text $tx -After $af -ApprovedBy $ab -Row $rw } }
     # 2.1.96 review A-M5: the row is CLAIMED atomically - ONE UPDATE from a waiting status to Applying; a second engine run that
     # read the same row loses the claim (0 rows) and stops here, writing nothing (it never overwrites an Applied row)
     $won = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = [long]$SwitchId; cur = "$($row.Status)" } -Query "UPDATE eps.TgtSwitch SET Status = N'Applying' WHERE SwitchId = @i AND Status = @cur AND Status IN (N'Prepared', N'AwaitingApproval', N'NeedsDelegation')")
     if ($won -ne 1) { return @{ Result = 'refused'; Reason = 'another engine run took this request first - nothing was written here' } }
     # from here every path ends with the row's own status; an error ends it Failed (never left Applying)
     try {
+    $mine.Add($row)
+    foreach ($o in $also) {
+        if ([int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = [long]"$($o.SwitchId)" } -Query "UPDATE eps.TgtSwitch SET Status = N'Applying' WHERE SwitchId = @i AND Status = N'Prepared'") -ne 1) { $t = 'another engine run took a group of this policy first - nothing was written here'; & $saveAll 'Refused' $t; return @{ Result = 'refused'; Reason = $t } }
+        $mine.Add($o)
+        $so = Confirm-EpsTgtSwitchSigner -ConnectionString $ConnectionString -Row $o -Confirmation $Confirmation
+        if (-not $so.Ok) { & $saveAll 'Refused' $so.Reason; return @{ Result = 'refused'; Reason = $so.Reason } }
+    }
     $sg = Confirm-EpsTgtSwitchSigner -ConnectionString $ConnectionString -Row $row -Confirmation $Confirmation
-    if (-not $sg.Ok) { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'Refused' -Text $sg.Reason -Row $row; return @{ Result = 'refused'; Reason = $sg.Reason } }
+    if (-not $sg.Ok) { & $saveAll 'Refused' $sg.Reason; return @{ Result = 'refused'; Reason = $sg.Reason } }
     $req = ConvertFrom-Json "$($row.RequestJson)"
     $slot = "$($row.Slot)"; $from = "$($row.FromGroupId)"; $to = "$($row.ToGroupId)"
     if ("$($row.Action)" -eq 'rollback') {
@@ -571,27 +765,43 @@ function Invoke-EpsTgtSwitch {
         $orig = if ("$($row.RollbackOf)" -match '^\d{1,18}$') { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = [long]"$($row.RollbackOf)" } -Query "SELECT $script:EpsTgtSwitchCols FROM eps.TgtSwitch WHERE SwitchId = @i")[0] }
         # 2.1.96 review A-M1: a switch "sent, not confirmed" (SentUnconfirmed) may be rolled back too - the live slot check below
         # refuses it when the change did not land
-        if (-not $orig -or "$($orig.Status)" -notin 'Applied', 'SentUnconfirmed' -or "$($orig.TargetId)" -ne "$($row.TargetId)") { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'Refused' -Text 'only an applied switch of this object is rolled back' -Row $row; return @{ Result = 'refused'; Reason = 'only an applied switch of this object is rolled back' } }
+        if (-not $orig -or "$($orig.Status)" -notin 'Applied', 'SentUnconfirmed' -or "$($orig.TargetId)" -ne "$($row.TargetId)") { & $saveAll 'Refused' 'only an applied switch of this object is rolled back'; return @{ Result = 'refused'; Reason = 'only an applied switch of this object is rolled back' } }
         $slot = "$($orig.Slot)"; $from = "$($orig.ToGroupId)"; $to = "$($orig.FromGroupId)"
+        # 2.1.147 ROLLBACK-TOGETHER-1: the other groups of that switch - each against its OWN switch, as this one; one that is not = nothing is written
+        foreach ($o in $also) {
+            $oo = if ("$($o.RollbackOf)" -match '^\d{1,18}$') { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = [long]"$($o.RollbackOf)" } -Query "SELECT $script:EpsTgtSwitchCols FROM eps.TgtSwitch WHERE SwitchId = @i")[0] }
+            if (-not $oo -or "$($oo.Status)" -notin 'Applied', 'SentUnconfirmed' -or "$($oo.TargetId)" -ne "$($row.TargetId)" -or "$($oo.Slot)" -ine "$($o.Slot)" -or "$($oo.ToGroupId)" -ine "$($o.FromGroupId)" -or "$($oo.FromGroupId)" -ine "$($o.ToGroupId)") { $t = 'only an applied switch of this object is rolled back'; & $saveAll 'Refused' $t; return @{ Result = 'refused'; Reason = $t } }
+        }
     }
     # review M item 5: at APPLY time the switch rules on both groups' members read LIVE (transitive) - an exclude slot is
     # never switched while anyone in the group now in it is missing from the group that replaces it
     # review M delta (item 28): never for a ROLLBACK - a red switch is always rollable (the stage-move checks below still hold)
     if ("$($row.Action)" -ne 'rollback' -and "$($row.Kind)" -in 'CA', 'Intune' -and $slot -in 'include', 'exclude') {
-        $lr = Test-EpsTgtSwitchLiveRules -ConnectionString $ConnectionString -Kind "$($row.Kind)" -Slot $slot -FromGroupId $from -ToGroupId $to
-        if (-not $lr.Ok) { $t = ($lr.Reasons -join '; '); Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'Refused' -Text $t -Row $row; return @{ Result = 'refused'; Reason = $t } }
+        $lr = Test-EpsTgtSwitchLiveRules -ConnectionString $ConnectionString -Kind "$($row.Kind)" -Slot $slot -FromGroupId $from -ToGroupId $to -SameMembers:($req.sameMembers -eq $true)
+        if (-not $lr.Ok) { $t = ($lr.Reasons -join '; '); & $saveAll 'Refused' $t; return @{ Result = 'refused'; Reason = $t } }
+        foreach ($o in $also) {
+            $lo = Test-EpsTgtSwitchLiveRules -ConnectionString $ConnectionString -Kind 'CA' -Slot "$($o.Slot)" -FromGroupId "$($o.FromGroupId)" -ToGroupId "$($o.ToGroupId)" -SameMembers:((ConvertFrom-Json "$($o.RequestJson)").sameMembers -eq $true)
+            if (-not $lo.Ok) { $t = ($lo.Reasons -join '; '); & $saveAll 'Refused' $t; return @{ Result = 'refused'; Reason = $t } }
+        }
+    }
+    # 2.1.146 NEW-NAMES-1: again right before the write - a Conditional Access slot never goes to an old-name group (Intune: Invoke-EpsTgtIntuneWrite)
+    if ("$($row.Kind)" -eq 'CA' -and "$($row.Action)" -ne 'rollback') {
+        foreach ($tg in @($to) + @($also | ForEach-Object { "$($_.ToGroupId)" })) { $on = Get-EpsTgtOldNameWhy -ConnectionString $ConnectionString -GroupId $tg; if ($on) { & $saveAll 'Refused' $on; return @{ Result = 'refused'; Reason = $on } } }
+        # ... and the three things first, read live, as for Intune (a group that is not in the last read is refused too)
+        $cr = Get-EpsTgtIntuneReady -ConnectionString $ConnectionString -Module 'CA' -Live -Groups @(@(@{ GroupId = $to; Role = $slot }) + @($also | ForEach-Object { @{ GroupId = "$($_.ToGroupId)"; Role = "$($_.Slot)" } }))
+        if (-not $cr.Ok) { & $saveAll 'Refused' $cr.Reason; return @{ Result = 'refused'; Reason = $cr.Reason } }
     }
     $res = $null
     if ("$($row.Kind)" -eq 'CA') {
         if (-not (Get-Command Invoke-EpsTgtCaSlotSwap -ErrorAction SilentlyContinue)) { $res = @{ Result = 'refused'; Reason = 'the Conditional Access write is not loaded in this process (the engine applies it)' } }
-        else { $res = Invoke-EpsTgtCaSlotSwap -ConnectionString $ConnectionString -PolicyId ([guid]"$($row.TargetId)") -Slot $slot -FromGroupId $from -ToGroupId $to -Expected "$($row.ExpectedHash)" -Actor "$($row.RequestedBy)" -Reason "$($row.Reason)$(if ($sg.ApprovedBy) { " (approved by $($sg.ApprovedBy))" })" -Log $Log }
+        else { $res = Invoke-EpsTgtCaSlotSwap -ConnectionString $ConnectionString -PolicyId ([guid]"$($row.TargetId)") -Slot $slot -FromGroupId $from -ToGroupId $to -Expected "$($row.ExpectedHash)" -Actor "$($row.RequestedBy)" -Reason "$($row.Reason)$(if ($sg.ApprovedBy) { " (approved by $($sg.ApprovedBy))" })" -Log $Log -More @($also | ForEach-Object { @{ Slot = "$($_.Slot)"; From = "$($_.FromGroupId)"; To = "$($_.ToGroupId)" } }) }
     } else {
         $col = $script:EpsTgtIntuneCollections["$($row.TargetType)"]
         $gr = if ($col) { Test-EpsTgtIntuneWriteGrant -ConnectionString $ConnectionString -OperationId $SwitchId -Right $col.Right -CheckToken } else { @{ Ok = $false; Reason = "$($row.TargetType) is not an Intune object type EPS can assign" } }
         if (-not $gr.Ok) { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'NeedsDelegation' -Text $gr.Reason -Row $row; return @{ Result = 'needsdelegation'; Reason = $gr.Reason; Right = $(if ($col) { $col.Right }) } }
         $res = if ("$($row.Kind)" -eq 'IntuneAssign' -and $null -ne $req.restore) { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Replace @($req.restore) -Log $Log }
                elseif ("$($row.Kind)" -eq 'IntuneAssign') { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Add @($req.add | Where-Object { $_ } | ForEach-Object { @{ GroupId = "$($_.GroupId)"; Role = "$($_.Role)"; FilterId = "$($_.FilterId)"; FilterType = "$($_.FilterType)"; Intent = "$($_.Intent)" } }) -Remove @($req.remove | Where-Object { $_ } | ForEach-Object { "$_" }) -AllowNone:([bool]$req.allowNone) -Log $Log }
-               else { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Swap @{ Slot = $slot; From = $from; To = $to } -Log $Log }
+               else { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Swap @{ Slot = $slot; From = $from; To = $to } -Log $Log -WayBack:("$($row.Action)" -eq 'rollback') }
         # review M delta: the grant is for ONE run of this change - used (void) whatever the run ended in (ok, failed, changed, refused)
         if ($gr.Ok -and $gr.GrantId) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ g = [guid]$gr.GrantId } -Query 'UPDATE eps.TgtWriteGrant SET UsedAtUtc = SYSUTCDATETIME() WHERE GrantId = @g') }
     }
@@ -599,15 +809,15 @@ function Invoke-EpsTgtSwitch {
     # id in the text - never Failed (a rollback may start from it)
     $status = switch ($res.Result) { 'ok' { if ("$($row.Action)" -eq 'rollback') { 'Applied' } else { 'Applied' } } 'failed' { if ($res.Unconfirmed) { 'SentUnconfirmed' } else { 'Failed' } } default { 'Refused' } }
     $txt = "$($res.Reason)"; if ($res.Unconfirmed -and $res.BackupId -and $txt -notmatch [regex]::Escape("$($res.BackupId)")) { $txt = "$txt (backup $($res.BackupId))" }
-    Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status $status -Text $txt -After $res.After -ApprovedBy $sg.ApprovedBy -Row $row
+    & $saveAll $status $txt $res.After $sg.ApprovedBy
     # 2.1.111 review A M5: the roll back of an Intune assign (a restore) marks the change it undid
     if ($res.Result -eq 'ok' -and "$($row.Kind)" -eq 'IntuneAssign' -and "$($row.RollbackOf)" -match '^\d{1,18}$') { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $SwitchId" -Row $row }
-    if ($res.Result -eq 'ok' -and "$($row.Action)" -eq 'rollback') { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $SwitchId" -Row $row }
+    if ($res.Result -eq 'ok' -and "$($row.Action)" -eq 'rollback') { foreach ($rw in @($mine)) { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($rw.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $($rw.SwitchId)" -Row $rw } }
     @{ Result = $res.Result; Reason = $res.Reason }
     } catch {
         # 2.1.96 A-M5: a claimed row never stays Applying - an error ends it Failed (a backup, if one was taken, is in its BeforeJson)
         $e = (("$($_.Exception.Message)") -split "`n")[0]
-        try { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'Failed' -Text "the run stopped: $e" -Row $row } catch { }
+        try { & $saveAll 'Failed' "the run stopped: $e" } catch { }
         throw
     }
 }
@@ -632,15 +842,28 @@ function Invoke-EpsTgtSwitchJob {
       ENGINE entry for Job TargetingSwitch: the request's signature is checked (Confirm-EpsJobRequest, needs Admin; the CA
       path re-checks SuperAdmin) and the request's switchId run. Returns the result.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Request, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
+    # -ProofOf (2.1.138 BATCH-PROOF-1): the Config request this switch is a step of (Invoke-EpsTgtWebRunRequest, the same engine run)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Request, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" }, [string]$ProofOf = '')
     $scope = if ($Request.Scope -is [string]) { ConvertFrom-Json "$($Request.Scope)" } else { $Request.Scope }
     $sid = "$($scope.switchId)"
     if ($sid -notmatch '^\d{1,18}$') { return @{ Result = 'refused'; Reason = 'the request names no switch' } }
     $off = Get-EpsTgtFeatureOff -ConnectionString $ConnectionString -Key 'TargetingSwitch.Enabled'
     if ($off) { return @{ Result = 'refused'; Reason = $off } }
-    $conf = Confirm-EpsJobRequest -Request $Request -ConnectionString $ConnectionString -ChangesOutside -NeedRole 'Admin'
+    $conf = Confirm-EpsJobRequest -Request $Request -ConnectionString $ConnectionString -ChangesOutside -NeedRole 'Admin' -ProofOf $ProofOf
     if (-not $conf.Verified -and $conf.Allow) { $conf = @{ Allow = $false; Text = "a Targeting change needs a verified signature ($($conf.Text))" } }
-    Invoke-EpsTgtSwitch -ConnectionString $ConnectionString -SwitchId $sid -Confirmation $conf -Log $Log
+    Invoke-EpsTgtSwitch -ConnectionString $ConnectionString -SwitchId $sid -Confirmation $conf -Log $Log -AlsoSwitchIds @($scope.alsoSwitchIds | Where-Object { $_ } | ForEach-Object { "$_" })
+}
+
+function Get-EpsTgtSwitchTogether {
+    <# SQL READ. 2.1.147 ROLLBACK-TOGETHER-1: the groups ONE switch of a Conditional Access policy changed together (-Row = one of them):
+       the same policy as it was before (ExpectedHash - every switch changes it, so a later switch never has the same one), the same person,
+       asked within 5 minutes, and still applied (or sent, not confirmed). -Row itself is always in it. One group twice = the newest. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Row)
+    if ("$($Row.Kind)" -ne 'CA' -or -not "$($Row.ExpectedHash)") { return @($Row) }
+    $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = [long]"$($Row.SwitchId)"; t = "$($Row.TargetId)"; h = "$($Row.ExpectedHash)"; b = "$($Row.RequestedBy)" } -Query "SELECT $script:EpsTgtSwitchCols FROM eps.TgtSwitch WHERE Kind = N'Switch' AND TargetKind = N'CA' AND TargetId = @t AND ExpectedHash = @h AND RequestedBy = @b AND Status IN (N'Applied', N'SentUnconfirmed') AND ABS(DATEDIFF(SECOND, RequestedAtUtc, (SELECT o.RequestedAtUtc FROM eps.TgtSwitch o WHERE o.SwitchId = @i))) <= 300 ORDER BY SwitchId DESC" | Where-Object { $_ -and "$($_.SwitchId)" -ne "$($Row.SwitchId)" })
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $out = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in @($Row) + $rows) { if ($seen.Add("$($r.Slot)|$($r.ToGroupId)") -and $seen.Add("from|$($r.Slot)|$($r.FromGroupId)")) { $out.Add($r) } }
+    $out.ToArray()
 }
 
 function New-EpsTgtRollbackDraft {
@@ -669,10 +892,23 @@ function New-EpsTgtRollbackDraft {
         return @{ Ok = $true; RollbackOf = $SwitchId; Kind = 'IntuneAssign'; TargetId = "$($o.TargetId)"; TargetType = "$($o.TargetType)"; Slot = 'all'; Restore = @($before); Expected = (Get-EpsTgtIntuneHash -Tuples $tuples)
             Preview = @{ Ok = $true; Reasons = @(); ParityNotes = @(); TargetName = $name; Affected = @{ Missing = @(); Extra = @() } } }
     }
-    $pv = Get-EpsTgtSwitchPreview -ConnectionString $ConnectionString -Kind "$($o.Kind)" -TargetId "$($o.TargetId)" -TargetType "$($o.TargetType)" -Slot "$($o.Slot)" -FromGroupId "$($o.ToGroupId)" -ToGroupId "$($o.FromGroupId)" -FromSnapshot -Rollback
+    # 2.1.147 ROLLBACK-TOGETHER-1: every group that switch changed goes back together (Groups); one whose place in the policy was changed
+    # since is left as it is (Left) - it never holds the others back. With a second approver on, a request is approved one group at a
+    # time, so a roll back is too
+    # (Later = the other groups of the switch, which then each need their own Roll back)
+    $all = if ("$($o.Kind)" -eq 'CA') { @(Get-EpsTgtSwitchTogether -ConnectionString $ConnectionString -Row $o) } else { @($o) }; $later = @()
+    if ($all.Count -gt 1 -and (Get-EpsTgtSecondApproverOn -ConnectionString $ConnectionString -PackageId 'CA')) { $later = @($all | Select-Object -Skip 1 | ForEach-Object { @{ SwitchId = "$($_.SwitchId)"; Slot = "$($_.Slot)"; FromGroupId = "$($_.ToGroupId)"; ToGroupId = "$($_.FromGroupId)" } }); $all = @($all[0]) }
+    $groups = [System.Collections.Generic.List[object]]::new(); $left = [System.Collections.Generic.List[object]]::new()
+    foreach ($s in $all) {
+        $pv0 = Get-EpsTgtSwitchPreview -ConnectionString $ConnectionString -Kind "$($s.Kind)" -TargetId "$($s.TargetId)" -TargetType "$($s.TargetType)" -Slot "$($s.Slot)" -FromGroupId "$($s.ToGroupId)" -ToGroupId "$($s.FromGroupId)" -FromSnapshot -Rollback
+        $g = @{ SwitchId = "$($s.SwitchId)"; Slot = "$($s.Slot)"; FromGroupId = "$($s.ToGroupId)"; ToGroupId = "$($s.FromGroupId)"; Preview = $pv0 }
+        if ($pv0.Ok) { $groups.Add($g) } else { $left.Add($g) }
+    }
+    if (-not $groups.Count) { $groups.Add($left[0]); $left.RemoveAt(0) }   # nothing can go back: the first one says why
+    $m = $groups[0]; $pv = $m.Preview
     # review M delta (item 28): the way back is never held by the switch rules (-Live no longer adds them); the preview shows
     # the parity for information and the engine re-reads the target (item 13) when it runs
-    @{ Ok = $true; RollbackOf = $SwitchId; Kind = "$($o.Kind)"; TargetId = "$($o.TargetId)"; TargetType = "$($o.TargetType)"; Slot = "$($o.Slot)"; FromGroupId = "$($o.ToGroupId)"; ToGroupId = "$($o.FromGroupId)"; Expected = $pv.Expected; Preview = $pv }
+    @{ Ok = $true; RollbackOf = $m.SwitchId; Kind = "$($o.Kind)"; TargetId = "$($o.TargetId)"; TargetType = "$($o.TargetType)"; Slot = $m.Slot; FromGroupId = $m.FromGroupId; ToGroupId = $m.ToGroupId; Expected = $pv.Expected; Preview = $pv; Groups = $groups.ToArray(); Left = $left.ToArray(); Later = @($later) }
 }
 
 function New-EpsTgtIntuneRestoreRequest {

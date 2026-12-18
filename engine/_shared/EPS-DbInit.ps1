@@ -309,7 +309,10 @@ function Invoke-EpsDbInit {
       replicating) is retried for up to ~5 minutes with a fresh token each time.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Log, [hashtable]$Env = @{},
-          [string]$SolutionRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), [int]$LoginTries = 16, [int]$LoginWaitSeconds = 20)
+          [string]$SolutionRoot = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)), [int]$LoginTries = 16, [int]$LoginWaitSeconds = 20,
+          # 2.1.146 JOB-PROGRESS: { param($done, $total) } - the schema, each part of the plan and the read-back; never fails the run
+          [scriptblock]$Progress)
+    $pgAt = 0; $pg = { param($done, $total) if ($Progress) { try { & $Progress $done $total } catch { } } }
     $e = { param($k) if ($Env.ContainsKey($k)) { "$($Env[$k])" } else { [Environment]::GetEnvironmentVariable($k) } }
     $gl = Get-EpsGrantList -SolutionRoot $SolutionRoot
     $ver = try { (Get-Content -LiteralPath (Join-Path $SolutionRoot 'VERSION') -Raw).Trim() } catch { '' }
@@ -395,13 +398,16 @@ function Invoke-EpsDbInit {
         }
         if ($seedSql) { $plan += @{ Name = "the Support app's starting level (only when none is set)"; Sql = $seedSql } }
         if ($set.Settings.Count) { $plan += @{ Name = "settings for a setup script: $(@($set.Settings.Keys) -join ', ') (by $by)"; Sql = (Get-EpsDbInitSettingsSql -Settings $set.Settings -By $by) } }
+        $pgAt = [int](-not $grantsOnly); $pgAll = $pgAt + @($plan).Count + 1; & $pg $pgAt $pgAll
         foreach ($b in $plan) {
             $step = "$($b.Name)"
             [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query $b.Sql)
+            $pgAt++; & $pg $pgAt $pgAll
             & $Log "done: $($b.Name)"
         }
         $step = 'the read-back'
         $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsDbInitReadBackSql)
+        & $pg $pgAll $pgAll
     } catch {
         # 2.1.97 (fix requests 596a967e / fbdc2667, SUP-2026-00943): a step SQL REFUSED (a SqlException: its error number) is
         # said as such, with the step - the uplink gives it class sql and its own catalogue code (eps-run-0104), never
@@ -551,14 +557,164 @@ function Get-EpsSupportJobBody {
     }
 }
 
+# ---- framework SQLADMIN-SUPPORT-NEVER-1 (Invardia 2026-12-17, decision 2e3e8e43; 2.1.147): the Invardia Support app is never the
+# SQL server's administrator and never a member or an owner of its admin group - not standing, not during an install ----------
+function Test-EpsSignedInApp {
+    # PURE. Is setup signed in as an application? (Only the Invardia Support app is accepted as one, owner decision e05da3df.)
+    param($Person)
+    "$($Person.PrincipalType)" -in 'Application', 'ServicePrincipal'
+}
+
+function Get-EpsDbStepsAppLine([string]$Job = 'caj-eps-dbinit', [string]$Identity = 'id-eps-dbinit') {
+    "Setup stopped: the database steps run only in the job $Job, never as the Support app. Make a group that holds $Identity the SQL server's administrator, then run setup again."
+}
+
+function Get-EpsSupportAppPrincipals {
+    <# The Invardia Support app's service principal(s) in this tenant: @(@{ Id; AppId }). Signed in as the app = itself; else the one
+       named with -SupportAppId and every one that carries the InvardiaSupport tag. None = empty. THROWS when the directory does not
+       answer - never "none". Reads only. #>
+    param([Parameter(Mandatory)]$Ctx)
+    if ((Test-EpsSignedInApp $Ctx.Person) -and "$($Ctx.Person.ObjectId)") { return @(@{ Id = "$($Ctx.Person.ObjectId)"; AppId = "$($Ctx.Person.Sid)" }) }
+    $hit = [ordered]@{}; $sel = '$select=id,appId'
+    $take = { param($rows) foreach ($x in @($rows | Where-Object { "$($_.id)" })) { $hit["$($x.id)".ToLowerInvariant()] = @{ Id = "$($x.id)"; AppId = "$($x.appId)" } } }
+    $ids = [System.Collections.Generic.List[string]]::new()
+    foreach ($a in "$($Ctx.SupportSeed.AppId)", $(if (Test-EpsSignedInApp $Ctx.Person) { "$($Ctx.Person.Sid)" })) { if ("$a" -match '^[0-9a-fA-F-]{36}$') { $ids.Add("$a") } }
+    & $take (Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&$sel" -All)
+    foreach ($a in @(Invoke-EpsGraph -Path "v1.0/applications?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=appId" -All)) { if ("$($a.appId)") { $ids.Add("$($a.appId)") } }
+    foreach ($a in @($ids | Select-Object -Unique)) { & $take (Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$a'&$sel" -All) }
+    @($hit.Values)
+}
+
+function Test-EpsSupportAppOwnsGroup {
+    # A DIRECT owner of the group? Read from the app's side (ownedObjects): Microsoft Graph's own list of a group's owners leaves
+    # service principals out (documented on GET /groups/{id}/owners, v1.0), so it would always read "no". Throws on a refused read.
+    param([Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$GroupId)
+    @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$PrincipalId/ownedObjects?`$select=id" -All | Where-Object { "$($_.id)" -eq $GroupId }).Count -gt 0
+}
+
+function Get-EpsSupportGroupAccess {
+    <# What the Support app holds on one group: @{ Found = @('member', 'owner', 'member eligible' ...); Unknown = @(reasons) }. Reads
+       only, never throws. -NoPim: a group this very run made - nobody can have given it a schedule, and Graph may not know it yet. #>
+    param([Parameter(Mandatory)][object[]]$Principals, [Parameter(Mandatory)][string]$GroupId, [switch]$NoPim)
+    $found = [System.Collections.Generic.List[string]]::new(); $unk = [System.Collections.Generic.List[string]]::new()
+    $why = { param($e) (("$($e.Exception.Message)") -split "`n")[0] }
+    foreach ($p in $Principals) {
+        try { if (Test-EpsGroupMember -PrincipalId $p.Id -GroupId $GroupId) { $found.Add('member') } } catch { $unk.Add("its membership could not be read ($(& $why $_))") }
+        try { if (Test-EpsSupportAppOwnsGroup -PrincipalId $p.Id -GroupId $GroupId) { $found.Add('owner') } } catch { $unk.Add("its ownership could not be read ($(& $why $_))") }
+        if ($NoPim) { continue }
+        $pim = Get-EpsSupportAppPimSchedules -GroupIds @($GroupId) -SupportSpId $p.Id
+        # a tenant without the license for PIM for Groups has no schedules at all: that is an answer, not a failed read
+        if ($pim.Checked) { foreach ($h in @($pim.Hits)) { $found.Add("$h (PIM for Groups)") } } elseif ("$($pim.Reason)" -notmatch '(?i)PremiumLicenseRequired|Entra (Premium )?ID (P2|Governance)[^.]*licen[sc]e|(AAD|Azure AD) Premium[^.]*licen[sc]e') { $unk.Add("$($pim.Reason)") }
+    }
+    @{ Found = @($found | Select-Object -Unique); Unknown = @($unk | Select-Object -Unique) }
+}
+
+function Assert-EpsSupportNotSqlAdmin {
+    <#
+      SQLADMIN-SUPPORT-NEVER-1, the stop BEFORE a write: setup never goes on with a SQL server or an admin group the Invardia Support
+      app has access to. READ ONLY; nothing is removed from a group - the customer does that. It looks at the admin an existing
+      server has, else the group a new server would get (-SqlAdminGroupId, else the standard name). Throws 'Setup stopped: ...'.
+        - the app is the server's administrator, a member (also through another group), an owner, or has a PIM for Groups
+          schedule on the group: stopped, whoever is signed in;
+        - signed in as the app and the server's administrator is not a group: stopped (the database steps would run as the app);
+        - a read that fails: signed in as the app = stopped (not known is not proven); a person = a warning, setup goes on (a person
+          may install without the right to read PIM schedules, as before).
+      With -ReplaceSqlAdminGroup the old, not role-assignable group is on its way out: its replacement is checked instead, and
+      Invoke-EpsSqlAdminGroupReplace never copies the app. -InStep: setup has made other things already, the line says so.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [switch]$InStep)
+    $n = $Ctx.Names; $isApp = Test-EpsSignedInApp $Ctx.Person
+    $none = if ($InStep) { 'Nothing was changed on it.' } else { 'Nothing was changed.' }
+    $unknown = { param($name, $reason)
+        if ($isApp) { throw "Setup stopped: it could not be checked that the Invardia Support app has no access to $name - $reason. Setup does not go on as the Support app without that check. $none Give the app the right to read it, or run setup as an administrator of yours, then run setup again." }
+        if (-not $Ctx.SupportGuardSaid) { $Ctx.SupportGuardSaid = @{} }
+        if (-not $Ctx.SupportGuardSaid["$name|$reason"]) { $Ctx.SupportGuardSaid["$name|$reason"] = $true; Write-Host "  WARNING  it could not be checked that the Invardia Support app has no access to $name - $reason. Setup goes on." -ForegroundColor Yellow } }
+    $one = { param($e) (("$($e.Exception.Message)") -split "`n")[0] }
+    $sps = try { @(Get-EpsSupportAppPrincipals -Ctx $Ctx) } catch { & $unknown 'the SQL server' "the app could not be looked up ($(& $one $_))"; return }
+    if (-not $sps.Count) { return }   # no Support app in this tenant
+    $srv = try { Invoke-EpsArm -Path "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.Sql/servers/$($n.SqlServer)" -ApiVersion $script:EpsApi.sql -AllowNotFound } catch { & $unknown "the SQL server $($n.SqlServer)" "its administrator could not be read ($(& $one $_))"; return }
+    $a = if ($srv) { $srv.properties.administrators }
+    $g = $null
+    if ($a -and "$($a.sid)") {
+        if (@($sps | Where-Object { "$($a.sid)" -in $_.Id, $_.AppId }).Count) { throw "Setup stopped: the Invardia Support app is the administrator of the SQL server '$($n.SqlServer)'. It must never be that. $none Make a group that holds $($n.DbInitIdentity) the SQL server's administrator, then run setup again." }
+        $grp = $null
+        if ("$($a.principalType)" -in 'Group', '') {
+            $grp = try { Invoke-EpsGraph -Path "v1.0/groups/$($a.sid)?`$select=id,displayName,isAssignableToRole" } catch { if (Test-EpsGraphNotFound $_) { $null } else { & $unknown "the SQL admin group '$($a.login)'" "the group could not be read ($(& $one $_))"; return } }
+        }
+        if (-not $grp) { if ($isApp) { throw (Get-EpsDbStepsAppLine -Job $n.DbInitJob -Identity $n.DbInitIdentity) }; return }
+        $g = @{ ObjectId = "$($grp.id)"; Name = "$($grp.displayName)" }
+        if ($Ctx.ReplaceSqlAdminGroup -and $grp.isAssignableToRole -ne $true) {
+            $old = $g.ObjectId; $g = $null
+            $new = try { @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$($n.SqlAdminGroup)".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole" -All | Where-Object { "$($_.id)" -ne $old -and $_.isAssignableToRole -eq $true })[0] } catch { & $unknown "the SQL admin group '$($n.SqlAdminGroup)'" "the group could not be read ($(& $one $_))"; return }
+            if ($new) { $g = @{ ObjectId = "$($new.id)"; Name = "$($new.displayName)" } }
+        }
+    } elseif ($Ctx.SqlAdminGroup -and $Ctx.SqlAdminGroup.ObjectId) { $g = $Ctx.SqlAdminGroup }
+    else { $g = try { Find-EpsSqlAdminGroup -Ctx $Ctx } catch { & $unknown "the SQL admin group '$($n.SqlAdminGroup)'" (& $one $_); return } }
+    if (-not $g) { return }   # no group yet: setup makes it, without the app
+    $acc = Get-EpsSupportGroupAccess -Principals $sps -GroupId $g.ObjectId -NoPim:([bool]($Ctx.SqlGroupMadeNow -and $Ctx.SqlGroupMadeNow -eq $g.ObjectId))
+    if (@($acc.Found).Count) { throw "Setup stopped: the Invardia Support app has access to the SQL admin group '$($g.Name)' ($(@($acc.Found) -join ', ')). It must never have that. $none Remove it from the group, then run setup again." }
+    if (@($acc.Unknown).Count) { & $unknown "the SQL admin group '$($g.Name)'" (@($acc.Unknown) -join '; ') }
+}
+
+function Remove-EpsSupportGroupOwner {
+    <# Only for a group THIS run just made while signed in as the Support app: whoever makes a group through Graph can become its
+       owner. Listed as an owner = removed and read back; not removed, or not readable = setup stops (the group is then named). A
+       group setup only found is never changed here - Assert-EpsSupportNotSqlAdmin stops on it. Returns a note ('' = nothing done). #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$GroupId, [Parameter(Mandatory)][string]$Name)
+    if (-not (Test-EpsSignedInApp $Ctx.Person)) { return '' }
+    $fix = "Make sure the app is not an owner of the group, then run setup again."
+    try {
+        $sp = @(Get-EpsSupportAppPrincipals -Ctx $Ctx)[0]
+        if (-not $sp) { throw 'the app was not found in the directory' }
+        if (-not (Test-EpsSupportAppOwnsGroup -PrincipalId $sp.Id -GroupId $GroupId)) { return '' }
+        Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method DELETE -Path "v1.0/groups/$GroupId/owners/$($sp.Id)/`$ref") }
+        $left = Test-EpsSupportAppOwnsGroup -PrincipalId $sp.Id -GroupId $GroupId
+        foreach ($w in 10, 20, 30) { if (-not $left) { break }; Start-Sleep -Seconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { $w }); $left = Test-EpsSupportAppOwnsGroup -PrincipalId $sp.Id -GroupId $GroupId }
+    } catch { throw "Setup stopped: it could not be made sure that the Invardia Support app is not an owner of the new SQL admin group '$Name' ($((("$($_.Exception.Message)") -split "`n")[0])). $fix" }
+    if ($left) { throw "Setup stopped: the Invardia Support app is still an owner of the new SQL admin group '$Name' after it was removed. $fix" }
+    'the Invardia Support app, which made the group, is not its owner (removed, read back)'
+}
+
 function Find-EpsSqlAdminGroup {
     # The group by its standard name (grp-eps-sql-admins); several with that name = refused (never a guess).
     param([Parameter(Mandatory)]$Ctx)
     $name = $Ctx.Names.SqlAdminGroup
-    $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$name".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole" -All)   # 2.1.96: quoted + URL-encoded
+    $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$name".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole,description" -All)   # 2.1.96: quoted + URL-encoded
     if ($g.Count -gt 1) { throw "$($g.Count) groups are named $name - say which with -SqlAdminGroupId" }
-    if ($g.Count) { return @{ ObjectId = "$($g[0].id)"; Name = "$($g[0].displayName)"; RoleAssignable = ($g[0].isAssignableToRole -eq $true) } }
+    if ($g.Count) { return @{ ObjectId = "$($g[0].id)"; Name = "$($g[0].displayName)"; RoleAssignable = ($g[0].isAssignableToRole -eq $true); Description = "$($g[0].description)" } }
     $null
+}
+
+function Get-EpsSqlAdminGroupMark([Parameter(Mandatory)]$Ctx) { "Install: $($Ctx.Names.Suffix)." }   # a group has no tags: the mark is in its description
+
+function Confirm-EpsOwnSqlGroup {
+    <#
+      OWN-RESOURCE-1 (2.1.139): a group found only by its NAME is proven this install's own before it becomes a new SQL server's
+      admin and gets a member: its description is the one Entra Policy Suite writes (and names no other install) AND the setup
+      record says setup made it, or the install's own database setup identity is in it already. Else the person types its name
+      once (who and when goes into the setup log); an unattended run stops.
+      Always allowed: naming the group on purpose (-SqlAdminGroupId) - then nothing is searched.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)]$Group)
+    $id = "/groups/$($Group.ObjectId)"; $mark = Get-EpsSqlAdminGroupMark -Ctx $Ctx; $desc = "$($Group.Description)"
+    if ($Ctx.OwnOk -and $Ctx.OwnOk[$id]) { return }
+    $others = $desc -match 'Install: [0-9a-z]+\.' -and -not $desc.Contains($mark)
+    if ($desc -like 'Entra Policy Suite: the Azure SQL server admin*' -and -not $others) {
+        if (@($Ctx.Made) -contains $id) { return }
+        $sp = "$($Ctx.Identities.DbInitIdentity.PrincipalId)"
+        if ($sp -and (Test-EpsGroupMember -PrincipalId $sp -GroupId $Group.ObjectId)) { return }
+    }
+    $why = if ($others) { 'it was made by another Entra Policy Suite install' } else { 'nothing on it shows that this install made it' }
+    $chg = "make it the administrator of this install's new SQL server and add $($Ctx.Names.DbInitIdentity) to it"
+    if ($Ctx.AskTyped) {
+        $ans = & $Ctx.AskTyped "The security group '$($Group.Name)' ($($Group.ObjectId)) is already in this tenant, and $why.`nSetup will $chg. Every member of the group then administers the database." $Group.Name
+        if ("$ans".Trim() -ceq $Group.Name) {
+            Add-EpsConfirmed -Ctx $Ctx -Id $id -Kind 'security group' -Why $why -Changes $chg
+            if (-not $Ctx.OwnOk) { $Ctx.OwnOk = @{} }; $Ctx.OwnOk[$id] = @{ Own = $true; Case = 'confirmed'; Why = 'confirmed by the person who runs setup' }
+            return
+        }
+    }
+    throw "the security group '$($Group.Name)' ($($Group.ObjectId)) $($script:EpsOwnStopText): $why. Nothing was changed on it (setup would $chg). If it is the group to use, run setup again with -SqlAdminGroupId $($Group.ObjectId); else give another group there."
 }
 
 function Get-EpsPimGroupMaxAssignment {
@@ -846,6 +1002,7 @@ function Invoke-EpsSqlAdminGroupReplace {
     #>
     param([Parameter(Mandatory)]$Ctx, [datetime]$NowUtc = [datetime]::UtcNow)
     $n = $Ctx.Names
+    Assert-EpsSupportNotSqlAdmin -Ctx $Ctx -InStep   # SQLADMIN-SUPPORT-NEVER-1 (2.1.147)
     $srv = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.Sql/servers/$($n.SqlServer)"
     $s = Invoke-EpsArm -Path $srv -ApiVersion $script:EpsApi.sql -AllowNotFound
     $a = if ($s) { $s.properties.administrators }
@@ -856,6 +1013,20 @@ function Invoke-EpsSqlAdminGroupReplace {
     $name = $n.SqlAdminGroup
     # the replacement an earlier run made: role-assignable, the standard name, not the old group
     $new = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$name".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole,description" -All | Where-Object { "$($_.id)" -ne "$($old.id)" -and $_.isAssignableToRole -eq $true })[0]
+    # OWN-RESOURCE-1 (2.1.139): found by its name only - it is the one an earlier run made when it says so; else nothing is moved into it
+    if ($new -and ("$($new.description)" -notlike 'Entra Policy Suite: the Azure SQL server admin*' -or ("$($new.description)" -match 'Install: [0-9a-z]+\.' -and -not "$($new.description)".Contains((Get-EpsSqlAdminGroupMark -Ctx $Ctx))))) { throw "the security group '$name' ($($new.id)) $($script:EpsOwnStopText): its description does not say that this install made it. Nothing was changed. Rename it, then run setup again." }
+    # SQLADMIN-SUPPORT-NEVER-1 (2.1.147): who would be copied is read BEFORE the first write. The Invardia Support app is left out;
+    # a group in the old group that holds it would bring it along, so that stops; and the app not looked up = stopped for everybody
+    $mem = @(Invoke-EpsGraph -Path "v1.0/groups/$($old.id)/members?`$select=id,displayName" -All | ForEach-Object {
+        $t = "$($_.'@odata.type')"; @{ Id = "$($_.id)"; Who = $(if ("$($_.displayName)") { "$($_.displayName)" } else { "$($_.id)" }); Collection = $(if ($t -like '*user') { 'users' } elseif ($t -like '*group') { 'groups' } else { 'servicePrincipals' }) } })
+    $leftOut = $false
+    try {
+        $sps = @(Get-EpsSupportAppPrincipals -Ctx $Ctx)
+        foreach ($p in $sps) { if (Test-EpsGroupMember -PrincipalId $p.Id -GroupId "$($old.id)") { $leftOut = $true } }
+        $via = @(foreach ($m in @($mem | Where-Object { $_.Collection -eq 'groups' })) { foreach ($p in $sps) { if (Test-EpsGroupMember -PrincipalId $p.Id -GroupId $m.Id) { $m.Who } } })
+    } catch { throw "Setup stopped: it could not be checked whether the Invardia Support app is in the SQL admin group '$($old.displayName)' ($((("$($_.Exception.Message)") -split "`n")[0])), so its members are not copied. Nothing was changed on it. Run setup again as someone who may read the group." }
+    if ($via.Count) { throw "Setup stopped: the Invardia Support app has access to the SQL admin group '$($old.displayName)' through the group '$($via[0])'. It must never have that. Nothing was changed on it. Remove it from the group, then run setup again." }
+    $mem = @($mem | Where-Object { $_.Id -notin @($sps | ForEach-Object { $_.Id }) })
     $oldName = "$($old.displayName)"
     if ($oldName -eq $name) {
         $oldName = "$name-old"
@@ -863,12 +1034,13 @@ function Invoke-EpsSqlAdminGroupReplace {
     }
     if (-not $new) {
         $new = Invoke-EpsGraph -Method POST -Path 'v1.0/groups' -Body @{ displayName = $name; mailEnabled = $false; mailNickname = "$name-ra"; securityEnabled = $true; isAssignableToRole = $true
-            description = 'Entra Policy Suite: the Azure SQL server admin (role-assignable). Members: the database setup job identity (and support, just in time).' } -Lookup { Get-EpsGroupByName -DisplayName $name -MailNickname "$name-ra" }   # 2.1.96 A-M2
+            description = "Entra Policy Suite: the Azure SQL server admin (role-assignable). Members: the database setup job identity only. $(Get-EpsSqlAdminGroupMark -Ctx $Ctx)" } -Lookup { Get-EpsGroupByName -DisplayName $name -MailNickname "$name-ra" }   # 2.1.96 A-M2
         [void](Invoke-EpsWithRetry { Invoke-EpsGraph -Path "v1.0/groups/$($new.id)?`$select=id" })
+        $Ctx.SqlGroupMadeNow = "$($new.id)"
+        [void](Remove-EpsSupportGroupOwner -Ctx $Ctx -GroupId "$($new.id)" -Name $name)
     }
-    # the members: everyone in the old group, and id-eps-dbinit whatever the old group holds
-    $mem = @(Invoke-EpsGraph -Path "v1.0/groups/$($old.id)/members?`$select=id,displayName" -All | ForEach-Object {
-        $t = "$($_.'@odata.type')"; @{ Id = "$($_.id)"; Who = $(if ("$($_.displayName)") { "$($_.displayName)" } else { "$($_.id)" }); Collection = $(if ($t -like '*user') { 'users' } elseif ($t -like '*group') { 'groups' } else { 'servicePrincipals' }) } })
+    # the members: everyone in the old group but the Invardia Support app, and id-eps-dbinit whatever the old group holds
+    $said = if ($leftOut) { "; the Invardia Support app was NOT copied - it must never be in the SQL admin group. Remove it from the old group '$oldName' too" } else { '' }
     $dbi = "$($Ctx.Identities.DbInitIdentity.PrincipalId)"
     if ($dbi -and -not @($mem | Where-Object { $_.Id -eq $dbi }).Count) { $mem += @{ Id = $dbi; Who = $n.DbInitIdentity; Collection = 'servicePrincipals' } }
     $added = 0; $first = $true
@@ -893,11 +1065,11 @@ function Invoke-EpsSqlAdminGroupReplace {
     }
     $ready = $since.AddHours($script:EpsSqlAdminMoveWaitHours)
     if ($NowUtc -lt $ready) {
-        return @{ State = 'waiting'; Text = "the members are in the new role-assignable group $name ($(@($mem).Count), $added added now; the old group is '$oldName', kept); the server's admin moves after $($ready.ToString('yyyy-MM-dd HH:mm'))Z - a managed identity's token keeps its old groups up to $($script:EpsSqlAdminMoveWaitHours) h (framework §4.5 G3a): run the install with -ReplaceSqlAdminGroup again after that time" }
+        return @{ State = 'waiting'; Text = "the members are in the new role-assignable group $name ($(@($mem).Count), $added added now; the old group is '$oldName', kept); the server's admin moves after $($ready.ToString('yyyy-MM-dd HH:mm'))Z - a managed identity's token keeps its old groups up to $($script:EpsSqlAdminMoveWaitHours) h (framework §4.5 G3a): run the install with -ReplaceSqlAdminGroup again after that time$said" }
     }
     $mv = Move-EpsSqlServerAdmin -Ctx $Ctx -To @{ Id = "$($new.id)"; Name = $name } -Back $a
     $Ctx.SqlAdminGroup = @{ ObjectId = "$($new.id)"; Name = $name; RoleAssignable = $true }
-    $mv.Text = "$($mv.Text); the old group '$oldName' is kept"
+    $mv.Text = "$($mv.Text); the old group '$oldName' is kept$said"
     $mv
 }
 
@@ -915,7 +1087,7 @@ function Get-EpsSqlAdminReplacePlan {
     $new = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$($n.SqlAdminGroup)".Replace("'", "''"))'"))&`$select=id,isAssignableToRole,description" -All | Where-Object { "$($_.id)" -ne "$($old.id)" -and $_.isAssignableToRole -eq $true })[0]
     $since = if ($new) { Get-EpsGroupMembersAddedUtc -Description "$($new.description)" }
     if ($since -and $NowUtc -ge $since.AddHours($script:EpsSqlAdminMoveWaitHours)) { return "replace the SQL admin group: MOVE the server's admin from $($old.displayName) to $($n.SqlAdminGroup) (members in it since $($since.ToString('yyyy-MM-dd HH:mm'))Z), start $($n.DbInitJob) at once, move back if it cannot sign in (framework §4.5 G3a)" }
-    "replace the SQL admin group: rename $($old.displayName) to '$($old.displayName)-old' (kept), $(if ($new) { "use the role-assignable $($n.SqlAdminGroup) an earlier run made" } else { "make a role-assignable $($n.SqlAdminGroup)" }), copy the members; the admin moves on a run 24 h after the members are in (framework §4.5 G3a)"
+    "replace the SQL admin group: rename $($old.displayName) to '$($old.displayName)-old' (kept), $(if ($new) { "use the role-assignable $($n.SqlAdminGroup) an earlier run made" } else { "make a role-assignable $($n.SqlAdminGroup)" }), copy the members (never the Invardia Support app); the admin moves on a run 24 h after the members are in (framework §4.5 G3a)"
 }
 
 function Initialize-EpsSqlAdminGroup {
@@ -932,6 +1104,7 @@ function Initialize-EpsSqlAdminGroup {
     #>
     param([Parameter(Mandatory)]$Ctx, [switch]$NoCreate)
     $n = $Ctx.Names
+    Assert-EpsSupportNotSqlAdmin -Ctx $Ctx -InStep   # SQLADMIN-SUPPORT-NEVER-1 (2.1.147): before any write here; its stop is never 'the database steps run as you'
     $srv = Invoke-EpsArm -Path "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.Sql/servers/$($n.SqlServer)" -ApiVersion $script:EpsApi.sql -AllowNotFound
     $a = if ($srv) { $srv.properties.administrators }
     $res = $null
@@ -951,7 +1124,7 @@ function Initialize-EpsSqlAdminGroup {
                 }
             }
         } else {
-            $grp = if ($Ctx.SqlAdminGroup -and $Ctx.SqlAdminGroup.ObjectId) { $Ctx.SqlAdminGroup } else { Find-EpsSqlAdminGroup -Ctx $Ctx }
+            $grp = if ($Ctx.SqlAdminGroup -and $Ctx.SqlAdminGroup.ObjectId) { $Ctx.SqlAdminGroup } else { $fg = Find-EpsSqlAdminGroup -Ctx $Ctx; if ($fg) { Confirm-EpsOwnSqlGroup -Ctx $Ctx -Group $fg }; $fg }
             if (-not $grp -and -not $NoCreate) {
                 # framework §4.5 point 1 (owner 2026-11-05 "i propose that it is role assign grp" / "i agree. safer"): a
                 # product's SQL admin group IS role-assignable - only a Privileged Role / Global Administrator (or
@@ -959,22 +1132,25 @@ function Initialize-EpsSqlAdminGroup {
                 # over the database. Said explicitly, never left to a default. Adding a member then needs that right; the
                 # §4.5 point 5 order names it when refused.
                 $c = Invoke-EpsGraph -Method POST -Path 'v1.0/groups' -Body @{ displayName = $n.SqlAdminGroup; mailEnabled = $false; mailNickname = $n.SqlAdminGroup; securityEnabled = $true; isAssignableToRole = $true
-                    description = 'Entra Policy Suite: the Azure SQL server admin. Members: the database setup job identity (and support, just in time).' } -Lookup { Get-EpsGroupByName -DisplayName $n.SqlAdminGroup -MailNickname $n.SqlAdminGroup }   # 2.1.96 A-M2
+                    description = "Entra Policy Suite: the Azure SQL server admin. Members: the database setup job identity only. $(Get-EpsSqlAdminGroupMark -Ctx $Ctx)" } -Lookup { Get-EpsGroupByName -DisplayName $n.SqlAdminGroup -MailNickname $n.SqlAdminGroup }   # 2.1.96 A-M2
                 $grp = @{ ObjectId = "$($c.id)"; Name = "$($c.displayName)"; RoleAssignable = $true }
+                Add-EpsMade -Ctx $Ctx -Id "/groups/$($c.id)"
                 [void](Invoke-EpsWithRetry { Invoke-EpsGraph -Path "v1.0/groups/$($grp.ObjectId)?`$select=id" })
+                $Ctx.SqlGroupMadeNow = "$($c.id)"
+                $ownNote = Remove-EpsSupportGroupOwner -Ctx $Ctx -GroupId "$($c.id)" -Name $grp.Name   # SQLADMIN-SUPPORT-NEVER-1
             }
             if (-not $grp) { $res = @{ Use = $false; Why = "no $($n.SqlAdminGroup) group" } }
             else {
                 $how = Add-EpsDbInitToGroup -Ctx $Ctx -GroupId $grp.ObjectId
                 $Ctx.SqlAdminGroup = $grp
                 $fnd = if ($grp.ContainsKey('RoleAssignable') -and $grp.RoleAssignable -ne $true) { "; FINDING (framework §4.5 point 1): $($grp.Name) is not role-assignable - replacing it with a role-assignable group is an owner decision, not done by this run" } else { '' }
-                $res = @{ Use = $true; Why = "$($n.DbInitIdentity) in $($grp.Name) ($how) - the new server's admin$fnd" }
+                $res = @{ Use = $true; Why = "$($n.DbInitIdentity) in $($grp.Name) ($how) - the new server's admin$(if ($ownNote) { "; $ownNote" })$fnd" }
             }
         }
     } catch {
         # framework §4.5 point 5: the job's identity could not be put into the group by setup - stop here; the database
         # steps never fall back to running as the signed-in person for this (SEC-08)
-        if ("$($_.Exception.Message)" -like 'EPS-GROUP-ADD:*') { throw }
+        if ("$($_.Exception.Message)" -like 'EPS-GROUP-ADD:*' -or "$($_.Exception.Message)" -like 'Setup stopped:*' -or "$($_.Exception.Message)".Contains($script:EpsOwnStopText)) { throw }   # OWN-RESOURCE-1: a stop, never 'the database steps run as you'
         $res = @{ Use = $false; Why = "the SQL admin group could not be set up ($($_.Exception.Message)) - the database steps run as you; the next run tries again" }
     }
     $Ctx.DbJob = $res

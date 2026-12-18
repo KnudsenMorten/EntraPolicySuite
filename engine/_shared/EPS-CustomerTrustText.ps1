@@ -1,4 +1,4 @@
-# EntraPolicySuite -- CUSTOMER-TRUST-LAYER-1 v4/v5 "Text set" (Invardia ruling 2026-12-09: ONE customer-visible wording for SI,
+# EntraPolicySuite -- CUSTOMER-TRUST-LAYER-1 v4/v5/v7 "Text set" (Invardia ruling 2026-12-09: ONE customer-visible wording for SI,
 # PIM, EPS and ScheduleIT, used WORD FOR WORD - only the placeholders are swapped in; a wording change is Invardia's).
 # Source: Invardia framework/REQUIREMENTS.md, CUSTOMER-TRUST-LAYER-1 "### Text set", copied cell by cell, never edited here. The
 # test (Test-EpsCustomerTrust) compares every cell with the vendored copy of that section (tests/fixtures/customer-trust-textset.md)
@@ -44,6 +44,7 @@ $script:EpsCtTextSet = [ordered]@{
     'CT-GUI-COLUMNS'           = 'Certificate ' + [char]0xB7 + ' SHA-256 thumbprint ' + [char]0xB7 + ' Expires - and after the date `(expired)` or `({days} days left)`'
     'CT-GUI-SUPPORT'           = 'Set up and changed only by Invardia support together with you ({cmdlet}). There is no switch in {product}.'
     'CT-GUI-ALERT-EXPIRED'     = 'Expired {date} / Expires in {days} days or less'
+    'CT-GUI-WEAK'              = 'Accepted on your company''s responsibility: ''{subject}'' has a {bits}-bit RSA key (2048 bits or more is recommended).'   # v7 (2.1.143)
     'CT-NET-INTRO'             = 'Your company''s CA certificate is set up in {product}, so your firewall may inspect {product}''s own traffic. These hosts must still be allowed outbound and must NOT be decrypted (inspected): Azure platform traffic (image pulls and builds) and Microsoft sign-in.'
     'CT-NET-OTHER'             = 'Every other {product} host must still be allowed outbound (it may be inspected): from {source}: {hosts}.'
     'CT-NET-HANDSHAKE'         = 'Your firewall inspects or drops TLS to {host} - check that the CA certificate {product} trusts ({where}) is the one your firewall signs with, and exempt these hosts from TLS inspection for traffic from {source}: {hosts}'
@@ -54,6 +55,8 @@ $script:EpsCtTextSet = [ordered]@{
     'CT-SCRIPT-BANNER'         = '{PRODUCT} -- CUSTOMER CA CERTIFICATE (+ `REMOVE` / `PREVIEW`)'
     'CT-SCRIPT-REFUSED'        = 'REFUSED: {reason}'
     'CT-SCRIPT-REFUSED-END'    = 'The file was refused. Nothing was written.'
+    'CT-SCRIPT-WEAK'           = 'WARNING: {warning}'   # v7 (2.1.143)
+    'CT-SCRIPT-WEAK-END'       = 'The certificate was accepted on your company''s responsibility: its key is weaker than recommended (2048 bits or more). Ask your firewall team to reissue the CA with at least 2048 bits when you can.'   # v7 (2.1.143)
     'CT-SCRIPT-NOTARGET'       = 'NOT DONE: this install has no {product} app or job the layer could reach. Nothing was written.'
     'CT-SCRIPT-KEPT'           = 'NOT DONE: the secret customer-trust-ca is kept, because an app or job still carries the layer (disabling it would stop that app''s next start). Run -Remove again.'
     'CT-SCRIPT-WHATIF-WRITE'   = 'What if: write the checked certificate(s) ({n}) to the secret customer-trust-ca and read it back'

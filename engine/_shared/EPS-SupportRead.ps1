@@ -100,6 +100,15 @@ function Invoke-EpsSupportReadJob {
         $base = "https://$sa.queue.core.windows.net/$q/messages"
         $h = @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://storage.azure.com/')"; 'x-ms-version' = '2021-08-06' }
         $r = & $script:EpsHttp 'GET' "$base`?numofmessages=1&visibilitytimeout=300" $h $null
+        # 2.1.140 review B (SUPPORT-NONE-QUEUE-1): at support level none the update job deletes this queue. This job cannot read
+        # the level itself (its database role has no right on it, and none is added), so the queue's absence is what stops it:
+        # the storage service's own answer "QueueNotFound" = nothing to do; any other error still fails the run
+        $code = ''
+        if ($r.Status -eq 404) {
+            if ($r.Headers) { foreach ($k in @($r.Headers.Keys)) { if ("$k" -ieq 'x-ms-error-code') { $code = "$(@($r.Headers[$k])[0])" } } }
+            if (-not $code -and "$($r.Body)" -match '<Code>\s*([A-Za-z]+)\s*</Code>') { $code = $Matches[1] }
+        }
+        if ($code -ceq 'QueueNotFound') { & $Say 'no support read queue (the support level is none) - nothing to do'; return @{ Outcome = 'none'; Read = ''; Text = ''; NoQueue = $true } }
         if ($r.Status -ge 300) { throw "queue $q`: HTTP $($r.Status)" }
         $x = "$($r.Body)"
         if ($x -notmatch '<MessageId>([^<]+)</MessageId>') { & $Say 'no message (another execution took it) - nothing to do'; return @{ Outcome = 'none'; Read = ''; Text = '' } }

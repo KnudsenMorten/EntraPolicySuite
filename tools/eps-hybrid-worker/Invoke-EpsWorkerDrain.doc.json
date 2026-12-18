@@ -1,0 +1,83 @@
+{
+  "script": "Invoke-EpsWorkerDrain.ps1",
+  "product": "eps",
+  "version": "2.1.147",
+  "title": "Drain the hybrid worker before its server is patched",
+  "purpose": "The patch flow's step on the worker server: it asks this worker to take no new work and waits until nothing runs, so a patch or a restart never interrupts a change in Active Directory. The drain ends by itself after the server restarts, or when its hold ends.",
+  "whenToRun": "On the worker server, right before the patch step of your patch automation, from the worker's own folder (<root>\\app\\tools\\eps-hybrid-worker). Again with -Clear after a patch that needed no restart.",
+  "runAs": [
+    {
+      "kind": "other",
+      "name": "local Administrator or SYSTEM on the worker",
+      "scope": "the worker machine",
+      "why": "it uses the server's managed identity, as the worker does"
+    }
+  ],
+  "changes": [
+    {
+      "target": "SQL",
+      "action": "update",
+      "object": "the drain request of this worker",
+      "permission": "role eps_worker (the worker's own)",
+      "scope": "the Entra Policy Suite database",
+      "why": "the worker stops taking new work; recorded in the audit log",
+      "undo": "-Clear, a restart of the server, or the end of the hold"
+    },
+    {
+      "target": "the worker",
+      "action": "create",
+      "object": "a log file of the run (no secret in it); the script prints its path",
+      "permission": "-",
+      "scope": "the local app data folder of the account that runs it",
+      "why": "the run can be read afterwards",
+      "undo": "delete the file"
+    }
+  ],
+  "parameters": [
+    {
+      "name": "Root",
+      "required": false,
+      "default": "C:\\EntraPolicySuite",
+      "help": "the worker's folder"
+    },
+    {
+      "name": "Wait",
+      "required": false,
+      "default": false,
+      "help": "wait until the worker is drained, then end with the exit code: 0 patch now, any other do not patch"
+    },
+    {
+      "name": "WaitMinutes",
+      "required": false,
+      "default": 15,
+      "help": "how long to wait for running jobs (1-240)"
+    },
+    {
+      "name": "HoldMinutes",
+      "required": false,
+      "default": 60,
+      "help": "how long the drain stays after the wait when the server does not restart (0-480)"
+    },
+    {
+      "name": "Clear",
+      "required": false,
+      "default": false,
+      "help": "end this worker's drain now"
+    },
+    {
+      "name": "PollSeconds",
+      "required": false,
+      "default": 15,
+      "help": "how often it looks while it waits (5-300)"
+    }
+  ],
+  "readsOnly": [
+    "worker.json in the worker's folder"
+  ],
+  "network": [
+    "<server>.database.windows.net (the worker's database)"
+  ],
+  "whatIf": "Not available: run it without -Wait to ask for the drain only.",
+  "undo": "-Clear",
+  "docUrl": "https://invardia.com/docs/eps/scripts/Invoke-EpsWorkerDrain"
+}

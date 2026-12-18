@@ -199,6 +199,57 @@ function Get-EpsGetStartedInstallMark {
     @{ ExistedBefore = [bool]$ex; AtUtc = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ'); New = $true }
 }
 
+function Send-EpsNonManagedNoticeMail {
+    <#
+      2.1.135 owner decision e8f81315 A: ONE private mail per install to its alert recipients (Mail.Recipients) while the non-managed users
+      are not approved for the all-users / non-managed groups - which Conditional Access policies and assignments use those groups, how
+      many non-managed users they do not cover, and that a SuperAdmin approves on Conditional Access > Groups. Install time 07-19; a failed
+      send is tried again after 6 hours; once sent (eps.UplinkState 'nonmanaged.notice'), never again. Audited as mail.nonmanaged. Never
+      throws. Never part of a public text (release notes, docs, the website). @{ Sent; Lines }
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    $out = @{ Sent = $false; Lines = [System.Collections.Generic.List[string]]::new() }
+    if (-not (Get-Command Get-EpsNonManagedPreview -ErrorAction SilentlyContinue)) { return $out }
+    if (-not (Test-EpsNonManagedOpen)) { return $out }   # off: no mail, and no mark that would stop a later one
+    try {
+        $mark = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = N'nonmanaged.notice'"
+        $m = $null; if ($mark -and $mark -isnot [DBNull]) { try { $m = "$mark" | ConvertFrom-Json } catch { $m = $null } }
+        # fail closed: a mark that cannot be read counts as sent (never a mail every hour)
+        if ($mark -and $mark -isnot [DBNull] -and "$mark".Trim() -and (-not $m -or $m.sentUtc)) { return $out }
+        if ($m -and $m.triedUtc -and ($NowUtc - [datetime]$m.triedUtc).TotalHours -lt 6) { return $out }
+        $p = Get-EpsNonManagedPreview -ConnectionString $ConnectionString -Top 0
+        if (-not (Test-EpsNonManagedAffected -Preview $p)) { return $out }   # an affected install only (the same rule as Home and Groups)
+        $tz = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Platform.TimeZone' -Default 'UTC')"
+        $local = try { [TimeZoneInfo]::ConvertTimeFromUtc([datetime]::SpecifyKind($NowUtc, 'Utc'), [TimeZoneInfo]::FindSystemTimeZoneById($tz)) } catch { $NowUtc }
+        if ($local.Hour -lt 7 -or $local.Hour -ge 19) { return $out }
+        $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
+        if ($cfg.Mode -eq 'none' -or -not @($cfg.Recipients).Count) { $out.Lines.Add('Non-managed notice: not mailed (alert mail is not set up) - it shows on Home and Conditional Access > Groups'); return $out }
+        if (-not $Version) { $Version = try { ([IO.File]::ReadAllText((Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION'))).Trim() } catch { '' } }
+        $pol = @($p.Policies)
+        $rows = @(if ($pol.Count) { $pol | Select-Object -First 50 | ForEach-Object { [pscustomobject]@{ Policy = "$($_.name)"; Where = "$($_.kind)" } } } else { @($p.Groups | Select-Object -First 50 | ForEach-Object { [pscustomobject]@{ Policy = "(group) $($_.name)"; Where = 'not used by a policy in the last read' } }) })
+        $subj = New-EpsMailSubject -Environment $cfg.Environment -What 'Your choice: should your all-users groups include non-managed users?'
+        $html = New-EpsMailBody -Summary "$(Get-EpsNonManagedUsersText $p.UserCount) Your all-users and non-managed groups do not include them$(if ($pol.Count) { ', so the policies below do not reach them through these groups' } else { '. No policy uses these groups in the last read' }). You decide whether they should. Nothing changes until a SuperAdmin approves it." `
+            -Rows $rows -Columns 'Policy', 'Where' -WhatToDo 'If these groups should include them: a SuperAdmin opens Conditional Access > Groups, presses "See who and approve", checks who would be added, and approves once. From then on the policies that use these groups also apply to them. If not, you do not need to do anything. This mail comes once.' `
+            -ButtonText 'Open Conditional Access > Groups' -ButtonPage 'targeting/ca' -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
+        $now = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        # the mark is stored BEFORE the send: a job that ends in between can never mail twice (no mark stored = no mail). A send that fails
+        # takes the mark back, with the time of the try: again after 6 hours
+        $setMark = { param($SentUtc) $val = [ordered]@{ sentUtc = $SentUtc; triedUtc = $now } | ConvertTo-Json -Compress
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $val } -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'nonmanaged.notice' AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'nonmanaged.notice', @v);") }
+        & $setMark $now
+        # review 2.1.142 (MAIL-2): its type on the Notifications page (Conditional Access findings), so it follows each recipient's settings
+        $r = try { Send-EpsMail -Config $cfg -Subject $subj -Html $html -PrefType 'ca' -Severity 'warning' } catch { [pscustomobject]@{ Sent = $false; Reason = (("$($_.Exception.Message)") -split "`n")[0] } }
+        # 2.1.145: not mailed to anyone (the alert level, or every recipient switched it off) = not told: the one-time mark is taken
+        # back, no audit row and no "mailed" line; it goes when it may be mailed (asked again after 6 hours)
+        if ($r.Skipped) { & $setMark $null; $out.Lines.Add("Non-managed notice: $($r.Reason) - it shows on Home and Conditional Access > Groups"); return $out }
+        if (-not $r.Sent) { & $setMark $null }
+        [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'mail.nonmanaged' -Actor 'engine' -ActorSource 'job' -Target 'Mail|Non-managed users' -Outcome $(if ($r.Sent) { 'ok' } else { 'error' }) -OutcomeText "$($r.Reason)" -After @{ groups = @($p.Groups).Count; policies = $pol.Count; users = $p.UserCount; recipients = @($cfg.Recipients).Count })
+        $out.Sent = [bool]$r.Sent
+        $out.Lines.Add("Non-managed notice: $(if ($r.Sent) { 'mailed once to the alert recipients' } else { "NOT mailed ($($r.Reason)) - tried again in 6 hours" })")
+    } catch { $out.Lines.Add("Non-managed notice: $($_.Exception.Message)") }
+    $out
+}
+
 function Send-EpsGetStartedReminder {
     <#
       WIZARD-1 (owner via Invardia 2026-12-04): once a day while a required Get Started step is open, ONE mail to the alert
@@ -208,6 +259,8 @@ function Send-EpsGetStartedReminder {
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version = '', [datetime]$NowUtc = [datetime]::UtcNow)
     $out = @{ Sent = $false; Lines = [System.Collections.Generic.List[string]]::new() }
+    # 2.1.135 owner decision e8f81315 A: the PRIVATE notice mail, once per install (its own mark; never in a public text)
+    try { $nm = Send-EpsNonManagedNoticeMail -ConnectionString $ConnectionString -Version $Version -NowUtc $NowUtc; foreach ($l in @($nm.Lines)) { $out.Lines.Add($l) } } catch { $out.Lines.Add("Non-managed notice: $($_.Exception.Message)") }
     try {
         $state = Get-EpsWizardState -ConnectionString $ConnectionString
         # the HOLD (Invardia 2026-12-04): on an install that existed before the release that introduced a step, that step

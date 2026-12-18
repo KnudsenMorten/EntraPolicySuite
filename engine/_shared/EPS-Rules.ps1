@@ -245,14 +245,39 @@ function ConvertTo-EpsJournalLiteral {
     if ($v.Length -le 320 -and $v -match '^[A-Za-z0-9@._:+\- ]+$') { return "N'$($v.Replace("'", "''"))'" }
     'NULL'
 }
+function Get-EpsJournalSource {
+    # PURE. 2.1.138 CONFIG-1.1: the journal's real source of a change a person sends - undo (it names the commit it reverses), restore (a
+    # configuration restore's own reason) or gui
+    param([string]$Reason)
+    if (Get-EpsJournalUndoOf -Reason $Reason) { return 'undo' }
+    if ("$Reason" -match '(?i)^restore the tagging configuration from backup \d{1,18}\b') { return 'restore' }
+    'gui'
+}
+function Get-EpsJournalIds {
+    # 2.1.138 CONFIG-1.1: the commit id, approver, undone commit and source as checked literals, for a journal statement that writes its own
+    # rows (Get-EpsJournalSql writes the common one). Call it ONCE per change: without a context every call is a new commit id
+    $x = $script:EpsJournalContext
+    @{ Cols = ', CommitId, ApprovedBy, UndoOf'
+       Vals = ", $(ConvertTo-EpsJournalLiteral -Kind guid -Value $(if ($x -and $x.CommitId) { $x.CommitId } else { [guid]::NewGuid() })), $(ConvertTo-EpsJournalLiteral -Kind name -Value $(if ($x) { $x.ApprovedBy })), $(ConvertTo-EpsJournalLiteral -Kind guid -Value $(if ($x) { $x.UndoOf }))"
+       Source = $(if ($x -and "$($x.Source)" -cin 'support', 'undo', 'restore') { "$($x.Source)" } else { 'gui' }) }
+}
+function Write-EpsConfigUndoAudit {
+    # 2.1.138 CONFIG-1.2 / 1.4: a change that was applied as part of undoing a commit or restoring a backup is also audited as config.undo /
+    # config.restore (beside its own action). Best effort: the change is applied already
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Reason, [string]$Actor, [string]$What, $CorrelationId)
+    $src = Get-EpsJournalSource -Reason $Reason
+    if ($src -eq 'gui') { return }
+    $target = if ($src -eq 'undo') { "Commit|$(Get-EpsJournalUndoOf -Reason $Reason)" } else { "ConfigBackup|$([regex]::Match($Reason, '(?i)from backup (\d{1,18})').Groups[1].Value)" }
+    [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action "config.$src" -Actor $Actor -ActorSource 'job' -Target $target -Reason $Reason -After ([ordered]@{ change = $What }) -CorrelationId $CorrelationId)
+}
 function Get-EpsJournalSql {
     $x = $script:EpsJournalContext
     $cid = ConvertTo-EpsJournalLiteral -Kind guid -Value $(if ($x -and $x.CommitId) { $x.CommitId } else { [guid]::NewGuid() })
     $apr = ConvertTo-EpsJournalLiteral -Kind name -Value $(if ($x) { $x.ApprovedBy })
     $und = ConvertTo-EpsJournalLiteral -Kind guid -Value $(if ($x) { $x.UndoOf })
     # 2.1.131 (2.1.130 review low): the support path journals with its own Source (Invoke-EpsEngineConfigRequest sets it); a closed
-    # list of two literals - anything else is 'gui', so no value of the context reaches the statement
-    $src = if ($x -and "$($x.Source)" -ceq 'support') { 'support' } else { 'gui' }
+    # list of literals (2.1.138: undo and restore too) - anything else is 'gui', so no value of the context reaches the statement
+    $src = (Get-EpsJournalIds).Source
     "INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source, CommitId, ApprovedBy, UndoOf) VALUES (@ja, @je, @jk, @jact, @jb, @jaf, '$src', $cid, $apr, $und);"
 }
 function Get-EpsJournalUndoOf {
@@ -275,6 +300,7 @@ function Save-EpsRuleCard {
     # person loaded). Returns @{ Result = ok | conflict | missing; RuleId; Before; After }.
     # -Source: where a NEW card came from (gui, or v1-import for the GUI's v1 upload - so a later "replace the imported
     # rules" finds them); an update keeps the card's own
+    # -InsertAfter -1 (2.1.146, the undo of a commit that deleted the first rule) = before every other rule of the set
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Card, [int]$RuleId, [int]$InsertAfter, [string]$Expected, [Parameter(Mandatory)][string]$Actor, [ValidateSet('gui', 'v1-import')][string]$Source = 'gui')
     $ot = $Card.ObjectType; $t = Get-EpsRuleTable $ot
     $p = @{ s = $Card.RuleSet; t = $Card.TagType; e = [bool]$Card.Enabled; n = $(if ($Card.Notes) { $Card.Notes }); src = $Source }
@@ -313,10 +339,12 @@ SELECT 'ok' AS Result;
     $Card.RuleId = 0; $Card.Order = 0
     $after0 = ConvertTo-EpsRuleJournal -Card $Card -ObjectType $ot
     $p += New-EpsJournalParameters -Actor $Actor -Entity $t -Key '' -Action 'Create' -Before $null -After $after0
+    $jids = Get-EpsJournalIds   # 2.1.138 CONFIG-1.1
     $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters $p -Query @"
 SET NOCOUNT ON; SET XACT_ABORT ON;
 BEGIN TRAN;
 DECLARE @pos INT = NULL, @id INT;
+IF @after = -1 SELECT @pos = MIN([Order]) FROM eps.$t WITH (UPDLOCK, HOLDLOCK) WHERE RuleSet = @s;
 IF @after > 0 SELECT @pos = [Order] + 1 FROM eps.$t WITH (UPDLOCK, HOLDLOCK) WHERE RuleId = @after AND RuleSet = @s;
 IF @after > 0 AND @pos IS NULL BEGIN ROLLBACK; SELECT 'missing' AS Result; RETURN; END
 IF @pos IS NULL SELECT @pos = ISNULL(MAX([Order]), 0) + 10 FROM eps.$t WITH (UPDLOCK, HOLDLOCK) WHERE RuleSet = @s;
@@ -327,7 +355,7 @@ $condSql
 -- the new id and position into the journal's card: LOCAL variables of full length (a parameter keeps the length of the
 -- value it was given, so writing a longer text into @jaf / @jk would cut it short)
 DECLARE @key NVARCHAR(400) = CAST(@id AS NVARCHAR(20)), @card NVARCHAR(MAX) = JSON_MODIFY(JSON_MODIFY(CAST(@jaf AS NVARCHAR(MAX)), '$.ruleId', @id), '$.order', @pos);
-INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (@ja, @je, @key, @jact, NULL, @card, 'gui');
+INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source$($jids.Cols)) VALUES (@ja, @je, @key, @jact, NULL, @card, '$($jids.Source)'$($jids.Vals));
 COMMIT;
 SELECT 'ok' AS Result, @id AS RuleId, @card AS After;
 "@)[0]
@@ -341,6 +369,9 @@ function Remove-EpsRuleCard {
     if (-not $cur) { return @{ Result = 'missing' } }
     if ($Expected -and (ConvertTo-EpsWebTime $cur.UpdatedAtUtc) -ne $Expected) { return @{ Result = 'conflict' } }
     $before = ConvertTo-EpsRuleJournal -Card $cur -ObjectType $ObjectType
+    # 2.1.146 CONFIG-1.2: its place in the run order too (1 = first) - an undo puts it back exactly there
+    $at = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ s = $cur.RuleSet; o = [int]$cur.Order; id = $RuleId } -Query "SELECT COUNT(*) FROM eps.$t WHERE RuleSet = @s AND ([Order] < @o OR ([Order] = @o AND RuleId <= @id))") } catch { 0 }
+    if ($at -gt 0 -and $before.EndsWith('}')) { $before = $before.Substring(0, $before.Length - 1) + ",`"position`":$at}" }
     $p = @{ id = $RuleId; v0 = $cur.UpdatedAtUtc } + (New-EpsJournalParameters -Actor $Actor -Entity $t -Key "$RuleId" -Action 'Delete' -Before $before -After $null)
     $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters $p -Query @"
 SET NOCOUNT ON; SET XACT_ABORT ON;
@@ -393,7 +424,8 @@ function Move-EpsRuleCard {
         $jj = ConvertTo-Json -Compress -Depth 3 -InputObject @(foreach ($id in $movedIds) {
             [ordered]@{ k = "$id"; b = (@{ order = $old.IndexOf([int]$id) + 1 } | ConvertTo-Json -Compress); a = ([ordered]@{ order = $list.IndexOf([int]$id) + 1; reason = "$Reason" } | ConvertTo-Json -Compress) } })
         $p = @{ s = $me.RuleSet; cnt = $list.Count; sum = [long](($list | Measure-Object -Sum).Sum); ja = $Actor; je = $t; jsrc = $JournalSource; jj = $jj }
-        $journal = "INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) SELECT @ja, @je, x.k, N'Move', x.b, x.a, @jsrc FROM OPENJSON(@jj) WITH (k NVARCHAR(400) '`$.k', b NVARCHAR(MAX) '`$.b', a NVARCHAR(MAX) '`$.a') AS x;"
+        $jids = Get-EpsJournalIds
+        $journal = "INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source$($jids.Cols)) SELECT @ja, @je, x.k, N'Move', x.b, x.a, @jsrc$($jids.Vals) FROM OPENJSON(@jj) WITH (k NVARCHAR(400) '`$.k', b NVARCHAR(MAX) '`$.b', a NVARCHAR(MAX) '`$.a') AS x;"
     }
     elseif (-not $block -and $PSBoundParameters.ContainsKey('Priority')) {
         $same = @($all | Where-Object { [string]::Equals("$($_.TagType)", "$($me.TagType)", [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { [int]$_.RuleId })
@@ -418,10 +450,11 @@ function Move-EpsRuleCard {
         $at = switch ($To) { 'top' { 0 } 'bottom' { $rest.Count } 'before' { $rest.IndexOf($Ref) } 'after' { $rest.IndexOf($Ref) + 1 } }
         $rest.InsertRange($at, [int[]]$moving); $list = $rest
         $p = @{ s = $me.RuleSet; cnt = $list.Count; sum = [long](($list | Measure-Object -Sum).Sum); ja = $Actor; je = $t }
+        $jids = Get-EpsJournalIds
         $jr = @(for ($k = 0; $k -lt $moving.Count; $k++) { $id = [int]$moving[$k]
             $p["jk$k"] = "$id"; $p["jb$k"] = (@{ order = $old.IndexOf($id) + 1 } | ConvertTo-Json -Compress); $p["jaf$k"] = ([ordered]@{ order = $list.IndexOf($id) + 1; to = $To; ref = $(if ($To -in 'before', 'after') { $Ref }) } | ConvertTo-Json -Compress)
-            "(@ja, @je, @jk$k, 'Move', @jb$k, @jaf$k, 'gui')" })
-        $journal = "INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES $($jr -join ', ');"
+            "(@ja, @je, @jk$k, 'Move', @jb$k, @jaf$k, '$($jids.Source)'$($jids.Vals))" })
+        $journal = "INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source$($jids.Cols)) VALUES $($jr -join ', ');"
     } else {
         $i = $list.IndexOf($RuleId); $j = if ($Direction -eq 'up') { $i - 1 } else { $i + 1 }
         if ($j -lt 0 -or $j -ge $list.Count) { return @{ Result = 'edge' } }
@@ -503,7 +536,7 @@ function Get-EpsV1OrderRestoreSkip {
     #>
     param([object[]]$Rules = @(), [datetime]$ChoiceSinceUtc = $script:EpsV1OrderChoiceSinceUtc)
     $v1 = @(@($Rules) | Where-Object { $_ -and "$($_.Source)" -eq 'v1-import' })
-    if (-not $v1.Count) { return 'no rule imported from v1' }
+    if (-not $v1.Count) { return 'no imported rule' }
     if (@($v1 | Where-Object { "$($_.HandMoved)" -in 'True', '1' }).Count) { return 'kept: the order was set by hand (an imported rule was moved in the app)' }
     $late = @($v1 | Where-Object { $_.CreatedAtUtc -is [datetime] -and [datetime]::SpecifyKind($_.CreatedAtUtc, 'Utc') -ge $ChoiceSinceUtc })
     if ($late.Count) { return 'kept: the order was chosen at import (imported with 2.1.94 or newer, where the order is a choice)' }
@@ -545,7 +578,7 @@ function Test-EpsRuleBatch {
     <#
     .SYNOPSIS
         Checks a batch of rule changes against the rules as they are NOW, in order, and says what it would do.
-        Ops: @{ op = create; rule = <body>; insertAfter = <rule id> | 'prev' (the previous new rule) | 0 (last); source }
+        Ops: @{ op = create; rule = <body>; insertAfter = <rule id> | 'prev' (the previous new rule) | 'top' (first) | 0 (last); source }
              @{ op = update; id; expected = <the version loaded>; rule = <body> }   @{ op = delete; id; expected }
              @{ op = move; ids = @(..); to = top | bottom | before | after; ref = <rule id> }
              @{ op = addvalue; tagType; value; description }   (a plain value added to a tag type's list; the ops after it
@@ -596,6 +629,7 @@ function Test-EpsRuleBatch {
                 $ia = "$($o.insertAfter)".Trim(); $pos = $sim.Count
                 if ($ia -eq 'prev') { if ($lastNew) { $pos = $sim.IndexOf($lastNew) + 1 } else { $e.Add('"after the previous new rule", but no new rule comes before it') } }
                 elseif ($ia -match '^\d{1,9}$' -and [int]$ia -gt 0) { $a = & $find $ia; if ($a -and -not $a.New) { $pos = $sim.IndexOf($a) + 1 } else { $e.Add("the rule to put it after ($ia) does not exist, or this batch deletes it") } }
+                elseif ($ia -eq 'top') { $pos = 0 }
                 elseif ($ia -and $ia -ne '0') { $e.Add("insertAfter '$ia' is not a rule id or 'prev'") }
                 $n++; $it.ruleId = "new$n"
                 $entry = @{ Id = "new$n"; Card = $v.Card; Set = $script:EpsRuleSet; New = $true }; $sim.Insert($pos, $entry); $lastNew = $entry
@@ -711,7 +745,7 @@ function Invoke-EpsRuleBatch {
         $o = $ops[$i]; $v = $chk.Valid[$i]; $it = $chk.Items[$i]
         $res = switch ($it.op) {
             'create' {
-                $ia = "$($o.insertAfter)".Trim(); $after = if ($ia -eq 'prev') { $lastNew } elseif ($ia -match '^\d{1,9}$') { [int]$ia } else { 0 }
+                $ia = "$($o.insertAfter)".Trim(); $after = if ($ia -eq 'prev') { $lastNew } elseif ($ia -eq 'top') { -1 } elseif ($ia -match '^\d{1,9}$') { [int]$ia } else { 0 }
                 $s = Save-EpsRuleCard -ConnectionString $ConnectionString -Card $v.Card -InsertAfter $after -Actor $Actor -Source $v.Source
                 if ($s.Result -eq 'ok') { $lastNew = [int]$s.RuleId; $created.Add([int]$s.RuleId) }
                 $s.Result }
@@ -824,28 +858,28 @@ function ConvertFrom-EpsV1Upload {
           # V1-ORDER-1 (review B): the SAME v1 order as the Import v1 page - the CSV order (default, owner 2026-12-06) or PowerShell 7 sorted, in the v1 server's culture
           [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'InputOrder', [string]$V1Culture = '')
     $files =@(@($Files) | Where-Object { $null -ne $_ })
-    if (-not $files.Count) { return @{ Error = 'choose the v1 CSV file(s) to read' } }
+    if (-not $files.Count) { return @{ Error = 'choose the CSV file(s) to read' } }
     if ($files.Count -gt 4) { return @{ Error = 'at most 4 files at a time' } }
     $want = if ($ObjectType -eq 'User') { 'Identity_Tagging*.csv' } else { 'Device_Tagging*.csv' }
     $pat = if ($ObjectType -eq 'User') { '^(?i)Identity_Tagging[A-Za-z0-9_ ()-]*\.csv$' } else { '^(?i)Device_Tagging[A-Za-z0-9_ ()-]*\.csv$' }
     foreach ($f in $files) {
         $nm = "$($f.name)"
         if ($nm -match '(?i)demo') { return @{ Error = "$nm is demo material - it is never read" } }
-        if ($nm -notmatch $pat) { return @{ Error = "'$nm' is not a v1 $want file" } }
+        if ($nm -notmatch $pat) { return @{ Error = "'$nm' is not a $want file of the older scripts" } }
     }
     # v1's order: the main file first, then the AccountInfo file appended after it
     $sorted = @($files | Sort-Object { if ("$($_.name)" -match '^(?i)(Identity|Device)_Tagging\.csv$') { 0 } else { 1 } }, { "$($_.name)" })
     $key = if ($ObjectType -eq 'User') { 'Persona' } else { 'TagType' }
     $rows = @(foreach ($f in $sorted) { ConvertFrom-EpsV1CsvText -Text "$($f.text)" -FileName "$($f.name)" -KeyColumn $key })
-    if (-not $rows.Count) { return @{ Error = 'no rule rows in the file(s) (a v1 file is ; separated, with its header line)' } }
+    if (-not $rows.Count) { return @{ Error = 'no rule rows in the file(s) (a file of the older scripts is ; separated, with its header line)' } }
     $req = if ($ObjectType -eq 'User') { 'Persona', 'TagType', 'TagValueAD', 'TagValueCloud', 'ConditionType', 'Target' } else { 'TagType', 'TagValue', 'ConditionType', 'Target' }
     $miss = @($req | Where-Object { @($rows[0].PSObject.Properties.Name) -notcontains $_ })
-    if ($miss.Count) { return @{ Error = "the v1 column(s) $($miss -join ', ') are missing - is it a $want file?" } }
+    if ($miss.Count) { return @{ Error = "the column(s) $($miss -join ', ') are missing - is it a $want file?" } }
     $hints = [System.Collections.Generic.List[string]]::new()
     if ($ObjectType -eq 'User') {
         $vm = Resolve-EpsV1ValueModes -Rows $rows -TagTypes $Context.TagTypes -ObjectType 'User'
         foreach ($h in $vm.Hints) { $hints.Add($h.Message) }
-        foreach ($k in $vm.Modes.Keys) { $tt = $Context.TagTypes["User:$k"]; if ($tt -and "$($tt.ValueMode)" -ne $vm.Modes[$k]) { $hints.Add("v1 sets ValueMode $($vm.Modes[$k]) for $k; this install uses $($tt.ValueMode) - change it on the Tag types page if v1 is right") } }
+        foreach ($k in $vm.Modes.Keys) { $tt = $Context.TagTypes["User:$k"]; if ($tt -and "$($tt.ValueMode)" -ne $vm.Modes[$k]) { $hints.Add("the older scripts set ValueMode $($vm.Modes[$k]) for $k; this install uses $($tt.ValueMode) - change it on the Tag types page if the scripts are right") } }
     }
     $ordered = try { Get-EpsV1OrderedCards -Cards @(ConvertTo-EpsRuleCards -Rows $rows -ObjectType $ObjectType) -ObjectType $ObjectType -V1Order $V1Order -V1Culture $V1Culture } catch { return @{ Error = "$($_.Exception.Message)" } }
     $cards = @($ordered.Cards); foreach ($h in @($ordered.Hints)) { if ($h) { $hints.Add($h.Message) } }
@@ -863,7 +897,7 @@ function ConvertFrom-EpsV1Upload {
     $ops = [System.Collections.Generic.List[object]]::new()
     # -AddValues (RULES-GRID): the values above are added to their tag types IN the same batch, before the rules that set
     # them - only these values (what the import needs), plain values (a pattern stays as the install has it)
-    if ($AddValues) { foreach ($x in $need.Values) { $ops.Add([ordered]@{ op = 'addvalue'; tagType = $x.tagType; value = $x.value; description = 'added by the v1 import' }) } }
+    if ($AddValues) { foreach ($x in $need.Values) { $ops.Add([ordered]@{ op = 'addvalue'; tagType = $x.tagType; value = $x.value; description = 'added by the import from the older scripts' }) } }
     if ($Mode -eq 'replace-imported') { foreach ($c in @(@($Current) | Where-Object { "$($_.Source)" -eq 'v1-import' })) { $ops.Add([ordered]@{ op = 'delete'; id = [int]$c.RuleId; expected = (ConvertTo-EpsWebTime $c.UpdatedAtUtc) }) } }
     $first = $true
     foreach ($c in $cards) {
@@ -948,7 +982,7 @@ function Get-EpsV1OrderedCards {
             $sorted.Insert($at, $c)
         }
         $list = @($sorted)
-        foreach ($r in $random) { $hints.Add(@{ Code = 'V1OrderRandom'; Message = "${ObjectType} rules '$r': v1 gives a blank ConditionGroup a random name, so on PowerShell 7 its place among equal groups changes from run to run - the CSV order is kept; give the rows a ConditionGroup to fix the order" }) }
+        foreach ($r in $random) { $hints.Add(@{ Code = 'V1OrderRandom'; Message = "${ObjectType} rules '$r': the older scripts give a blank ConditionGroup a random name, so on PowerShell 7 its place among equal groups changes from run to run - the CSV order is kept; give the rows a ConditionGroup to fix the order" }) }
     }
     $i = 0
     foreach ($c in $list) { $i++; $c.Order = 10 * $i; $c.RuleId = "$($ObjectType.Substring(0,1))$i" }
@@ -1036,7 +1070,7 @@ function Remove-EpsTagType {
     if ($cur.Shipped) { return @{ Result = 'refused'; Text = "'$Name' is shipped with the product - switch it off instead" } }
     $use = @(Get-EpsTagTypeUse -ConnectionString $ConnectionString -ObjectType $ObjectType -TagType $Name)
     if ($use.Count) { return @{ Result = 'refused'; Text = "$($use.Count) rule(s) use '$Name' (rule $(@($use | Select-Object -First 5 | ForEach-Object RuleId) -join ', ')) - change or delete them first" } }
-    $p = @{ o = $ObjectType; n = $Name } + (New-EpsJournalParameters -Actor $Actor -Entity 'TagType' -Key "${ObjectType}:$Name" -Action 'Delete' -Before (@{ name = $Name; attribute = $cur.Attribute } | ConvertTo-Json -Compress) -After $null)
+    $p = @{ o = $ObjectType; n = $Name } + (New-EpsJournalParameters -Actor $Actor -Entity 'TagType' -Key "${ObjectType}:$Name" -Action 'Delete' -After $null -Before ([ordered]@{ name = $cur.Name; description = $cur.Description; attribute = $cur.Attribute; valueMode = $cur.ValueMode; allowMultiple = [bool]$cur.AllowMultiple; fallbackAD = $cur.FallbackAD; fallbackCloud = $cur.FallbackCloud; enabled = [bool]$cur.Enabled } | ConvertTo-Json -Compress))   # 2.1.146 CONFIG-1.1: the full record, so its removal can be undone
     $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters $p -Query @"
 SET NOCOUNT ON; SET XACT_ABORT ON;
 BEGIN TRAN;
@@ -1127,7 +1161,7 @@ function Remove-EpsConditionType {
     if (-not $cur) { return @{ Result = 'missing' } }
     $use = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = $Id } -Query "SELECT DISTINCT RuleId FROM eps.${t}Condition WHERE ConditionType = @i")
     if ($use.Count) { return @{ Result = 'refused'; Text = "$($use.Count) rule(s) use '$Id' (rule $(@($use | Select-Object -First 5 | ForEach-Object RuleId) -join ', ')) - change them first, or switch the condition type off" } }
-    $p = @{ o = $ObjectType; i = $Id } + (New-EpsJournalParameters -Actor $Actor -Entity 'ConditionType' -Key "${ObjectType}:$Id" -Action 'Delete' -Before (@{ id = $Id; property = $cur.Property; operator = $cur.Operator } | ConvertTo-Json -Compress) -After $null)
+    $p = @{ o = $ObjectType; i = $Id } + (New-EpsJournalParameters -Actor $Actor -Entity 'ConditionType' -Key "${ObjectType}:$Id" -Action 'Delete' -After $null -Before ([ordered]@{ id = $cur.Id; property = $cur.Property; operator = $cur.Operator; guard = $cur.Guard; description = $cur.Description; enabled = [bool]$cur.Enabled } | ConvertTo-Json -Compress))   # 2.1.146 CONFIG-1.1: the full record
     [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query "SET XACT_ABORT ON; BEGIN TRAN; DELETE FROM eps.ConditionType WHERE ObjectType = @o AND Id = @i; $(Get-EpsJournalSql) COMMIT;")
     @{ Result = 'ok' }
 }

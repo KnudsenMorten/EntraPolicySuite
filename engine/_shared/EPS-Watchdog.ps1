@@ -317,7 +317,7 @@ function Invoke-EpsStallWatch {
                else { & $Blocked $job }
         $d = $null
         if (-not $not) {
-            $d = & $Start $job "started once more after a stalled run ($why)" $false $(if ($sc -and $sc.monitor) { @{ EPS_CA_MONITOR = [string]$sc.monitor } })
+            $d = & $Start $job "started once more after a stalled run ($why)" $false $(if ($sc -and $sc.monitor) { @{ EPS_CA_MONITOR = [string]$sc.monitor } } elseif ($sc -and $sc.daily -eq $true) { @{ EPS_CA_DAILY = '1' } })
             if ($d.Action -ne 'Started') { $not = "the start failed: $($d.Reason)" }
         }
         $text = if ($not) { "stalled: $why. Stopped; not started again: $not" } else { "stalled: $why. Stopped and started once more." }

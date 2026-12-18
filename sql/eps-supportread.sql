@@ -46,7 +46,7 @@ WHERE s.Name LIKE N'update-%'
      N'Anomaly.Percent', N'Anomaly.Minimum', N'Anomaly.Mail.Enabled', N'DeviceTagging.Enabled', N'DeviceTagging.Mode',
      N'DeviceTagging.RunOnDirectoryChange', N'DeviceTagging.Guard.MaxChanges', N'DeviceTagging.Guard.MaxChangesPercent',
      N'DeviceTagging.Guard.MaxOverwrites', N'DeviceTagging.Guard.MaxOverwritesPercent', N'TamperMonitor.Enabled', N'TamperMonitor.AutoRestore',
-     N'CAPolicyAnalyzer.Enabled', N'CA.Monitoring.Enabled', N'CA.GroupTargetingMethod', N'NamedLocations.Enabled', N'IdentityReport.Enabled',
+     N'CAPolicyAnalyzer.Enabled', N'CA.Monitoring.Enabled', N'CA.GroupTargetingMethod', N'CA.GroupType', N'Names.Chosen', N'GetStarted.OldVersionTags', N'GetStarted.OldVersionTaggingStopped', N'NamedLocations.Enabled', N'IdentityReport.Enabled',
      N'SignInMethods.Enabled', N'SignInMethods.Scope', N'SignInMethods.MaxAgeDays', N'SignInMethods.FillMinutes', N'IdentityReport.KeepRuns',
      N'IdentityReport.MailWorkbook', N'IdentityReport.LogAnalytics.Enabled', N'IdentityReport.DeviceCountWindowDays',
      N'IdentityReport.InactiveDays', N'IdentityReport.LongInactiveDays', N'IdentityReport.GuestInactiveDays',

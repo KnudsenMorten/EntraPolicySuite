@@ -1,0 +1,13 @@
+{
+  "version": "2.1.140",
+  "date": "2026-12-17",
+  "type": "fix-only",
+  "summary": "At support level none, Invardia support can no longer send read requests to your installation.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Support level none closes the request queue",
+      "text": "At support level none, the queue that Invardia support sends read requests to is removed, so nothing can be sent. Raising the level makes it again. Both steps are checked by your installation."
+    }
+  ]
+}

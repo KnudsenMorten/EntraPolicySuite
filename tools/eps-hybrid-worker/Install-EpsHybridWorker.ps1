@@ -43,7 +43,7 @@
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
-    [ValidatePattern('^$|^[^\\]+\\[^\\]+\$$')][string]$GmsaName = '',   # required, except for the read-only -Guests
+    [ValidatePattern('^$|^([^\\]+\\)?[^\\]+\$$|^[A-Za-z0-9._-]{1,15}$')][string]$GmsaName = '',   # required, except for the read-only -Guests; with -Setup the name alone is enough
     [string]$SqlServer,
     [string]$Database = 'eps',
     [string]$WorkerName = $env:COMPUTERNAME,
@@ -58,16 +58,28 @@ param(
     # it then takes only the changes of users in that environment (setting HybridWorker.EnvironmentByUpnSuffix). Empty =
     # the only AD (every change without an environment).
     [ValidatePattern('^$|^[A-Za-z0-9_-]{1,50}$')][string]$Environment = '',
-    [string]$SourcePath = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
+    [string]$SourcePath = '',   # empty = the files this script came with
     [switch]$Remove,
     # HYBRID-WORKER-1 G5: READ ONLY - the guests registered on this host (PIM's -Phase Guests line format)
-    [switch]$Guests
+    [switch]$Guests,
+    # 2.1.147 SCRIPT-PLUS-PREFILLED-COMMAND (framework §12.19): the guided setup - the plan first, -Apply does it, exit code 10
+    # where another team must act, -Resume goes on (EPS-WorkerSetup.ps1)
+    # 2.1.147: not offered yet - left out of the help, the examples and the tab completion until it is proven on a real domain
+    [Parameter(DontShow)][switch]$Setup,
+    [Parameter(DontShow)][switch]$Apply,
+    [Parameter(DontShow)][switch]$Resume,
+    # for the commands of the other teams: the tag attributes the worker writes, and where Entra Policy Suite is installed
+    [Parameter(DontShow)][ValidatePattern('^extensionAttribute([1-9]|1[0-5])$')][string[]]$Attributes,
+    [Parameter(DontShow)][string]$TenantId = '',
+    [Parameter(DontShow)][string]$SubscriptionId = '',
+    [Parameter(DontShow)][string]$ResourceGroup = ''
 )
 #Requires -Version 7.2
 #Requires -RunAsAdministrator
 
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Install-EpsHybridWorker'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Install-EpsHybridWorker' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 $task = 'EntraPolicySuite Hybrid Worker'; $taskPath = '\EPS\'   # its own task folder (§12.26: never the host's names)
 $guestFile = 'C:\ProgramData\HybridWorkerHost\guests\eps.json'
 # HYBRID-WORKER-1 G5: the shared host registry (the same path and format as PIM's and the shared host scripts)
@@ -264,6 +276,12 @@ $updTask = 'EntraPolicySuite Hybrid Worker Update'   # WORKER-UPD (2.0.102): eve
 # read back trusted (admin-owned, no link, no other writer) - checked below before anything is changed
 $pwsh = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell\7\pwsh.exe'   # review V 6: never $env:ProgramFiles
 if (-not (Test-Path -LiteralPath $pwsh)) { $pwsh = '' }
+if (-not $SourcePath) { $SourcePath = Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
+# 2.1.146: the script says its version and what it works with. It cannot read the installation's version here (this server gets its
+# database access only in the next step, Grant-EpsHybridWorkerAccess.ps1) - so the worker itself checks it at the start of every
+# cycle and refuses an older installation in its log, with both versions (Start-EpsHybridWorker.ps1)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptVersion.ps1')
+Write-Host "Install-EpsHybridWorker - Entra Policy Suite $(Get-EpsScriptOwnVersion -Root $SourcePath) (the worker works with installations from $($script:EpsScriptMinInstall) on; it checks the version of yours when it runs)"
 $wu = Join-Path $SourcePath 'engine\_shared\EPS-WorkerUpdate.ps1'
 if (Test-Path -LiteralPath $wu) { . $wu }
 if (-not (Get-Command Test-EpsAdminOnlyPath -ErrorAction SilentlyContinue)) { throw "-SourcePath $SourcePath has no engine\_shared\EPS-WorkerUpdate.ps1 (point it at the Entra Policy Suite release folder) - nothing was changed" }
@@ -273,6 +291,15 @@ if ($Guests) {
     foreach ($g in $gl) { Write-Output ("EPS-HW-GUEST {0} {1} {2}" -f $g.File, ($g.Product -replace '\s', '_'), ($g.TaskPath -replace '\s', '_')) }
     Write-Output "EPS-HW-GUESTS $($gl.Count)"
     return
+}
+if (($Setup -or $Resume) -and ($Remove -or $AsGuestOf)) { throw '-Setup and -Resume install a worker - they do not go with -Remove or -AsGuestOf. Nothing was changed.' }
+if ($Apply -and -not ($Setup -or $Resume)) { throw '-Apply is not needed: this script installs the worker at once (-WhatIf shows the plan). Nothing was changed.' }
+if ($Setup -or $Resume) {
+    foreach ($f in 'EPS-SqlStore', 'EPS-AdDelegation', 'EPS-WorkerSetup') { . (Join-Path $SourcePath "engine\_shared\$f.ps1") }
+    $given = @{}; foreach ($k in $script:EpsWorkerSetupKeys) { if ($PSBoundParameters.ContainsKey($k)) { $given[$k] = $PSBoundParameters[$k] } }
+    # the third step is this script itself, without -Setup
+    $install = { param($Parameters, $Plan) & (Join-Path $PSScriptRoot 'Install-EpsHybridWorker.ps1') @Parameters -WhatIf:$Plan }
+    exit (Invoke-EpsWorkerSetup -Given $given -Apply:(($Apply -or $Resume) -and -not $what) -Resume:$Resume -Install $install -Installed (Test-Path -LiteralPath (Join-Path $Root 'worker.json')))
 }
 function Test-EpsPwshTrusted {
     if (-not $pwsh) { return @{ Ok = $false; Reason = "PowerShell 7 is not installed in $([Environment]::GetFolderPath('ProgramFiles'))\PowerShell\7" } }
@@ -284,7 +311,7 @@ function Test-EpsPwshTrusted {
     if ($why) { return @{ Ok = $false; Reason = $why } }
     Test-EpsAdminOnlyPath -Path (@($d7) + $all)
 }
-if (-not $GmsaName) { throw '-GmsaName is required (DOMAIN\name$ - the gMSA the worker runs as)' }
+if ($GmsaName -notmatch '^[^\\]+\\[^\\]+\$$') { throw '-GmsaName is required (DOMAIN\name$ - the gMSA the worker runs as). Nothing was changed.' }
 # ---- the parameters and the root, BEFORE anything is changed - also before the registry is locked (review S 3)
 if (-not $Remove) {
     if (-not (Test-EpsRootPath $Root)) { throw "-Root '$Root' is not a plain local folder below a drive's root. Nothing was changed." }
@@ -475,7 +502,7 @@ Step "lock $Root down: inheritance off; SYSTEM + Administrators full control; $G
     # review V 1: a NEW root is created locked in the same call (and read back as ours - review X round 6)
     if (-not (Test-Path -LiteralPath $Root)) { New-EpsLockedDirectory -Path $Root }
     else {
-        # review X round 6: an EXISTING root - its entries replaced FIRST (nobody else can add anything after this), THEN the
+        # review X round 6: an EXISTING root - its entries made right FIRST (nobody else can add anything after this), THEN the
         # scan for items another account made, THEN the re-own (never the other way round)
         # review AB round 7: logs first - protected and ours (an older one moved out of $Root unchanged), so the root's entries
         # set next are never pushed into it
@@ -485,7 +512,8 @@ Step "lock $Root down: inheritance off; SYSTEM + Administrators full control; $G
         $lgi = try { Get-Item -LiteralPath (Join-Path $Root 'logs') -Force -ErrorAction Stop } catch { $null }
         if (-not $lgi) { throw "$Root\logs was removed in the moment after it was made - run this again (stop the worker task first)" }
         if ($lgi.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$Root\logs became a link - refused, nothing else was changed" }
-        $e = Invoke-EpsIcaclsPlan -Plan @(,(@(Get-EpsWorkerAclPlan -Root $Root -WorkerSid (Get-EpsInstallAccountSid $GmsaName))[0])); if ($e) { throw $e }
+        # HYBRID-WORKER-LOCK-1 point 4 (2.1.138): read first, written only on a difference, then read back
+        $re = Set-EpsWorkerRootEntries -Root $Root -WorkerSid (Get-EpsInstallAccountSid $GmsaName); if (-not $re.Ok) { throw $re.Reason }
         $fo2 = @(Get-EpsForeignOwnedItems -Root $Root)
         if ($fo2.Count) { throw "$($fo2.Count) item(s) under $Root are owned by another account or are links ($(@($fo2 | Select-Object -First 3 | ForEach-Object { "$($_.Path) - $($_.Owner)" }) -join '; ')) - look at who made them: delete them, or remove $Root and let this script create it; then run this again" }
     }

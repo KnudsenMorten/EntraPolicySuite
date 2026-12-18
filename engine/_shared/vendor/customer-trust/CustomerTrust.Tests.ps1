@@ -144,13 +144,56 @@ Describe 'Test-CustomerTrustPem - key and signature strength (1.0.1: OpenSSL sec
   BeforeAll {
     $script:rsaRoot = New-RsaCa -Cn 'Strong Root CA'
   }
-  It 'refuses an RSA 1024-bit CA, naming the subject and what to do' {
-    $r = Test-CustomerTrustPem -Pem (PemOf (New-RsaCa -Cn 'Weak Inspection CA' -Bits 1024))
+  It 'refuses an RSA 1024-bit INTERMEDIATE CA, naming the subject and what to do (1.0.6: only a self-signed root may be 1024)' {
+    $r = Test-CustomerTrustPem -Pem ((PemOf $rsaRoot) + (PemOf (New-RsaCa -Cn 'Weak Inspection CA' -Bits 1024 -Issuer $rsaRoot)))
     $r.Ok | Should -BeFalse
     $r.NormalizedPem | Should -BeNullOrEmpty
-    ($r.Errors -join ' ') | Should -Match 'block 1: CN=Weak Inspection CA, O=Test, C=DK: RSA 1024-bit key: reissue with at least 2048 bits'
-    # one weak certificate refuses the whole bundle, the strong one beside it included
-    (Test-CustomerTrustPem -Pem ((PemOf $rsaRoot) + (PemOf (New-RsaCa -Bits 1024)))).Ok | Should -BeFalse
+    ($r.Errors -join ' ') | Should -Match 'block 2: CN=Weak Inspection CA, O=Test, C=DK: RSA 1024-bit key: reissue with at least 2048 bits \(a 1024-bit key is accepted only on a self-signed root CA\)'
+    $r.Warnings | Should -BeNullOrEmpty
+  }
+  It '1.0.6: ACCEPTS a self-signed RSA 1024-bit root CA WITH a warning (customer''s responsibility, framework v7 point 4)' {
+    $weakRoot = New-RsaCa -Cn 'Weak Inspection CA' -Bits 1024
+    $r = Test-CustomerTrustPem -Pem (PemOf $weakRoot)
+    $r.Errors | Should -BeNullOrEmpty
+    $r.Ok | Should -BeTrue
+    $r.NormalizedPem | Should -Match 'BEGIN CERTIFICATE'
+    $r.AcceptedWeak | Should -BeTrue
+    $r.Warnings.Count | Should -Be 1
+    $r.Warnings[0] | Should -Match "block 1: CN=Weak Inspection CA, O=Test, C=DK: RSA 1024-bit key on a self-signed root CA: accepted with a warning as the customer's responsibility - 2048 bits or more is recommended"
+    $r.Certs.Count | Should -Be 1
+    $r.Certs[0].AcceptedWeak | Should -BeTrue
+    $r.Certs[0].Warning | Should -Match 'RSA 1024-bit key on a self-signed root CA'
+    # beside a strong root: both accepted, only the weak one carries the warning
+    $both = Test-CustomerTrustPem -Pem ((PemOf $rsaRoot) + (PemOf $weakRoot))
+    $both.Ok | Should -BeTrue
+    $both.Warnings.Count | Should -Be 1
+    @($both.Certs | Where-Object AcceptedWeak).Count | Should -Be 1
+    @($both.Certs | Where-Object { -not $_.AcceptedWeak -and $null -eq $_.Warning }).Count | Should -Be 1
+    # PSS-padded 1024-bit self-signed root: the same exception
+    (Test-CustomerTrustPem -Pem (PemOf (New-RsaCa -Cn 'Weak PSS Root' -Bits 1024 -Pss))).AcceptedWeak | Should -BeTrue
+  }
+  It '1.0.6: a strong bundle carries no warning (AcceptedWeak false, Warnings empty)' {
+    $r = Test-CustomerTrustPem -Pem (PemOf $rsaRoot)
+    $r.Ok | Should -BeTrue
+    $r.AcceptedWeak | Should -BeFalse
+    $r.Warnings | Should -BeNullOrEmpty
+    $r.Certs[0].AcceptedWeak | Should -BeFalse
+    $r.Certs[0].Warning | Should -BeNullOrEmpty
+  }
+  It '1.0.6: an RSA 1024-bit intermediate under a 1024-bit root refuses the whole bundle' {
+    $weakRoot = New-RsaCa -Cn 'Weak Root CA' -Bits 1024
+    $r = Test-CustomerTrustPem -Pem ((PemOf $weakRoot) + (PemOf (New-RsaCa -Cn 'Weak Issuing CA' -Bits 1024 -Issuer $weakRoot)))
+    $r.Ok | Should -BeFalse
+    $r.NormalizedPem | Should -BeNullOrEmpty
+    ($r.Errors -join ' ') | Should -Match 'block 2: CN=Weak Issuing CA, O=Test, C=DK: RSA 1024-bit key'
+  }
+  It '1.0.6: an RSA key under 1024 bits is refused even on a self-signed root' {
+    try { $tiny = New-RsaCa -Cn 'Tiny Root CA' -Bits 768 } catch { $tiny = $null }
+    if ($null -eq $tiny) { Set-ItResult -Skipped -Because 'this platform cannot make an RSA 768-bit key'; return }
+    $r = Test-CustomerTrustPem -Pem (PemOf $tiny)
+    $r.Ok | Should -BeFalse
+    ($r.Errors -join ' ') | Should -Match 'CN=Tiny Root CA, O=Test, C=DK: RSA 768-bit key: reissue with at least 2048 bits'
+    ($r.Errors -join ' ') | Should -Not -Match 'accepted only on a self-signed root'
   }
   It 'accepts an RSA 2048-bit root and an RSA 2048-bit intermediate signed with SHA-256 (PKCS#1 and PSS)' {
     $inter256 = New-RsaCa -Cn 'Strong Issuing CA' -Issuer $rsaRoot
@@ -166,11 +209,15 @@ Describe 'Test-CustomerTrustPem - key and signature strength (1.0.1: OpenSSL sec
     ($r.Errors -join ' ') | Should -Match 'block 2: CN=Old Issuing CA, O=Test, C=DK: signed with SHA-1: reissue it signed with SHA-256'
     (Test-CustomerTrustPem -Pem (PemOf (New-RsaCa -Cn 'Old PSS CA' -Issuer $rsaRoot -Hash SHA1 -Pss))).Errors -join ' ' | Should -Match 'signed with SHA-1'
   }
-  It 'accepts SHA-1 on a self-signed root (its own signature is not used for trust) but still requires 2048 bits' {
+  It 'accepts SHA-1 on a self-signed root (its own signature is not used for trust); 1.0.6: a 1024-bit one only with a warning' {
     $r = Test-CustomerTrustPem -Pem (PemOf (New-RsaCa -Cn 'Legacy Root CA' -Hash SHA1))
     $r.Errors | Should -BeNullOrEmpty
     $r.Ok | Should -BeTrue
-    (Test-CustomerTrustPem -Pem (PemOf (New-RsaCa -Cn 'Legacy Weak Root' -Hash SHA1 -Bits 1024))).Errors -join ' ' | Should -Match 'RSA 1024-bit key'
+    $r.AcceptedWeak | Should -BeFalse
+    $w = Test-CustomerTrustPem -Pem (PemOf (New-RsaCa -Cn 'Legacy Weak Root' -Hash SHA1 -Bits 1024))
+    $w.Ok | Should -BeTrue
+    $w.AcceptedWeak | Should -BeTrue
+    ($w.Warnings -join ' ') | Should -Match 'CN=Legacy Weak Root, O=Test, C=DK: RSA 1024-bit key on a self-signed root CA'
   }
   It 'a key-rollover link certificate (same name, signed by the OLD key) is no self-signed root: SHA-1 refused' {
     $old = New-RsaCa -Cn 'Rollover Root CA'

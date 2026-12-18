@@ -6,9 +6,9 @@ Conditional Access management, user and device tagging, and identity reporting f
 your own Azure subscription as Container Apps with Azure SQL, with a web app your admins sign in to with Microsoft
 Entra ID.
 
-> **v1 (the scripts) is unchanged** and stays on the [`v1` branch](https://github.com/KnudsenMorten/EntraPolicySuite/tree/v1)
-> with its releases v1.0.1 and v1.0.2. Entra Policy Suite 2 is a new major: it reads your v1 rule files and moves them
-> into its database (the web app's Import v1 page), and it never changes your v1 install.
+> **The older Entra Policy Suite scripts are unchanged** and stay on the [`v1` branch](https://github.com/KnudsenMorten/EntraPolicySuite/tree/v1)
+> with their releases v1.0.1 and v1.0.2. Entra Policy Suite 2 is a new major: it can read their rule files and move them
+> into its database (Settings > Import from the older scripts), and it never changes the scripts.
 
 ## What it does
 
@@ -91,8 +91,34 @@ Log Analytics workspace and a Key Vault. The installer's help (`Get-Help ./tools
 
 1. Open the web app address the installer prints and sign in - you are its first SuperAdmin.
 2. Optional: `tools/setup/Initialize-EpsMailSender.ps1` sets up the shared mailbox the alerts are sent from.
-3. Optional: Overview > Import v1 in the web app brings your v1 rules and settings over (upload the files, see the plan, approve).
+3. Optional: Settings > Import from the older scripts in the web app brings the rules and settings of the older scripts over (upload the files, see the plan, approve).
 4. Switch a feature on in Settings, preview, then go live.
+
+## Documentation
+
+The full documentation, page by page with screenshots, is in [docs/public/docs](docs/public/docs) (the same pages as on invardia.com):
+
+- [What Entra Policy Suite does](docs/public/docs/overview.md)
+- [Install Entra Policy Suite](docs/public/docs/install.md)
+- [Get Started](docs/public/docs/get-started.md)
+- [Community edition: the scripts you run](docs/public/docs/community-scripts.md)
+- [Rules](docs/public/docs/rules.md)
+- [Tag types and conditions](docs/public/docs/tag-types-and-conditions.md)
+- [Conditional Access](docs/public/docs/conditional-access.md)
+- [EPS-assigned groups](docs/public/docs/targeting-groups.md)
+- [Identity report](docs/public/docs/identity-report.md)
+- [Tamper monitor](docs/public/docs/tamper-monitor.md)
+- [Waiting for approval](docs/public/docs/commit-queue.md)
+- [Jobs and runs](docs/public/docs/jobs-and-runs.md)
+- [Alerts and reports](docs/public/docs/alerts-and-reports.md)
+- [Access and audit](docs/public/docs/access-and-audit.md)
+- [Settings](docs/public/docs/settings.md)
+- [Hybrid worker](docs/public/docs/hybrid-worker.md)
+- [Import from the older scripts](docs/public/docs/move-from-v1.md)
+- [Security](docs/public/docs/security.md)
+- [Support](docs/public/docs/support.md)
+- [Start a 60-day trial](docs/public/docs/trial.md)
+- [Frequently asked questions](docs/public/docs/faq.md)
 
 ## Folders
 

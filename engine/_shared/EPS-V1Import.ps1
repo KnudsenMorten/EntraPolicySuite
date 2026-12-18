@@ -83,8 +83,8 @@ function ConvertFrom-EpsV1DefaultVariables {
     foreach ($p in @(@('IdentityReporter_UserADSynced_AD_OU_Match', 'User'), @('IdentityReporter_ServiceAccountADSynced_AD_OU_Match', 'ServiceAccount'), @('IdentityReporter_SharedUserADSynced_AD_OU_Match', 'SharedUser'), @('IdentityReporter_SharedMailboxADSynced_AD_OU_Match', 'SharedMailbox'))) {
         if ("$($g[$p[0]])".Trim()) { $s["IdentityReport.AdOu.$($p[1])"] = "$($g[$p[0]])".Trim() }
     }
-    if ($s.Contains('Mail.SmtpServer')) { $nm.Add("v1's mail relay $($s['Mail.SmtpServer']) is imported as the SMTP settings (server, port, TLS); the sender is not - run Initialize-EpsMailSender.ps1 -SmtpRelay $($s['Mail.SmtpServer']) -Sender <address>$(if ("$($g['SMTPUser'])".Trim()) { " (v1 used $($g['SMTPUser']))" }), which sets the sender and switches Alert mail to smtp") }
-    if ($g['Mail_SendAnonymous'] -eq $false) { $nm.Add("v1 signed in to its mail relay with its stored credential (`$global:SecureCredentials): a password is never imported - put it in a Key Vault secret and set 'SMTP password (Key Vault secret)'") }
+    if ($s.Contains('Mail.SmtpServer')) { $nm.Add("the older scripts' mail relay $($s['Mail.SmtpServer']) is imported as the SMTP settings (server, port, TLS); the sender is not - run Initialize-EpsMailSender.ps1 -SmtpRelay $($s['Mail.SmtpServer']) -Sender <address>$(if ("$($g['SMTPUser'])".Trim()) { " (the older scripts used $($g['SMTPUser']))" }), which sets the sender and switches Alert mail to smtp") }
+    if ($g['Mail_SendAnonymous'] -eq $false) { $nm.Add("the older scripts signed in to their mail relay with a stored credential (`$global:SecureCredentials): a password is never imported - put it in a Key Vault secret and set 'SMTP password (Key Vault secret)'") }
     if ("$($g['IdentityReporter_AD_Searchbase'])".Trim()) { $nm.Add("IdentityReporter_AD_Searchbase ($($g['IdentityReporter_AD_Searchbase'])): the hybrid worker reads its own domain - no setting needed") }
     @{ Settings = $s; NotMigrated = @($nm) }
 }
@@ -121,7 +121,7 @@ function Read-EpsV1Data {
     # SUP-2026-00940: "v1 took the csv file from top to bottom, first hit wins"); Pwsh7Sorted = PowerShell 7's sorted groups (opt-in)
     param([Parameter(Mandatory)][string]$Path, [string]$UserTaggingScript, [string]$DefaultVariablesPath, [hashtable]$Catalog, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'InputOrder', [string]$V1Culture = '')
     $data = if (Test-Path -LiteralPath (Join-Path $Path 'DATA') -PathType Container) { Join-Path $Path 'DATA' } else { $Path }
-    if (-not (Test-Path -LiteralPath $data -PathType Container)) { throw "v1 folder not found: $Path" }
+    if (-not (Test-Path -LiteralPath $data -PathType Container)) { throw "folder of the older scripts not found: $Path" }
     $root = Split-Path -Parent $data
     if (-not $UserTaggingScript) { $UserTaggingScript = Join-Path $root 'Entra-Policy-Suite\Entra-ID-User-Tagging.ps1' }
     # V1-PARITY P15: v1's shared variables module (C:\SCRIPTS\FUNCTIONS) - the report mail, the mail relay, the identity
@@ -181,7 +181,10 @@ function Read-EpsV1Data {
                            Authentication_Strength_Default_WHfB_Name = 'CA.AuthStrengthWhfbName'; Named_Locations_Denied_Countries_Name = 'CA.DeniedCountriesLocationName' }
         foreach ($p in $cfg.PSObject.Properties) {
             if ($map.Contains($p.Name)) { $settings[$map[$p.Name]] = [string]$p.Value }
-            elseif ($p.Name -like 'Path_*') { $notMigrated += "$($p.Name) (a v1 file path - v2 keeps the templates in SQL)" }
+            # 2.1.135 D9 (DESIGN §15.2 "the v1 import maps Group_Targeting_Method to the new setting"): Dynamic_Using_Tags = Entra dynamic;
+            # v1's Manual_* methods = groups a person fills, which stay so under EPS-assigned (v1's method is kept beside it)
+            if ($p.Name -eq 'Group_Targeting_Method') { $gm = "$($p.Value)".Trim(); if ($gm -match '(?i)^dynamic') { $settings['CA.GroupType'] = 'EntraDynamic' } elseif ($gm -match '(?i)manual|assigned|simple|advanced') { $settings['CA.GroupType'] = 'EpsAssigned' } }
+            elseif ($p.Name -like 'Path_*') { $notMigrated += "$($p.Name) (a file path of the older scripts - the templates are in the database now)" }
         }
         $breakGlass = @(foreach ($b in @($cfg.BreakGlassAccounts)) { if ($b.UserPrincipalName) {
             @{ UserPrincipalName = [string]$b.UserPrincipalName; DisplayName = [string]$b.DisplayName; AuthenticationMethod = [string]$b.AuthenticationMethod
@@ -234,19 +237,19 @@ function Read-EpsV1Upload {
     #>
     param([object[]]$Files, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'InputOrder', [string]$V1Culture = '')
     $files = @(@($Files) | Where-Object { $null -ne $_ })
-    if (-not $files.Count) { return @{ Error = 'choose the v1 files to read (from v1''s DATA folder)' } }
+    if (-not $files.Count) { return @{ Error = 'choose the files to read (from the older scripts'' DATA folder)' } }
     if ($files.Count -gt $script:EpsV1UploadNames.Count) { return @{ Error = "at most $($script:EpsV1UploadNames.Count) files" } }
     $seen = [ordered]@{}; $total = 0
     foreach ($f in $files) {
         $nm = [IO.Path]::GetFileName("$($f.name)")
         if ($nm -match '(?i)demo') { return @{ Error = "$nm is demo material - it is never read" } }
         $known = @($script:EpsV1UploadNames | Where-Object { $_ -ieq $nm })[0]
-        if (-not $known) { return @{ Error = "'$nm' is not a v1 file this import reads ($($script:EpsV1UploadNames -join ', '))" } }
+        if (-not $known) { return @{ Error = "'$nm' is not a file this import reads ($($script:EpsV1UploadNames -join ', '))" } }
         if ($seen.Contains($known)) { return @{ Error = "$known is there twice" } }
         $seen[$known] = "$($f.text)"; $total += "$($f.text)".Length
     }
     if ($total -gt 900000) { return @{ Error = 'the files are larger than 900 KB together' } }
-    if (-not @($seen.Keys | Where-Object { $_ -notin 'Entra-ID-User-Tagging.ps1', 'Automation-DefaultVariables.psm1' }).Count) { return @{ Error = 'choose at least one file from v1''s DATA folder' } }
+    if (-not @($seen.Keys | Where-Object { $_ -notin 'Entra-ID-User-Tagging.ps1', 'Automation-DefaultVariables.psm1' }).Count) { return @{ Error = 'choose at least one file from the older scripts'' DATA folder' } }
     $root = Join-Path ([IO.Path]::GetTempPath()) "eps-v1-$([guid]::NewGuid().ToString('N'))"
     $out = $null
     try {
@@ -315,17 +318,17 @@ function Get-EpsV1ImportPlan {
     & $area 'Target groups' @(foreach ($g in $Model.TargetGroups) { & $cmp $g.DisplayName $tg[([string]$g.DisplayName).ToLowerInvariant()] ([pscustomobject]$g) @('VariableName', 'Assignment', 'Description', 'GroupQuery') })
     $sv = @{}; foreach ($r in (& $q 'SELECT Tag FROM eps.ServiceTagLocation')) { $sv[([string]$r.Tag).ToLowerInvariant()] = $true }
     & $area 'Service tags' @(foreach ($t in $Model.ServiceTags) { [ordered]@{ key = $t.Tag; state = $(if ($sv[([string]$t.Tag).ToLowerInvariant()]) { 'same' } else { 'add' }); text = '' } })
-    $sum = @(foreach ($a in $areas) { "$($a.area): $($a.add) new, $($a.change) changed$(if ($a.Contains('replaces')) { ", replaces $($a.replaces) from an earlier v1 import, keeps $($a.keeps) made in the app" })" }) -join '; '
+    $sum = @(foreach ($a in $areas) { "$($a.area): $($a.add) new, $($a.change) changed$(if ($a.Contains('replaces')) { ", replaces $($a.replaces) from an earlier import, keeps $($a.keeps) made in the app" })" }) -join '; '
     # V1-PARITY-1 (2.1.88): the shipped tag types no v1 rule names are imported OFF - named before anything is written
     # (the same rule as the write: a type that already has its row stays as it is; one a rule made in the app uses is used)
     $appUsed = @{}; foreach ($r in (& $q "SELECT 'User' AS ObjectType, TagType FROM eps.UserTagRule WHERE ISNULL(Source, '') <> 'v1-import' UNION SELECT 'Device', TagType FROM eps.DeviceTagRule WHERE ISNULL(Source, '') <> 'v1-import'")) { $appUsed["$($r.ObjectType):$($r.TagType)".ToLowerInvariant()] = $true }
     $off = @(@($Model.TagTypes) | Where-Object { $_.V1Unused -and -not $tt["$($_.ObjectType):$($_.Name)"] -and -not $appUsed["$($_.ObjectType):$($_.Name)".ToLowerInvariant()] } | ForEach-Object { "$($_.ObjectType)/$($_.Name)$(if ($_.FallbackFromProperty) { " (it would copy $($_.FallbackFromProperty))" })" })
     # V1-ORDER-1 (2.1.88): which order of v1's rule groups the plan uses
     $cult = if ("$($Model.V1Culture)".Trim()) { "the culture $("$($Model.V1Culture)".Trim())" } else { 'the invariant culture' }
-    $order = if ("$($Model.V1Order)" -eq 'Pwsh7Sorted') { "Sorted by persona (PowerShell 7): the rules are in the order v1's Group-Object gives them there (sorted by persona, tag type, values and ConditionGroup, compared in $cult, ignoring case) - the first matching rule per tag type wins" } else { 'Keep the CSV order (the default): the rules keep the order of the CSV rows, top to bottom - the first matching rule per tag type wins, as in v1' }
+    $order = if ("$($Model.V1Order)" -eq 'Pwsh7Sorted') { "Sorted by persona (PowerShell 7): the rules are in the order the older scripts' Group-Object gives them there (sorted by persona, tag type, values and ConditionGroup, compared in $cult, ignoring case) - the first matching rule per tag type wins" } else { 'Keep the CSV order (the default): the rules keep the order of the CSV rows, top to bottom - the first matching rule per tag type wins, as in the older scripts' }
     [ordered]@{ source = "$($Model.Source)"; areas = @($areas); hints = @(foreach ($h in @($Model.Hints)) { "$($h.Message)" }); notMoved = @($Model.NotMigrated); summary = $sum
         v1Order = "$(if ($Model.V1Order) { $Model.V1Order } else { 'InputOrder' })"; v1Culture = "$($Model.V1Culture)".Trim(); orderText = $order; tagTypesOff = @($off)
-        taggingOff = 'After the import user and device tagging are switched OFF until you check a Preview against your v1 tags.' }
+        taggingOff = 'After the import user and device tagging are switched OFF until you check a Preview against your imported tags.' }
 }
 
 # ---- 2.1.104 V1-PARITY-1 (framework 12.4b, owner 2026-12-04: "it should not write anything, as all users have been tagged
@@ -349,6 +352,42 @@ function ConvertTo-EpsV1ParityKind {
                 previewRunId = "$($Preview.RunId)"; previewEndedUtc = $(if ($Preview.EndedAtUtc -is [datetime]) { ([datetime]::SpecifyKind($Preview.EndedAtUtc, 'Utc')).ToString('o') } else { "$($Preview.EndedAtUtc)" }) }
 }
 
+function Get-EpsV1ParityWords {
+    # PURE. The open differences of one kind in words - the SAME words on every page, in the refusal and in the audit
+    param([Parameter(Mandatory)]$Kind)
+    if ("$($Kind.state)" -eq 'no-preview') { return 'no Preview has run since the import, so the differences are not known yet' }
+    $k = @($Kind.byValue.Keys); $first = @($k | Select-Object -First 8 | ForEach-Object { "$($_): $($Kind.byValue[$_])" })
+    "$($Kind.differences) change(s) in the last Preview$(if ($first.Count) { " - $($first -join ', ')" })$(if ($k.Count -gt 8) { " and $($k.Count - 8) more value(s)" })"
+}
+
+function Get-EpsV1ParityConfirmId {
+    # PURE. The id of EXACTLY these open differences (the kind, its state, the import, the count and the count per value): a confirmation
+    # carries it, and it fits only while the differences are the ones the person read
+    param([Parameter(Mandatory)]$Kind, $ImportedAtUtc)
+    $lines = @("$($Kind.job)|$($Kind.state)|$ImportedAtUtc|$($Kind.differences)") + @($Kind.byValue.Keys | Sort-Object -CaseSensitive | ForEach-Object { "$_=$($Kind.byValue[$_])" })
+    (-join ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($lines -join "`n"))) | ForEach-Object { $_.ToString('x2') })).Substring(0, 32)
+}
+
+function Test-EpsV1ParityGate {
+    <# SQL READ (the web at the click AND the engine at apply). 2.1.138 V1-PARITY-1 (Invardia's audit): switching User or Device tagging ON
+       while its parity check against v1 is different or has no Preview needs a confirmation of exactly those differences (-Confirm = the
+       id GET /api/v1import/parity gives) - on every way in, because every way in is the settings PUT: the Settings page, Get Started, a
+       configuration restore or import, a script, MCP, a support change. No v1 import, tagging on already, another setting or the value
+       off = $null (nothing asked). A check that cannot be read refuses. -> $null | @{ Text; Words; Parity } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Key, [AllowNull()][AllowEmptyString()][string]$Value, [string]$Confirm = '')
+    if ($Key -notmatch '^(User|Device)Tagging\.Enabled$' -or "$Value".Trim().ToLowerInvariant() -ne 'true') { return $null }
+    $job = "$($Matches[1])Tagging"; $label = if ($job -eq 'UserTagging') { 'User tagging' } else { 'Device tagging' }
+    try {
+        $now = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $Key } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n'
+        if ("$now".Trim().ToLowerInvariant() -eq 'true') { return $null }
+        $pv = Get-EpsV1Parity -ConnectionString $ConnectionString
+    } catch { return @{ Text = "Not saved: the check against your imported tags could not be read, so $label is not switched on ($((("$($_.Exception.Message)") -split "`n")[0])). Try again in a moment."; Words = ''; Parity = $null } }
+    $k = @($pv.kinds | Where-Object { $_.job -eq $job })[0]
+    if (-not $k -or "$($k.state)" -notin 'different', 'no-preview') { return $null }
+    if ("$Confirm" -and "$Confirm" -ceq "$($k.confirm)") { return $null }
+    @{ Text = "Not saved: $label has open differences against your imported tags ($($k.words)). Switching it on writes them to your users and devices. $(if ("$Confirm") { 'The differences are not the ones that were confirmed - read them again and confirm' } else { 'It needs a confirmation of exactly these differences' }): switch it on in Settings or Get Started, or send confirmV1 = $($k.confirm)."; Words = "$($k.words)"; Parity = $k }
+}
+
 function Get-EpsV1Parity {
     <# The parity check (V1-PARITY-1): @{ importedAtUtc; kinds = @(2); open (kinds not equal after an import) } #>
     param([Parameter(Mandatory)][string]$ConnectionString)
@@ -356,7 +395,9 @@ function Get-EpsV1Parity {
     $q = "SELECT TOP (1) RunId, Planned, EndedAtUtc, SummaryJson FROM eps.Run WHERE Job = @j AND Mode = N'Preview' AND Status IN (N'Succeeded', N'PartlyFailed') AND EndedAtUtc > @t AND ISNULL(JSON_VALUE(SummaryJson, '$.Test'), N'false') <> N'true' ORDER BY EndedAtUtc DESC"
     $kinds = foreach ($j in 'UserTagging', 'DeviceTagging') {
         $pv = if ($null -ne $imp -and $imp -isnot [DBNull]) { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $j; t = [datetime]$imp } -Query $q)[0] }
-        ConvertTo-EpsV1ParityKind -Job $j -ImportedAtUtc $imp -Preview $pv
+        $one = ConvertTo-EpsV1ParityKind -Job $j -ImportedAtUtc $imp -Preview $pv
+        if ($one.state -in 'different', 'no-preview') { $one.words = Get-EpsV1ParityWords -Kind $one; $one.confirm = Get-EpsV1ParityConfirmId -Kind $one -ImportedAtUtc $(if ($imp -is [datetime]) { $imp.ToString('o') } else { "$imp" }) }
+        $one
     }
     [ordered]@{ importedAtUtc = $(if ($imp -is [datetime]) { ([datetime]::SpecifyKind($imp, 'Utc')).ToString('o') } else { $null }); kinds = @($kinds)
                 open = @($kinds | Where-Object { $_.state -in 'different', 'no-preview' }).Count }

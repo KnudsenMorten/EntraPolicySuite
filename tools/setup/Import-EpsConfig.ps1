@@ -59,8 +59,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Import-EpsConfig'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Import-EpsConfig' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-foreach ($f in 'EPS-SignIn', 'EPS-Backup', 'EPS-ConfigIoClient') { . (Join-Path $sol "engine\_shared\$f.ps1") }
+foreach ($f in 'EPS-SignIn', 'EPS-Backup', 'EPS-ConfigIoClient', 'EPS-ScriptVersion') { . (Join-Path $sol "engine\_shared\$f.ps1") }
+$own = Get-EpsScriptOwnVersion -Root $sol; Write-Host "Import-EpsConfig - Entra Policy Suite $own (works with installations from $($script:EpsScriptMinInstall) on)"
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false
 if ($Reason.Trim().Length -lt 3) { throw 'give a reason (it goes into the audit trail with every change)' }
 if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw "no file $Path" }
@@ -78,6 +80,7 @@ Write-Host "$Path`: $($s.Selected) of $($s.Total) item(s) selected (exported $($
 # 2. the person signs in; the version check against the install
 $me = Connect-EpsWebApi -EpsUrl $EpsUrl -TenantId "$TenantId" -WebClientId $WebClientId
 Write-Host "Signed in as $($me.identity) - $($me.role) in Entra Policy Suite $($me.installVersion)$(if ("$($me.environment)") { " ($($me.environment))" })" -ForegroundColor Cyan
+$iv = Test-EpsScriptInstallVersion -Script 'Import-EpsConfig' -ScriptVersion $own -InstallVersion "$($me.installVersion)"; if (-not $iv.Ok) { throw "$($iv.Reason) - nothing was changed" }; if ($iv.Note) { Write-Host "  $($iv.Note)" -ForegroundColor DarkGray }
 if ("$($parsed.tenantId)" -and "$($parsed.tenantId)" -ne "$TenantId") { Write-Warning "the file was exported from another tenant ($($parsed.tenantId)) - tenant-specific values (group and object ids, domains) are checked by each page; look at the plan below before you send it" }
 $vc = Test-EpsConfigFileVersion -FileVersion "$($parsed.productVersion)" -InstallVersion "$($me.installVersion)"
 if (-not $vc.Ok) { throw "$($vc.Reason) - nothing was changed" }
@@ -109,7 +112,7 @@ foreach ($q in $reqs) {
     if ($ans.Ok) { $okN++; if ($ans.RequestId) { $ids.Add($ans.RequestId) }; Write-Host "  sent: $($q.summary)" -ForegroundColor Green }
     else { $errs.Add("$($q.summary) - $($ans.Error)"); Write-Host "  REFUSED: $($q.summary) - $($ans.Error)" -ForegroundColor Red }
 }
-Write-Host "`n$okN of $($reqs.Count) change(s) accepted$(if ($ids.Count) { ", $($ids.Count) of them applied by the engine (usually within a minute)" })." -ForegroundColor $(if ($errs.Count) { 'Yellow' } else { 'Green' })
+Write-Host "`n$okN of $($reqs.Count) change(s) accepted$(if ($ids.Count) { ", $($ids.Count) of them applied by the engine - Jobs > Requests shows each one's result" })." -ForegroundColor $(if ($errs.Count) { 'Yellow' } else { 'Green' })
 if ($ids.Count -and $WaitMinutes -gt 0) {
     foreach ($w in @(Wait-EpsWebRequests -RequestId @($ids) -Minutes $WaitMinutes)) { Write-Host "  $($w.Status): $($w.StatusText)" -ForegroundColor $(if ("$($w.Status)" -in 'Done', 'Succeeded') { 'Green' } elseif ("$($w.Status)" -eq 'not applied yet') { 'Yellow' } else { 'Red' }) }
 }

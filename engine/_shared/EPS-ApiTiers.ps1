@@ -55,6 +55,7 @@ $script:EpsApiPersonOnly = [ordered]@{
     'action:onboarding.breakglass'        = 'break-glass accounts'
     'action:breakglass.reuse.keep'        = 'break-glass accounts: which account is the break-glass account (2.1.131 BG-REUSE-1)'
     'action:breakglass.reuse.replace'     = 'break-glass accounts: which account is the break-glass account (2.1.131 BG-REUSE-1)'
+    'action:groups.nonmanaged.approve'    = 'who the all-users groups cover: the one approval per install (2.1.135, owner decision e8f81315 A) - a SuperAdmin, never an application'
     'action:license.claim.again'          = 'licence / edition'
     'action:queue.commit'                 = 'approving: the checker is always a person'
     'action:queue.discard-all'            = 'approving: dropping everyone''s proposals is a person''s call'
@@ -62,8 +63,6 @@ $script:EpsApiPersonOnly = [ordered]@{
     'action:run.ack'                      = 'marking a failed run as seen takes it out of the red count (2.1.90): a person''s call'
     # 2.1.104 part C (gate): the new Security.* and Uplink.* switches are person-only like their groups (the vendor connection,
     # a secret value) - and setting a secret value itself
-    'setting:Security.SecretWrite.Enabled' = 'whether secret values may be set in the web app (2.1.104 SECRETS-WRITE): a person''s call'
-    'action:secret.value.set'             = 'a secret value (sealed for the update job) is set by a person, never an application'
     'setting:Uplink.Guard.Enabled'        = 'the vendor connection (Invardia connect): held runs sent as guard records'
     'setting:Uplink.Setup.Enabled'        = 'the vendor connection (Invardia connect): the setup state'
     'setting:Uplink.Health.Enabled'       = 'the vendor connection (Invardia connect): the data health verdict'
@@ -72,13 +71,15 @@ $script:EpsApiPersonOnly = [ordered]@{
     'setting:Uplink.Health.MarginEntraPercent'   = 'the vendor connection (Invardia connect): the health margin it reports with'
     'setting:Uplink.Health.MarginDevicesPercent' = 'the vendor connection (Invardia connect): the health margin it reports with'
     'setting:Guard.Release.Enabled'       ='whether a held mass change may be released from the Guards view (2.1.104): a person''s call'
-    'action:guard.release'                ='releasing a guard lets a held mass change through (2.1.104 GUARD-1.6): a SuperAdmin''s call'
+    'action:guard.release.approve'        ='releasing a guard lets a held mass change through (2.1.104 GUARD-1.6): a SuperAdmin''s call'
     'action:guard.strict.end'             = 'ending the stricter guards after an engine release early (2.1.104 GUARD-STRICT): a SuperAdmin''s call'
     'action:worker.package.handled'       = 'marking a failed AD change as handled takes it out of the red count (2.1.99): a person''s call'
     'action:worker.remove'                = 'removing a hybrid worker from the list takes it out of the red count (2.1.99): a person''s call'
     'action:worker.drain'                 = 'draining a hybrid worker stops its AD writes until it is undrained (2.1.120, before a server patch): a person''s call'
     'action:backup.pin'                   = 'keeping a backup past the retention (2.1.104 CONFIG-1.3) is a person''s call'
     'action:ca.finding.accept'            = 'accepting a break-glass finding (2.1.110 BG-FINDING-EXEMPT-1) is a SuperAdmin''s call with a reason'
+    'action:ca.policy.keep'               = 'keeping a policy changed outside Entra Policy Suite as the recorded version (2.1.135) is a SuperAdmin''s call - it ends a change finding'
+    'action:ca.exception.add'             = 'leaving a user out of every Conditional Access policy until a date (2.1.135) is a SuperAdmin''s call with a reason'
     # 2.1.104 review (reviewer A S3): shortening the retention removes backups at the next nightly run (as Log.KeepDays
     # shrinks the trail), and raising job sizes by themselves costs Azure money - both a person's call
     'setting:Backup.RetentionDays'        = 'shortening it removes older backups at the next nightly run: a person''s call'
@@ -155,7 +156,7 @@ $script:EpsApiActionTier = @{
     'ca.persona.change' = 'grant'; 'ca.persona.delete' = 'grant'; 'ca.template.take' = 'grant'
     'ca.policy.stage' = 'grant'; 'ca.policy.edit' = 'grant'; 'ca.policy.clone' = 'grant'; 'ca.policy.deploy' = 'grant'
     'ca.policy.newversion' = 'grant'; 'ca.policy.promote' = 'grant'; 'ca.policy.rollback' = 'grant'; 'ca.policy.removeold' = 'grant'
-    'ca.policy.remove' = 'grant'; 'ca.policy.restore' = 'grant'; 'ca.object.restore' = 'grant'; 'ca.policy.undo' = 'grant'
+    'ca.policy.remove' = 'grant'; 'ca.policy.restore' = 'grant'; 'ca.object.restore' = 'grant'; 'ca.policy.undo' = 'grant'; 'ca.policy.putback' = 'grant'; 'ca.exception.end' = 'grant'
     'ca.policy.adopt' = 'grant'; 'ca.policy.release' = 'grant'
     'onboarding.strengths' = 'grant'; 'onboarding.deniedcountries' = 'grant'; 'onboarding.trusted' = 'grant'
     'ca.group.editrule' = 'grant'; 'ca.group.create' = 'grant'; 'ca.group.rule' = 'grant'; 'ca.group.members' = 'grant'

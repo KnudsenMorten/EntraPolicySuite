@@ -1,0 +1,29 @@
+{
+  "version": "2.1.139",
+  "date": "2026-12-17",
+  "type": "fix-only",
+  "summary": "The Jobs page shows the daily analysis of your policies, the audit trail shows when a support access ended, and secrets are set only in your Key Vault.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "The daily analysis on the Jobs page",
+      "text": "On Operations > Jobs, CA Policy Analyzer shows that it analyzes every policy once a day, and when it runs next. Before, it said Only by Run now."
+    },
+    {
+      "title": "Support access endings in the audit trail",
+      "text": "Operations > Audit has a row when the access of Invardia support ends: which ticket, who opened it and when it ended. Before, only the start was there."
+    },
+    {
+      "title": "Secrets only in your Key Vault",
+      "text": "The SMTP password and the Git access key of policy as code (Pro) are set in your own Key Vault. The web app only names where they are; typing a secret there is taken out. Settings explains the steps."
+    },
+    {
+      "title": "If this update cannot finish",
+      "text": "This update narrows what the web app may change. If it cannot finish, it stays held for Invardia support to look at, and does not go back to the version you had. Nothing for you to do."
+    },
+    {
+      "title": "Setup asks before changing others' resources",
+      "text": "When you run setup again, it changes only resources it made itself. For one it cannot recognise, it asks you to type its name; a setup that runs without a person stops and says why. Doors you closed stay closed."
+    }
+  ]
+}

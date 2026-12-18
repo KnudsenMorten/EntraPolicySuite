@@ -99,17 +99,42 @@ $script:EpsInstallChannel = 'community'   # INSTALL-CHANNEL: community (GitHub) 
 #    release (the EMBEDDED Invardia keys, product, kind 'code', ring, version, SHA-256, size); 4. the zip into a NEW temp
 #    folder, its size + SHA-256 the signed ones. Any failure: one calm line, exit 3, nothing else is tried.
 $script:EpsProBase = 'https://invardia.com'; $script:EpsProProduct = 'entrapolicysuite'
+# INSTALL-1 point 6 (v2, owner decision 040436a7, PACKAGE-TOKEN-AUDIENCE-1; built in 2.1.142): the package call's token is the
+# NARROW one for Invardia's multi-tenant app "Invardia Install" (scope Install.Package), never the ARM token. EPS signs in over
+# REST in the browser and never uses az, so it goes straight to the rule's step b (Invardia confirmed this meets the rule): one
+# browser sign-in for the scope; on AADSTS65001 (consent required) / AADSTS500011 (the app is not in the tenant yet) ONE more
+# sign-in that asks for consent; still refused = stop, with the admin-consent link. SHIPPED OFF: the switch turns on only
+# after Invardia confirms the first-install flow live; until then the ARM token as before.
+$script:EpsInstallPackageAppId = 'caf42977-dbbe-46d1-8a1b-11bdce2699b1'
+$script:EpsInstallNarrowToken = $false   # INSTALL-1 point 6 switch: OFF until Invardia confirms the first-install flow
+function Get-EpsInstallPackageScope { "api://$($script:EpsInstallPackageAppId)/Install.Package" }
+function Get-EpsInstallConsentLink { param([Parameter(Mandatory)][string]$Tenant) "https://login.microsoftonline.com/$Tenant/adminconsent?client_id=$($script:EpsInstallPackageAppId)" }
+function Get-EpsInstallPackageToken {
+    # steps b + c: -SignIn { param($tenant, $scope, $prompt) } (default: the browser sign-in below); returns the token or throws
+    # the plain-words consent stop (marked 'INSTALL-CONSENT:') with the admin-consent link
+    param([Parameter(Mandatory)][string]$Tenant, [scriptblock]$SignIn)
+    if (-not $SignIn) { $SignIn = { param($t, $s, $pr) Get-EpsProSignInToken -Tenant $t -Scope $s -Prompt $pr } }
+    $scope = Get-EpsInstallPackageScope
+    $first = ''
+    try { return "$(& $SignIn $Tenant $scope 'select_account')" } catch { $first = "$($_.Exception.Message)" }
+    if ($first -notmatch 'AADSTS(65001|500011)\b') { throw $first }
+    Write-Host "Invardia Install is not approved in tenant $Tenant yet - sign in once more and approve it when asked." -ForegroundColor Yellow
+    $second = ''
+    try { return "$(& $SignIn $Tenant $scope 'consent')" } catch { $second = "$($_.Exception.Message)" }
+    if ($second -notmatch 'AADSTS(65001|500011)\b') { throw $second }
+    throw "INSTALL-CONSENT: an administrator of tenant $Tenant must approve ""Invardia Install"" once (it lets this installer download Entra Policy Suite Pro for your tenant, nothing else): $(Get-EpsInstallConsentLink -Tenant $Tenant) - then run the same two lines again."
+}
 function Get-EpsProSignInToken {
-    param([Parameter(Mandatory)][string]$Tenant)
+    param([Parameter(Mandatory)][string]$Tenant, [string]$Scope = 'https://management.azure.com/.default', [ValidateSet('select_account', 'consent')][string]$Prompt = 'select_account')
     $cid = '04b07795-8ddb-461a-bbee-02f9e1bf7b46'   # Microsoft Azure CLI (first-party public client), used over REST
-    $scope = 'https://management.azure.com/.default offline_access openid profile'
+    $scope = "$Scope offline_access openid profile"
     $verifier = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(48)).TrimEnd('=').Replace('+', '-').Replace('/', '_')
     $challenge = [Convert]::ToBase64String([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($verifier))).TrimEnd('=').Replace('+', '-').Replace('/', '_')
     $state = [guid]::NewGuid().ToString('N')
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $listener.Start()
     try {
         $redirect = "http://localhost:$(([Net.IPEndPoint]$listener.LocalEndpoint).Port)/"
-        $url = "https://login.microsoftonline.com/$Tenant/oauth2/v2.0/authorize?client_id=$cid&response_type=code&response_mode=query&redirect_uri=$([uri]::EscapeDataString($redirect))&scope=$([uri]::EscapeDataString($scope))&state=$state&code_challenge=$challenge&code_challenge_method=S256&prompt=select_account"
+        $url = "https://login.microsoftonline.com/$Tenant/oauth2/v2.0/authorize?client_id=$cid&response_type=code&response_mode=query&redirect_uri=$([uri]::EscapeDataString($redirect))&scope=$([uri]::EscapeDataString($scope))&state=$state&code_challenge=$challenge&code_challenge_method=S256&prompt=$Prompt"
         Write-Host "Sign in as an administrator of tenant $Tenant (Entra Policy Suite Pro is downloaded from Invardia for that tenant): $url" -ForegroundColor Yellow
         if ($env:EPS_SIGNIN_BROWSER -ne 'none') { try { Start-Process $url -WhatIf:$false } catch { } }
         $task = $listener.AcceptTcpClientAsync(); if (-not $task.Wait(300000)) { throw 'no sign-in within 5 minutes' }
@@ -123,9 +148,12 @@ function Get-EpsProSignInToken {
             $stream.Write($bytes, 0, $bytes.Length); $stream.Flush()
         } finally { $client.Dispose() }
     } finally { $listener.Stop() }
-    if ($kv.state -ne $state -or -not $kv.code) { throw "the sign-in did not complete $($kv.error)" }
-    $r = Invoke-RestMethod -Method POST -Uri "https://login.microsoftonline.com/$Tenant/oauth2/v2.0/token" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 60 -Body @{
-        client_id = $cid; grant_type = 'authorization_code'; code = $kv.code; redirect_uri = $redirect; code_verifier = $verifier; scope = $scope }
+    # the error's description carries the AADSTS code (65001 / 500011 decide the narrow token's one retry)
+    if ($kv.state -ne $state -or -not $kv.code) { throw "the sign-in did not complete $($kv.error) $(("$($kv.error_description)" -split "`n")[0])".TrimEnd() }
+    $r = try { Invoke-RestMethod -Method POST -Uri "https://login.microsoftonline.com/$Tenant/oauth2/v2.0/token" -ContentType 'application/x-www-form-urlencoded' -TimeoutSec 60 -Body @{
+        client_id = $cid; grant_type = 'authorization_code'; code = $kv.code; redirect_uri = $redirect; code_verifier = $verifier; scope = $scope } } catch {
+        $d = ''; try { $d = "$(("$($_.ErrorDetails.Message)" | ConvertFrom-Json).error_description)" } catch { }
+        throw "the sign-in did not complete $((("$d") -split "`n")[0])".TrimEnd() }
     $p = "$($r.access_token)".Split('.')[1].Replace('-', '+').Replace('_', '/'); while ($p.Length % 4) { $p += '=' }
     if ("$(([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) | ConvertFrom-Json).tid)".ToLowerInvariant() -ne $Tenant) { throw "you signed in to another tenant than $Tenant" }
     "$($r.access_token)"
@@ -140,7 +168,8 @@ function ConvertFrom-EpsProPackageAnswer {
               if (-not "$($o.manifestB64)".Trim()) { return @{ ok = $false; reason = 'Invardia answered, but without a signed package' } }
               return @{ ok = $true; response = [pscustomobject]@{ manifestB64 = "$($o.manifestB64)"; signature = "$($o.signature)"; keyId = "$($o.keyId)"; downloadUrl = "$($o.downloadUrl)" }; reason = '' } }
         204 { return @{ ok = $false; reason = "Invardia has no Entra Policy Suite Pro release for ring $Ring yet" } }
-        401 { return @{ ok = $false; reason = "Invardia refused the sign-in$w - sign in with an administrator account of the tenant you install into" } }
+        401 { if ("$($Body.error)$($Body.reason)" -match 'notSignedIn' -and -not $script:EpsInstallNarrowToken) { return @{ ok = $false; reason = 'Invardia no longer accepts the sign-in of this installer - it needs updating: download Start-EpsInstall.ps1 again and run the same two lines' } }
+              return @{ ok = $false; reason = "Invardia refused the sign-in$w - sign in with an administrator account of the tenant you install into" } }
         403 { return @{ ok = $false; reason = "Invardia refused the download for this tenant$w" } }
         404 { return @{ ok = $false; reason = "Invardia has no Entra Policy Suite Pro package for this tenant and ring $Ring$w" } }
         0   { return @{ ok = $false; reason = "Invardia could not be reached$(if ("$ErrorText".Trim()) { " ($("$ErrorText".Trim()))" })" } }
@@ -152,9 +181,9 @@ function Get-EpsProPackage {
     param([Parameter(Mandatory)][string]$Tenant, [int]$Ring = 3, [string]$WantVersion = '', [scriptblock]$GetToken, [scriptblock]$Http, [Parameter(Mandatory)][scriptblock]$Fetch,
           [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys, [string]$TempRoot = ([IO.Path]::GetTempPath()))
     $t = "$Tenant".Trim().ToLowerInvariant()
-    if (-not $GetToken) { $GetToken = { param($x) Get-EpsProSignInToken -Tenant $x } }
+    if (-not $GetToken) { $GetToken = if ($script:EpsInstallNarrowToken) { { param($x) Get-EpsInstallPackageToken -Tenant $x } } else { { param($x) Get-EpsProSignInToken -Tenant $x } } }
     if (-not $Http) { $Http = { param($u, $k) try { $r = Invoke-WebRequest -Uri $u -Headers @{ Authorization = "Bearer $k"; 'User-Agent' = 'EntraPolicySuite-install' } -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop; @{ status = [int]$r.StatusCode; body = $(if ("$($r.Content)".Trim()) { "$($r.Content)" | ConvertFrom-Json }) } } catch { $c = 0; try { $c = [int]$_.Exception.Response.StatusCode } catch { }; $b = $null; try { $b = "$($_.ErrorDetails.Message)" | ConvertFrom-Json } catch { }; @{ status = $c; body = $b; error = 'the request failed' } } } }
-    $tok = ''; try { $tok = "$(& $GetToken $t)" } catch { return @{ ok = $false; reason = "the sign-in for the download did not complete ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+    $tok = ''; try { $tok = "$(& $GetToken $t)" } catch { $em = "$($_.Exception.Message)"; if ($em.StartsWith('INSTALL-CONSENT: ')) { return @{ ok = $false; reason = $em.Substring(17); consentLink = (Get-EpsInstallConsentLink -Tenant $t) } }; return @{ ok = $false; reason = "the sign-in for the download did not complete ($((($em) -split "`n")[0]))" } }
     if (-not $tok.Trim()) { return @{ ok = $false; reason = 'the sign-in for the download did not complete' } }
     $a = $null; try { $a = & $Http "$($script:EpsProBase)/api/install/$($script:EpsProProduct)/package?ring=$Ring&tenantId=$t" $tok } catch { $a = @{ status = 0; error = 'the request failed' } }
     $p = ConvertFrom-EpsProPackageAnswer -Status ([int]$a.status) -Body $a.body -ErrorText "$($a.error)" -Ring $Ring
@@ -366,7 +395,104 @@ function Test-InvardiaArchiveFile {
     return @{ ok = $true; bytes = $len; reason = '' }
 }
 # <<< INLINE <<<
+# >>> SCRIPT-LOG engine/_shared/EPS-ScriptLog.ps1 (SECURITY-PACK-1, the shared local log helper, byte for byte; a test keeps it equal) >>>
+# SECURITY-PACK-1 (framework §12.10 point 11, "Transcript"; 2.1.142): every script a person runs writes a LOCAL log of what it
+# did and prints where it is, so the change can be audited afterwards. ONE shared helper, no module: each published script
+# loads it (Start-EpsInstall.ps1 carries it inline, byte for byte - a test keeps the two equal).
+#  - The log: <local app data>/Entra Policy Suite/logs/<script>-<UTC time>-<process id>.log (EPS_LOG_DIR overrides the folder).
+#  - What it holds: the script, the version, the time, who ran it on which machine, its parameters (any value whose name says
+#    key, password, credential or token, any secure string or credential object: replaced by <hidden>), then every line the
+#    script and the scripts it calls print (Write-Host, Write-Warning), each with its UTC time.
+#  - Never a secret: the hidden values above are also cut from every printed line, and so is anything shaped like a
+#    sign-in token.
+#  - One log per run: a script another logged script calls writes into the caller's log. The capture lives only as long as
+#    the script runs (the two commands it wraps are functions in the script's own scope), so nothing is left behind in the
+#    console it was started from.
+#  - A log that cannot be written never stops the script: one yellow line says so and the run goes on.
+function Start-EpsScriptLog {
+    param([Parameter(Mandatory)][string]$Name, [System.Collections.IDictionary]$Parameters = @{}, [switch]$Quiet)
+    $shown = [ordered]@{}; $hide = [System.Collections.Generic.List[string]]::new()
+    foreach ($k in @($Parameters.Keys | Sort-Object)) {
+        $v = $Parameters[$k]
+        $byName = "$k" -match '(?i)key|password|secret|credential|token|connectionstring'
+        if ($byName -or ("$v" -match '(?i)(password|pwd|sharedaccesskey|accountkey|sig)=') -or $v -is [securestring] -or $v -is [pscredential]) {
+            # 2.1.145: hidden in every later line as on the parameters line - each item of a string[]; a short value only when
+            # its parameter's name says it is secret (a short value found by its shape alone would cut ordinary words); two values
+            # that differ only in case are two values (the list and the replace below are both case-sensitive)
+            $shown[$k] = '<hidden>'; foreach ($i in @($v)) { if ($i -is [string] -and $i.Length -and ($byName -or $i.Length -ge 6) -and -not $hide.Contains($i)) { $hide.Add($i) } }
+        } elseif ($v -is [scriptblock]) { $shown[$k] = '<script block>' }
+        elseif ($v -is [System.Management.Automation.SwitchParameter]) { $shown[$k] = [bool]$v }
+        else { $shown[$k] = (@($v) | ForEach-Object { "$_" }) -join ', ' }
+    }
+    $parent = Get-Variable -Name EpsScriptLogFile -ValueOnly -ErrorAction SilentlyContinue
+    if ($parent -and (Test-Path -LiteralPath $parent -PathType Leaf)) {
+        # 2.1.145: the called script ADDS its hidden values to the caller's (read through the scopes) - in its own script scope, so
+        # the caller's list is as before once it ends; never a list of its own only, that would show the caller's values meanwhile
+        $ph = @(Get-Variable -Name EpsScriptLogHidden -ValueOnly -ErrorAction SilentlyContinue); $all = [System.Collections.Generic.List[string]]::new()
+        foreach ($h in @(@($ph | ForEach-Object { $_ }) + @($hide))) { if ($h -and -not $all.Contains("$h")) { $all.Add("$h") } }
+        $script:EpsScriptLogHidden = @($all)
+        Add-EpsScriptLogLine -Text "== $Name started by the script above; parameters: $(($shown.Keys | ForEach-Object { "-$_ $($shown[$_])" }) -join ' ')"
+        return $parent
+    }
+    $dir = if ("$env:EPS_LOG_DIR".Trim()) { "$env:EPS_LOG_DIR".Trim() } else {
+        $base = [Environment]::GetFolderPath('LocalApplicationData'); if (-not $base) { $base = [IO.Path]::GetTempPath() }
+        Join-Path (Join-Path $base 'Entra Policy Suite') 'logs' }
+    $file = Join-Path $dir ('{0}-{1}-{2}.log' -f ($Name -replace '[^A-Za-z0-9_.-]', '_'), [datetime]::UtcNow.ToString('yyyyMMdd-HHmmss'), $PID)
+    try {
+        [void][IO.Directory]::CreateDirectory($dir)
+        $ver = ''; $vf = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION'   # the release root (engine/_shared or tools/setup -> ..\..)
+        if (Test-Path -LiteralPath $vf -PathType Leaf) { $ver = ([IO.File]::ReadAllText((Resolve-Path -LiteralPath $vf).ProviderPath)).Trim() }
+        $who = "$([Environment]::UserName)"; if ([Environment]::UserDomainName) { $who = "$([Environment]::UserDomainName)\$who" }
+        $head = @("Entra Policy Suite - $Name$(if ($ver) { " $ver" })", "Started (UTC): $([datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm:ss'))",
+            "Run by: $who on $([Environment]::MachineName) (PowerShell $($PSVersionTable.PSVersion))",
+            "Parameters: $(if ($shown.Count) { ($shown.Keys | ForEach-Object { "-$_ $($shown[$_])" }) -join ' ' } else { '(none)' })", '')
+        [IO.File]::WriteAllLines($file, [string[]]$head, [Text.UTF8Encoding]::new($false))
+    } catch {
+        Microsoft.PowerShell.Utility\Write-Host "No local log of this run could be written ($((("$($_.Exception.Message)") -split "`n")[0])) - the run goes on." -ForegroundColor Yellow
+        return ''
+    }
+    $script:EpsScriptLogFile = $file; $script:EpsScriptLogHidden = @($hide)
+    # the two capture functions, in the calling script's own scope (gone when the script ends)
+    ${function:script:Write-Host} = ${function:Write-EpsScriptLogHost}
+    ${function:script:Write-Warning} = ${function:Write-EpsScriptLogWarning}
+    if (-not $Quiet) { Microsoft.PowerShell.Utility\Write-Host "Log of this run: $file" }
+    $file
+}
+function Add-EpsScriptLogLine {
+    param([string]$Text)
+    $f = Get-Variable -Name EpsScriptLogFile -ValueOnly -ErrorAction SilentlyContinue
+    if (-not $f) { return }
+    $t = "$Text"
+    # review 2.1.142: Get-Variable -ValueOnly hands the list on as ONE object - taken into a variable first, so each hidden value is
+    # replaced on its own (with several, "$h" was the whole list joined and nothing was hidden)
+    $hl = Get-Variable -Name EpsScriptLogHidden -ValueOnly -ErrorAction SilentlyContinue
+    # 2.1.145: the longest first - a short value inside a longer one would cut it and leave the rest readable. Each is replaced by a
+    # character no text holds, and that one by <hidden> at the end, so a short value never matches inside the word <hidden>
+    foreach ($h in @($hl | Where-Object { $_ } | Sort-Object { "$_".Length } -Descending)) { $t = $t.Replace("$h", "`0") }
+    $t = $t.Replace("`0", '<hidden>')
+    $t = [regex]::Replace($t, 'eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*', '<hidden>')
+    try { [IO.File]::AppendAllText($f, "$([datetime]::UtcNow.ToString('HH:mm:ss')) $t$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false)) } catch { }
+}
+function Write-EpsScriptLogHost {
+    [CmdletBinding()]
+    param([Parameter(Position = 0, ValueFromPipeline = $true, ValueFromRemainingArguments = $true)][object]$Object, [switch]$NoNewline, [object]$Separator,
+        [System.ConsoleColor]$ForegroundColor, [System.ConsoleColor]$BackgroundColor)
+    process {
+        Add-EpsScriptLogLine -Text ((@($Object) | ForEach-Object { "$_" }) -join $(if ($null -ne $Separator) { "$Separator" } else { ' ' }))
+        Microsoft.PowerShell.Utility\Write-Host @PSBoundParameters
+    }
+}
+function Write-EpsScriptLogWarning {
+    [CmdletBinding()]
+    param([Parameter(Position = 0, ValueFromPipeline = $true, Mandatory = $true)][AllowEmptyString()][string]$Message)
+    process {
+        Add-EpsScriptLogLine -Text "WARNING: $Message"
+        Microsoft.PowerShell.Utility\Write-Warning @PSBoundParameters
+    }
+}
+# <<< SCRIPT-LOG <<<
 Write-Host $(if ($script:EpsInstallChannel -eq 'pro') { 'Entra Policy Suite Pro: the signed Pro package from Invardia. Documentation: https://invardia.com/docs/eps/scripts/Start-EpsInstall' } else { 'Documentation: https://invardia.com/docs/eps/scripts/Start-EpsInstall' })   # INS-05 (2.0.97): the Pro copy names its own source; SCRIPT-DOC-1: both print its documentation page
+[void](Start-EpsScriptLog -Name 'Start-EpsInstall' -Parameters $PSBoundParameters -Quiet:$Quiet)   # SECURITY-PACK-1 (2.1.142): a local log of this run (the installer it starts writes into the same log), its path printed
 # -WhatIf is for the INSTALLER (its plan, nothing changed in Azure); the download, the check and the unpack into a temp
 # folder are real, or there is nothing to run (2026-10-30: the preference reached New-Item / Copy-Item and nothing was
 # downloaded)

@@ -42,6 +42,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Set-EpsApiAuth'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Set-EpsApiAuth' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-InstallWeb') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 # CLOSED (owner 2026-11-16): the API for applications is switched off in this release - nothing is set up or changed

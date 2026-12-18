@@ -108,7 +108,7 @@
       "name": "SupportAccess",
       "required": false,
       "default": "troubleshoot",
-      "help": "the Support app's starting level: troubleshoot (read only), setup (read, plus admin only during an open support session), or none"
+      "help": "the Support app's starting level: none, troubleshoot or setup. In the installation's database, troubleshoot and setup read; none takes the app's access to the database away. At level Setup, an open support session or an active support ticket makes the Support app database admin. Entra Policy Suite closes this access after 8 hours at the latest. While a ticket is active, it opens the access again by itself, after a pause. A ticket is active until 24 hours after its last change; a message from Invardia counts too. What the app can do outside the database is in the security review pack, chapter 5."
     },
     {
       "name": "Resume",

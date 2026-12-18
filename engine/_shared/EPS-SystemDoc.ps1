@@ -41,6 +41,11 @@ $script:EpsSystemDocReads = @(
     @{ Part = 'permissions.directoryRole'; Read = 'Graph GET roleManagement/directory/roleAssignments?$filter=principalId eq <id>'; Right = 'Graph RoleManagement.Read.Directory'; By = 'id-eps-engine' }
     @{ Part = 'permissions.group'; Read = 'Graph GET servicePrincipals/<id>/memberOf'; Right = 'Graph GroupMember.Read.All'; By = 'id-eps-engine, id-eps-updater' }
     @{ Part = 'summary / features / change history / findings'; Read = 'SQL SELECT eps.Setting, eps.UplinkState, eps.SchemaVersion, eps.AuditEvent, eps.Run, eps.License'; Right = 'SQL SELECT (eps_engine / eps_web, sql/eps-grants.json)'; By = 'id-eps-engine' }
+    # 2.1.142 ENV-REPORT-1 part 3 + 5: the rest of the solution's identities and every feature from the catalog - no new right
+    @{ Part = 'identities.appRegistration'; Read = 'ARM GET ca-eps-web (its EPS_WEB_CLIENT_ID); Graph GET servicePrincipals(appId=<client id>)'; Right = 'Contributor on <rg> (read); Graph Application.Read.All'; By = 'id-eps-updater' }
+    @{ Part = 'identities.sqlAdmins'; Read = 'ARM GET the SQL server (properties.administrators: the Microsoft Entra admin group, name + object id)'; Right = 'Contributor on <rg> (read)'; By = 'id-eps-updater' }
+    @{ Part = 'identities.breakGlass / mailSender'; Read = 'SQL SELECT eps.BreakGlassAccount (+ the object id from eps.TgtObject), eps.Setting Mail.Sender'; Right = 'SQL SELECT (the SQL admin group)'; By = 'id-eps-updater' }
+    @{ Part = 'features.defaults'; Read = 'the shipped settings catalog (engine/settings/catalog.json): each feature''s default'; Right = 'none (a file of the image)'; By = 'id-eps-updater' }
 )
 # reads NOT made (no declared identity holds a read-only right for them) - a decision, never a gap row
 $script:EpsSystemDocNotRead = @(
@@ -63,6 +68,10 @@ function Get-EpsSystemDocDeclared {
     # the app registration (sign-in) and the SQL admin group are the solution's own too (DOC-RIGHTS-1 point 1)
     $ids.Add(@{ Name = 'Entra Policy Suite'; Role = 'app'; Kind = 'appRegistration'; Rights = @() })
     $ids.Add(@{ Name = 'grp-eps-sql-admins'; Role = 'sqlAdmins'; Kind = 'group'; Rights = @() })
+    # 2.1.142 ENV-REPORT-1 part 3 (the identities it names: "break-glass account ... mail sender"): the break-glass accounts the
+    # install keeps (Settings > Break-glass) and the mailbox it sends from - matched by their role, held rights none
+    $ids.Add(@{ Name = 'break-glass account'; Role = 'breakGlass'; Kind = 'breakGlassAccount'; Rights = @() })
+    $ids.Add(@{ Name = 'mail sender'; Role = 'mailSender'; Kind = 'mailbox'; Rights = @() })
     if ($j.invardiaSupportApp) {
         $ids.Add(@{ Name = 'Invardia Support app'; Role = 'support-app'; Kind = 'servicePrincipal'
                     Rights = @(@($j.invardiaSupportApp.rights) | Where-Object { $_ -and -not $_.external } | ForEach-Object { & $row $_ }) })
@@ -189,13 +198,18 @@ function New-EpsSystemDocument {
     $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $perm = @($perm | Sort-Object { $_.identity }, { $_.kind }, { $_.right } | Where-Object { $seen.Add("$($_.identity)|$($_.kind)|$($_.right)|$($_.scope)") })
     # 5 features - what is on / off, and the settings that change security behaviour (names only for anything secret)
+    # 2.1.142 ENV-REPORT-1 part 5: every feature of the settings catalog (Facts.SettingDefaults = key -> its default), ALSO one that
+    # was never saved (it runs at its default - on by default is on); source = saved | default
     $features = @()
     if ($Facts.Settings) {
-        $features = @(foreach ($k in @($Facts.Settings.Keys) | Sort-Object) {
+        $defs = if ($Facts.SettingDefaults -is [System.Collections.IDictionary]) { $Facts.SettingDefaults } else { @{} }
+        $allKeys = @(@($Facts.Settings.Keys) + @($defs.Keys) | Sort-Object -Unique)
+        $features = @(foreach ($k in $allKeys) {
             if ($k -notmatch '(?i)(\.Enabled$|\.Mode$|Guard|Approval|Apply|Network|Ring$)') { continue }
-            $v = $Facts.Settings[$k]
+            $saved = $Facts.Settings.Contains($k)
+            $v = if ($saved) { $Facts.Settings[$k] } else { $defs[$k] }
             $secret = $k -match '(?i)(secret|password|key|token|connection)'
-            [ordered]@{ name = $k; value = $(if ($secret) { if ("$v".Trim()) { 'set' } else { 'not set' } } else { "$v" }); state = $(if ($k -match '\.Enabled$') { if ("$v" -match '^(?i)(true|1|on|yes)$') { 'on' } else { 'off' } } else { '' }) }
+            [ordered]@{ name = $k; value = $(if ($secret) { if ("$v".Trim()) { 'set' } else { 'not set' } } else { "$v" }); state = $(if ($k -match '\.Enabled$') { if ("$v" -match '^(?i)(true|1|on|yes)$') { 'on' } else { 'off' } } else { '' }); source = $(if ($saved) { 'saved' } else { 'default' }) }
         })
     }
     # 6 data flows
@@ -258,7 +272,7 @@ function ConvertTo-EpsSystemDocHtml {
     }
     if ($p.Contains('identities')) { $sections.Add(@{ Id = 'identities'; Title = '3. Identities'; Body = (& $table @('Name', 'Kind', 'Object id', 'Client id') @($p.identities | ForEach-Object { , @($_.name, $_.kind, $_.objectId, $_.clientId) })) }) }
     if ($p.Contains('permissions')) { $sections.Add(@{ Id = 'permissions'; Title = '4. Permissions per identity'; Body = (& $table @('Identity', 'Kind', 'Right', 'Scope', 'Why') @($p.permissions | ForEach-Object { , @($_.identity, $_.kind, $_.right, $_.scope, $_.why) })) }) }
-    if ($p.Contains('features')) { $sections.Add(@{ Id = 'features'; Title = '5. Features'; Body = (& $table @('Setting', 'Value', 'State') @($p.features | ForEach-Object { , @($_.name, $_.value, $_.state) })) }) }
+    if ($p.Contains('features')) { $sections.Add(@{ Id = 'features'; Title = '5. Features'; Body = (& $table @('Setting', 'Value', 'State', 'Set') @($p.features | ForEach-Object { , @($_.name, $_.value, $_.state, $(if ("$($_.source)" -eq 'default') { 'default (never saved)' } else { 'saved' })) })) }) }
     $flowSvg = New-EpsSystemDocFlowSvg -Flows @($p.dataFlows | Where-Object { $_.on })
     $sections.Add(@{ Id = 'flows'; Title = '6. Data flows'; Body = $flowSvg + (& $table @('From', 'To', 'Protocol', 'Direction', 'Authentication', 'Data') @($p.dataFlows | Where-Object { $_.on } | ForEach-Object { , @($_.from, $_.to, $_.protocol, $_.direction, $_.auth, $_.data) })) })
     if ($p.Contains('changeHistory')) {
@@ -335,8 +349,9 @@ function Read-EpsSystemDocFacts {
         @{ Facts = <for New-EpsSystemDocument>; Unread = @( @{ Part; Reason } ) }
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$SubscriptionId = '', [string]$ResourceGroup = '', [string]$TenantId = '',
-          [string]$SupportAppObjectId = '')
+          [string]$SupportAppObjectId = '', [string]$SettingsCatalogPath = (Join-Path (Split-Path -Parent $PSScriptRoot) 'settings\catalog.json'))
     $facts = @{}; $unread = [System.Collections.Generic.List[object]]::new()
+    $sqlAdmin = $null; $webClientId = ''   # 2.1.142 ENV-REPORT-1 part 3: read from the SQL server and the web app below (ARM GET)
     $why = { param($er) ((("$($er.Exception.Message)") -split "`n")[0]) }
     $sel = { param($q) @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $q) }
     $one = { param($q) try { $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query $q; if ($null -eq $v -or $v -is [DBNull]) { '' } else { "$v" } } catch { '' } }
@@ -350,6 +365,13 @@ function Read-EpsSystemDocFacts {
         $facts.ExchangeOn = @('UserTagging.Enabled', 'IdentityReport.Enabled' | Where-Object { "$($settings[$_])" -notmatch '^(?i)false$' }).Count -gt 0
         $facts.UplinkOff = "$($settings['Uplink.Enabled'])" -match '^(?i)false$'
     } catch { $unread.Add(@{ Part = 'features'; Reason = (& $why $_) }) }
+    # 2.1.142 ENV-REPORT-1 part 5: the catalog's defaults (the shipped engine/settings/catalog.json) - a feature never saved runs at
+    # its default and is listed with it; the catalog not readable = only the saved ones (named)
+    try {
+        $sdef = @{}
+        foreach ($s in @((Get-Content -LiteralPath $SettingsCatalogPath -Raw | ConvertFrom-Json).settings)) { if ($s -and "$($s.key)" -and $s.active -ne $false) { $sdef["$($s.key)"] = "$($s.default)" } }
+        $facts.SettingDefaults = $sdef
+    } catch { $unread.Add(@{ Part = 'features.defaults'; Reason = (& $why $_) }) }
     $env = & $one "SELECT Value FROM eps.UplinkState WHERE Name = N'environment'"
     if ($env) { try { $ej = $env | ConvertFrom-Json; $sum.Environment = "$($ej.handle)"; $sum.Customer = "$($ej.company)$(if (-not $ej.company) { $ej.displayName })"; $sum.Ring = "$($ej.ring)" } catch { } }
     $hc = & $one "SELECT Value FROM eps.Setting WHERE Name = N'update-head-check'"
@@ -388,7 +410,14 @@ function Read-EpsSystemDocFacts {
                         if ("$($r.type)" -match 'containerApps') {
                             $ig = $d.properties.configuration.ingress
                             if ($ig) { $pub = [bool]$ig.external; $ing = "$($ig.fqdn)"; $ipr = (@($ig.ipSecurityRestrictions) | Where-Object { $_ } | ForEach-Object { "$($_.action) $($_.ipAddressRange)" }) -join ', ' } else { $ing = 'none (no ingress)' }
+                            # 2.1.142: the app registration the web app signs people in with - its client id as the running app carries it
+                            $wc = @(@($d.properties.template.containers) | ForEach-Object { @($_.env) } | Where-Object { "$($_.name)" -eq 'EPS_WEB_CLIENT_ID' -and "$($_.value)" -match '^[0-9a-fA-F-]{36}$' } | ForEach-Object { "$($_.value)" })
+                            if ($wc.Count -and -not $webClientId) { $webClientId = $wc[0].ToLowerInvariant() }
                         } else { $pub = "$($d.properties.publicNetworkAccess)" -notmatch '^(?i)disabled$' }
+                        # 2.1.142: the SQL server's Microsoft Entra admin = the install's SQL admin group (name + object id)
+                        if ("$($r.type)" -match '(?i)Sql/servers$' -and $d.properties.administrators -and "$($d.properties.administrators.login)") {
+                            $sqlAdmin = @{ Name = "$($d.properties.administrators.login)"; ObjectId = "$($d.properties.administrators.sid)"; Kind = $(if ("$($d.properties.administrators.principalType)" -eq 'Group') { 'group' } else { "$($d.properties.administrators.principalType)".ToLowerInvariant() }); Role = 'sqlAdmins' }
+                        }
                     } catch { }
                 }
                 @{ Name = "$($r.name)"; Type = "$($r.type)"; Location = "$($r.location)"; PublicNetwork = $pub; Ingress = $ing; IpRestrictions = $ipr }
@@ -399,6 +428,17 @@ function Read-EpsSystemDocFacts {
                 try { $d = Invoke-EpsArm -Method GET -Path "$($u.id)" -ApiVersion '2023-01-31'; $ids.Add(@{ Name = "$($u.name)"; ObjectId = "$($d.properties.principalId)"; ClientId = "$($d.properties.clientId)"; Kind = 'managedIdentity' }); $principals["$($d.properties.principalId)"] = "$($u.name)" } catch { }
             }
             if ($SupportAppObjectId) { $ids.Add(@{ Name = 'Invardia Support app'; ObjectId = $SupportAppObjectId; Kind = 'servicePrincipal'; Role = 'support-app' }); $principals[$SupportAppObjectId] = 'Invardia Support app' }
+            # 2.1.142 ENV-REPORT-1 part 3: the app registration (its client id from the running web app; its name and object id by
+            # one Graph GET of its service principal - not readable = the client id alone, named) and the SQL admin group
+            if ($webClientId) {
+                $app = @{ Name = 'Entra Policy Suite'; ClientId = $webClientId; Kind = 'appRegistration'; Role = 'app' }
+                try {
+                    $sp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals(appId='$webClientId')?`$select=id,displayName")[0]
+                    if ($sp -and "$($sp.id)") { $app.ObjectId = "$($sp.id)"; if ("$($sp.displayName)".Trim()) { $app.Name = "$($sp.displayName)".Trim() } }
+                } catch { $unread.Add(@{ Part = 'identities.appRegistration'; Reason = (& $why $_) }) }
+                $ids.Add($app)
+            }
+            if ($sqlAdmin) { $ids.Add($sqlAdmin) }
             $facts.Identities = @($ids)
         } catch { $unread.Add(@{ Part = 'architecture'; Reason = (& $why $_) }) }
         if ($facts.ContainsKey('Identities')) {
@@ -436,6 +476,21 @@ function Read-EpsSystemDocFacts {
             $facts.Held = @($held)
         }
     } else { $unread.Add(@{ Part = 'architecture'; Reason = 'no subscription / resource group given' }) }
+    # 2.1.142 ENV-REPORT-1 part 3: the identities the install keeps in its own database - the mailbox it sends from (Mail.Sender,
+    # while mail is on) and each enabled break-glass account (its sign-in name, and its object id from the directory copy the
+    # engine keeps, eps.TgtObject - not there = the name alone; the update job holds no Graph user read, so no Graph call).
+    # Added to the identities read above, or the part on their own when ARM could not be read.
+    $own = [System.Collections.Generic.List[object]]::new()
+    if ($facts.Settings -and "$($facts.Settings['Mail.Mode'])" -notin '', 'none' -and "$($facts.Settings['Mail.Sender'])".Trim()) {
+        $own.Add(@{ Name = "$($facts.Settings['Mail.Sender'])".Trim(); Kind = 'mailbox'; Role = 'mailSender' })
+    }
+    try {
+        foreach ($b in & $sel "SELECT b.UserPrincipalName, (SELECT TOP (1) LOWER(CONVERT(NVARCHAR(36), o.ObjectId)) FROM eps.TgtObject o WHERE o.ObjectType = N'user' AND o.Deleted = 0 AND JSON_VALUE(o.AttrJson, '`$.userPrincipalName') = b.UserPrincipalName) AS ObjectId FROM eps.BreakGlassAccount b WHERE b.Enabled = 1 ORDER BY b.UserPrincipalName") {
+            $upn = "$($b.UserPrincipalName)".Trim(); if (-not $upn) { continue }
+            $own.Add(@{ Name = $upn; ObjectId = $(if ($b.ObjectId -is [DBNull]) { '' } else { "$($b.ObjectId)" }); Kind = 'breakGlassAccount'; Role = 'breakGlass' })
+        }
+    } catch { $unread.Add(@{ Part = 'identities.breakGlass'; Reason = (& $why $_) }) }
+    if ($own.Count) { $facts.Identities = @(@($facts.Identities | Where-Object { $_ }) + @($own)) }
     $facts.Summary = $sum
     @{ Facts = $facts; Unread = @($unread) }
 }

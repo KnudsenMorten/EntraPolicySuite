@@ -24,7 +24,7 @@
     {
       "target": "Azure",
       "action": "create",
-      "object": "resource group (default rg-eps) with: 5 user-assigned managed identities (id-eps-engine - also the scheduler, id-eps-web, id-eps-dbinit - the database setup job, id-eps-updater - the update job's apply, id-eps-support-read - the support query job), Log Analytics workspace log-eps, container registry acreps<suffix> (Basic), Azure SQL server sql-eps-<suffix> (Entra-only, the group grp-eps-sql-admins as admin) + database eps (S1, 250 GB), Container Apps environment cae-eps, jobs caj-eps-engine (every 5 min) + one job per work job, each started from its own queue (caj-eps-usertag, caj-eps-devicetag, ..., caj-eps-uplink - the Invardia support link every 4 h), and the database setup job caj-eps-dbinit (started by the install only)",
+      "object": "resource group (default rg-eps) with: 5 user-assigned managed identities (id-eps-engine - also the scheduler, id-eps-web, id-eps-dbinit - the database setup job, id-eps-updater - the update job's apply, id-eps-support-read - the support query job), Log Analytics workspace log-eps, container registry acreps<suffix> (Basic), Azure SQL server sql-eps-<suffix> (Entra-only, the group grp-eps-sql-admins as admin) + database eps (S1, 250 GB), Container Apps environment, the engine job (every 5 min) + one job per work job, each started from its own queue (user tagging, device tagging, ..., the support link job - the Invardia support link every 4 h), and the database setup job (started by the install only); the jobs' names are in the naming table of the install guide",
       "scope": "the resource group",
       "why": "where Entra Policy Suite runs",
       "undo": "delete the resource group"
@@ -40,7 +40,7 @@
     {
       "target": "Entra",
       "action": "create",
-      "object": "the security group grp-eps-sql-admins (found, else created; or your own group with -SqlAdminGroupId) with id-eps-dbinit as its member, read back - the SQL server's Entra admin. An existing server keeps the admin it has; a group admin gets id-eps-dbinit added",
+      "object": "the security group grp-eps-sql-admins (found, else created; or your own group with -SqlAdminGroupId) with id-eps-dbinit as its member, read back - the SQL server's Entra admin. An existing server keeps the admin it has; a group admin gets id-eps-dbinit added. The Invardia Support app is never put in the group: setup stops when it has access to it",
       "permission": "-",
       "scope": "the tenant",
       "why": "no person needs database admin rights: the schema, roles and users are made by the database setup job as its own identity",
@@ -67,7 +67,7 @@
     {
       "target": "Entra",
       "action": "create",
-      "object": "only with -ReplaceSqlAdminGroup: the SQL admin group when it is not role-assignable - renamed '<name>-old' and kept, a new role-assignable grp-eps-sql-admins made, the members copied",
+      "object": "only with -ReplaceSqlAdminGroup: the SQL admin group when it is not role-assignable - renamed '<name>-old' and kept, a new role-assignable grp-eps-sql-admins made, the members copied (never the Invardia Support app)",
       "permission": "-",
       "scope": "the SQL server's Entra admin group",
       "why": "a role-assignable group can only be changed by a Privileged Role or Global Administrator; the server's admin moves to it on a run 24 hours after the members are in, the database setup job runs at once, and the admin moves back if it cannot sign in",
@@ -201,7 +201,7 @@
     {
       "target": "Azure",
       "action": "create",
-      "object": "Container App ca-eps-web: the GUI, the script API and the MCP server (the engine image, EPS_JOB = Web) on the public HTTPS ingress behind Microsoft's built-in Container Apps sign-in (required on every path; the web identity as its credential; the account picker; sessions 8 h in eps-signin-sessions), as id-eps-web; scale 0-1",
+      "object": "the web app (a Container App): the GUI, the script API and the MCP server (the engine image, EPS_JOB = Web) on the public HTTPS ingress behind Microsoft's built-in Container Apps sign-in (required on every path; the web identity as its credential; the account picker; sessions 8 h in eps-signin-sessions), as id-eps-web; scale 0-1",
       "scope": "the resource group",
       "why": "the web app",
       "undo": "delete the app"
@@ -209,7 +209,7 @@
     {
       "target": "SQL",
       "action": "create",
-      "object": "by the database setup job caj-eps-dbinit: you as the web app's first SuperAdmin in eps.WebAccess (audited); the schema signin (an earlier sign-in's state, kept until its cleanup)",
+      "object": "by the database setup job: you as the web app's first SuperAdmin in eps.WebAccess (audited); the schema signin (an earlier sign-in's state, kept until its cleanup)",
       "scope": "the database eps",
       "why": "someone must be able to grant access in the app",
       "undo": "drop the schema; remove the access row"
@@ -225,7 +225,7 @@
     {
       "target": "Azure",
       "action": "create",
-      "object": "PRIVATE install only: the privatelink DNS zones (database, vaultcore, queue, azurecr) linked to the network - or, with -PrivateDnsZonesResourceGroupId, your zones used and nothing written there; the environment's own zone (@, *, *.internal); one private endpoint each for Azure SQL, Key Vault, the job queues and the registry (Premium) with their DNS records; the registry's build pool epspool; Azure SQL, Key Vault, the storage account and the registry created with public network access Disabled (no firewall rule, no exception); the Container Apps environment cae-eps-vnet, internal (no public address); a one-time job caj-eps-insidecheck (deleted after it ran)",
+      "object": "PRIVATE install only: the privatelink DNS zones (database, vaultcore, queue, azurecr) linked to the network - or, with -PrivateDnsZonesResourceGroupId, your zones used and nothing written there; the environment's own zone (@, *, *.internal); one private endpoint each for Azure SQL, Key Vault, the job queues and the registry (Premium) with their DNS records; the registry's build pool epspool; Azure SQL, Key Vault, the storage account and the registry created with public network access Disabled (no firewall rule, no exception); the network's own Container Apps environment, internal (no public address); a one-time inside-check job (deleted after it ran)",
       "scope": "the resource group",
       "why": "nothing of the install is reachable from the internet; the inside check proves it works from inside the network",
       "undo": "delete the resource group"
@@ -241,7 +241,7 @@
     {
       "target": "Azure",
       "action": "remove",
-      "object": "PUBLIC -> PRIVATE only: the old environment cae-eps (after the inside check; its jobs and web app re-created in cae-eps-vnet), its address in the web sign-in registration; public network access then Disabled on SQL (its public firewall rules removed), Key Vault, storage and the registry",
+      "object": "PUBLIC -> PRIVATE only: the old Container Apps environment (after the inside check; its jobs and web app re-created in the network's environment), its address in the web sign-in registration; public network access then Disabled on SQL (its public firewall rules removed), Key Vault, storage and the registry",
       "scope": "the resource group",
       "why": "a Container Apps environment cannot move into a network",
       "undo": "run the install again without -PrivateNetwork in a new resource group"
@@ -249,7 +249,7 @@
     {
       "target": "this computer",
       "action": "create",
-      "object": "PRIVATE install: network-hand-off.txt and, with -HubVnetId, prepare-hub-entrapolicysuite.ps1 in the state folder",
+      "object": "PRIVATE install: network-hand-off.txt in the state folder (with -HubVnetId it names the hub owner's command: the published hub network script with your values filled in)",
       "scope": "the state folder",
       "why": "the exact list for your network team, and a script the hub owner can read and run",
       "undo": "delete the files"
@@ -257,7 +257,7 @@
     {
       "target": "SQL",
       "action": "create",
-      "object": "by the database setup job caj-eps-dbinit (as id-eps-dbinit, every principal read back): the eps schema; the roles eps_engine, eps_schedule, eps_web, eps_worker with object-level grants; the support query's views and journal and the exact rights of id-eps-support-read from sql/eps-grants.json (no db_datareader / db_datawriter); the database users id-eps-engine (roles eps_engine and eps_schedule - it is also the scheduler) and id-eps-web (eps_web)",
+      "object": "by the database setup job (as id-eps-dbinit, every principal read back): the eps schema; the roles eps_engine, eps_schedule, eps_web, eps_worker with object-level grants; the support query's views and journal and the exact rights of id-eps-support-read from sql/eps-grants.json (no db_datareader / db_datawriter); the database users id-eps-engine (roles eps_engine and eps_schedule - it is also the scheduler) and id-eps-web (eps_web)",
       "permission": "per role: SELECT / INSERT / UPDATE / DELETE on named tables only (the audit trail INSERT + SELECT only)",
       "scope": "the database eps",
       "why": "each part reads and writes only its own data (least privilege)",
@@ -371,13 +371,13 @@
       "name": "PrivateDnsZonesResourceGroupId",
       "required": false,
       "default": "",
-      "help": "your central private DNS zones (used, never written)"
+      "help": "your central private DNS zones: no zone is made, changed or linked there; only the install's own address records are added, when your sign-in may"
     },
     {
       "name": "HubVnetId",
       "required": false,
       "default": "",
-      "help": "your hub network (for the hand-off list and the hub owner's script)"
+      "help": "your hub network (for the hand-off list and the hub owner's command, its values filled in)"
     },
     {
       "name": "PeerToHub",
@@ -413,7 +413,7 @@
       "name": "SupportAccess",
       "required": false,
       "default": "troubleshoot",
-      "help": "the Support app's starting level: troubleshoot (read only), setup (read, plus admin only during an open support session), or none"
+      "help": "the Support app's starting level: none, troubleshoot or setup. In the installation's database, troubleshoot and setup read; none takes the app's access to the database away. At level Setup, an open support session or an active support ticket makes the Support app database admin. Entra Policy Suite closes this access after 8 hours at the latest. While a ticket is active, it opens the access again by itself, after a pause. A ticket is active until 24 hours after its last change; a message from Invardia counts too. What the app can do outside the database is in the security review pack, chapter 5."
     },
     {
       "name": "Resume",
@@ -455,7 +455,7 @@
     "management.azure.com",
     "graph.microsoft.com",
     "<server>.database.windows.net",
-    "ca-eps-web.<environment>.<region>.azurecontainerapps.io (the verify step)",
+    "the web app's address <web app>.<environment>.<region>.azurecontainerapps.io (the verify step)",
     "private install: no private name - the DNS check and the database steps run inside your network as one-time jobs, started and read back through management.azure.com; the build context goes to the upload address the registry hands out"
   ],
   "whatIf": "Every step, what exists and what it would create - nothing is created, registered or granted.",

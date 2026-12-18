@@ -161,7 +161,7 @@
           "kind": "graph",
           "right": "AuditLog.Read.All",
           "when": "always",
-          "feature": "the tamper monitor names who changed a tag; sign-in activity in the identity report",
+          "feature": "the tamper monitor names who changed a tag; \"Changed by\" on a changed Conditional Access policy finding (read only, 2.1.135); sign-in activity in the identity report",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
           "recorded": "owner 2026-10-31: \"Yes, add both\" (REQUIREMENTS)"
         },
@@ -289,7 +289,7 @@
           "kind": "graph",
           "right": "Policy.ReadWrite.AuthenticationMethod",
           "when": "always",
-          "feature": "get started: the two authentication strengths v1 creates, on a SuperAdmin's request",
+          "feature": "get started: the two authentication strengths the templates use, on a SuperAdmin's request",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
           "recorded": "owner 2026-11-05 ~14:25Z: \"Yes, grant it\" (REQUIREMENTS P7)"
         },
@@ -320,7 +320,7 @@
           "kind": "exchange",
           "right": "Exchange.ManageAsApp (Office 365 Exchange Online app role)",
           "when": "feature",
-          "condition": "UserTagging.Enabled or IdentityReport.Enabled or a rule with a Mailbox_* condition",
+          "condition": "the identity report (core, on by default) reads mailbox types, or user tagging runs in Apply mode (it writes tags through Exchange; Preview writes nothing), or a rule with a Mailbox_* condition reads mailbox types",
           "featureKey": "exchange",
           "feature": "mailbox tags and mailbox types through Exchange",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
@@ -332,7 +332,7 @@
           "right": "Exchange Recipient Administrator",
           "scope": "/",
           "when": "feature",
-          "condition": "UserTagging.Enabled or IdentityReport.Enabled or a rule with a Mailbox_* condition",
+          "condition": "the identity report (core, on by default) reads mailbox types, or user tagging runs in Apply mode (it writes tags through Exchange; Preview writes nothing), or a rule with a Mailbox_* condition reads mailbox types",
           "featureKey": "exchange",
           "feature": "as above (Exchange.ManageAsApp needs a role to act) - REPLACED from 2.1.39 by the Exchange role group below once an Exchange admin ran Initialize-EpsExchangeTagRole (step 2 removes this role; the install then does not grant it again)",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
@@ -344,7 +344,7 @@
           "right": "member of the Exchange role group 'EPS Tag Writers' (custom role 'EPS Tag Writer': Get-Recipient; Set-Mailbox / Set-MailUser with -Identity and -CustomAttribute1..15 only)",
           "scope": "the recipients of the organization - the tag attributes only",
           "when": "feature",
-          "condition": "UserTagging.Enabled or IdentityReport.Enabled or a rule with a Mailbox_* condition, once an Exchange admin ran Initialize-EpsExchangeTagRole",
+          "condition": "the identity report (core, on by default) reads mailbox types, or user tagging runs in Apply mode (it writes tags through Exchange; Preview writes nothing), or a rule with a Mailbox_* condition reads mailbox types, once an Exchange admin ran Initialize-EpsExchangeTagRole",
           "featureKey": "exchange",
           "feature": "mailbox tags and mailbox types through Exchange - least privilege (review G point 4): no forwarding, no permissions, no other setting",
           "approval": "Invardia 2026-11-15 (review G point 4, the shape approved; owner: least privilege is critical)",
@@ -623,7 +623,7 @@
               "Microsoft.ContainerRegistry/registries/listBuildSourceUploadUrl/action - upload the release's build context",
               "Microsoft.ContainerRegistry/registries/scheduleRun/action - build the engine image with ACR Tasks",
               "Microsoft.ContainerRegistry/registries/runs/read - follow the build",
-              "Microsoft.ContainerRegistry/registries/runs/listLogSasUrl/action - the build log when a build fails",
+              "Microsoft.ContainerRegistry/registries/runs/listLogSasUrl/action - the build log when a build fails; the image update job reads the log of a failed base-image rebuild on the install's registry (shared image-update 0.2.19; read only)",
               "Microsoft.ContainerRegistry/registries/agentPools/read - the build pool of a private install",
               "Microsoft.ContainerRegistry/registries/agentPools/write - run the build pool only while it builds (rule 11g)",
               "Microsoft.ContainerRegistry/registries/pull/read - read an image's manifest (the running images, the clean-up)",
@@ -646,7 +646,7 @@
               "Microsoft.OperationalInsights/workspaces/tables/write - keep the SQL audit table 90 days (raised only, never lowered; owner 2026-12-05 \"90 days for every product\")",
               "Microsoft.Authorization/roleAssignments/read - read the web identity's rights (the built-in sign-in check; never writes one)",
               "Microsoft.App/jobs/executions/read - the image update job (caj-eps-image-patch) reads its own job's executions (shared image-update 0.2.19; read only)",
-              "Microsoft.ContainerRegistry/registries/runs/listLogSasUrl/action - the image update job reads the log of a failed base-image rebuild on the install's registry (shared image-update 0.2.19; read only)"
+              "Microsoft.Authorization/permissions/read - the image update job reads its own rights on the install's registry before it scales the build pool of a private install (shared image-update 0.2.21; read only)"
             ],
             "notNeeded": "Everything else Contributor allows on the group: creating or deleting resources of any other type (databases, storage accounts, networks, identities, the environment, the registry itself), reading any data or secret value, and Key Vault data. Contributor allows no role assignment write, and the updater needs none."
           }
@@ -797,6 +797,7 @@
           "right": "Storage Queue Data Message Processor",
           "scope": "<st>/queues/eps-supportread",
           "when": "always",
+          "condition": "only while the earlier support read queue exists; from 2.1.140 it is deleted at level None and never made again (the live rights check does not judge this row while the queue is not there)",
           "feature": "take Invardia support's named read request",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
           "recorded": "Invardia 2026-11-07/08 \"agreed\" (SUP-02) - no owner words"
@@ -807,6 +808,7 @@
           "right": "Storage Queue Data Reader",
           "scope": "<st>/queues/eps-supportread",
           "when": "always",
+          "condition": "only while the earlier support read queue exists; from 2.1.140 it is deleted at level None and never made again (the live rights check does not judge this row while the queue is not there)",
           "feature": "as above",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
           "recorded": "as above"
@@ -886,32 +888,7 @@
   ],
   "proposedRights": {
     "_about": "2.1.104 part C: rights the CODE is built for but that are NOT approved and NOT granted - the owner's word first (framework SEC-DEVIATION-1 point 2, RIGHTS-1.3). Nothing in the install or the update grants them; the feature stays behind its switch, off. When the owner approves, each moves into its identity's rights with when=feature and a featureKey, and the optional component is added.",
-    "rights": [
-      {
-        "id": "updater.66c364792c",
-        "role": "updater",
-        "identity": "id-eps-updater",
-        "kind": "azure",
-        "right": "Key Vault Crypto Officer",
-        "scope": "<kv>",
-        "featureKey": "secretWrite",
-        "condition": "Security.SecretWrite.Enabled = true",
-        "feature": "SECRETS-WRITE (framework 12.25): the update job creates the install's hand-over key (RSA 3072, never exportable) and opens a sealed secret value INSIDE the vault (keys/create, keys/get, keys/decrypt)",
-        "status": "waiting for the owner's word - not granted"
-      },
-      {
-        "id": "updater.7207e39490",
-        "role": "updater",
-        "identity": "id-eps-updater",
-        "kind": "azure",
-        "right": "Key Vault Secrets Officer",
-        "scope": "<kv>",
-        "featureKey": "secretWrite",
-        "condition": "Security.SecretWrite.Enabled = true",
-        "feature": "SECRETS-WRITE (framework 12.25): the update job writes a new version of a customer-settable secret (eps-smtp-password, eps-policycode-token); the web app holds no Key Vault right",
-        "status": "waiting for the owner's word - not granted"
-      }
-    ]
+    "rights": []
   },
   "optionalComponents": [
     {
@@ -1008,7 +985,7 @@
         "right": "Storage Queue Data Message Sender",
         "scope": "<st>/queues/eps-supportread",
         "when": "feature",
-        "condition": "the install still has SUP-02's job (until the support query completed a trusted run, 2.1.119)",
+        "condition": "the install still has SUP-02's job (until the support query completed a trusted run, 2.1.119); at support level none the update job deletes its queue and reads back that it is gone - never made again (SUPPORT-NONE-QUEUE-1, 2.1.140)",
         "featureKey": "supportAccess",
         "feature": "Invardia support's named reads (SUP-02)"
       },      {
@@ -1016,7 +993,7 @@
         "right": "Storage Queue Data Message Sender",
         "scope": "<st>/queues/eps-support-query",
         "when": "feature",
-        "condition": "the customer's support consent is read, troubleshoot or setup (PRIVATE-SUPPORT-READ-1 v4: from the read level up, given by the install and the update job; taken off at none)",
+        "condition": "the customer's support consent is read, troubleshoot or setup (PRIVATE-SUPPORT-READ-1 v4: from the read level up, given by the install and the update job). Only while the level is read or higher: at none the update job deletes the queue itself and reads back that it is gone, so the right reaches nothing; it makes the queue again from the read level up (SUPPORT-NONE-QUEUE-1, 2.1.140). Where Azure has not kept this assignment for the new queue, a one-time grant is needed again (the install run again, or Invardia support) - the update job reads it and reports it, it never gives it without the right to",
         "featureKey": "supportAccess",
         "feature": "Invardia support's signed query requests (PRIVATE-SUPPORT-READ-1 v2) - no ARM right on the job",
         "approval": "owner decision 15f4b90b (2026-12-10, decided by the owner): \"Approve all as listed\""

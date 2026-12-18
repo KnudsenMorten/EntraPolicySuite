@@ -176,8 +176,7 @@
   "network": [
     "<server>.database.windows.net (the worker, every cycle)",
     "the domain controllers (LDAP, the worker)",
-    "https://invardia.com and the release download it names (the update check every hour, HTTPS outbound)",
-    "https://invardia.com + https://github.com/KnudsenMorten/EntraPolicySuite (the published launcher: the signed release record, then the release download)"
+    "https://invardia.com and the release download it names (the update check every hour, HTTPS outbound)"
   ],
   "whatIf": "Every step it would take; nothing is copied, granted or registered.",
   "undo": "-Remove: both tasks, the metadata-service block rule, the group membership, the code and the worker's host.json marker; then Initialize-EpsHybridWorkerAd.ps1 -Remove and Grant-EpsHybridWorkerAccess.ps1 -Remove.",

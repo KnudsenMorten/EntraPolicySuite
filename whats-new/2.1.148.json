@@ -1,0 +1,30 @@
+{
+  "version": "2.1.148",
+  "date": "2026-12-18",
+  "type": "feature",
+  "summary": "Move many Conditional Access policies to a stage at once, and deploy the templates that are ready.",
+  "new": [
+    {
+      "title": "Many policies at once",
+      "text": "Tick your policies on Conditional Access > Policies and choose Move to a stage. Each policy is checked, the ones in the way are named and left out, and the list shows what is done."
+    },
+    {
+      "title": "Deploy what is ready",
+      "text": "The Deploy window checks the groups by itself. Templates that are ready are deployed, the others are left out with the reason."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Long group names",
+      "text": "Groups with names over 120 characters are found and created. One such name no longer hides the others."
+    },
+    {
+      "title": "Faster deployment",
+      "text": "A new policy is no longer reported as different when Microsoft only added its own defaults, and the next one starts sooner."
+    },
+    {
+      "title": "Ticks stay on Templates",
+      "text": "Searching or filtering the templates keeps what you ticked."
+    }
+  ]
+}

@@ -139,8 +139,10 @@ function Get-EpsAzureMonitorPlan {
     <#
     .SYNOPSIS
         What a deploy would do, READ-ONLY: the diagnostic setting (reuse one that already sends AuditLogs, else create
-        'eps-entra-logs'), the action group, each rule (create / update), and the eps-* rules that are no longer wanted
-        (remove). Returns @{ Steps; Rules; WorkspaceId; ActionGroupId }.
+        'eps-entra-logs'), the action group, each rule (create / update), and Entra Policy Suite's OWN eps-* rules that are no
+        longer wanted (remove). OWN-RESOURCE-1 (2.1.139): a rule without the product tag - every rule Entra Policy Suite ever
+        made carries it - is somebody else's: named, never changed and never deleted, whatever its name.
+        Returns @{ Steps; Rules; WorkspaceId; ActionGroupId }.
     #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$WorkspaceId, [Parameter(Mandatory)][string]$Location,
           [Parameter(Mandatory)][object[]]$Rules, [string[]]$Email = @(), [string[]]$Sms = @())
@@ -153,9 +155,13 @@ function Get-EpsAzureMonitorPlan {
     else { $steps.Add(@{ Action = 'create'; What = "Entra diagnostic setting 'eps-entra-logs': AuditLogs, SignInLogs, NonInteractiveUserSignInLogs -> $WorkspaceId"; Do = 'diag' }) }
     $agId = "$rg/providers/Microsoft.Insights/actionGroups/ag-eps-alarm"
     $ag = Invoke-EpsArm -Path $agId -ApiVersion $script:EpsAgApi -AllowNotFound
+    if ($ag -and (Get-EpsResourceTag $ag 'product') -ne $script:EpsOwnProduct) { throw "the action group ag-eps-alarm in $ResourceGroup was not made by Entra Policy Suite (it has no product tag): nothing was changed. Rename or remove it, then run this again." }
     $steps.Add(@{ Action = $(if ($ag) { 'update' } else { 'create' }); What = "action group ag-eps-alarm: $(@($Email).Count) mail, $(@($Sms).Count) SMS"; Do = 'ag' })
-    $have = @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Insights/scheduledQueryRules" -ApiVersion $script:EpsSqrApi -AllowNotFound) | Where-Object { $_.name -like 'eps-*' } | ForEach-Object { $_.name })
-    foreach ($r in $Rules) { $steps.Add(@{ Action = $(if ($have -contains $r.Name) { 'update' } else { 'create' }); What = "rule $($r.Name): $($r.DisplayName) (every $($r.Frequency))"; Do = 'rule'; Rule = $r }) }
+    $all = @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Insights/scheduledQueryRules" -ApiVersion $script:EpsSqrApi -AllowNotFound) | Where-Object { $_.name -like 'eps-*' })
+    $have = @($all | Where-Object { (Get-EpsResourceTag $_ 'product') -eq $script:EpsOwnProduct } | ForEach-Object { $_.name })
+    $foreign = @($all | Where-Object { (Get-EpsResourceTag $_ 'product') -ne $script:EpsOwnProduct } | ForEach-Object { $_.name })
+    foreach ($x in $foreign) { $steps.Add(@{ Action = 'left'; What = "rule $x was not made by Entra Policy Suite (it has no product tag): left as it is$(if (@($Rules | ForEach-Object Name) -contains $x) { ' - the Entra Policy Suite alert of that name is NOT set up until you rename yours' })"; Name = $x }) }
+    foreach ($r in $Rules) { if ($foreign -contains $r.Name) { continue }; $steps.Add(@{ Action = $(if ($have -contains $r.Name) { 'update' } else { 'create' }); What = "rule $($r.Name): $($r.DisplayName) (every $($r.Frequency))"; Do = 'rule'; Rule = $r }) }
     foreach ($old in $have | Where-Object { $_ -notin @($Rules | ForEach-Object Name) }) { $steps.Add(@{ Action = 'remove'; What = "rule $old (no longer wanted - e.g. its account left the break-glass module)"; Do = 'remove'; Name = $old }) }
     @{ Steps = @($steps); WorkspaceId = $useWs; ActionGroupId = $agId; ResourceGroup = $rg; Location = $Location; Email = $Email; Sms = $Sms }
 }

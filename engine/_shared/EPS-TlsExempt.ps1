@@ -20,6 +20,17 @@ $script:EpsPrivateZones = [ordered]@{
 # builds and the jobs - they must be allowed on TCP 443 AND left out of TLS inspection (no decrypt).
 $script:EpsTlsExemptHosts = @('login.microsoftonline.com', 'management.azure.com', 'graph.microsoft.com', 'outlook.office365.com', 'mcr.microsoft.com', '*.data.mcr.microsoft.com', 'invardia.com')
 
+# 2.1.138 (review A of 2.1.137): OPTIONAL hosts - the shared image update tool (0.2.21, job caj-eps-image-patch in the Container Apps
+# subnet) asks them anonymously, at most once an hour, whether this install could take the tool's own image straight from Invardia's
+# public registry on GitHub (Test-IuGhcrReachable). Only the answer is recorded (yes / no / not judged): nothing in the tool decides on
+# it, so updates work the same when the hosts are blocked. Kept apart from the list above: the install's inside check asks that list
+# and names a blocked host as a fault; a blocked optional host is none. host -> why (shown to the network team)
+$script:EpsOptionalTlsHosts = [ordered]@{
+    'ghcr.io'                             = 'GitHub''s public image registry'
+    'pkg-containers.githubusercontent.com' = 'where that registry serves its files from'
+}
+$script:EpsOptionalTlsWhy = 'Optional: about once an hour the image update job checks, without signing in, whether it can reach Invardia''s public image on GitHub. Updates still work if you block these'
+
 # PRIVATE-NO-TLS-INSPECT-1 point 1 (framework, owner 2026-12-07; EPS 2.1.121): the registry build pool's Azure service tags
 # (the endpoints subnet), on TCP 443 and 12000 - the same list as docs/public/docs/install.md
 $script:EpsBuildPoolServiceTags = @('AzureKeyVault', 'Storage', 'EventHub', 'AzureActiveDirectory', 'AzureMonitor')
@@ -54,6 +65,8 @@ function Get-EpsTlsExemptPlanLines {
     $L.Add("Outbound TCP 443, and NOT inspected (no TLS/SSL decrypt), per source subnet:")
     $L.Add("  From $(& $sub $net.AppsSubnetName $net.AppsSubnetPrefix 'the Container Apps subnet'):")
     foreach ($h in $script:EpsTlsExemptHosts) { $L.Add("    $h") }
+    $L.Add("    $($script:EpsOptionalTlsWhy):")
+    foreach ($h in $script:EpsOptionalTlsHosts.Keys) { $L.Add("      $h ($($script:EpsOptionalTlsHosts[$h]))") }
     $L.Add("  From $(& $sub $net.EndpointsSubnetName $net.EndpointsSubnetPrefix 'the endpoints (build) subnet'):")
     foreach ($h in @($script:EpsTlsExemptHosts) + @($reg, 'api.nuget.org')) { $L.Add("    $h") }
     $L.Add("    Azure service tags $($script:EpsBuildPoolServiceTags -join ', ') on TCP 443 and 12000 (the registry's build pool)")

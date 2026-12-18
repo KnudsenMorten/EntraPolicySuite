@@ -1,0 +1,13 @@
+{
+  "version": "2.1.144",
+  "date": "2026-12-17",
+  "type": "fix-only",
+  "summary": "The security fixes of 2.1.143, on the Microsoft base image your installation already runs.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Security fixes on your current base image",
+      "text": "The fixes of 2.1.143 now install on the Microsoft base image your installation already runs. The newer Microsoft image follows through the image-update job as soon as it is released to your ring."
+    }
+  ]
+}

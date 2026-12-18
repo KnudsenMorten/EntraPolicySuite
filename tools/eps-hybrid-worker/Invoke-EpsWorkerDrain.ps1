@@ -9,7 +9,8 @@
     exits non-zero when jobs still run at the end of the wait, so the patch step never patches over running jobs.
     The drain clears itself: at the worker's first cycle after the server restarted (the patch), or when its hold passes
     (-HoldMinutes after the wait). -Clear ends it at once (after a patch without a restart). Every drain and clear is recorded
-    in the install's audit log. Nothing inbound, no password, no module.
+    in the install's audit log. Nothing inbound, no password, no module. Every run writes a local log and prints its path
+    (no secret in it).
     Exit codes: 0 drained (or cleared with -Clear), 1 still draining when -Wait ended, 2 misconfigured / refused,
     3 timed out (jobs still run - do NOT patch), 4 the worker did not confirm (it may be stopped or older than 2.1.120).
 .PARAMETER Wait
@@ -27,7 +28,7 @@
     & 'C:\EntraPolicySuite\app\tools\eps-hybrid-worker\Invoke-EpsWorkerDrain.ps1' -Wait
     if ($LASTEXITCODE -ne 0) { throw 'the Entra Policy Suite worker is not drained - not patching' }
 .LINK
-    https://invardia.com/docs/eps/hybrid-worker
+    https://invardia.com/docs/eps/scripts/Invoke-EpsWorkerDrain
 .NOTES
     Requirements (HOST-2):
       - PowerShell 7.2 or later (PowerShell 7 in Program Files) on the worker server. No PowerShell module to install.
@@ -40,6 +41,8 @@
 #Requires -Version 7.2
 
 $ErrorActionPreference = 'Stop'
+Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Invoke-EpsWorkerDrain'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Invoke-EpsWorkerDrain' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.147): a local log of this run, its path printed
 $app = Join-Path $Root 'app'
 function Say($m) { Write-Host "[$([datetime]::UtcNow.ToString('u'))] $m" }
 foreach ($f in 'EPS-SqlStore', 'EPS-HybridWorker') { $p = Join-Path $app "engine\_shared\$f.ps1"; if (-not (Test-Path -LiteralPath $p)) { Say "no $p - is this the worker server (Install-EpsHybridWorker.ps1)?"; exit 2 }; . $p }

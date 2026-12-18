@@ -2,11 +2,10 @@
   "schema": "invardia.image-map/1",
   "product": "entrapolicysuite",
   "job": { "name": "caj-eps-image-patch", "identity": "id-eps-updater" },
-  "tool": { "version": "0.2.19" },
+  "tool": { "version": "1.0.0" },
   "archive": { "name": "EntraPolicySuite-{version}.zip" },
   "components": [
     { "component": "eps", "kind": "mixed", "dockerfile": "tools/eps-engine/Dockerfile", "context": ".",
-      "health": { "path": "/healthz", "ok": [200, 302, 401] },
       "resources": [
         { "name": "caj-eps-engine", "kind": "job" },
         { "name": "caj-eps-updater", "kind": "job" },
@@ -29,7 +28,7 @@
         { "name": "caj-eps-dbinit", "kind": "job" },
         { "name": "caj-eps-support", "kind": "job" },
         { "name": "caj-eps-support-query", "kind": "job" },
-        { "name": "ca-eps-web", "kind": "app" }
+        { "name": "ca-eps-web", "kind": "app", "health": { "path": "/healthz", "ok": [200, 302, 401] } }
       ] }
   ],
   "proofJob": "eps",
@@ -38,6 +37,6 @@
   "updaterComponent": "eps",
   "runLimits": { "replicaRetryLimit": 0 },
   "pruneUntagged": false,
-  "pruneLocked": false,
+  "pruneLocked": true,
   "legacyTags": {}
 }

@@ -8,6 +8,7 @@ Set-StrictMode -Off
 # the closed list (AUDIT-1.1): a new action is added HERE, or the writer refuses it (and the suite fails)
 $script:EpsAuditActions = @(
     'auth.request.refused'          # a request whose token did not verify (web)
+    'customertrust.accepted-weak'   # 2.1.143 CUSTOMER-TRUST-LAYER-1 v7: a customer's self-signed root CA with an RSA key of 1024..2047 bits, accepted with a warning (subject, SHA-256 thumbprint, key size)
     'support.read'                  # SUP-02 (2.0.101): Invardia's Support app asked for ONE named read in the install (or was refused)
     'support.setting'               # 2.1.110 SUPPORT-SETTABLE-1: Invardia's Support app asked to set ONE setting of the closed list (or was refused)
     'access.grant', 'access.revoke' # the WebAccess table (SuperAdmin)
@@ -35,6 +36,7 @@ $script:EpsAuditActions = @(
     'identity.action.set'           # ID-ACTIONS (2.0.30): the follow-up fields set on users (EPS data only)
     'onboarding.check', 'breakglass.change'   # GET-STARTED (2.0.28): the engine checks the onboarding steps (reads only); the break-glass list edited (EPS data)
     'breakglass.reuse.keep', 'breakglass.reuse.replace'   # 2.1.131 BG-REUSE-1: a break-glass sign-in name now used by another user - keep the stored account (Admin) / use the new one (SuperAdmin, no reason box, mailed); EPS data only
+    'breakglass.gone.closed'        # 2.1.147 BG-GONE-1: the engine closes the finding of an account that works again or is off the list (job)
     'breakglass.reuse.superseded'   # 2.1.131 BG-REUSE-1 (review A MEDIUM): the tamper monitor closes such a finding the account no longer matches (job)
     'onboarding.strengths', 'onboarding.deniedcountries', 'onboarding.trusted', 'onboarding.breakglass'   # GET-STARTED phase 2 (2.0.82, V1-PARITY P7-P9): a SuperAdmin's creates, the engine writes them (EPS-OnboardWrite.ps1)
     'ca.policy.stage'               # CA-LIFECYCLE (2.0.27): a SuperAdmin moves ONE adopted policy ONE stage - the engine's one Conditional Access write
@@ -43,6 +45,9 @@ $script:EpsAuditActions = @(
     'ca.policy.deploy', 'ca.policy.newversion', 'ca.policy.promote', 'ca.policy.rollback', 'ca.policy.removeold'   # CA-TEMPLATES (owner 2026-11-05, "Side-by-side only"): a template deployed as a new policy; a newer version tested next to it, promoted, rolled back, the old one removed
     'ca.group.check', 'ca.group.create', 'ca.group.rule', 'ca.group.members', 'ca.group.forceupdate', 'ca.group.au', 'ca.group.editrule', 'ca.group.validate'   # CA-GROUPS (2.0.81): the groups the policies use - read, and a SuperAdmin's changes (the engine writes them, EPS-GroupWrite.ps1); GROUPS-ACTIONS (2.0.83): a rule of your own (editrule) and Entra's rule check (validate)
     'ca.policy.restore', 'ca.policy.restore.check', 'ca.policy.undo'   # UNDO-BACKUP (owner 2026-11-05): a SuperAdmin puts policies back from a backup / undoes one change of a policy (the engine writes it); the check of a restore (nothing written)
+    'ca.policy.putback', 'ca.policy.keep'   # 2.1.135 CA-PUTBACK-1: a SuperAdmin puts a policy changed outside EPS back as recorded (the engine writes it, through the restore) / keeps it as it is (a record only)
+    'ca.exception.add', 'ca.exception.end'  # 2.1.135 CA-EXCEPTION-1: a SuperAdmin leaves ONE user out of the policies until a date (the user in the exclude groups) / ends it now
+    'ca.exception.expire'           # 2.1.135 CA-EXCEPTION-1: the engine ends an exception at its end date by itself (job) - the user taken out of the exclude groups
     'job.run.undo'                  # UNDO-BACKUP: "Undo this run" of a tagging run - the engine writes the old tags back (a new run, Mode Undo)
     'backup.ca.export'              # UNDO-BACKUP: a Conditional Access backup downloaded as v1's JSON files (a READ mark: every policy leaves the app)
     'ca.policy.remove', 'ca.policy.remove.check'   # CA-TEMPLATES left-over (v1's "REMOVE CA POLICIES"): a SuperAdmin deletes policies that are OFF, picked or by a name pattern (the engine writes it); the check (nothing written)
@@ -51,6 +56,8 @@ $script:EpsAuditActions = @(
     'config.export', 'config.import.check'         # CONFIG-IO-1: the configuration exported as one file (a READ mark), an import file checked (nothing written; the changes go through their own routes)
     'systemdoc.read'                # 2.1.104 ENV-REPORT-1: the System Documentation opened (a READ mark - a sensitive document)
     'backup.pin'                    # 2.1.104 CONFIG-1.3: a backup pinned / unpinned (kept past the retention) - the engine writes it
+    'config.undo', 'config.restore'  # 2.1.138 CONFIG-1.2 / 1.4: a change applied as part of undoing a commit / restoring a configuration backup
+    'config.backup.take'            # 2.1.139 CONFIG-1.3: the backup job took a CA set and a configuration set (daily or "Back up now") - kind, ids, counts
     'config.backup.prune'           # 2.1.104 CONFIG-1.3: the backup job removed sets older than Backup.RetentionDays (pinned sets kept)
     'ca.documentation.export'       # the Conditional Access documentation (CSV / xlsx), ids resolved to names
     'identity.run.request', 'identity.export', 'view.save', 'view.delete'   # the identity report (read only) and saved views (LIST-1)
@@ -62,11 +69,12 @@ $script:EpsAuditActions = @(
     'rules.matched.export'          # 2.1.96 B-M4: who one tagging rule decided, downloaded as CSV
     'export.request', 'export.download'   # 2.1.96 B-H1: a large export asked of the engine (it builds the file as the requester) / the file downloaded
     'web.request.refused'           # a signed-in caller refused: role, anti-forgery, validation (web)
-    'guard.trip'                    # a guard held a change (GUARD-1), e.g. removing the last SuperAdmin
-    'guard.release', 'guard.strict.end'   # 2.1.104 GUARD-1.6: a SuperAdmin releases ONE held run's exact plan (plan hash); GUARD-STRICT pt 3: a SuperAdmin ends the stricter period early - both with a reason
-    'support.state.change'          # Invardia's heartbeat answer changed the support state (SECAUDIT-1a) - recorded only, nothing granted (UPLINK-1)
+    'guard.event.trip'              # a guard held a change (GUARD-1), e.g. removing the last SuperAdmin; 2.1.145 GUARD-1.2 pt 4 (corrected 2026-12-15): was guard.trip - old rows keep it, readers take both
+    'guard.release.approve', 'guard.strict.end'   # 2.1.104 GUARD-1.6 (2.1.145: was guard.release - old rows keep it, readers take both): a SuperAdmin releases ONE held run's exact plan (plan hash); GUARD-STRICT pt 3: a SuperAdmin ends the stricter period early - both with a reason
+    'support.state.change'          # Invardia's heartbeat answer changed the support state (SECAUDIT-1a) - recorded; the database access itself is the support access job's (support.access.change)
     'support.session.refused'       # a support session above the customer's consent (framework SUPPORT ACCESS) - recorded as closed
     'support.session.closecheck'    # 2.1.121: the support access job could not read whether a support session was closed (its access is kept; said each time)
+    'support.session.end'           # 2.1.139 SUPPORT-CLOSE-AUDIT-1: a support access ENDED (its time ran out, it was closed or the level lowered) - ticket, opener, start, planned and real end
     'support.session.close'         # 2.1.121 SUPPORT-CHANGE-SIGNED-1: the Invardia Support app asked to END the open support session (it only reduces access)
     'v1import.plan', 'v1import.apply'   # Import v1 (SEC-08 row 8, 2.0.69): the uploaded files checked (the plan; nothing saved) / written by the engine from a SuperAdmin's signed request
     'support.access.change'         # caj-eps-support changed the Support app's database user (OPEN-01: none / read / admin during a session)
@@ -76,6 +84,7 @@ $script:EpsAuditActions = @(
     'tamper.alarm-inputs.export'    # READ mark: the alarm inputs downloaded (the break-glass accounts and the tamper allow list)
     'setup.database.apply'          # caj-eps-dbinit set up the database: schema, roles, users (incl. the hybrid worker), the first SuperAdmin, removals
     'update.apply'                  # the updater installed a release (or stopped part way): the components rolled
+    'update.now'                    # 2.1.139 UPDATE-NOW: the engine check started the update on Invardia's update signal (no force) - the version, why; the same name as PIM
     'update.force'                  # UPDATE-NOW-FORCE-1 (2.1.81): the owner's forced update - the running work cancelled, the version installed (or "NOT updated: why")
     'update.image-prune'            # IMAGE-PRUNE (owner 2026-11-12): the updater deleted old images from the install's own registry (current + 1 previous kept)
     'pro.licenseopt.export', 'pro.licenseprice.change'   # EPS Pro licence optimisation: the priced list downloaded (a READ mark) / a price in Entra Policy Suite's own price table changed
@@ -102,6 +111,7 @@ $script:EpsAuditActions = @(
     # APPLICATIONS (actor = app:<appId>, with tid + route + result) / one refused / a settings export / an import checked
     # (preview, nothing written) / a Support fix applied through its route
     'api.app.call', 'api.app.refused', 'api.app.settings.export', 'api.app.settings.import.check', 'support.fix'
+    'support.access.add'            # 2.1.140 SUPPORT-ADD-PERSON-1: Invardia support's signed request to add a person, at the door (queued / refused)
     'support.enrol'                 # the update enrolled (or refused) the Invardia Support app found by its InvardiaSupport tag
     # 2.1.89 (framework PEOPLE-SEARCH-1 / WIZARD-1): an Admin asks the engine to look a typed name up in the tenant (one
     # validated request row; reads only) / the engine's daily "Get Started not completed" mail to the alert recipients
@@ -123,6 +133,8 @@ $script:EpsAuditActions = @(
     'targeting.group.deleteunlinked', 'targeting.group.restore', 'targeting.group.standardname', 'namedlocation.duplicate.remove'
     # 2.1.111 part S: a policy / Intune object back on its Entra dynamic groups (CA-USE-EPS-GROUPS-1), the twins compared and exported (TGT-THREE-CONTROLS-1)
     'targeting.move.back', 'targeting.compare.export'
+    # 2.1.135 owner decision e8f81315 A: a SuperAdmin's one approval of the non-managed users per install; the private notice mail
+    'groups.nonmanaged.approve', 'mail.nonmanaged'
 )
 
 function Get-EpsAuditActions { $script:EpsAuditActions }

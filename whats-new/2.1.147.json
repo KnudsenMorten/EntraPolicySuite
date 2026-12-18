@@ -1,0 +1,38 @@
+{
+  "version": "2.1.147",
+  "date": "2026-12-18",
+  "type": "feature",
+  "summary": "A critical alert when a break-glass account is gone, one roll back for a whole switch, and faster group pages.",
+  "new": [
+    {
+      "title": "Break-glass account gone",
+      "text": "You get a critical mail when a break-glass account on your list is deleted or disabled: which one, how many working ones are left, and what to do."
+    },
+    {
+      "title": "One roll back for a whole switch",
+      "text": "Roll back on a Conditional Access policy undoes every group of the same switch together, and names them before you confirm."
+    },
+    {
+      "title": "Filters and saved views on Groups",
+      "text": "Quick filters and saved views are back on the Conditional Access and Intune Groups pages. On EPS-assigned groups you pause, resume or delete several groups at once."
+    },
+    {
+      "title": "Confirm your names once",
+      "text": "Get Started asks an installation in use to confirm who fills the groups and how new names start."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A deleted person no longer stops a run",
+      "text": "Groups are filled for everybody else, and the log says who is no longer in Entra."
+    },
+    {
+      "title": "SQL admin group protected",
+      "text": "Setup stops before it changes anything when the Support app has access to the SQL admin group."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "The pages that show groups open faster, Create says when another change is running, and the worker drain script keeps a local log."
+    }
+  ]
+}

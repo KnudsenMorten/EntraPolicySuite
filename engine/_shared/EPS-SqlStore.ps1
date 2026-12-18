@@ -168,7 +168,9 @@ function Invoke-EpsSql {
         if ($NonQuery) { $n = $cmd.ExecuteNonQuery(); if ($script:EpsWatchOn) { [EpsRunWatchdog]::Step() }; return $n }
         if ($Scalar) { $r = $cmd.ExecuteScalar(); if ($script:EpsWatchOn) { [EpsRunWatchdog]::Step() }; if ($r -is [DBNull]) { return $null }; return $r }
         $rd = $cmd.ExecuteReader()
-        $buf = if ($amb) { [System.Collections.Generic.List[object]]::new() } else { $null }
+        # 2.1.140: assigned directly - an EMPTY list returned from an if-block unrolls to $null (the first row read in a support
+        # change's transaction then failed with "You cannot call a method on a null-valued expression")
+        $buf = $null; if ($amb) { $buf = [System.Collections.Generic.List[object]]::new() }
         try {
             while ($rd.Read()) {
                 $row = [ordered]@{}
@@ -313,6 +315,8 @@ function Write-EpsV1Import {
     Open-EpsSqlConnection $conn
     $tx = $conn.BeginTransaction()
     $n = @{}
+    # 2.1.142 CONFIG-1 part (b): the import is ONE commit - every journal row it writes carries this one commit id
+    $cid = [guid]::NewGuid().ToString()
     $q = { param($sql, $p) Invoke-EpsSql -Transaction $tx -Query $sql -Parameters $p -NonQuery }
     try {
         # V1-PARITY-1: a SHIPPED tag type no v1 rule names (Read-EpsV1Data marks it V1Unused, Enabled = false) is written,
@@ -328,7 +332,7 @@ function Write-EpsV1Import {
                 $off = -not $exists -and -not $appRules
                 if ($off) {
                     $n.TagTypesOff.Add("$($t.ObjectType)/$($t.Name)")
-                    & $q 'INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (@a, ''TagType'', @k, ''Create'', NULL, @j, ''v1-import'')' @{ a = $Actor; k = "$($t.ObjectType):$($t.Name)"; j = (@{ enabled = $false; why = 'a shipped tag type v1 did not use' } | ConvertTo-Json -Compress) } | Out-Null
+                    & $q 'INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source, CommitId) VALUES (@a, ''TagType'', @k, ''Create'', NULL, @j, ''v1-import'', @cid)' @{ cid = $cid; a = $Actor; k = "$($t.ObjectType):$($t.Name)"; j = (@{ enabled = $false; why = 'a shipped tag type the older scripts did not use' } | ConvertTo-Json -Compress) } | Out-Null
                 }
             }
             & $q @'
@@ -347,7 +351,7 @@ WHEN NOT MATCHED THEN INSERT (Name, ObjectType, Description, Attribute, ValueMod
             foreach ($k in 'UserTagging.Enabled', 'DeviceTagging.Enabled') {
                 $was = Invoke-EpsSql -Transaction $tx -Scalar -Parameters @{ n = $k } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n'
                 & $q "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = N'false', UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = @a WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, @f, N'false', @a);" @{ n = $k; f = $k.Split('.')[0]; a = $Actor } | Out-Null
-                & $q 'INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (@a, ''Setting'', @k, ''Update'', @b, @j, ''v1-import'')' @{ a = $Actor; k = $k; b = $(if ($null -eq $was -or $was -is [DBNull]) { $null } else { (@{ value = "$was" } | ConvertTo-Json -Compress) }); j = (@{ value = 'false'; why = 'switched off by the v1 import until a Preview is checked' } | ConvertTo-Json -Compress) } | Out-Null
+                & $q 'INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source, CommitId) VALUES (@a, ''Setting'', @k, ''Update'', @b, @j, ''v1-import'', @cid)' @{ cid = $cid; a = $Actor; k = $k; b = $(if ($null -eq $was -or $was -is [DBNull]) { $null } else { (@{ value = "$was" } | ConvertTo-Json -Compress) }); j = (@{ value = 'false'; why = 'switched off by the import from the older scripts until a Preview is checked' } | ConvertTo-Json -Compress) } | Out-Null
             }
             $n.TaggingSwitchedOff = $true
         }
@@ -362,7 +366,7 @@ WHEN NOT MATCHED THEN INSERT (Name, ObjectType, Description, Attribute, ValueMod
         if (Get-Command Import-EpsConditionCatalog -ErrorAction SilentlyContinue) { foreach ($k in (Import-EpsConditionCatalog).Keys) { [void]$known.Add("$k") } }
         foreach ($c in @(Invoke-EpsSql -Transaction $tx -Query "SELECT ObjectType, Id FROM eps.ConditionType")) { [void]$known.Add("$($c.ObjectType):$($c.Id)") }
         $n.Refused = [System.Collections.Generic.List[string]]::new()
-        $okRule = { param($r, $ot) if (-not $known.Count) { return $true }; $bad = @(@($r.Conditions) | Where-Object { -not $known.Contains("${ot}:$($_.ConditionType)") } | ForEach-Object { "$($_.ConditionType)" }); if ($bad.Count) { $n.Refused.Add("rule $($r.Persona) / $($r.TagType)$(if (@($r.V1Rows).Count) { " (v1 row(s) $(@($r.V1Rows) -join ', '))" }): condition type '$($bad -join "', '")' does not exist - NOT imported"); return $false }; $true }
+        $okRule = { param($r, $ot) if (-not $known.Count) { return $true }; $bad = @(@($r.Conditions) | Where-Object { -not $known.Contains("${ot}:$($_.ConditionType)") } | ForEach-Object { "$($_.ConditionType)" }); if ($bad.Count) { $n.Refused.Add("rule $($r.Persona) / $($r.TagType)$(if (@($r.V1Rows).Count) { " (file row(s) $(@($r.V1Rows) -join ', '))" }): condition type '$($bad -join "', '")' does not exist - NOT imported"); return $false }; $true }
         # review 2026-11-12: the refusals are known BEFORE the old import is replaced - a stored v1 rule that names a refused
         # (unknown) condition type is KEPT (it keeps its UNKNOWN behaviour); removing it would let the next rule or the
         # fallback decide for its users, i.e. re-tag them
@@ -402,13 +406,33 @@ WHEN NOT MATCHED THEN INSERT (Name, ObjectType, Description, Attribute, ValueMod
         $n.Settings = @($Model.Settings.Keys).Count; $n.BreakGlassAccounts = @($Model.BreakGlassAccounts).Count
         $n.AdminUnits = @($Model.AdminUnits).Count; $n.TargetGroups = @($Model.TargetGroups).Count; $n.ServiceTags = @($Model.ServiceTags).Count
 
-        & $q "INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, AfterJson, Source) VALUES (@a, 'V1Import', @k, 'Import', @j, 'v1-import')" @{ a = $Actor; k = [string]$Model.Source; j = ($n | ConvertTo-Json -Compress) } | Out-Null
+        & $q "INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, AfterJson, Source, CommitId) VALUES (@a, 'V1Import', @k, 'Import', @j, 'v1-import', @cid)" @{ cid = $cid; a = $Actor; k = [string]$Model.Source; j = ($n | ConvertTo-Json -Compress) } | Out-Null
         $tx.Commit()
     } catch {
         try { $tx.Rollback() } catch { }
         throw
     } finally { $conn.Dispose() }
     [pscustomobject]$n
+}
+
+function Get-EpsServiceFaultKind {
+    <# PURE. THROTTLE-IS-NORMAL v2 (framework 2026-12-15: "the words must be true"): what kind of "it did not go through" this error text is -
+       the ONE rule of the uplink (Get-EpsUplinkErrorClass), the web app (Test-EpsWebThrottledRun) and the stuck alert.
+         throttled     Microsoft said slow down: a 429 / rate limit                          -> amber, "Microsoft throttled this run"
+         no-answer     a MICROSOFT SERVICE the product calls (Graph, ARM, Exchange, Entra ...) answered 5xx, timed out or did not answer
+                                                                                            -> amber, in its own words
+         own-database  Entra Policy Suite's OWN database timed out, was busy or unreachable  -> a failure with its real text
+         own-storage   its OWN storage (the job queue, a blob) did the same                  -> a failure with its real text
+         ''            anything else, also a timeout whose text does not say whose: never called Microsoft's #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    $t = "$Text"; if (-not $t.Trim()) { return '' }
+    $is429 = $t -match '(?i)\b429\b|TooManyRequests|too many requests'
+    if ($t -match '(?i)execution timeout expired|connection timeout expired|timeout period elapsed|obtaining a connection from the pool|connection to SQL Server|transport-level error|\.database\.windows\.net|\b(40501|40613)\b|(sql|error|database)[^.]{0,40}\b(40197|49918|49919|49920|10928|10929)\b|settings database') { return 'own-database' }
+    if (-not $is429 -and $t -match '(?i)\.(queue|blob|table|file)\.core\.windows\.net|\bqueue eps-[a-z0-9-]+' -and $t -match '(?i)time(d)? ?out|no answer|did not answer|\b5\d\d\b|server ?busy|unavailable') { return 'own-storage' }
+    if ($is429 -or $t -match '(?i)throttl|rate limit') { return 'throttled' }
+    $fault = '(?i)time(d)? ?out|no answer|did not answer|\b(500|502|503|504)\b|service ?unavailable|bad ?gateway|gateway ?time|forcibly closed|error occurred while sending the request|No such host|SSL connection could not be established|connection (was )?reset'
+    if ($t -match $fault -and $t -match '(?i)\bGraph\b|\bARM\b|\bExchange\b|\bEntra ID\b|\bIntune\b|\bDefender\b|\bLog Analytics\b|\bKey Vault\b|\bMicrosoft\b|microsoft(online)?\.com|management\.azure\.com|office365\.com|azurecr\.io|vault\.azure\.net|azure\.com') { return 'no-answer' }
+    ''
 }
 
 function Get-EpsFailedRunReason {

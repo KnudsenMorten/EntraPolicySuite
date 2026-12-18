@@ -124,8 +124,10 @@ function Get-EpsFicSpec {
 function New-EpsKeyVaultBody {
     # PURE. The install's vault: Standard, RBAC, soft delete 90 days, purge protection (owner 2026-10-30, as PIM)
     # -Private (NET-1): created with public access off and no exception (it is reached through its private endpoint)
-    param([Parameter(Mandatory)][string]$Location, [Parameter(Mandatory)][string]$TenantId, [switch]$Private)
-    $b = [ordered]@{ location = $Location; tags = [ordered]@{ product = 'EntraPolicySuite'; purpose = 'support-link' }
+    # -InstallKey (OWN-RESOURCE-1, 2.1.139): the mark names the install that made the vault (Get-EpsInstallNames' Suffix)
+    param([Parameter(Mandatory)][string]$Location, [Parameter(Mandatory)][string]$TenantId, [switch]$Private, [string]$InstallKey = '')
+    $vt = [ordered]@{ product = 'EntraPolicySuite'; purpose = 'support-link' }; if ($InstallKey) { $vt[$script:EpsOwnInstallTag] = $InstallKey }
+    $b = [ordered]@{ location = $Location; tags = $vt
         properties = [ordered]@{ tenantId = $TenantId; sku = [ordered]@{ family = 'A'; name = 'standard' }; enableRbacAuthorization = $true
                                  enableSoftDelete = $true; softDeleteRetentionInDays = 90; enablePurgeProtection = $true; publicNetworkAccess = 'Enabled' } }
     # framework installer rule 11 (NET1-KV-ARM-KEY, the NET-1 re-run 2026-11-03; SI's setting at a private customer): private
@@ -347,27 +349,88 @@ function Invoke-EpsRegistrationOwnerHandoff {
     @($lines)
 }
 
+function Get-EpsInstallVaultFacts {
+    # READ-ONLY: the install's vault by its calculated name, and the install's own jobs that use it (the two that name it in
+    # EPS_KEY_VAULT: the support link and the database setup job; a failed read = no evidence, never a guess - and said: Unread). @{ Id; Vault; UsedBy; Unread }
+    param([Parameter(Mandatory)]$Ctx)
+    $rg = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($Ctx.Names.ResourceGroup)"
+    $id = "$rg/providers/Microsoft.KeyVault/vaults/$($Ctx.Names.KeyVault)"
+    $v = Invoke-EpsArm -Path $id -ApiVersion $script:EpsWeb.KvApi -AllowNotFound
+    $unread = $false
+    $used = if ($v) { try { @(Get-EpsVaultUsers -Jobs @(foreach ($jn in 'caj-eps-uplink', 'caj-eps-dbinit') { Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$jn" -ApiVersion $script:EpsApi.acajob -AllowNotFound }) -VaultName $Ctx.Names.KeyVault) } catch { $unread = $true; @() } } else { @() }
+    @{ Id = $id; Vault = $v; UsedBy = @($used); Unread = $unread }
+}
+
+function Get-EpsVaultPlanText {
+    # READ-ONLY: the plan's line about a vault that is already there - proven ours ('' ), or what setup will ask / stop at
+    param([Parameter(Mandatory)]$Ctx)
+    $f = Get-EpsInstallVaultFacts -Ctx $Ctx
+    $p = Get-EpsOwnProof -Resource $f.Vault -ExpectedId $f.Id -InstallKey "$($Ctx.Names.Suffix)" -UsedBy $f.UsedBy -Made @($Ctx.Made) -UsedByUnread:([bool]$f.Unread)
+    $r = @(Get-EpsVaultUnknownRules -Resource $f.Vault)
+    $(if ($p.Own -or -not $f.Vault) { '' } else { ". It $($script:EpsOwnStopText): $($p.Why) - setup stops, nothing is written to it (a typed name is no proof for a vault, rule 11)" }) + $(if ($r.Count) { ". $($r.Count) network rule(s) that Entra Policy Suite did not set are kept: $($r -join ', ')" } else { '' })
+}
+
+function Confirm-EpsOwnVault {
+    # OWN-RESOURCE-1: before ANY network, access or delete write on the install's vault (Confirm-EpsOwnResource -NoTyped: proven by the
+    # calculated id, the mark and the install's own jobs, or a stop - 2.1.145: a typed name is no proof). Asked at most once per run.
+    param([Parameter(Mandatory)]$Ctx)
+    $id = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($Ctx.Names.ResourceGroup)/providers/Microsoft.KeyVault/vaults/$($Ctx.Names.KeyVault)"
+    if ($Ctx.OwnOk -and $Ctx.OwnOk[$id]) { return $Ctx.OwnOk[$id] }
+    $f = Get-EpsInstallVaultFacts -Ctx $Ctx
+    if (-not $f.Vault) { return $null }
+    $chg = "$(if ($Ctx.Network -and $Ctx.Network.Private) { 'switch its public network access off (Azure services stay allowed; network rules already on it are kept), connect it to the install''s network and ' })keep only Entra Policy Suite's rights and license items in it"
+    # 2.1.145 DELIVERY-CONTRACT-1 rule 11 (Invardia ruling 2026-12-17): no typed name for a vault (-NoTyped) - unproven = a stop
+    Confirm-EpsOwnResource -Ctx $Ctx -Resource $f.Vault -Id $f.Id -Kind 'Key Vault' -Changes $chg -UsedBy $f.UsedBy -NoTyped -UsedByUnread:([bool]$f.Unread)
+}
+
+function Set-EpsVaultPrivateShape {
+    # NET1-KV-RECOVER (NET-1 run 3, 2026-11-03): a vault RECOVERED from soft delete (or one an older release made) keeps its
+    # old network rules - bypass None refuses the key steps. A private install therefore makes the vault rule 11 on EVERY
+    # path - created, recovered or already there - and reads it back before anything else. Returns the vault as read back.
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)]$Vault, [Parameter(Mandatory)][string]$VaultPath)
+    $name = $Ctx.Names.KeyVault; $acl = $Vault.properties.networkAcls
+    $rules = @(Get-EpsVaultUnknownRules -Resource $Vault)
+    if ($rules.Count) { Write-Host "  note     ${name}: $($rules.Count) network rule(s) that Entra Policy Suite did not set are kept: $($rules -join ', ')" -ForegroundColor Yellow }
+    if ("$($Vault.properties.publicNetworkAccess)" -eq 'Disabled' -and "$($acl.defaultAction)" -eq 'Deny' -and "$($acl.bypass)" -eq 'AzureServices') { return $Vault }
+    [void](Invoke-EpsArm -Method PATCH -Path $VaultPath -ApiVersion $script:EpsWeb.KvApi -Body (Get-EpsPrivateNetworkPatch -Resource $Vault))
+    $v = Invoke-EpsArm -Path $VaultPath -ApiVersion $script:EpsWeb.KvApi; $acl = $v.properties.networkAcls
+    if ("$($v.properties.publicNetworkAccess)" -ne 'Disabled' -or "$($acl.bypass)" -ne 'AzureServices' -or "$($acl.defaultAction)" -ne 'Deny') { throw "the Key Vault $name could not be set private (public access off, deny, bypass AzureServices): it reads back public '$($v.properties.publicNetworkAccess)', bypass '$($acl.bypass)'" }
+    $v
+}
+
 function Invoke-EpsKeyVaultStep {
     # the vault, the RSA wrap key, and Crypto Service Encryption User for the web identity on THAT key only
     param([Parameter(Mandatory)]$Ctx)
     $n = $Ctx.Names; $sub = "/subscriptions/$($Ctx.SubscriptionId)"
     $vaultPath = "$sub/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.KeyVault/vaults/$($n.KeyVault)"
-    $vault = Invoke-EpsArm -Path $vaultPath -ApiVersion $script:EpsWeb.KvApi -AllowNotFound
+    $vault = Invoke-EpsArm -Path $vaultPath -ApiVersion $script:EpsWeb.KvApi -AllowNotFound; $recovered = $false
+    # OWN-RESOURCE-1 (2.1.139): a vault that is already there is proven to be this install's before anything is written to it
+    if ($vault) { [void](Confirm-EpsOwnVault -Ctx $Ctx) }
     # framework rule 15: a vault left Failed / Canceled by an earlier run is made again (same body), never waited on
-    if ($vault -and "$($vault.properties.provisioningState)" -in 'Failed', 'Canceled') { $vault = Invoke-EpsArm -Method PUT -Path $vaultPath -ApiVersion $script:EpsWeb.KvApi -Body (New-EpsKeyVaultBody -Location $vault.location -TenantId $Ctx.TenantId -Private:([bool]$Ctx.Network.Private)) }
+    if ($vault -and "$($vault.properties.provisioningState)" -in 'Failed', 'Canceled') { $vault = Invoke-EpsArm -Method PUT -Path $vaultPath -ApiVersion $script:EpsWeb.KvApi -Body (New-EpsKeyVaultBody -Location $vault.location -TenantId $Ctx.TenantId -Private:([bool]$Ctx.Network.Private) -InstallKey "$($n.Suffix)") }
     if (-not $vault) {
         # a subscription-level check: with Owner on the resource group only it is refused (403) - then the PUT itself
         # says whether the name is free (a taken name fails there with Azure's own message)
         $av = try { Invoke-EpsArm -Method POST -Path "$sub/providers/Microsoft.KeyVault/checkNameAvailability" -ApiVersion $script:EpsWeb.KvApi -Body @{ name = $n.KeyVault; type = 'Microsoft.KeyVault/vaults' } } catch { if ("$_" -match '(?i)AuthorizationFailed|403') { $null } else { throw } }
-        $body = New-EpsKeyVaultBody -Location $Ctx.Location -TenantId $Ctx.TenantId -Private:([bool]$Ctx.Network.Private)
+        $body = New-EpsKeyVaultBody -Location $Ctx.Location -TenantId $Ctx.TenantId -Private:([bool]$Ctx.Network.Private) -InstallKey "$($n.Suffix)"
         if ($av -and -not $av.nameAvailable) {
             # purge protection keeps a deleted vault (and its name) 90 days: THIS install's own vault, deleted with an earlier
             # install of the same resource group, is recovered - with its key - instead of failing the re-install
             $del = Invoke-EpsArm -Path "$sub/providers/Microsoft.KeyVault/locations/$($Ctx.Location)/deletedVaults/$($n.KeyVault)" -ApiVersion $script:EpsWeb.KvApi -AllowNotFound
-            if (-not $del -or "$($del.properties.vaultId)" -notlike "*/resourceGroups/$($n.ResourceGroup)/*") { throw "the Key Vault name '$($n.KeyVault)' is taken ($($av.reason)) and is not this install's deleted vault" }
-            $body.properties.createMode = 'recover'
+            # OWN-RESOURCE-1 (Invardia 2026-12-15): a deleted vault is taken back by itself only when ALL hold: its FULL id is this
+            # install's (subscription and resource group too), it carries the mark, and the setup record says that setup made it.
+            # Another id = always a stop: Azure brings a vault back only where it was. No mark / no record: a stop (2.1.145: a typed name is no proof)
+            # (an unattended run stops)
+            $delId = "$($del.properties.vaultId)".Trim().TrimEnd('/')
+            if (-not $del -or $delId -ne $vaultPath) { throw "the Key Vault name '$($n.KeyVault)' is taken ($($av.reason)) and is not this install's deleted vault$(if ($delId) { ": the deleted one is $delId" }). Nothing was changed on it. Use another resource group for this install." }
+            $delRes = @{ id = $delId; tags = $(if ($del.properties.tags) { $del.properties.tags } else { $del.tags }) }
+            [void](Confirm-EpsOwnResource -Ctx $Ctx -Resource $delRes -Id $vaultPath -Kind 'deleted Key Vault' -Changes 'bring it back and use it' -Deleted -NoTyped)
+            $body.properties.createMode = 'recover'; $recovered = $true
         }
         $vault = Invoke-EpsArm -Method PUT -Path $vaultPath -ApiVersion $script:EpsWeb.KvApi -Body $body
+        # a vault that was brought back was not MADE here: it stays proven for this run only
+        if (-not $recovered) { Add-EpsMade -Ctx $Ctx -Id $vaultPath }
+        if (-not $Ctx.OwnOk) { $Ctx.OwnOk = @{} }; $Ctx.OwnOk[$vaultPath] = @{ Own = $true; Case = 'made'; Why = 'made or brought back in this run' }
     }
     # a new vault answers RegisteringDns for a while (live, internal 2026-10-30): its keys cannot be read or made until
     # it says Succeeded
@@ -376,19 +439,13 @@ function Invoke-EpsKeyVaultStep {
         $vault = Invoke-EpsArm -Path $vaultPath -ApiVersion $script:EpsWeb.KvApi
     }
     if ("$($vault.properties.provisioningState)" -and "$($vault.properties.provisioningState)" -ne 'Succeeded') { throw "the Key Vault $($n.KeyVault) is still '$($vault.properties.provisioningState)' after 5 minutes - run the install again" }
+    # a recovery brings the OLD network rules back, whatever the call said: a private install closes the vault FIRST and reads it
+    # back - before the mark, any right, key or secret
+    if ($recovered) { $vault = Invoke-EpsArm -Path $vaultPath -ApiVersion $script:EpsWeb.KvApi }
+    if ($Ctx.Network -and $Ctx.Network.Private) { $vault = Set-EpsVaultPrivateShape -Ctx $Ctx -Vault $vault -VaultPath $vaultPath }
+    # ... and its OLD tags: the mark a person just confirmed is set on it
+    if ($recovered -and (Get-EpsResourceTag $vault 'product') -ne $script:EpsOwnProduct) { Set-EpsOwnMark -Ctx $Ctx -Id $vaultPath }
     if (-not $vault.properties.enableRbacAuthorization -or -not $vault.properties.enablePurgeProtection) { throw "the Key Vault $($n.KeyVault) must use Azure RBAC with purge protection (it was not made by this install)" }
-    # NET1-KV-RECOVER (NET-1 run 3, 2026-11-03): a vault RECOVERED from soft delete (or one an older release made) keeps its
-    # old network rules - bypass None refuses the key below. A private install therefore makes the vault rule 11 on EVERY
-    # path - created, recovered or already there - and reads it back before the key step.
-    if ($Ctx.Network -and $Ctx.Network.Private) {
-        $acl = $vault.properties.networkAcls
-        if ("$($vault.properties.publicNetworkAccess)" -ne 'Disabled' -or "$($acl.defaultAction)" -ne 'Deny' -or "$($acl.bypass)" -ne 'AzureServices' -or @($acl.ipRules).Count -or @($acl.virtualNetworkRules).Count) {
-            [void](Invoke-EpsArm -Method PATCH -Path $vaultPath -ApiVersion $script:EpsWeb.KvApi -Body @{ properties = @{ publicNetworkAccess = 'Disabled'; networkAcls = @{ defaultAction = 'Deny'; bypass = 'AzureServices'; ipRules = @(); virtualNetworkRules = @() } } })
-            $vault = Invoke-EpsArm -Path $vaultPath -ApiVersion $script:EpsWeb.KvApi
-            $acl = $vault.properties.networkAcls
-            if ("$($vault.properties.publicNetworkAccess)" -ne 'Disabled' -or "$($acl.bypass)" -ne 'AzureServices' -or "$($acl.defaultAction)" -ne 'Deny') { throw "the Key Vault $($n.KeyVault) could not be set private (public access off, deny, bypass AzureServices): it reads back public '$($vault.properties.publicNetworkAccess)', bypass '$($acl.bypass)'" }
-        }
-    }
     # 2.1.35 (owner 2026-11-14, SECURE-WEB-1; Invardia: "the lateral movement to Key Vault edge is gone by rule"): the
     # internet-facing web identity holds NO Key Vault right. The sign-in front's wrap key is not made any more, and an
     # older install's Crypto Service Encryption User for the web identity is REMOVED here - wherever in the vault it is -
@@ -905,6 +962,17 @@ function Wait-EpsWebRevisionReady {
     'timeout'
 }
 
+function Wait-EpsWebAfterSigninWrite {
+    <# WEBAPP-ONDEMAND-1 point 7 (2.1.138): after EVERY sign-in configuration write the platform changes the running revision in place - what
+       is judged at once can still be the old replica. The same wait as the install's web step: the app reads Succeeded, then its latest
+       revision really runs (Wait-EpsWebRevisionReady: the first polls after the write are never believed; a failed revision is restarted
+       once; on demand with no replica = idle, fine). Never throws. -> @{ Ok; State (healthy | idle | restarted | failed | timeout | unknown) } #>
+    param([Parameter(Mandatory)][string]$AppPath, [int]$PollSeconds = $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { 15 }), [int]$MaxPolls = 40, [int]$SettlePolls = 8)
+    try { [void](Wait-EpsWebAppSucceeded -AppPath $AppPath -PollSeconds $PollSeconds) } catch { return @{ Ok = $false; State = 'timeout' } }
+    $st = try { "$(@(Wait-EpsWebRevisionReady -AppPath $AppPath -SettlePolls $SettlePolls -PollSeconds $PollSeconds -MaxPolls $MaxPolls)[-1])" } catch { 'unknown' }
+    @{ Ok = ($st -in 'healthy', 'idle', 'restarted'); State = $st }
+}
+
 function Invoke-EpsArmOn409 {
     <# 2.1.36: an ARM write the platform refuses with 409 (ContainerAppOperationInProgress - another operation still runs)
        is sent again after a back-off (default 20 / 40 / 60 s); any other error is thrown at once. #>
@@ -980,13 +1048,16 @@ function Invoke-EpsBuiltInAuthConverge {
         [void](Set-EpsWebFicSetting -AppPath $appPath -WebClientId "$($wi.properties.clientId)")
         $app = Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $PollSeconds
         [void](Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path "$appPath/authConfigs/current" -ApiVersion $script:EpsWeb.AuthApi -Body (New-EpsWebAuthConfigBody -TenantId $TenantId -ClientId "$($reg.appId)" -StorageAccount $n.Storage -WebIdentityId "$($wi.id)" -AccessTokenVersion $reg.api.requestedAccessTokenVersion) })
+        # WEBAPP-ONDEMAND-1 point 7 (2.1.138): the new replicas run before the next write and before anything is judged
+        [void](Wait-EpsWebAfterSigninWrite -AppPath $appPath -PollSeconds $PollSeconds)
         $app = Wait-EpsWebAppSucceeded -AppPath $appPath -PollSeconds $PollSeconds
         $put = Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path $appPath -ApiVersion $script:EpsApi.aca -Body (New-EpsBuiltInSwitchBody -Ctx $ctx -Image $img -ClientId "$($reg.appId)" -Existing $app) }
         for ($i = 0; "$($put.properties.provisioningState)" -in 'InProgress', 'Updating', '' -and $i -lt 40; $i++) { Start-Sleep -Seconds $PollSeconds; $put = Invoke-EpsArm -Path $appPath -ApiVersion $script:EpsApi.aca }
+        $rdy = Wait-EpsWebAfterSigninWrite -AppPath $appPath -PollSeconds $PollSeconds
         $back = Get-EpsWebSigninMode -App $put -AuthConfig (Invoke-EpsArm -Path "$appPath/authConfigs/current" -ApiVersion $script:EpsWeb.AuthApi -AllowNotFound)
         if ($back -ne 'builtin' -or "$($put.properties.provisioningState)" -ne 'Succeeded') { return @{ State = 'error'; Lines = @("WARNING sign-in: the switch to Microsoft's built-in sign-in reads back '$back' (provisioning $($put.properties.provisioningState)) - the next update run tries again") } }
         $proof = Test-EpsBuiltInSigninAnswers -Fqdn $fqdn -WaitSeconds $WaitSeconds -PollSeconds $PollSeconds
-        if (-not $proof.Ok) { return @{ State = 'error'; Lines = @("WARNING sign-in: switched to Microsoft's built-in sign-in, but $($proof.Reason)") } }
+        if (-not $proof.Ok) { return @{ State = 'error'; Lines = @("WARNING sign-in: switched to Microsoft's built-in sign-in, but $($proof.Reason)$(if (-not $rdy.Ok) { " (the web app's new replica: $($rdy.State))" })") } }
         @{ State = 'switched'; Lines = @("sign-in: switched from the sign-in front to Microsoft's built-in sign-in (one container, $(("$img" -split '/')[-1])); read back; $($proof.Reason); $((Get-EpsWebAllowedAudiences -ClientId "$($reg.appId)" -AccessTokenVersion $reg.api.requestedAccessTokenVersion).Line)") }
     } catch { @{ State = 'error'; Lines = @("WARNING sign-in: $((("$($_.Exception.Message)") -split "`n")[0]) - the next update run tries again") } }
 }

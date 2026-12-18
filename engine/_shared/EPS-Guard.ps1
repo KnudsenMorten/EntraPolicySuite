@@ -129,7 +129,7 @@ function Get-EpsTagMassChangeWarning {
 }
 
 # ============================================================================================================== 2.1.104
-# GUARD-1 (framework GUARD-1.2-1.6): every trip -> a mail (opt-out Guard.Mail.Enabled), the audit (guard.trip), the Guards
+# GUARD-1 (framework GUARD-1.2-1.6): every trip -> a mail (opt-out Guard.Mail.Enabled), the audit (guard.event.trip; guard.trip before 2.1.145), the Guards
 # view, ActiveGuards on the heartbeat and the Kind 'guard' record (Uplink.Guard.Enabled, ON by default since 2.1.107 - owner
 # 2026-12-08); a SuperAdmin releases ONE held run's exact plan (the plan hash),
 # behind Guard.Release.Enabled - ON by default since 2.1.110 (decision 6dc8f69b, AUTO-DECIDE-1 "release a held run, yes").
@@ -423,7 +423,7 @@ function Get-EpsGuardTripStep {
 
 function Invoke-EpsGuardTripActions {
     <# ENGINE. GUARD-1.2: one trip of a guard - kept (eps.Setting guard.trip.<id>, for the Guards view, the release and the uplink),
-       audited (guard.trip) and mailed (Guard.Mail.Enabled, ON by default - owner decision 72c8f69b 2026-12-08 "B) Both on"; one mail per guard per 24 h, then "still tripping (N
+       audited (guard.event.trip; guard.trip before 2.1.145) and mailed (Guard.Mail.Enabled, ON by default - owner decision 72c8f69b 2026-12-08 "B) Both on"; one mail per guard per 24 h, then "still tripping (N
        times)"). Each step failure-safe: never throws, never fails the job. -> @{ Lines } #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Record, [string]$PlanHash, [string]$RunId, $Strict, [datetime]$NowUtc = [datetime]::UtcNow, [string]$Version)
     $lines = [System.Collections.Generic.List[string]]::new()
@@ -444,7 +444,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Guar
     } catch { $lines.Add("guard trip $gid could not be recorded: $((("$($_.Exception.Message)") -split "`n")[0])$(if (-not $step) { ' - its mail limit could not be read, so NO mail is sent (fail closed); the Guards view shows the hold' })") }
     try {
         if (Get-Command Write-EpsAuditEvent -ErrorAction SilentlyContinue) {
-            [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'guard.trip' -Actor 'engine' -ActorSource 'job' -Target "Guard|$gid" -Outcome 'held' `
+            [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'guard.event.trip' -Actor 'engine' -ActorSource 'job' -Target "Guard|$gid" -Outcome 'held' `
                 -OutcomeText "$($Record.GuardOutcome): $($Record.ActionText)" -After ([ordered]@{ measured = $Record.Measured; thresholds = $Record.Thresholds; strict = [bool]($Strict -and $Strict.Strict); planHash = $PlanHash }) -RunId $RunId)
         }
     } catch { $lines.Add("guard trip ${gid}: the audit row could not be written") }
@@ -467,6 +467,19 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Guar
     @{ Lines = @($lines) }
 }
 
+function Invoke-EpsLastGuardTrip {
+    <# 2.1.138 GUARD-1.2 (Invardia's audit): the ONE place that acts on the guard record a tagging run handed over ($script:EpsLastGuardRecord,
+       Invoke-EpsTagJob) - recorded, audited and mailed the same way whoever started the run: the schedule, a person, or a directory
+       change. The record is taken once. -> the lines for the run's console; nothing held = nothing. Never throws. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$RunId, [string]$Version)
+    $gr = $script:EpsLastGuardRecord
+    if (-not $gr) { return }
+    $script:EpsLastGuardRecord = $null
+    # 2.1.111 GUARD-STRICT-WARN-1: a trip is always under the limits as set - no "strict" limit on the record any more
+    try { @((Invoke-EpsGuardTripActions -ConnectionString $ConnectionString -Record $gr -PlanHash "$($gr.PlanHash)" -RunId $RunId -Strict $null -Version $Version).Lines) }
+    catch { "guard trip: not recorded ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+}
+
 function Send-EpsGuardTripMail {
     <# GUARD-1.2 pt 1: plain words - what was protected + "action needed"; what happened, measured vs the limit, what was held
        (nothing lost), what to do, the link to the Guards view. Only a real hold under the limits AS SET mails (GUARD-STRICT v2
@@ -483,7 +496,12 @@ function Send-EpsGuardTripMail {
         $html = New-EpsMailBody -Summary $summary -Rows $rows -Columns 'Number', 'Value' `
             -WhatToDo "Open the Guards view, look at what the run would change, then change the rules, or have a SuperAdmin release this one run." -ButtonText 'Open Guards' -ButtonPage 'guards' `
             -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; PortalEnvironmentId = "$($cfg.InvardiaEnvironmentId)" }   # 2.1.122 UPLINK-CAUSES: the portal line
-        Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What "$what held by a guard" -Severity 'Action needed') -Html $html -Importance 'high'
+        # 2.1.142 MAIL-2 pts 1 + 2: each recipient's Notifications settings (Runs needing attention; a hold is critical)
+        $gm = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What "$what held by a guard" -Severity 'Action needed') -Html $html -Importance 'high' -PrefType 'runs' -Severity 'critical'
+        # review 2.1.142 (MAIL-2): every recipient switched this mail off = nobody was told - NOT counted as sent, so the hold stays
+        # untold and is mailed again at its next trip (reaching whoever switches it back on); the person's choice is kept (not pinned)
+        if ($gm.Skipped) { return @{ Sent = $false; Skipped = $true; Reason = "$($gm.Reason) - the hold is not counted as told" } }
+        $gm
     } catch { @{ Sent = $false; Reason = "$((("$($_.Exception.Message)") -split "`n")[0])" } }
 }
 
@@ -673,7 +691,7 @@ function Get-EpsUplinkGuardRecords {
     foreach ($name in @($State.Keys | Where-Object { "$_" -like 'guard:*' })) {
         $id = "$name".Substring(6)
         if ($ids -contains $id) { continue }
-        $rel = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ a = "Guard|$id" } -Query "SELECT COUNT(*) FROM eps.AuditEvent WHERE Action = N'guard.release' AND Target = @a AND TsUtc > DATEADD(DAY, -2, SYSUTCDATETIME())") } catch { 0 }
+        $rel = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ a = "Guard|$id" } -Query "SELECT COUNT(*) FROM eps.AuditEvent WHERE Action IN (N'guard.release.approve', N'guard.release') AND Target = @a AND TsUtc > DATEADD(DAY, -2, SYSUTCDATETIME())") } catch { 0 }
         $rec = New-EpsUplinkGuardRecord -GuardId $id -Cleared -ClearedBy $(if ($rel) { 'released' } else { 'passed' }) -Version $Version -TenantId $TenantId -NowUtc $NowUtc
         if ($rec) { $out.Add(@{ Id = $id; Record = $rec; StateName = $name; StateValue = $null }) }
     }
@@ -806,16 +824,17 @@ function Send-EpsDataQualityMail {
         $sum = "$(if (@($rep.Anomalies).Count) { "$(@($rep.Anomalies).Count) number(s) of the newest runs are outside the range of the last 3 runs. " })$(if ($sa.Count) { "$($sa.Count) run(s) reached half of a limit after a release that changed engine code (strict mode: extra warnings only, limits unchanged). " })$(if ($gw.Count) { "$($gw.Count) tagging run(s) changed much more than usual and went on. " })Nothing was held - this is a check, not a guard.$(if ($cause.Count) { ' Most significant changes before the run: ' + ($cause -join '; ') + '.' } elseif (@($rep.Anomalies).Count) { ' No setting or rule was changed between the runs.' })"
         $html = New-EpsMailBody -Summary $sum -Rows $rows -Columns 'Job', 'Number', 'Now', 'Expected', 'Change', 'Why', 'What to do' -WhatToDo 'Each row says why the number points to bad data and what to do. Open the Guards view to see the run and the changes named.' -ButtonText 'Open Guards' -ButtonPage 'guards' `
             -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId }
-        $m = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What 'Data quality alert' -Severity 'Warning') -Html $html
-        if ($m.Sent) {
+        $m = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What 'Data quality alert' -Severity 'Warning') -Html $html -PrefType 'runs' -Severity 'warning'   # 2.1.142 MAIL-2
+        $mailed = [bool]$m.Sent -and -not $m.Skipped   # 2.1.145: held by the alert level or switched off by everyone = not mailed, no mark of the day
+        if ($mailed) {
             Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsAnomalyMailMark; v = $day } -Query @'
 MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name
 WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (data quality)'
 WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Guard', @v, N'engine (data quality)');
 '@ | Out-Null
         }
-        $lines.Add("data quality alert: $(@($rep.Anomalies).Count) number(s) off, $($sa.Count) strict-mode warning(s), $($gw.Count) mass-change warning(s) - mail $(if ($m.Sent) { 'sent' } else { "not sent ($($m.Reason))" })")
-        @{ Sent = [bool]$m.Sent; Lines = @($lines) }
+        $lines.Add("data quality alert: $(@($rep.Anomalies).Count) number(s) off, $($sa.Count) strict-mode warning(s), $($gw.Count) mass-change warning(s) - mail $(if ($mailed) { 'sent' } else { "not sent ($($m.Reason))" })")
+        @{ Sent = $mailed; Lines = @($lines) }
     } catch { @{ Sent = $false; Lines = @("data quality alert: $((("$($_.Exception.Message)") -split "`n")[0])") } }
 }
 

@@ -1,0 +1,17 @@
+{
+  "version": "2.1.136",
+  "date": "2026-12-15",
+  "type": "fix-only",
+  "summary": "Changes you save in the web app are applied again. Make changes saved while on 2.1.135 again.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Saved changes are applied again",
+      "text": "On Conditional Access > Policies and other pages, a saved change stayed on Applying in 2.1.135 and was not applied. Saving works again. Make changes saved while on 2.1.135 again after this update."
+    },
+    {
+      "title": "A failed run is shown as failed",
+      "text": "On Operations > Runs, a run that cannot take a waiting change is now shown as Failed, with the reason. Before, it ended as succeeded."
+    }
+  ]
+}

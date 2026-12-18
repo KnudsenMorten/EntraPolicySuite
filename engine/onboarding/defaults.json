@@ -14,12 +14,19 @@
     "DeviceManagementManagedDevices.Read.All": "the identity report's Intune devices", "DeviceManagementConfiguration.Read.All": "the EPS-assigned groups' Intune view: configuration, compliance and endpoint security policies, their assignments and filters (read only)", "DeviceManagementApps.Read.All": "the EPS-assigned groups' Intune view: app assignments (read only)", "DeviceManagementServiceConfig.Read.All": "the EPS-assigned groups' Intune view: Autopilot and enrollment profiles (read only)", "DeviceManagementScripts.Read.All": "the EPS-assigned groups' Intune view: scripts and remediations (read only)", "Application.Read.All": "application names in the CA documentation, this check of the engine's own rights",
     "Policy.ReadWrite.ConditionalAccess": "the stage buttons (CA-LIFECYCLE)",
     "Group.ReadWrite.All": "the groups the policies use: create them, the pilot rule per stage, the pilot and exclude members (CA-GROUPS)", "AdministrativeUnit.ReadWrite.All": "the administrative units of the Conditional Access groups (CA-GROUPS)",
-    "Policy.ReadWrite.AuthenticationMethod": "the two authentication strengths v1 creates (Get started, step 3)",
+    "Policy.ReadWrite.AuthenticationMethod": "the two authentication strengths the templates use (Conditional Access, Set up)",
     "PrivilegedEligibilitySchedule.Read.AzureADGroup": "the identity report: users eligible for a role group through PIM for Groups count as admins (read only)",
     "PrivilegedAssignmentSchedule.Read.AzureADGroup": "the identity report: users active in a role group through PIM for Groups count as admins (read only)",
     "UserAuthenticationMethod.Read.All": "the per-user sign-in methods, read in the background and cached per user (read only)"
   },
-  "exchangeRole": { "name": "Exchange Recipient Administrator", "templateId": "31392ffb-586c-42d1-9346-e59415a2cc4e", "for": "mailbox-type conditions (Exchange.ManageAsApp)" },
+  "rightModule": {
+    "graph:Policy.Read.All": "ca", "graph:Policy.ReadWrite.ConditionalAccess": "ca", "graph:Policy.ReadWrite.AuthenticationMethod": "ca", "graph:Group.ReadWrite.All": "ca", "graph:AdministrativeUnit.ReadWrite.All": "ca",
+    "licence:AAD_PREMIUM_P2": "ca", "licence:ADALLOM_S_STANDALONE": "ca", "licence:INTUNE_A": "ca",
+    "graph:User.ReadWrite.All": "tagging", "graph:Device.ReadWrite.All": "tagging",
+    "exchange": "reports", "graph:DeviceManagementManagedDevices.Read.All": "reports", "graph:PrivilegedEligibilitySchedule.Read.AzureADGroup": "reports", "graph:PrivilegedAssignmentSchedule.Read.AzureADGroup": "reports", "graph:UserAuthenticationMethod.Read.All": "reports",
+    "graph:DeviceManagementConfiguration.Read.All": "intune", "graph:DeviceManagementApps.Read.All": "intune", "graph:DeviceManagementServiceConfig.Read.All": "intune", "graph:DeviceManagementScripts.Read.All": "intune"
+  },
+  "exchangeRole": { "name": "Exchange Recipient Administrator", "templateId": "31392ffb-586c-42d1-9346-e59415a2cc4e", "for": "the identity report's mailbox types, user tagging in Apply mode and the mailbox rules (Exchange.ManageAsApp)" },
   "globalAdministratorTemplateId": "62e90394-69f5-4237-9190-012177145e10",
   "authStrengths": {
     "FIDO": { "setting": "CA.AuthStrengthFidoName", "allowedCombinations": ["fido2", "temporaryAccessPassOneTime"],
@@ -34,5 +41,5 @@
   "deniedCountries": { "setting": "CA.DeniedCountriesLocationName", "countries": ["AF", "BY", "CN", "CU", "IR", "KP", "RU", "SY", "UA", "VE"], "includeUnknownCountriesAndRegions": true, "countryLookupMethod": "clientIpAddress" },
   "syncAccountName": "On-Premises Directory Synchronization Service Account",
   "templatesNeedingInput": { "CA209": "the applications to block", "CA259": "the applications to block", "CA304": "the applications to block", "CA354": "the applications to block", "CA404": "the applications to block" },
-  "pilotGroupSizes": "Pilot1 1-2 users, Pilot2 5-10, Pilot3 30-50 (v1's advice)"
+  "pilotGroupSizes": "Pilot1 1-2 users, Pilot2 5-10, Pilot3 30-50"
 }

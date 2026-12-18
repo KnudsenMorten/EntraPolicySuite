@@ -14,6 +14,7 @@
 # counter counts what the worker writes; DeviceManagementManagedDevices.Read.All is in the rights list.
 
 Set-StrictMode -Off
+if (-not (Get-Command Split-EpsCaPolicyName -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'EPS-DeployReady.ps1') }   # 2.1.146: the one reader of a policy's name
 
 $script:EpsCaGuid = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
 $script:EpsCaExchangeOnline = '00000002-0000-0ff1-ce00-000000000000'
@@ -46,7 +47,7 @@ function Select-EpsCaPolicies {
     $add = { param($id) if (-not $out.Contains($id)) { $out.Add($id) } }
     if (@($Numbers).Count) {
         $want = [System.Collections.Generic.HashSet[int]]::new([int[]]@($Numbers))
-        $m = @($Policies | Where-Object { "$($_.displayName)" -match '^(?i)CA(\d{3})(?=$|[^0-9A-Za-z])' -and $want.Contains([int]$Matches[1]) } | Sort-Object displayName)
+        $m = @($Policies | Where-Object { (Split-EpsCaPolicyName "$($_.displayName)").Bare -match '^(?i)CA(\d{3})(?=$|[^0-9A-Za-z])' -and $want.Contains([int]$Matches[1]) } | Sort-Object displayName)
         if (-not $m.Count) { $miss.Add("number(s) $(ConvertTo-EpsCaNumberText $Numbers)") } else { foreach ($x in $m) { & $add $x.id } }
     }
     foreach ($id in $Ids) { if ($id -notmatch $script:EpsCaGuid) { $err.Add("'$id' is not a policy id"); continue }; if (@($Policies | Where-Object { $_.id -eq $id }).Count) { & $add $id } else { $miss.Add($id) } }
@@ -58,12 +59,13 @@ function Select-EpsCaPolicies {
         # a full policy number (CA006) takes its lifecycle variants and never a longer number (CA0060); a shorter series
         # (ca2, CA20) takes every policy that starts with it (owner 2026-11-02: "when i write fx ca2 it should show all ca2xx")
         $whole = $p -match '^(?i)CA\d{3}$'
-        $m = @($Policies | Where-Object { $_.displayName -like "$([WildcardPattern]::Escape($p))*" -and (-not $whole -or $_.displayName.Length -eq $p.Length -or $_.displayName.Substring($p.Length, 1) -notmatch '[0-9A-Za-z]') } | Sort-Object displayName)
+        # 2.1.146: EPS_CA006-... counts as CA006-... (the one reader of a policy's name)
+        $m = @($Policies | Where-Object { @(foreach ($dn in @("$($_.displayName)", (Split-EpsCaPolicyName "$($_.displayName)").Bare | Select-Object -Unique)) { if ($dn -like "$([WildcardPattern]::Escape($p))*" -and (-not $whole -or $dn.Length -eq $p.Length -or $dn.Substring($p.Length, 1) -notmatch '[0-9A-Za-z]')) { 1 } }).Count } | Sort-Object displayName)
         if (-not $m.Count) { $miss.Add("$p*") } else { foreach ($x in $m) { & $add $x.id } }
     }
     foreach ($w in $Patterns) {
         $wp = [WildcardPattern]::new($w, [Management.Automation.WildcardOptions]::IgnoreCase)
-        $m = @($Policies | Where-Object { $wp.IsMatch([string]$_.displayName) } | Sort-Object displayName)
+        $m = @($Policies | Where-Object { $wp.IsMatch([string]$_.displayName) -or $wp.IsMatch((Split-EpsCaPolicyName "$($_.displayName)").Bare) } | Sort-Object displayName)
         if (-not $m.Count) { $miss.Add($w) } else { foreach ($x in $m) { & $add $x.id } }
     }
     if (@($Personas).Count) {
@@ -151,6 +153,7 @@ function ConvertTo-EpsCaSeedPersonas {
 function Get-EpsCaPersonaList {
     # the personas in force: eps.CaPersona, as it is - empty is empty (2.0.25: no fallback to the template catalog)
     param([Parameter(Mandatory)][string]$ConnectionString)
+    Use-EpsCaNameRoot -ConnectionString $ConnectionString
     $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Name, PolicyIdsJson, RulesJson, ExcludeIdsJson, Source, UpdatedAtUtc, UpdatedBy FROM eps.CaPersona ORDER BY Name')
     $arr = { param($j) if ($j -is [string] -and $j.Trim()) { @(@($j | ConvertFrom-Json) | ForEach-Object { "$_" } | Where-Object { $_ }) } else { @() } }
     @(foreach ($r in $rows) { [pscustomobject]@{ Name = [string]$r.Name; PolicyIds = @(& $arr $r.PolicyIdsJson); Rules = @(& $arr $r.RulesJson); ExcludeIds = @(& $arr $r.ExcludeIdsJson); Source = [string]$r.Source
@@ -172,7 +175,7 @@ function Get-EpsCaPersonaFromName {
     # a policy or template name -> the persona it names: CAnnn[-<stage>]-<persona>-... = the longest known persona the rest
     # starts with (Users-Internal-Developers before Users-Internal); $null when none
     param([string]$Name, [string[]]$Known = @(Get-EpsCaKnownPersonas))
-    $rest = "$Name" -replace '^(?i)CA\d{3}-(Initial|Pilot[123]|Prod|v\d+(?:\.\d+)*)-', '' -replace '^(?i)CA\d{3}-', ''
+    $rest = (Split-EpsCaPolicyName "$Name").Bare -replace '^(?i)CA\d{3}-(Initial|Pilot[123]|Prod|v\d+(?:\.\d+)*)-', '' -replace '^(?i)CA\d{3}-', ''
     @($Known | Sort-Object Length -Descending | Where-Object { $rest -like "$_-*" -or $rest -eq $_ })[0]
 }
 
@@ -195,7 +198,7 @@ function Get-EpsCaEffectivePersonaList {
         if ($taken.Contains("$($p.id)")) { continue }
         $nm = Get-EpsCaNameMatch -DisplayName "$($p.displayName)" -Catalog $Catalog
         $per = if ($nm.Template -and "$($nm.Template.persona)") { ConvertTo-EpsCaPersonaName "$($nm.Template.persona)" } else { Get-EpsCaPersonaFromName -Name "$($p.displayName)" -Known $known }
-        if (-not $per -and "$($p.displayName)" -match '^(?i)CA0\d\d(\b|-|\s)') { $per = 'Global' }   # owner 2026-11-03: "the ca0xx are global policies"
+        if (-not $per -and (Split-EpsCaPolicyName "$($p.displayName)").Bare -match '^(?i)CA0\d\d(\b|-|\s)') { $per = 'Global' }   # owner 2026-11-03: "the ca0xx are global policies"
         if (-not $per -or $managed.Contains($per)) { continue }
         if (-not $virt.Contains($per)) { $virt[$per] = [System.Collections.Generic.List[string]]::new() }
         $virt[$per].Add("$($p.id)")
@@ -216,6 +219,8 @@ function Test-EpsCaNameRule {
     # number (CA0060); a shorter series (CA2) takes every policy that starts with it. The engine's ONE rule, also for the
     # older series of a monitor (Select-EpsCaPolicies -Prefixes / -Patterns).
     param([string]$Name, [string]$Rule)
+    $bare = (Split-EpsCaPolicyName $Name).Bare
+    if ($bare -cne $Name -and (Test-EpsCaNameRule -Name $bare -Rule $Rule)) { return $true }   # 2.1.146: EPS_CA006-... counts as CA006-...
     if ($Rule -match '[*?]') { return [WildcardPattern]::new($Rule, [Management.Automation.WildcardOptions]::IgnoreCase).IsMatch($Name) }
     if (-not $Name.StartsWith($Rule, [StringComparison]::OrdinalIgnoreCase)) { return $false }
     if ($Rule -notmatch '^(?i)CA\d{3}$') { return $true }
@@ -239,9 +244,14 @@ function Resolve-EpsCaPersonaPolicies {
             if ($r -match '[*?]') { @{ W = [WildcardPattern]::new($r, [Management.Automation.WildcardOptions]::IgnoreCase) } } else { @{ P = $r; Whole = ($r -match '^(?i)CA\d{3}$') } } })
         if ($rules.Count) {
             foreach ($p in $sorted) {
-                $n = "$($p.displayName)"
+                $full = "$($p.displayName)"; $bare = (Split-EpsCaPolicyName $full).Bare
+                $both = if ($bare -ceq $full) { @($full) } else { @($full, $bare) }   # 2.1.146: EPS_CA006-... counts as CA006-...
                 foreach ($r in $rules) {
-                    $hit = if ($r.W) { $r.W.IsMatch($n) } elseif (-not $n.StartsWith($r.P, [StringComparison]::OrdinalIgnoreCase)) { $false } elseif (-not $r.Whole -or $n.Length -eq $r.P.Length) { $true } else { "$($n[$r.P.Length])" -notmatch '[0-9A-Za-z]' }
+                    $hit = $false
+                    foreach ($n in $both) {
+                        $hit = if ($r.W) { $r.W.IsMatch($n) } elseif (-not $n.StartsWith($r.P, [StringComparison]::OrdinalIgnoreCase)) { $false } elseif (-not $r.Whole -or $n.Length -eq $r.P.Length) { $true } else { "$($n[$r.P.Length])" -notmatch '[0-9A-Za-z]' }
+                        if ($hit) { break }
+                    }
                     if ($hit) { if (-not $ids.Contains("$($p.id)")) { $ids.Add("$($p.id)") }; $ruled.Add("$($p.id)"); break }
                 }
             }
@@ -535,9 +545,10 @@ function Invoke-EpsCaTemplateTake {
     $ship = @{}; foreach ($t in @($Catalog.templates)) { $ship["$($t.id)".ToUpperInvariant()] = $t }
     $res = @{ Templates = [System.Collections.Generic.List[string]]::new(); Applied = [System.Collections.Generic.List[string]]::new(); Skipped = [System.Collections.Generic.List[string]]::new(); NotPending = [System.Collections.Generic.List[string]]::new(); Changes = [System.Collections.Generic.List[object]]::new() }
     $sql = [System.Text.StringBuilder]::new(); $prm = @{ by = $Actor; lib = "$($Catalog.library)" }; $k = 0
+    $jids = Get-EpsJournalIds   # 2.1.138 CONFIG-1.1: one commit id for all of it
     $journal = { param($entity, $key, $action, $before, $after)
         $prm["e$k"] = $entity; $prm["k$k"] = $key; $prm["a$k"] = $action; $prm["b$k"] = $before; $prm["f$k"] = $after
-        [void]$sql.Append("INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (@by, @e$k, @k$k, @a$k, @b$k, @f$k, 'gui'); ") }
+        [void]$sql.Append("INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source$($jids.Cols)) VALUES (@by, @e$k, @k$k, @a$k, @b$k, @f$k, '$($jids.Source)'$($jids.Vals)); ") }
     foreach ($id in @($Templates | ForEach-Object { "$_".Trim().ToUpperInvariant() } | Where-Object { $_ } | Select-Object -Unique)) {
         $t = $byT[$id]
         if (-not $t) { $res.NotPending.Add($id); continue }
@@ -608,6 +619,40 @@ function Get-EpsCaTargeting {
        ExcludeSpns = @((Get-EpsCaValue $ca 'excludeServicePrincipals') | Where-Object { $_ }); SpnFilter = (Get-EpsCaValue $ca 'servicePrincipalFilter') }
 }
 
+# CA-DAILY-ANALYSIS-1 (2.1.138): one run over every policy reads the tenant's users and each group / role ONCE - the run sets this to
+# @{ Users = $null; Sets = @{} } and clears it; $null (every other run) = read as before
+$script:EpsCaScopeCache = $null
+function Get-EpsCaCachedIds {
+    param([Parameter(Mandatory)][string]$Key, [Parameter(Mandatory)][scriptblock]$Read)
+    $c = $script:EpsCaScopeCache; if (-not $c) { return @(& $Read) }
+    if (-not $c.Sets.ContainsKey($Key)) { $c.Sets[$Key] = @(& $Read) }
+    @($c.Sets[$Key])
+}
+function Get-EpsCaScopedUsersCached {
+    # Get-EpsCaScopedUsers for the daily run (its defaults: members, enabled accounts): the same include / exclude rules, against the
+    # tenant's user list read once - no read per user
+    param([Parameter(Mandatory)]$Targeting, [hashtable]$Notes)
+    $c = $script:EpsCaScopeCache
+    if ($null -eq $c.Users) {
+        $q = "v1.0/users?`$select=id,userPrincipalName,displayName,userType,accountEnabled&`$top=$(Get-EpsGraphPageSize)&`$filter=" + [uri]::EscapeDataString("userType eq 'Member' and accountEnabled eq true")
+        $h = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($u in @(Invoke-EpsGraph -Path $q -All -Eventual)) { if ($u.id -and "$($u.userType)" -eq 'Member' -and $u.accountEnabled -ne $false) { $h["$($u.id)"] = $u } }
+        $c.Users = $h
+    }
+    $ex = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($u in $Targeting.ExcludeUsers) { if ($u -match $script:EpsCaGuid) { [void]$ex.Add($u) } }
+    foreach ($g in $Targeting.ExcludeGroups) { foreach ($i in (Get-EpsCaCachedIds "g:$g" { Get-EpsCaGroupUserIds $g })) { [void]$ex.Add($i) } }
+    foreach ($r in $Targeting.ExcludeRoles) { foreach ($i in (Get-EpsCaCachedIds "r:$r" { Get-EpsCaRoleUserIds $r })) { [void]$ex.Add($i) } }
+    if ($Targeting.All -or (-not @($Targeting.IncludeUsers | Where-Object { $_ -ne 'None' }).Count -and -not $Targeting.IncludeGroups.Count -and -not $Targeting.IncludeRoles.Count)) {
+        return @(foreach ($u in $c.Users.Values) { if (-not $ex.Contains([string]$u.id)) { $u } })
+    }
+    if ($Targeting.IncludeUsers -contains 'GuestsOrExternalUsers' -and $Notes) { $Notes['guests'] = "the policy targets 'GuestsOrExternalUsers': guests are not enumerated one by one" }
+    $inc = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($u in $Targeting.IncludeUsers) { if ($u -match $script:EpsCaGuid) { [void]$inc.Add($u) } }
+    foreach ($g in $Targeting.IncludeGroups) { foreach ($i in (Get-EpsCaCachedIds "g:$g" { Get-EpsCaGroupUserIds $g })) { [void]$inc.Add($i) } }
+    foreach ($r in $Targeting.IncludeRoles) { foreach ($i in (Get-EpsCaCachedIds "r:$r" { Get-EpsCaRoleUserIds $r })) { [void]$inc.Add($i) } }
+    @(foreach ($i in $inc) { if (-not $ex.Contains($i) -and $c.Users.ContainsKey($i)) { $c.Users[$i] } })
+}
 function Get-EpsCaGroupUserIds { param([string]$GroupId) @(Invoke-EpsGraph -Path "v1.0/groups/$GroupId/transitiveMembers/microsoft.graph.user?`$select=id&`$top=999" -All | ForEach-Object { $_.id } | Where-Object { $_ }) }
 function Get-EpsCaRoleUserIds {
     # a CA policy names a role by its template id; members of the ACTIVE directoryRole (a role never activated has none)
@@ -621,6 +666,7 @@ function Get-EpsCaScopedUsers {
     # the policy's in-scope users: include users / groups (nested) / roles, minus the excludes; 'All' = the tenant.
     # Guests and disabled accounts are left out unless asked (v1's defaults).
     param([Parameter(Mandatory)]$Targeting, [switch]$IncludeGuests, [switch]$IncludeDisabled, [hashtable]$Notes)
+    if ($script:EpsCaScopeCache -and -not $IncludeGuests -and -not $IncludeDisabled) { return @(Get-EpsCaScopedUsersCached -Targeting $Targeting -Notes $Notes) }   # 2.1.138
     $sel = 'id,userPrincipalName,displayName,userType,accountEnabled'
     $keep = { param($u) ($IncludeGuests -or "$($u.userType)" -eq 'Member') -and ($IncludeDisabled -or $u.accountEnabled -ne $false) }
     if ($Targeting.All -or (-not @($Targeting.IncludeUsers | Where-Object { $_ -ne 'None' }).Count -and -not $Targeting.IncludeGroups.Count -and -not $Targeting.IncludeRoles.Count)) {
@@ -816,12 +862,16 @@ function Get-EpsCaSignIns {
     # window in slices, every page, de-duplicated by id, kept only when it references one of the run's policies.
     # Returns @{ Rows = @{ kind -> list }; Scanned = n }.
     # -MaxSignIns (V1-PARITY P13, v1's -MaxSignIns): stop after that many sign-ins in all (0 = no cap); Capped says so
-    param([Parameter(Mandatory)][datetime]$Start, [Parameter(Mandatory)][datetime]$End, [Parameter(Mandatory)][string[]]$PolicyIds, [string[]]$Kinds = @('user-interactive'), [int]$SliceHours = 0, [int]$MaxSignIns = 0)
+    param([Parameter(Mandatory)][datetime]$Start, [Parameter(Mandatory)][datetime]$End, [Parameter(Mandatory)][string[]]$PolicyIds, [string[]]$Kinds = @('user-interactive'), [int]$SliceHours = 0, [int]$MaxSignIns = 0,
+          # 2.1.138 CA-DAILY-ANALYSIS-1: every policy of the tenant in one run - a sign-in is kept as its few fields, only under the
+          # policies that DECIDED it (success / failure / challenge): @{ ByPolicy = @{ kind -> @{ policy id -> list } } }, Rows stays empty
+          [switch]$Slim)
     $ref = [System.Collections.Generic.HashSet[string]]::new([string[]]$PolicyIds, [StringComparer]::OrdinalIgnoreCase)
     $sel = 'id,createdDateTime,userId,userPrincipalName,userDisplayName,appDisplayName,ipAddress,clientAppUsed,conditionalAccessStatus,appliedConditionalAccessPolicies,location,deviceDetail,riskLevelDuringSignIn,riskState,resourceDisplayName,status,isInteractive'
     $types = @{ 'user-interactive' = @('interactiveUser', $sel); 'user-noninteractive' = @('nonInteractiveUser', $sel); 'spn' = @('servicePrincipal', $null) }
-    $rows = @{}; $scanned = 0; $capped = $false
+    $rows = @{}; $scanned = 0; $capped = $false; $byPol = @{}; $decided = 'success', 'failure', 'reportOnlySuccess', 'reportOnlyFailure', 'reportOnlyInterrupted'
     foreach ($k in $Kinds) {
+        $idx = @{}; $byPol[$k] = $idx
         $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $keep = [System.Collections.Generic.List[object]]::new()
         foreach ($sl in (Split-EpsTimeWindow -Start $Start -End $End -Hours $SliceHours)) {
             if ($MaxSignIns -gt 0 -and $scanned -ge $MaxSignIns) { $capped = $true; break }
@@ -833,27 +883,40 @@ function Get-EpsCaSignIns {
                 if ($si.id -and -not $seen.Add([string]$si.id)) { continue }
                 if ($MaxSignIns -gt 0 -and $scanned -ge $MaxSignIns) { $capped = $true; break }
                 $scanned++
+                if ($Slim) {
+                    $hit = @($si.appliedConditionalAccessPolicies | Where-Object { $_.id -and "$($_.result)" -in $decided -and $ref.Contains([string]$_.id) })
+                    if (-not $hit.Count) { continue }
+                    $lean = [pscustomobject]@{ createdDateTime = $si.createdDateTime; userId = $si.userId; userPrincipalName = $si.userPrincipalName; userDisplayName = $si.userDisplayName; servicePrincipalId = $si.servicePrincipalId; servicePrincipalName = $si.servicePrincipalName
+                        appDisplayName = $si.appDisplayName; resourceDisplayName = $si.resourceDisplayName; ipAddress = $si.ipAddress; clientAppUsed = $si.clientAppUsed; riskLevelDuringSignIn = $si.riskLevelDuringSignIn; riskState = $si.riskState
+                        location = [pscustomobject]@{ countryOrRegion = $si.location.countryOrRegion; city = $si.location.city }; deviceDetail = [pscustomobject]@{ operatingSystem = $si.deviceDetail.operatingSystem; browser = $si.deviceDetail.browser }
+                        status = [pscustomobject]@{ failureReason = $si.status.failureReason }; appliedConditionalAccessPolicies = @($hit | ForEach-Object { [pscustomobject]@{ id = [string]$_.id; result = [string]$_.result; enforcedGrantControls = @($_.enforcedGrantControls) } }) }
+                    foreach ($h in $hit) { $pk = "$($h.id)".ToLowerInvariant(); if (-not $idx.ContainsKey($pk)) { $idx[$pk] = [System.Collections.Generic.List[object]]::new() }; $idx[$pk].Add($lean) }
+                    continue
+                }
                 if (@($si.appliedConditionalAccessPolicies | Where-Object { $_.id -and $ref.Contains([string]$_.id) }).Count) { $keep.Add($si) }
             }
         }
         $rows[$k] = $keep
     }
     if ($MaxSignIns -gt 0 -and $scanned -ge $MaxSignIns) { $capped = $true }
-    @{ Rows = $rows; Scanned = $scanned; Capped = $capped }
+    $res = @{ Rows = $rows; Scanned = $scanned; Capped = $capped }; if ($Slim) { $res.ByPolicy = $byPol }
+    $res
 }
 
 function Measure-EpsCaSignIns {
     # one policy against the shared sign-ins: per user the latest outcome of THIS policy in THIS mode (report-only or
     # enforced - a result of the other mode, from before a state change, is left out and counted). Returns
     # @{ Records; MixedState; InScopeRefs }. Every in-scope user gets a row (NO_SIGNIN = no data, not "safe").
-    param([Parameter(Mandatory)]$Policy, [object[]]$ScopedUsers = @(), [Parameter(Mandatory)]$SignIns, [Parameter(Mandatory)]$Targeting)
+    param([Parameter(Mandatory)]$Policy, [object[]]$ScopedUsers = @(), [Parameter(Mandatory)]$SignIns, [Parameter(Mandatory)]$Targeting,
+          # 2.1.138: the in-scope users without a sign-in are only COUNTED (NoSignIn), no row each (the daily run over every policy)
+          [switch]$CountNoSignIn)
     $enforced = "$($Policy.state)" -eq 'enabled'
     $pid0 = [string]$Policy.id
     $stats = @{}; $spn = @{}; $mixed = 0; $refs = 0
     $scoped = @{}; foreach ($u in $ScopedUsers) { $scoped[[string]$u.id] = $u }
     $kinds = @(); if ($Targeting.Users) { $kinds += 'user-interactive', 'user-noninteractive' }; if ($Targeting.Spns) { $kinds += 'spn' }
     foreach ($k in $kinds) {
-        foreach ($si in @($SignIns.Rows[$k])) {
+        foreach ($si in @(if ($SignIns.ByPolicy) { if ($SignIns.ByPolicy[$k]) { $SignIns.ByPolicy[$k][$pid0.ToLowerInvariant()] } } else { $SignIns.Rows[$k] })) {
             if ($null -eq $si) { continue }
             $ap = @($si.appliedConditionalAccessPolicies | Where-Object { "$($_.id)" -ieq $pid0 })[0]
             if (-not $ap) { continue }
@@ -891,8 +954,10 @@ function Measure-EpsCaSignIns {
             DeviceOS = [string]$si.deviceDetail.operatingSystem; Browser = [string]$si.deviceDetail.browser; ClientApp = [string]$si.clientAppUsed
             Application = $(if ($si.appDisplayName) { [string]$si.appDisplayName } else { [string]$si.resourceDisplayName }); RiskLevel = [string]$si.riskLevelDuringSignIn; RiskState = [string]$si.riskState
             CAResult = $r.LastResult; FailureReason = [string]$si.status.failureReason; SignInCount = $r.Count; CountriesSeen = (@($r.Countries) -join ', '); DistinctIPCount = $r.Ips.Count } }
+    $noSignIn = 0
     foreach ($u in $ScopedUsers) {
         $r = $stats[[string]$u.id]
+        if (-not $r -and $CountNoSignIn) { $noSignIn++; continue }
         if (-not $r) { $records.Add([pscustomobject]@{ UserId = [string]$u.id; UserPrincipalName = [string]$u.userPrincipalName; DisplayName = [string]$u.displayName; IsSpn = $false; Classification = 'NO_SIGNIN'; Impacted = $false; Reason = 'in scope; no sign-in in the window (no data, not "safe")'; SignInCount = 0 }); continue }
         $records.Add((& $row $r $false $true))
     }
@@ -900,7 +965,7 @@ function Measure-EpsCaSignIns {
         $in = if ($Targeting.ExcludeSpns -contains $id) { $false } elseif ($Targeting.IncludeSpns -contains 'ServicePrincipalsInMyTenant' -or $Targeting.IncludeSpns -contains $id -or $null -ne $Targeting.SpnFilter) { $true } else { $false }
         $records.Add((& $row $spn[$id] $true $in))
     }
-    @{ Records = @($records); MixedState = $mixed; InScopeRefs = $refs }
+    @{ Records = @($records); MixedState = $mixed; InScopeRefs = $refs; NoSignIn = $noSignIn }
 }
 
 # ---- the run ---------------------------------------------------------------------------------------------------------
@@ -910,6 +975,32 @@ function Get-EpsCaSummary {
     $by = [ordered]@{}; foreach ($grp in ($r | Group-Object Classification | Sort-Object Name)) { $by[$grp.Name] = $grp.Count }
     [ordered]@{ InScope = @($r | Where-Object { -not $_.IsSpn }).Count; Impacted = @($r | Where-Object Impacted).Count
                 NotImpacted = @($r | Where-Object { -not $_.Impacted -and $_.Classification -ne 'ERROR' }).Count; Errors = @($r | Where-Object Classification -eq 'ERROR').Count; ByClass = $by }
+}
+
+function New-EpsCaDailyRequest {
+    # CA-DAILY-ANALYSIS-1 (2.1.138, DESIGN §15.9): the daily run's request - the policies are chosen in the run (Get-EpsCaDailyPolicies)
+    @{ Daily = $true; Policies = @{ States = @('enabled', 'enabledForReportingButNotEnforced') }; Mode = 'SignInLogs'; LookbackHours = 24; SliceHours = 1; MaxSignIns = [int]$script:EpsCaDaily.MaxSignIns
+       IncludeGuests = $false; IncludeDisabled = $false; IncludeNonInteractive = $false; Simulate = @{}; ListOnly = $false; AlertTo = @(); Monitor = $script:EpsCaDaily.Monitor }
+}
+
+function Get-EpsCaDailyPolicies {
+    <# PURE. The policies of the daily run: On or Report-only, without those a person's own monitor analyzed lately in the state they have
+       now (-Recent: PolicyId, PolicyState) - they are not read twice. -> @{ Policies; Off; Covered } (the last two are counts) #>
+    param([object[]]$Policies = @(), [object[]]$Recent = @())
+    $seen = @{}; foreach ($r in @($Recent | Where-Object { $_ })) { $seen["$($r.PolicyId)".ToLowerInvariant() + '|' + "$($r.PolicyState)"] = $true }
+    $live = @($Policies | Where-Object { $_ -and $_.id -and "$($_.state)" -in 'enabled', 'enabledForReportingButNotEnforced' })
+    $todo = @($live | Where-Object { -not $seen["$($_.id)".ToLowerInvariant() + '|' + "$($_.state)"] })
+    @{ Policies = $todo; Off = @($Policies | Where-Object { $_ }).Count - $live.Count; Covered = $live.Count - $todo.Count }
+}
+
+function Remove-EpsCaDailyOlder {
+    # after a COMPLETE daily run: the older daily analyses of the policies it analyzed (a policy keeps one daily analysis; a
+    # person's own and the monitors' analyses are never touched). As the engine (DELETE on both tables). Returns the count.
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$RunId)
+    $p = @{ r = $RunId; m = $script:EpsCaDaily.Monitor }
+    $in = 'SELECT o.AnalysisId FROM eps.CaAnalysis o WHERE o.Monitor = @m AND o.RunId <> @r AND EXISTS (SELECT 1 FROM eps.CaAnalysis n WHERE n.RunId = @r AND n.PolicyId = o.PolicyId)'
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query "DELETE FROM eps.CaAnalysisResult WHERE AnalysisId IN ($in)")
+    [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query "DELETE FROM eps.CaAnalysis WHERE AnalysisId IN ($in)")
 }
 
 function Get-EpsCaRequestOffRefusal {
@@ -933,6 +1024,7 @@ function Invoke-EpsCaPolicyAnalyzer {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][hashtable]$Request, [guid]$RunId = [guid]::NewGuid(), [string]$Version = '2.0.0', [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
     # the WHOLE body of every policy (one paged GET): the analyzer needs id / name / state, Conditional Access management's
     # read-only review (EPS-CaManage: template, stage, diff, break-glass, the monitor) needs the rest
+    $readAt = [datetime]::UtcNow   # 2.1.138: the monitor's own-change rule
     $policies = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies' -All)
     & $Log 'Info' "read $($policies.Count) Conditional Access policies (read only - nothing is changed)"
     # LISTONLY-1 (2.1.88, owner at a customer: "why does read the policy list not work" - the list was read, the review
@@ -940,7 +1032,7 @@ function Invoke-EpsCaPolicyAnalyzer {
     # step (a policy whose body did not change keeps its last review); the reviews are stored again once they are made
     Save-EpsCaPolicyList -ConnectionString $ConnectionString -Policies $policies
     & $Log 'Info' "stored the policy list ($($policies.Count) policies) - the review of each policy comes next"
-    $inv = try { Update-EpsCaInventory -ConnectionString $ConnectionString -Policies $policies -Version $Version -Log $Log } catch { & $Log 'Warning' "the Conditional Access review failed (the analysis goes on): $($_.Exception.Message)"; $null }
+    $inv = try { Update-EpsCaInventory -ConnectionString $ConnectionString -Policies $policies -Version $Version -Log $Log -ReadStartedUtc $readAt } catch { & $Log 'Warning' "the Conditional Access review failed (the analysis goes on): $($_.Exception.Message)"; $null }
     if ($inv) { Save-EpsCaPolicyList -ConnectionString $ConnectionString -Policies $policies -Reviews $inv.Reviews; & $Log 'Info' 'stored the review of each policy' }
     # the personas (CA-PERSONA): imported ONCE from the template library against the real policies, then read from
     # eps.CaPersona at each run - a change to a persona joins; the catalog is not read again
@@ -951,17 +1043,27 @@ function Invoke-EpsCaPolicyAnalyzer {
     catch { & $Log 'Warning' "the template baseline could not be recorded: $($_.Exception.Message)" }
     # LISTONLY-1: "Read the policy list" ends HERE - no policy selection, no sign-in log, no analysis
     if ($Request.ListOnly) { & $Log 'Info' "the policy list only: done ($($policies.Count) policies stored; no sign-ins read, nothing analysed)"; return @{ Analyses = @(); Impacted = 0; ListOnly = $true; Policies = $policies.Count; Codes = @(if ($inv -and $inv.Monitor) { @($inv.Monitor.Codes) } elseif (-not $inv) { 'eps-rule-0102' }) } }
+    $daily = [bool]$Request.Daily; $watch = [System.Diagnostics.Stopwatch]::StartNew(); $dl = $null; $bad = [System.Collections.Generic.List[string]]::new()
+    if ($daily) {
+        # CA-DAILY-ANALYSIS-1 (2.1.138): what a person's monitor analyzed in the last 24 h (a finished run over a day's window) is not read twice
+        $recent = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ h = -[int]$script:EpsCaDaily.SeenHours; m = $script:EpsCaDaily.Monitor } -Query "SELECT DISTINCT a.PolicyId, a.PolicyState FROM eps.CaAnalysis a JOIN eps.Run r ON r.RunId = a.RunId WHERE r.Status = N'Succeeded' AND a.Mode = N'SignInLogs' AND a.Monitor IS NOT NULL AND a.Monitor <> @m AND a.Errors = 0 AND a.CreatedAtUtc > DATEADD(HOUR, @h, SYSUTCDATETIME()) AND DATEDIFF(MINUTE, a.WindowStartUtc, a.WindowEndUtc) >= 1380")
+        $dl = Get-EpsCaDailyPolicies -Policies $policies -Recent $recent
+        & $Log 'Info' "the daily analysis: $(@($dl.Policies).Count) policy(ies) that are on or report-only; left out: $($dl.Off) off, $($dl.Covered) a monitor analyzed in the last $($script:EpsCaDaily.SeenHours) h"
+        if (-not @($dl.Policies).Count) { return @{ Analyses = @(); Impacted = 0; Mail = $null; AlertNote = ''; Partial = $false; PartialWhy = ''; PartialKind = ''; Codes = @(); Daily = [ordered]@{ policies = 0; failed = 0; off = $dl.Off; covered = $dl.Covered; signIns = 0; seconds = [int]$watch.Elapsed.TotalSeconds }; DailyFailed = '' } }
+        $script:EpsCaScopeCache = @{ Users = $null; Sets = @{} }
+    } else { $script:EpsCaScopeCache = $null }
     $plist = if (@($Request.Policies.Personas).Count) { @(Get-EpsCaEffectivePersonaList -ConnectionString $ConnectionString -Policies $policies) } else { @() }
     # the older series of a monitor (policyPrefixes / policyPatterns, before 2.0.24) are still honoured; the monitor's own
     # "left out" policies (excludePolicyIds, CA-LIMITS) are taken out at each run
-    $sel = Select-EpsCaPolicies -Policies $policies -Ids @($Request.Policies.Ids) -Names @($Request.Policies.Names) -Prefixes @($Request.Policies.Prefixes) -Patterns @($Request.Policies.Patterns) -Personas @($Request.Policies.Personas) -PersonaList $plist -Excludes @($Request.Policies.Excludes) `
-        -Numbers @($Request.Policies.Numbers | Where-Object { $null -ne $_ }) -States @($Request.Policies.States | Where-Object { $_ })
+    $sel = if ($daily) { @{ Ids = @($dl.Policies | ForEach-Object { [string]$_.id }); Errors = @(); Unmatched = @(); Excluded = @(); NotInState = @() } } else { Select-EpsCaPolicies -Policies $policies -Ids @($Request.Policies.Ids) -Names @($Request.Policies.Names) -Prefixes @($Request.Policies.Prefixes) -Patterns @($Request.Policies.Patterns) -Personas @($Request.Policies.Personas) -PersonaList $plist -Excludes @($Request.Policies.Excludes) `
+        -Numbers @($Request.Policies.Numbers | Where-Object { $null -ne $_ }) -States @($Request.Policies.States | Where-Object { $_ }) }
     foreach ($e in $sel.Errors) { & $Log 'Warning' $e }; foreach ($u in $sel.Unmatched) { & $Log 'Warning' "no policy matches '$u'" }
     if (@($sel.Excluded).Count) { & $Log 'Info' "$(@($sel.Excluded).Count) policy(ies) left out of this monitor" }
     if (@($sel.NotInState).Count) { & $Log 'Info' "$(@($sel.NotInState).Count) policy(ies) left out: not in the state(s) $(@($Request.Policies.States) -join ', ')" }
     if (-not $sel.Ids.Count) { throw "no policy to analyse ($(@($sel.Errors + $sel.Unmatched) -join '; '))" }
     $mode = if ("$($Request.Mode)" -eq 'WhatIf') { 'WhatIf' } else { 'SignInLogs' }   # SignInLogs is the default (owner 2026-10-30)
-    $full = @{}; foreach ($id in $sel.Ids) { $full[$id] = Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/policies/$id" }
+    $full = @{}; if ($daily) { foreach ($p0 in @($dl.Policies)) { $full[[string]$p0.id] = $p0 } }   # (the list read above holds every whole body)
+    else { foreach ($id in $sel.Ids) { $full[$id] = Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/policies/$id" } }
     $shared = $null; $winStart = $null; $winEnd = [datetime]::UtcNow
     if ($mode -eq 'SignInLogs') {
         $hours = if ([int]$Request.LookbackHours -gt 0) { [int]$Request.LookbackHours } else { 24 }
@@ -970,12 +1072,14 @@ function Invoke-EpsCaPolicyAnalyzer {
         if ($Request.WindowStart -and $Request.WindowEnd) { $winStart = ([datetime]$Request.WindowStart).ToUniversalTime(); $winEnd = ([datetime]$Request.WindowEnd).ToUniversalTime(); $hours = ($winEnd - $winStart).TotalHours }
         $tg = @($full.Values | ForEach-Object { Get-EpsCaTargeting $_ })
         $kinds = @(); if (@($tg | Where-Object Users).Count) { $kinds += 'user-interactive'; if ($Request.IncludeNonInteractive) { $kinds += 'user-noninteractive' } }; if (@($tg | Where-Object Spns).Count) { $kinds += 'spn' }
-        $shared = Get-EpsCaSignIns -Start $winStart -End $winEnd -PolicyIds $sel.Ids -Kinds $kinds -SliceHours $(if ($hours -gt 24) { 24 } else { 0 }) -MaxSignIns ([int]$Request.MaxSignIns)   # CA-ANALYZER-PARTS (owner 2026-11-03): EPS decides - a day at a time; a stored value is ignored
+        $shared = Get-EpsCaSignIns -Start $winStart -End $winEnd -PolicyIds $sel.Ids -Kinds $kinds -SliceHours $(if ($daily) { 1 } elseif ($hours -gt 24) { 24 } else { 0 }) -MaxSignIns ([int]$Request.MaxSignIns) -Slim:$daily   # CA-ANALYZER-PARTS (owner 2026-11-03): EPS decides - a day at a time; a stored value is ignored
         & $Log 'Info' "sign-ins $($winStart.ToString('u')) .. $($winEnd.ToString('u')): $($shared.Scanned) scanned once for $($sel.Ids.Count) policy(ies) ($($kinds -join ', '))"
         if ($shared.Capped) { & $Log 'Warning' "the sign-in cap of $([int]$Request.MaxSignIns) was reached - not every sign-in of the window was read" }
     }
     $analyses = [System.Collections.Generic.List[object]]::new(); $impactedTotal = 0
+    $readSec = [int]$watch.Elapsed.TotalSeconds
     foreach ($id in $sel.Ids) {
+      try {
         $p = $full[$id]; $notes = @{}; $tg = Get-EpsCaTargeting $p
         $users = if ($tg.Users) { @(Get-EpsCaScopedUsers -Targeting $tg -IncludeGuests:([bool]$Request.IncludeGuests) -IncludeDisabled:([bool]$Request.IncludeDisabled) -Notes $notes) } else { @() }
         & $Log 'Info' "$($p.displayName) [$($p.state)]: $($users.Count) in-scope user(s), mode $mode"
@@ -989,18 +1093,30 @@ function Invoke-EpsCaPolicyAnalyzer {
             $cond = $sim.Conditions + @{ includeApplications = ($sim.Applications -join ', ') }; $unres = $sim.Unresolved; $warn += $sim.Warnings
             if ($sim.TargetsUserRisk) { $warn += $(if ($risk) { "risk-gated: each user evaluated at their ACTUAL user risk today ($($risk.Count) at risk)" } else { 'risk-gated: a fixed user risk was pinned for the scenario' }) }
         } else {
-            $m = Measure-EpsCaSignIns -Policy $p -ScopedUsers $users -SignIns $shared -Targeting $tg; $records = $m.Records
+            $m = Measure-EpsCaSignIns -Policy $p -ScopedUsers $users -SignIns $shared -Targeting $tg -CountNoSignIn:$daily; $records = $m.Records
             if ($m.MixedState) { $warn += "the policy's state changed in the window: $($m.MixedState) result(s) of the other mode left out" }
             if ($shared.Capped) { $warn += "the sign-in cap ($([int]$Request.MaxSignIns)) was reached: not every sign-in of the window was read" }
             if ("$($p.state)" -eq 'disabled') { $warn += 'the policy is DISABLED: it produces no sign-in results' }
         }
         if ($notes.guests) { $warn += $notes.guests }
         $sum = Get-EpsCaSummary $records
+        if ($daily) {
+            # the counts cover everyone; only the impacted people are stored one by one (DESIGN §15.9)
+            $sum.InScope = $users.Count; $sum.NotImpacted = [int]$sum.NotImpacted + [int]$m.NoSignIn; if ($m.NoSignIn) { $sum.ByClass['NO_SIGNIN'] = [int]$m.NoSignIn }
+            $records = @($records | Where-Object Impacted)
+        }
         $aid = Save-EpsCaAnalysis -ConnectionString $ConnectionString -RunId $RunId -Policy $p -Mode $mode -WindowStart $winStart -WindowEnd $(if ($mode -eq 'SignInLogs') { $winEnd }) -Summary $sum -Records $records -Conditions $cond -Unresolved $unres -Warnings $warn -Monitor ([string]$Request.Monitor)
         & $Log $(if ($sum.Impacted) { 'Warning' } else { 'Info' }) "  $($sum.InScope) in scope, $($sum.Impacted) IMPACTED, $($sum.NotImpacted) not, $($sum.Errors) error(s)$(if ($unres) { '; not simulated: ' + ($unres -join '; ') })"
         $impactedTotal += $sum.Impacted
         $analyses.Add([pscustomobject]@{ AnalysisId = $aid; PolicyId = $id; DisplayName = [string]$p.displayName; State = [string]$p.state; Mode = $mode; Summary = $sum })
+      } catch {
+        # the daily run: one policy that cannot be analyzed never stops the others - it keeps its last number, and the run says which
+        if (-not $daily) { throw }
+        $bad.Add([string]$full[$id].displayName); & $Log 'Warning' "$($full[$id].displayName): could not be analyzed - $($_.Exception.Message)"
+      }
     }
+    $script:EpsCaScopeCache = $null
+    if ($daily -and $bad.Count -and -not $analyses.Count) { throw "the daily analysis: none of $($bad.Count) policy(ies) could be analyzed - see the log" }
     $mail = $null
     # TRUST-1 point 1: a run whose DATA is not whole - users that could not be evaluated, or the sign-in cap reached (not
     # every sign-in of the window read) - is PARTIAL (PartlyFailed): its analyses are kept, but never shown as the current one
@@ -1010,17 +1126,21 @@ function Invoke-EpsCaPolicyAnalyzer {
     # FIRST line says it is partial - a capped count is never presented as the total
     $partialNote = if ($shared -and $shared.Capped) { "partial run: the sign-in limit was reached - $([int]$shared.Scanned) sign-ins read; more may be impacted" }
                    elseif ($partialWhy.Count) { "partial run: $($partialWhy -join '; ') - more may be impacted" } else { '' }
-    if ($impactedTotal -gt 0) {
+    if ($daily) { & $Log 'Info' "the daily analysis is done: $($analyses.Count) policy(ies), $($bad.Count) could not be analyzed, $([int]$shared.Scanned) sign-ins read once in $readSec s, $([int]$watch.Elapsed.TotalSeconds) s in all; $impactedTotal impacted. No mail: only your own monitors mail." }
+    if ($impactedTotal -gt 0 -and -not $daily) {
         $mail = Send-EpsCaAnalyzerAlert -ConnectionString $ConnectionString -Analyses @($analyses | Where-Object { $_.Summary.Impacted -gt 0 }) -Version $Version -Recipients @($Request.AlertTo) -Monitor ([string]$Request.Monitor) -PartialNote $partialNote
         # MAIL-RETRY (2.1.74, Invardia 2026-11-26): the run is marked ONLY when the mail went out; an unmarked run is sent
         # again by the next cycle (Invoke-EpsCaAlertResend) - unless a newer run of the same monitor superseded it
-        if ($mail.Sent) { try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $RunId } -Query 'UPDATE eps.Run SET AlertedAtUtc = SYSUTCDATETIME() WHERE RunId = @r') } catch { & $Log 'Warning' "the alert was mailed but could not be marked (it may be sent once more): $($_.Exception.Message)" } }
+        # (2.1.145: held by the alert level or switched off by every recipient = not mailed = not marked, as the other alerts)
+        if ($mail.Sent -and -not $mail.Skipped) { try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $RunId } -Query 'UPDATE eps.Run SET AlertedAtUtc = SYSUTCDATETIME() WHERE RunId = @r') } catch { & $Log 'Warning' "the alert was mailed but could not be marked (it may be sent once more): $($_.Exception.Message)" } }
         # review B: mail is OFF (Mail.Mode none) = the alert is never queued - the run is marked handled at once (a log line says so)
         $off = (-not $mail.Sent) -and $(try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.Setting WHERE Name = N'Mail.Mode'")" -in '', 'none' } catch { $false })
         if ($off) { try { [void](Set-EpsCaAlertHandled -ConnectionString $ConnectionString -RunId $RunId -Message 'alert handled: mail is off (Mail.Mode none) - this run''s mail is not sent') } catch { } }
-        & $Log 'Info' "alert: $(if ($mail.Sent) { 'mailed' } elseif ($off) { 'NOT mailed - mail is off; not queued' } else { 'NOT mailed - ' + $mail.Reason + '; tried again next cycle' })"
+        & $Log 'Info' "alert: $(if ($mail.Skipped) { $mail.Reason } elseif ($mail.Sent) { 'mailed' } elseif ($off) { 'NOT mailed - mail is off; not queued' } else { 'NOT mailed - ' + $mail.Reason + '; tried again next cycle' })"
     }
-    @{ Analyses = @($analyses); Impacted = $impactedTotal; Mail = $mail; AlertNote = $partialNote; Partial = [bool]$partialWhy.Count; PartialWhy = ($partialWhy -join '; '); PartialKind = $(if (-not $partialWhy.Count) { '' } elseif ($shared -and $shared.Capped -and $partialWhy.Count -eq 1) { 'cap' } elseif ($shared -and $shared.Capped) { 'cap+errors' } else { 'errors' }); Codes = @(@(if ($inv -and $inv.Monitor) { @($inv.Monitor.Codes) } elseif (-not $inv) { 'eps-rule-0102' }) + @(if (@($analyses | Where-Object { [int]$_.Summary.Errors -gt 0 }).Count) { 'eps-rule-0103' })) }   # TRUST-1: the run's catalogue warning codes; eps-rule-0103 = users not evaluated (Invardia (a): ONE item per signature, never one per run)
+    @{ Daily = $(if ($daily) { [ordered]@{ policies = $analyses.Count; failed = $bad.Count; off = $dl.Off; covered = $dl.Covered; signIns = [int]$shared.Scanned; readSeconds = $readSec; seconds = [int]$watch.Elapsed.TotalSeconds; impacted = $impactedTotal } })
+       DailyFailed = $(if ($bad.Count) { "$($bad.Count) policy(ies) could not be analyzed and keep their last number: $(@($bad | Select-Object -First 5) -join ', ')$(if ($bad.Count -gt 5) { ' ...' })" } else { '' })
+       Analyses = @($analyses); Impacted = $impactedTotal; Mail = $mail; AlertNote = $partialNote; Partial = [bool]$partialWhy.Count; PartialWhy = ($partialWhy -join '; '); PartialKind = $(if (-not $partialWhy.Count) { '' } elseif ($shared -and $shared.Capped -and $partialWhy.Count -eq 1) { 'cap' } elseif ($shared -and $shared.Capped) { 'cap+errors' } else { 'errors' }); Codes = @(@(if ($inv -and $inv.Monitor) { @($inv.Monitor.Codes) } elseif (-not $inv) { 'eps-rule-0102' }) + @(if (@($analyses | Where-Object { [int]$_.Summary.Errors -gt 0 }).Count) { 'eps-rule-0103' })) }   # TRUST-1: the run's catalogue warning codes; eps-rule-0103 = users not evaluated (Invardia (a): ONE item per signature, never one per run)
 }
 
 function Send-EpsCaAnalyzerAlert {
@@ -1057,13 +1177,14 @@ function Send-EpsCaAnalyzerAlert {
         if ($null -ne $users) { $usersHtml = New-EpsCaAlertUsersHtml -Analyses $Analyses -Users @($users) -Total ([int]$n) }
     }
     $html = New-EpsMailBody @mb -ButtonPage $(if ($one) { "ca/$one" } else { 'ca' })
-    if (-not $usersHtml) { return (Send-EpsMail -Config $cfg -Subject $subject -Html $html) }
+    # 2.1.142 MAIL-2 pts 1 + 2: each recipient's Notifications settings (Conditional Access findings on / off, the audience's button)
+    if (-not $usersHtml) { return (Send-EpsMail -Config $cfg -Subject $subject -Html $html -PrefType 'ca' -Severity 'warning') }
     $htmlNames = New-EpsMailBody @mb -SummaryHtml $usersHtml -ButtonPage $(if ($one) { "ca/$one" } else { 'ca' })
     $results = @()
-    if ($withRole.Count) { $c = $cfg.PSObject.Copy(); $c.Recipients = @($withRole); $results += , (Send-EpsMail -Config $c -Subject $subject -Html $htmlNames) }
-    if ($noRole.Count) { $c = $cfg.PSObject.Copy(); $c.Recipients = @($noRole); $results += , (Send-EpsMail -Config $c -Subject $subject -Html $html) }
+    if ($withRole.Count) { $c = $cfg.PSObject.Copy(); $c.Recipients = @($withRole); $results += , (Send-EpsMail -Config $c -Subject $subject -Html $htmlNames -PrefType 'ca' -Severity 'warning') }
+    if ($noRole.Count) { $c = $cfg.PSObject.Copy(); $c.Recipients = @($noRole); $results += , (Send-EpsMail -Config $c -Subject $subject -Html $html -PrefType 'ca' -Severity 'warning') }
     # one mail per recipient group; the run counts as mailed only when every group got it (a failed group = sent again)
-    @{ Sent = -not @($results | Where-Object { -not $_.Sent }).Count; Reason = (@($results | ForEach-Object { "$($_.Reason)" }) -join '; ') }
+    @{ Sent = -not @($results | Where-Object { -not $_.Sent }).Count; Skipped = -not @($results | Where-Object { -not $_.Skipped }).Count; Reason = (@($results | ForEach-Object { "$($_.Reason)" }) -join '; ') }
 }
 
 # 2.1.120 SUP-2026-00962: below this many impacted users every one is named; at or above it the first ones + the list link
@@ -1196,10 +1317,11 @@ function Invoke-EpsCaAlertResend {
     <#
       The next cycle's resend (see above). -Monitor: only that monitor's runs (the end of an analyzer run); none = every
       monitor (the tick). -SkipRunId: a run whose send just failed is not tried again in the same breath (it stays unmarked).
-      Never throws. Returns @{ Resent; Failed; Superseded; GivenUp; Handled; Claimed; Lines } (Claimed = left to another sender).
+      Never throws. Returns @{ Resent; Failed; Skipped; Superseded; GivenUp; Handled; Claimed; Lines } (Claimed = left to another sender;
+      Skipped = held by the alert level or switched off by every recipient: not mailed, so not marked - and never counted as given up).
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Monitor, [guid]$SkipRunId = [guid]::Empty, [string]$Version = '2.0.0', [datetime]$NowUtc = [datetime]::UtcNow)
-    $out = @{ Resent = 0; Failed = 0; Superseded = 0; GivenUp = 0; Handled = 0; Claimed = 0; Lines = [System.Collections.Generic.List[string]]::new() }
+    $out = @{ Resent = 0; Failed = 0; Skipped = 0; Superseded = 0; GivenUp = 0; Handled = 0; Claimed = 0; Lines = [System.Collections.Generic.List[string]]::new() }
     try {
         $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ m = $(if ($Monitor) { $Monitor } else { [DBNull]::Value }) } -Query @'
 SELECT TOP (200) r.RunId, r.StartedAtUtc, r.EndedAtUtc, r.SummaryJson, r.Monitor,
@@ -1221,7 +1343,10 @@ ORDER BY r.StartedAtUtc
         try { if (Set-EpsCaAlertHandled -ConnectionString $ConnectionString -RunId ([guid]$r.RunId) -Message $msg) { $out[$key]++ }; $out.Lines.Add("analyzer alert of run $($r.RunId) ($(& $who $r)): $line") }
         catch { $out.Lines.Add("analyzer alert of run $($r.RunId): could not be marked ($line): $($_.Exception.Message)") } }
     foreach ($s in $b.Superseded) { & $mark $s "alert superseded: a newer finished run of $(& $who $s) is the current picture - this run's mail was not sent and is not sent again" 'Superseded' 'superseded by a newer finished run - not sent' }
-    foreach ($s in $b.GivenUp) { & $mark $s "$($script:EpsCaAlertGivenUpPrefix) this run's mail could not be sent within $(if ($s.Monitor -is [DBNull] -or -not "$($s.Monitor)") { "$($script:EpsCaAlertAdHocGiveUpHours) hours (an ad-hoc run)" } else { "$($script:EpsCaAlertGiveUpDays) days" }) - it is not sent again" 'GivenUp' 'given up - not sent' }
+    foreach ($s in $b.GivenUp) {
+        $held = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ r = [guid]"$($s.RunId)" } -Query "SELECT COUNT(*) FROM eps.RunLog WHERE RunId = @r AND Message LIKE N'alert not mailed: %'") } catch { 0 }
+        if ($held) { & $mark $s 'alert handled: nobody wanted this mail (the alert level or the Notifications page) - it is not tried again' 'Handled' 'nobody wanted this mail - handled, not sent'; continue }
+        & $mark $s "$($script:EpsCaAlertGivenUpPrefix) this run's mail could not be sent within $(if ($s.Monitor -is [DBNull] -or -not "$($s.Monitor)") { "$($script:EpsCaAlertAdHocGiveUpHours) hours (an ad-hoc run)" } else { "$($script:EpsCaAlertGiveUpDays) days" }) - it is not sent again" 'GivenUp' 'given up - not sent' }
     # review B: at most 20 mails per cycle (the oldest of the 200 rows read first; the next cycle takes the rest)
     # 2.1.75 review B H1: the runs to send again - the backlog's Resend list, without the run whose send just failed, at most 20
     $live = @($b.Resend | Where-Object { $_ -and [guid]"$($_.RunId)" -ne $SkipRunId } | Select-Object -First 20)
@@ -1244,14 +1369,17 @@ ORDER BY r.StartedAtUtc
             $note = ''; if ($x.SummaryJson -isnot [DBNull] -and "$($x.SummaryJson)") { try { $note = "$((("$($x.SummaryJson)") | ConvertFrom-Json).AlertNote)" } catch { $note = '' } }
             $to = @(Get-EpsCaAlertRequest -ConnectionString $ConnectionString -Monitor $mon -RunId $rid)
             $mail = Send-EpsCaAnalyzerAlert -ConnectionString $ConnectionString -Analyses $an -Version $Version -Recipients $to -Monitor $mon -PartialNote $note
-            if ($mail.Sent) {
+            if ($mail.Sent -and -not $mail.Skipped) {
                 [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $rid } -Query 'UPDATE eps.Run SET AlertedAtUtc = SYSUTCDATETIME(), AlertClaimAtUtc = NULL WHERE RunId = @r')
                 $out.Resent++
             } else {
                 [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $rid } -Query 'UPDATE eps.Run SET AlertClaimAtUtc = NULL WHERE RunId = @r AND AlertedAtUtc IS NULL')
-                $out.Failed++
+                if ($mail.Skipped) {
+                    $out.Skipped++
+                    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $rid; m = "alert not mailed: $($mail.Reason)" } -Query "INSERT INTO eps.RunLog (RunId, Seq, Level, Message) SELECT @r, (SELECT ISNULL(MAX(Seq), 0) + 1 FROM eps.RunLog WHERE RunId = @r), N'Info', LEFT(@m, 1000) WHERE NOT EXISTS (SELECT 1 FROM eps.RunLog WHERE RunId = @r AND Message LIKE N'alert not mailed: %')")
+                } else { $out.Failed++ }
             }
-            $out.Lines.Add("analyzer alert of run $rid$(if ($mon) { " (monitor $mon)" }) sent again: $(if ($mail.Sent) { 'mailed' } else { 'NOT mailed - ' + $mail.Reason })")
+            $out.Lines.Add("analyzer alert of run $rid$(if ($mon) { " (monitor $mon)" }) sent again: $(if ($mail.Skipped) { $mail.Reason } elseif ($mail.Sent) { 'mailed' } else { 'NOT mailed - ' + $mail.Reason })")
         } catch {
             $out.Failed++; $out.Lines.Add("analyzer alert of run $rid`: the resend failed: $($_.Exception.Message)")
             try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $rid } -Query 'UPDATE eps.Run SET AlertClaimAtUtc = NULL WHERE RunId = @r AND AlertedAtUtc IS NULL') } catch { }

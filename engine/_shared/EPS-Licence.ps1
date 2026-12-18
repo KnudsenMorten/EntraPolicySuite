@@ -748,10 +748,15 @@ function Invoke-EpsLicenceCycle {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Version, [scriptblock]$Http,
           [AllowEmptyString()][string]$InstallKey, [scriptblock]$WriteSecret, [scriptblock]$Log = { param($l, $m) },
           [string]$TenantId = (Get-EpsLicenceTenantId), [string]$InstallEdition = $env:EPS_INSTALL_EDITION, [datetime]$NowUtc = [datetime]::UtcNow, [string]$Connect = $env:EPS_CONNECT_INVARDIA,
-          [string[]]$TrustedCertsB64)
+          [string[]]$TrustedCertsB64,
+          # 2.1.142 UPDATE-1.6 (g): "Request the licence from Invardia automatically" (Update.LicenseAutoRequest, framework
+          # licence.autoRequest, on by default). Off = the step REPORTS what it would do and sends nothing, changes nothing: no
+          # knock, no pull, no install key claim; the licence this install already holds is still read
+          [bool]$AutoRequest = $true)
     if (-not $Http) { $Http = { param($m, $u, $b, $h) Invoke-EpsUpdateHttp -Method $m -Url $u -Body $b -Headers $h } }
     if (-not $WriteSecret) { $WriteSecret = { param($n, $v) Set-EpsInstallSecret -Name $n -Value $v } }
-    $out = @{ InstallKey = "$InstallKey"; LicenceText = ''; Edition = 'community' }
+    $out = @{ InstallKey = "$InstallKey"; LicenceText = ''; Edition = 'community'; AutoRequest = $AutoRequest }
+    $offWhy = 'switched off (Request the license from Invardia automatically) - nothing sent, nothing changed'
     $cs = $ConnectionString
     try {
         $row = Get-EpsStoredLicence -ConnectionString $cs
@@ -768,8 +773,8 @@ function Invoke-EpsLicenceCycle {
                 Save-EpsLicenceText -ConnectionString $cs -Text $t
                 @{ Ok = $true; Reason = 'stored' } }
         }
-        $rq = Invoke-EpsLicenceRequestCycle -Http $Http -Store $store -Version $Version -TenantId $TenantId -LicenceText $text -InstallKey $InstallKey `
-                -SupersededBy $(if ($row) { "$($row.SupersededBy)" } else { '' }) -InstallEdition $InstallEdition -NowUtc $NowUtc -Connect $Connect -TrustedCertsB64 $TrustedCertsB64
+        $rq = if (-not $AutoRequest) { @{ ok = $true; action = 'off'; message = "would ask Invardia for this install's licence or its renewal; $offWhy"; stored = $false } } else { Invoke-EpsLicenceRequestCycle -Http $Http -Store $store -Version $Version -TenantId $TenantId -LicenceText $text -InstallKey $InstallKey `
+                -SupersededBy $(if ($row) { "$($row.SupersededBy)" } else { '' }) -InstallEdition $InstallEdition -NowUtc $NowUtc -Connect $Connect -TrustedCertsB64 $TrustedCertsB64 }
         & $Log $(if ($rq.ok) { 'Info' } else { 'Warning' }) "licence request: $($rq.action) - $($rq.message)"
         if ($rq.stored) { $text = "$($rq.text)" }
         $lic = Resolve-EpsLicenceStatus -Document $text -TrustedCertsB64 $TrustedCertsB64 -Now $NowUtc
@@ -780,7 +785,8 @@ function Invoke-EpsLicenceCycle {
             $prev = Get-EpsStoredLicence -ConnectionString $cs
             $hasKey = "$InstallKey".Trim() -match '^inv-[A-Za-z0-9_-]{20,100}$'
             # claim when there is no key yet, or the licence changed since the last claim (a renewal re-binds at Invardia)
-            if (-not $hasKey -or ($prev -and "$($prev.ClaimLicenceHash)" -and "$($prev.ClaimLicenceHash)" -ne (Get-EpsLicenceFileSha256 -LicenceText $text))) {
+            if ((-not $hasKey -or ($prev -and "$($prev.ClaimLicenceHash)" -and "$($prev.ClaimLicenceHash)" -ne (Get-EpsLicenceFileSha256 -LicenceText $text))) -and -not $AutoRequest) { & $Log 'Info' "install key claim: would claim the install key with the licence; $offWhy" }
+            elseif (-not $hasKey -or ($prev -and "$($prev.ClaimLicenceHash)" -and "$($prev.ClaimLicenceHash)" -ne (Get-EpsLicenceFileSha256 -LicenceText $text))) {
                 $cl = Invoke-EpsInstallKeyClaim -Http $Http -LicenceText $text -TenantId $TenantId -Edition $out.Edition -SetKey { param($k) & $WriteSecret 'uplink-key' $k } -Previous $prev
                 & $Log $(if ($cl.action -in 'refused', 'retry') { 'Warning' } else { 'Info' }) "install key claim: $($cl.action) - $($cl.message)"
                 if ($cl.action -ne 'none') { try { Set-EpsLicenceClaimState -ConnectionString $cs -Result $cl } catch { & $Log 'Warning' "the claim state was not stored: $((("$($_.Exception.Message)") -split "`n")[0])" } }
@@ -788,7 +794,8 @@ function Invoke-EpsLicenceCycle {
             }
         }
         # OPT-IN-1 "claim on yes": a Community install whose user said yes at install claims its Community key (no licence)
-        if ($out.Edition -eq 'community' -and "$Connect".Trim() -ieq 'yes' -and "$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') {
+        if ($out.Edition -eq 'community' -and "$Connect".Trim() -ieq 'yes' -and "$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$' -and -not $AutoRequest) { & $Log 'Info' "install key claim (Community, connected): would claim the Community key; $offWhy" }
+        elseif ($out.Edition -eq 'community' -and "$Connect".Trim() -ieq 'yes' -and "$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') {
             $cl = Invoke-EpsCommunityKeyClaim -Http $Http -TenantId $TenantId -SetKey { param($k) & $WriteSecret 'uplink-key' $k } -Previous (Get-EpsStoredLicence -ConnectionString $cs)
             & $Log $(if ($cl.action -in 'refused', 'retry') { 'Warning' } else { 'Info' }) "install key claim (Community, connected): $($cl.action) - $($cl.message)"
             if ($cl.action -ne 'none') { try { Set-EpsLicenceClaimState -ConnectionString $cs -Result $cl } catch { & $Log 'Warning' "the claim state was not stored: $((("$($_.Exception.Message)") -split "`n")[0])" } }
@@ -846,6 +853,13 @@ function Get-EpsProUpdateTarget {
         if ($vr) { $res.State = 'refused'; $res.Reason = $vr; return $res }
     }
     $res.Version = "$($v.version)"; $res.Sequence = [int]$v.sequence; $res.Size = [int64]$v.size; $res.Sha256 = "$($v.sha256)"; $res.DownloadUrl = "$($v.downloadUrl)"
+    # 2.1.141 RELEASE-CONTROL points 2 + 4 (conformance NO of 2026-12-15): the Pro answer reads the wave its SIGNED manifest names
+    # ("wave": "<name>", the verified bytes - never the outer answer), as the Community answer does (Get-EpsUpdateTarget): kept
+    # for the heartbeat's Wave and the "Ring <N> - Pre-release (<name>)" header (Save-EpsUpdateWave); anything else = no wave.
+    # A manifest read only because it installs nothing (a LOWER sequence) never sets or clears the stored wave (LowerSequence).
+    $res.Wave = $null
+    if ($v.LowerSequence) { $res.LowerSequence = $true }
+    else { try { $wn = "$($v.manifest.wave)".Trim(); if ($wn -and $wn.Length -le 60 -and $wn -match '^[A-Za-z0-9 ._()-]+$') { $res.Wave = [ordered]@{ name = $wn; version = "$($v.version)"; ring = $Ring } } } catch { } }
     if ($v.hold) { $res.State = 'held'; $res.Reason = $v.reason; return $res }
     # PUB-8 (2.1.92): a major jump is held, never installed by the automatic update (Test-EpsUpdateMajorJump, EPS-Updater.ps1)
     if (Get-Command Test-EpsUpdateMajorJump -ErrorAction SilentlyContinue) {

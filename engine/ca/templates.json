@@ -874,7 +874,7 @@
         "conditions.users.excludeGroups": []
       },
       "gaps": [
-        "v1 bug: the script later looks up another policy's exclude group name - the template uses the one it creates"
+        "the source looked up another policy's exclude group name - the template uses the one it creates"
       ]
     },
     {
@@ -1975,7 +1975,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal' from the policy name (v1's Policy Persona Target said 'Users-Internals')"
+        "persona: 'Users-Internal' from the policy name (the source said 'Users-Internals')"
       ]
     },
     {
@@ -2038,7 +2038,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal' from the policy name (v1's Policy Persona Target said 'Users-Internals')"
+        "persona: 'Users-Internal' from the policy name (the source said 'Users-Internals')"
       ]
     },
     {
@@ -2112,7 +2112,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal' from the policy name (v1's Policy Persona Target said 'Users-Internals')"
+        "persona: 'Users-Internal' from the policy name (the source said 'Users-Internals')"
       ]
     },
     {
@@ -2256,7 +2256,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal' from the policy name (v1's Policy Persona Target said 'Users-Internals')"
+        "persona: 'Users-Internal' from the policy name (the source said 'Users-Internals')"
       ]
     },
     {
@@ -2323,7 +2323,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal' from the policy name (v1's Policy Persona Target said 'Users-Internals')"
+        "persona: 'Users-Internal' from the policy name (the source said 'Users-Internals')"
       ]
     },
     {
@@ -2386,7 +2386,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal' from the policy name (v1's Policy Persona Target said 'Users-Internals')"
+        "persona: 'Users-Internal' from the policy name (the source said 'Users-Internals')"
       ]
     },
     {
@@ -2455,7 +2455,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal' from the policy name (v1's Policy Persona Target said 'Users-Internals')"
+        "persona: 'Users-Internal' from the policy name (the source said 'Users-Internals')"
       ]
     },
     {
@@ -2530,7 +2530,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal' from the policy name (v1's Policy Persona Target said 'Users-Internals')"
+        "persona: 'Users-Internal' from the policy name (the source said 'Users-Internals')"
       ]
     },
     {
@@ -2593,7 +2593,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal' from the policy name (v1's Policy Persona Target said 'Users-Internals')"
+        "persona: 'Users-Internal' from the policy name (the source said 'Users-Internals')"
       ]
     },
     {
@@ -2864,8 +2864,8 @@
         ]
       },
       "gaps": [
-        "v1 bug: the file's header and display names say CA212, the file is CA213 - the template uses CA213",
-        "conditions.applications.includeApplications has 'kjfhfuhafsdkajhfkdah', which is not an application id (a v1 placeholder)"
+        "the source's header and display names say CA212 - the template uses CA213",
+        "conditions.applications.includeApplications has 'kjfhfuhafsdkajhfkdah', which is not an application id (a placeholder)"
       ]
     },
     {
@@ -2989,7 +2989,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal-Developers' from the policy name (v1's Policy Persona Target said 'Users-Internal-Developerss')"
+        "persona: 'Users-Internal-Developers' from the policy name (the source said 'Users-Internal-Developerss')"
       ]
     },
     {
@@ -3199,7 +3199,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal-Developers' from the policy name (v1's Policy Persona Target said 'Users-Internal-Developerss')"
+        "persona: 'Users-Internal-Developers' from the policy name (the source said 'Users-Internal-Developerss')"
       ]
     },
     {
@@ -3266,7 +3266,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal-Developers' from the policy name (v1's Policy Persona Target said 'Users-Internal-Developerss')"
+        "persona: 'Users-Internal-Developers' from the policy name (the source said 'Users-Internal-Developerss')"
       ]
     },
     {
@@ -3329,7 +3329,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal-Developers' from the policy name (v1's Policy Persona Target said 'Users-Internal-Developerss')"
+        "persona: 'Users-Internal-Developers' from the policy name (the source said 'Users-Internal-Developerss')"
       ]
     },
     {
@@ -3392,7 +3392,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal-Developers' from the policy name (v1's Policy Persona Target said 'Users-Internal-Developerss')"
+        "persona: 'Users-Internal-Developers' from the policy name (the source said 'Users-Internal-Developerss')"
       ]
     },
     {
@@ -3461,7 +3461,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal-Developers' from the policy name (v1's Policy Persona Target said 'Users-Internal-Developerss')"
+        "persona: 'Users-Internal-Developers' from the policy name (the source said 'Users-Internal-Developerss')"
       ]
     },
     {
@@ -3524,7 +3524,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal-Developers' from the policy name (v1's Policy Persona Target said 'Users-Internal-Developerss')"
+        "persona: 'Users-Internal-Developers' from the policy name (the source said 'Users-Internal-Developerss')"
       ]
     },
     {
@@ -3594,7 +3594,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal-Developers' from the policy name (v1's Policy Persona Target said 'Users-Internal-Developerss')"
+        "persona: 'Users-Internal-Developers' from the policy name (the source said 'Users-Internal-Developerss')"
       ]
     },
     {
@@ -3658,7 +3658,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal-Developers' from the policy name (v1's Policy Persona Target said 'Users-Internal-Developerss')"
+        "persona: 'Users-Internal-Developers' from the policy name (the source said 'Users-Internal-Developerss')"
       ]
     },
     {
@@ -3724,7 +3724,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-Internal-Developers' from the policy name (v1's Policy Persona Target said 'Admins')"
+        "persona: 'Users-Internal-Developers' from the policy name (the source said 'Admins')"
       ]
     },
     {
@@ -3787,7 +3787,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-External' from the policy name (v1's Policy Persona Target said 'Users-Externals')"
+        "persona: 'Users-External' from the policy name (the source said 'Users-Externals')"
       ]
     },
     {
@@ -3854,7 +3854,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-External' from the policy name (v1's Policy Persona Target said 'Users-Externals')"
+        "persona: 'Users-External' from the policy name (the source said 'Users-Externals')"
       ]
     },
     {
@@ -3920,7 +3920,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-External' from the policy name (v1's Policy Persona Target said 'Users-Externals')"
+        "persona: 'Users-External' from the policy name (the source said 'Users-Externals')"
       ]
     },
     {
@@ -3983,7 +3983,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-External' from the policy name (v1's Policy Persona Target said 'Users-Externals')"
+        "persona: 'Users-External' from the policy name (the source said 'Users-Externals')"
       ]
     },
     {
@@ -4046,7 +4046,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-External' from the policy name (v1's Policy Persona Target said 'Users-Externals')"
+        "persona: 'Users-External' from the policy name (the source said 'Users-Externals')"
       ]
     },
     {
@@ -4109,7 +4109,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-External-Developers' from the policy name (v1's Policy Persona Target said 'Users-Externals')"
+        "persona: 'Users-External-Developers' from the policy name (the source said 'Users-Externals')"
       ]
     },
     {
@@ -4176,7 +4176,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-External-Developers' from the policy name (v1's Policy Persona Target said 'Users-Externals')"
+        "persona: 'Users-External-Developers' from the policy name (the source said 'Users-Externals')"
       ]
     },
     {
@@ -4242,7 +4242,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-External-Developers' from the policy name (v1's Policy Persona Target said 'Users-Externals')"
+        "persona: 'Users-External-Developers' from the policy name (the source said 'Users-Externals')"
       ]
     },
     {
@@ -4305,7 +4305,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-External-Developers' from the policy name (v1's Policy Persona Target said 'Users-Externals')"
+        "persona: 'Users-External-Developers' from the policy name (the source said 'Users-Externals')"
       ]
     },
     {
@@ -4368,7 +4368,7 @@
         ]
       },
       "gaps": [
-        "persona: 'Users-External-Developers' from the policy name (v1's Policy Persona Target said 'Users-Externals')"
+        "persona: 'Users-External-Developers' from the policy name (the source said 'Users-Externals')"
       ]
     },
     {

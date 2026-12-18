@@ -4,6 +4,7 @@
 #   its build pool) -> the database through the setup job caj-eps-dbinit on the NEW image (SEC-08: schema, roles, users,
 #   every principal read back; a failed job stops the update before any container moves) -> every job and the web app
 #   rolled to the new image (only the image of the container 'eps' changes) -> the update job itself LAST -> read back.
+#   2.1.142 (DEPLOY-3 v2): "LAST" = after the start proof of the new version too; a failed proof leaves it on its old image.
 # Azure is reached as the update job's OWN identity id-eps-updater (Contributor on the resource group + AcrPull - owner
 # 2026-11-03 "Contributor, like SI/PIM"); the job's SQL run record stays with the engine identity (role eps_engine), so
 # this file touches no SQL at all. The updater never grants Graph rights (owner: "Support app, else customer"); it holds
@@ -654,7 +655,7 @@ function Invoke-EpsEngineTimerConverge {
 function Get-EpsUpdateJobScalePatch {
     <#
       PURE. 2.1.74 (SEC-PATCH-PIPELINE-1 G3/G5): the update job's configuration with its queue scale at
-      $script:EpsUpdateJobMaxExecutions (2) executions at once - the image-only mode then starts while a normal update runs
+      $script:EpsUpdateJobMaxExecutions (2) executions at once - a forced run may then start while a normal update runs (~~the image-only mode~~, gone 2.1.141)
       (the job side decides who may run: Get-EpsUpdateRunInsertSql + the image-only claim). $null when the job is not
       queue-started or already has it. Without 'secrets' (an ARM read carries no values; PATCH keeps what is there).
       @{ Configuration; From; To; Text } or $null. No new right: the updater already PATCHes its jobs.
@@ -710,7 +711,8 @@ function Invoke-EpsUpdateJobScaleConverge {
         $bc = (Invoke-EpsArm -Path $path -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1).properties.configuration
         $bx = [int]"0$($bc.eventTriggerConfig.scale.maxExecutions)"
         if ("$($bc.triggerType)" -ne 'Event' -or $bx -ne [int]$sp.To) { return @{ State = 'error'; Lines = @("WARNING update job: $($sp.Text) - written, but it reads back trigger '$($bc.triggerType)', $bx at once - the next run tries again") } }
-        @{ State = 'converged'; Lines = @("update job: $($sp.Text) - put right and read back") }
+        [void](Set-EpsTriggerMark -JobPath $path -Value (New-EpsTriggerMarkValue))   # 2.1.146 ACA-WRITE-API-1 point 3: its trigger changed - the next update check looks for a start
+        @{ State = 'converged'; Lines = @("update job: $($sp.Text) - put right and read back; the next update check looks for its first start") }
     } catch {
         @{ State = 'error'; Lines = @("WARNING update job: executions at once could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again") }
     }
@@ -888,6 +890,8 @@ function Invoke-EpsMissingJobsConverge {
         $all = @(@(Get-EpsArmAll -Path "$rg/providers/Microsoft.App/jobs" -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1) | ForEach-Object { "$($_.name)" })   # every page (2.1.123)
         $perm = @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Authorization/permissions" -ApiVersion $script:EpsApi.rbac -TimeoutRetry 1))
         $plan = Get-EpsMissingJobPlan -Schedule @(Get-EpsDefaultJobSchedule) -Existing $all -NameOf { param($k) Get-EpsAcaJobResourceName -Names $n -Key $k } -Permissions $perm -ResourceGroup $ResourceGroup
+        # 2.1.146 ACA-WRITE-API-1 point 3: a trigger changed by setup, a roll or an earlier run and not proven then is looked at again
+        foreach ($l in @(Invoke-EpsTriggerFollowUp -Jobs @($f.Jobs) -JobsPath "$rg/providers/Microsoft.App/jobs")) { $lines.Add($l) }
         # 2.1.96 item 4: a work job that is there but lost its scale rule's identity (made with 2024-03-01) is repaired
         $engId = "$($f.Identities.EngineIdentity.Id)"
         if ($engId) {
@@ -899,9 +903,12 @@ function Invoke-EpsMissingJobsConverge {
                 $full = Invoke-EpsArm -Path $jp -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1
                 $cfg = $full.properties.configuration
                 foreach ($r in @($cfg.eventTriggerConfig.scale.rules)) { if ($r.PSObject.Properties['identity']) { $r.identity = $engId } else { $r | Add-Member -NotePropertyName identity -NotePropertyValue $engId } }
+                $chgAt = [datetime]::UtcNow
                 [void](Invoke-EpsArm -Method PATCH -Path $jp -ApiVersion $script:EpsApi.acajob -Body @{ properties = @{ configuration = $cfg } } -TimeoutRetry 1)
                 $back = Test-EpsJobScaleIdentity -Job (Invoke-EpsArm -Path $jp -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1) -IdentityId $engId
                 $lines.Add($(if ($back.Ok) { "work job $($j.name): its queue scale rule had no identity ($($chk.Reason)) - set to the engine identity, read back" } else { "WARNING work job $($j.name): its queue scale rule has no identity and the repair did not read back ($($back.Reason))" }))
+                # 2.1.142 ACA-WRITE-API-1 point 3: + a waiting message seen to start a run
+                if ($back.Ok) { $tp = Confirm-EpsTriggerChange -JobPath $jp -IdentityId $engId -ChangedUtc $chgAt; $lines.Add("$(if ($tp.Started -eq $false -or -not $tp.IdentityOk) { 'WARNING ' })work job trigger change proof (ACA-WRITE-API-1): $($tp.Text)") }
             }
         }
         # APPLY-FOLLOW-1 / SAVE-APPLIES-NOW-1 (2.1.102): the two jobs a saved change waits for (caj-eps-wake, caj-eps-config)
@@ -915,12 +922,17 @@ function Invoke-EpsMissingJobsConverge {
             $jp = "$rg/providers/Microsoft.App/jobs/$($j.name)"
             $pp = Get-EpsJobPollingPatch -Job (Invoke-EpsArm -Path $jp -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1) -Key "$($j.name)"
             if (-not $pp) { continue }
+            $chgAt = [datetime]::UtcNow
             [void](Invoke-EpsArm -Method PATCH -Path $jp -ApiVersion $script:EpsApi.acajob -Body @{ properties = @{ configuration = $pp.Configuration } } -TimeoutRetry 1)
             # (2.1.103 ENGINE-ONDEMAND-1: the read-back names both - the pollingInterval and every queue rule counting visible only)
             $bj = Invoke-EpsArm -Path $jp -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1
             $bp = [int]"0$($bj.properties.configuration.eventTriggerConfig.scale.pollingInterval)"
             $bs = -not @(@($bj.properties.configuration.eventTriggerConfig.scale.rules) | Where-Object { $_ -and "$($_.type)" -eq 'azure-queue' -and "$($_.metadata.queueLengthStrategy)" -ne 'visibleonly' }).Count
             $lines.Add($(if ($bp -eq $pp.To -and $bs) { "work job $($j.name): $($pp.Text) - put right and read back" } else { "WARNING work job $($j.name): $($pp.Text) written, but it reads back $bp s$(if (-not $bs) { ', a queue rule not counting visible messages only' }) - the next run tries again" }))
+            # 2.1.142 ACA-WRITE-API-1 point 3: a trigger change is done only when the rule's identity reads back AND a waiting message
+            # starts a run (Confirm-EpsTriggerChange; 2.1.146: until then the job carries the mark and the next run looks again)
+            $tp = Confirm-EpsTriggerChange -JobPath $jp -IdentityId $engId -ChangedUtc $chgAt
+            $lines.Add("$(if ($tp.Started -eq $false -or -not $tp.IdentityOk) { 'WARNING ' })work job trigger change proof (ACA-WRITE-API-1): $($tp.Text)")
         }
         if (-not $plan.Missing.Count) { return @{ State = 'ok'; Created = @(); NeedsGrant = @(); Lines = @(@($lines) + 'work jobs: every job of this version is there - nothing to create') } }
         $names = ($plan.Missing | ForEach-Object { $_.Name }) -join ', '
@@ -965,6 +977,8 @@ function Invoke-EpsMissingJobsConverge {
             # the job exactly as the installer makes it: 2025-01-01 and the queue scale rule WITH the engine identity (item 4)
             $bchk = Test-EpsJobScaleIdentity -Job $body.Body -IdentityId "$($eng.Id)"
             if (-not $bchk.Ok) { $lines.Add("WARNING work job $($m.Name): its job body is not as the installer makes it ($($bchk.Reason)) - not made"); continue }
+            # 2.1.146 ACA-WRITE-API-1 point 3: a new queue trigger carries the unproven mark from its first write; the next run looks for its first start
+            if ("$($body.Body.properties.configuration.triggerType)" -eq 'Event' -and $body.Body.tags -is [System.Collections.IDictionary]) { $body.Body.tags[$script:EpsTriggerMark.Tag] = New-EpsTriggerMarkValue }
             [void](Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.App/jobs/$($m.Name)" -ApiVersion $script:EpsApi.acajob -Body $body.Body -TimeoutRetry 1)
             $back = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($m.Name)" -ApiVersion $script:EpsApi.acajob -AllowNotFound -TimeoutRetry 1
             $bImg = "$(@($back.properties.template.containers | Where-Object { "$($_.name)" -eq 'eps' })[0].image)"
@@ -1013,7 +1027,7 @@ function Get-EpsSupportQueryGrantPlan {
 #      the Support app was identified (RemovalChecked true); STUCK only when the converge logged that the update identity may not
 #      remove it (no roleAssignments/delete); UNCONFIRMED in every other case (RemovalChecked not true: only N of M removals
 #      confirmed, the converge ended before its removal step, or the Support app not identified while a Message Sender holder
-#      is on the queue);
+#      is on the queue); 2.1.140 SUPPORT-NONE-QUEUE-1: TWO reasons now - PLAIN when the queue read back gone, else UNCONFIRMED;
 #   2. SenderWanted $null (Invardia's consent not readable) = nothing (the stored row is kept, never a guessed present);
 #   3. the read identity missing and not creatable by the updater (IdentityMissing) = nothing (kept) - never waiting-grant;
 #   4. the Support app not found while the level allows reads (SenderUnknown: its Sender could not be confirmed) = nothing - never present;
@@ -1022,10 +1036,14 @@ function Get-EpsSupportQueryGrantPlan {
 #   7. error = nothing (the row is kept) - EXCEPT a stored 'off' while the level is no longer none ($true): 'clear' (the row is
 #      emptied, so the field is absent - "not reported" - until a converge that does not err writes the real state). An error
 #      never writes waiting-grant (one passing ARM error must never open Invardia's SUP-07 gap at a fully granted install).
+# 2.1.140 SUPPORT-NONE-QUEUE-1 (agreed with Invardia 2026-12-16: "yes, delete the support-query queue at 'none' and make it again
+# at 'read' or higher, in 2.1.140, read back"): at none the update job DELETES the queue eps-support-query (its Contributor on the
+# resource group may; it may not delete role assignments), so the Support app has nothing to send to. 'off' is now decided by the
+# queue: PLAIN = the queue read back gone this run (RemovalChecked true); UNCONFIRMED = it did not. The STUCK reason (the Sender
+# the update identity may not remove) is gone: the run never tries what it cannot do.
 $script:EpsUpdateSupportQueryStateName = 'update.supportQuery'
-$script:EpsSupportQueryOffReason = 'the support level is none - support may read nothing, so no grant is needed on the queue'
-$script:EpsSupportQueryOffStuckReason = 'the support level is none - the Support app still holds Message Sender on the queue and the update identity may not remove it; an Owner or User Access Administrator on the resource group removes it'
-$script:EpsSupportQueryOffUnconfirmedReason = 'the support level is none - this run could not confirm that the Support app holds no Message Sender on the queue; the next update run checks again'
+$script:EpsSupportQueryOffReason = 'the support level is none - no support query queue, so nothing can be sent to the support query job'
+$script:EpsSupportQueryOffUnconfirmedReason = 'the support level is none - this run could not confirm that the support query queue is gone; the next update run checks again'
 # build (4) review: the waiting-grant reason names the Azure roles (never the internal keys)
 $script:EpsSupportQueryRoleNames = @{ QueueSender = 'Storage Queue Data Message Sender'; QueueProcessor = 'Storage Queue Data Message Processor'; QueueReader = 'Storage Queue Data Reader'; AcrPull = 'AcrPull' }
 $script:EpsSupportQueryGrantWaitSeconds = 5   # the wait between the read-backs of the update identity's own grants (6 reads); a test sets 0
@@ -1046,8 +1064,8 @@ function Get-EpsSupportQueryJobState {
     if (-not $Converge) { return $null }
     $sw = $Converge.SenderWanted
     if ($null -ne $sw -and $sw -eq $false) {
-        $stuck = @(@($Converge.Lines) | Where-Object { "$_" -like 'WARNING support query: the customer''s support consent is none, but * may not remove it*' }).Count
-        $why = if ($stuck) { $script:EpsSupportQueryOffStuckReason } elseif ($Converge.RemovalChecked -eq $true) { $script:EpsSupportQueryOffReason } else { $script:EpsSupportQueryOffUnconfirmedReason }
+        # 2.1.140 SUPPORT-NONE-QUEUE-1: RemovalChecked = the queue read back gone this run
+        $why = if ($Converge.RemovalChecked -eq $true) { $script:EpsSupportQueryOffReason } else { $script:EpsSupportQueryOffUnconfirmedReason }
         return [ordered]@{ job = 'off'; reason = $why }
     }
     if ($null -eq $sw) { return $null }
@@ -1146,7 +1164,15 @@ function Invoke-EpsSupportQueryConverge {
         # 2. the queue
         $st = "$rg/providers/Microsoft.Storage/storageAccounts/$($n.Storage)"
         $q = Get-EpsJobQueueName $n.SupportReadJob; $qp = "$st/queueServices/default/queues/$q"
-        if (-not (Invoke-EpsArm -Path $qp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1)) { [void](Invoke-EpsArm -Method PUT -Path $qp -ApiVersion $script:EpsApi.st -Body @{ properties = @{} } -TimeoutRetry 1); $lines.Add("support query: its queue $q made"); $made = $true }
+        # 2.1.140 SUPPORT-NONE-QUEUE-1: the queue follows the customer's support level - made (and read back) from read up, deleted
+        # at none (below, after the grants), left exactly as it is when the level was not read (never made on doubt)
+        $qHave = [bool](Invoke-EpsArm -Path $qp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1); $qMade = $false
+        if ($null -eq $sendWant -and -not $qHave) { return @{ State = 'ok'; SenderWanted = $sendWant; SenderUnknown = $false; RemovalChecked = $false; NeedsGrant = @(); ObjectId = "$($rd.PrincipalId)"; Remade = $remade; Lines = @(@($lines) + "support query: the customer's support consent could not be read from Invardia and its queue $q is not there - left as it is (never made on doubt); the next update run checks again") } }
+        if ($sendWant -eq $true -and -not $qHave) {
+            [void](Invoke-EpsArm -Method PUT -Path $qp -ApiVersion $script:EpsApi.st -Body @{ properties = @{} } -TimeoutRetry 1)
+            if (-not (Invoke-EpsArm -Path $qp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1)) { return @{ State = 'error'; SenderWanted = $sendWant; RemovalChecked = $true; NeedsGrant = @(); Lines = @(@($lines) + "WARNING support query: its queue $q does not read back after it was made - the next run tries again") } }
+            $qHave = $true; $qMade = $true; $lines.Add("support query: its queue $q made and read back"); $made = $true
+        }
         # 3. the rights (the Support app: the principal that held Message Sender on SUP-02's queue, never another one)
         $raOf = { param($p) @(@(@(Get-EpsArmList -Path "$p/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac -TimeoutRetry 1)) | ForEach-Object { "$($_.properties.principalId)|$((("$($_.properties.roleDefinitionId)") -split '/')[-1])".ToLowerInvariant() }) }
         $oldQp = "$st/queueServices/default/queues/$(Get-EpsJobQueueName $n.LegacySupportReadJob)"
@@ -1163,10 +1189,17 @@ function Invoke-EpsSupportQueryConverge {
         # 2.1.126 review A (fail-open present): the level allows reads but the Support app cannot be found (Graph failed, no app id,
         # no service principal, SUP-02's queue gone) - its Sender cannot be confirmed, so the state is never "present" (SenderUnknown)
         if ($sendWant -eq $true -and (-not "$appSp".Trim() -or -not $appRead)) { $senderUnknown = $true; $lines.Add("support query: the Invardia Support app could not be found$(if (-not $appRead) { ' (the directory did not answer its lookup)' }) - its Message Sender on $q could not be confirmed this run") }
-        $todo = @(Get-EpsSupportQueryGrantPlan -ReaderPrincipal "$($rd.PrincipalId)" -SupportAppPrincipal "$senderFor" -Held (& $raOf $qp) -AcrHeld (& $raOf $acrId))
+        # 2.1.140 SUPPORT-NONE-QUEUE-1: no queue rights are given at none (the queue goes below), and a queue that is not there is
+        # never read for its role assignments - only the registry's AcrPull is planned then
+        $planOf = { $qHeld = if ($qHave -and $sendWant -ne $false) { @(& $raOf $qp) } else { @() }
+            @(@(Get-EpsSupportQueryGrantPlan -ReaderPrincipal "$($rd.PrincipalId)" -SupportAppPrincipal "$senderFor" -Held $qHeld -AcrHeld (& $raOf $acrId)) | Where-Object { $_ -and ($_.Scope -eq 'acr' -or ($qHave -and $sendWant -ne $false)) }) }
+        $todo = @(& $planOf)
+        # 2.1.140 SUPPORT-NONE-QUEUE-1 point 2: a queue made again - its earlier role assignments are READ, never assumed to carry over
+        $carried = if ($qMade -and "$senderFor") { -not @($todo | Where-Object { $_.Role -eq 'QueueSender' }).Count } else { $null }
+        if ($qMade -and "$senderFor") { $lines.Add($(if ($carried) { "support query: its queue $q was made again - the Invardia Support app's Message Sender on it reads back (the earlier assignment carried over)" } else { "support query: its queue $q was made again - the Invardia Support app's Message Sender on it does NOT read back (the earlier assignment did not carry over to the new queue)" })) }
         if ($todo.Count -and $canAssign) {
             foreach ($w in $todo) { Add-EpsRoleAssignment -Scope $(if ($w.Scope -eq 'acr') { $acrId } else { $qp }) -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole[$w.Role])" -PrincipalId $w.Principal; $lines.Add("support query: $($w.Role) for $($w.Who) given") }
-            for ($i = 0; $i -lt 6; $i++) { if ($i) { Start-Sleep -Seconds $script:EpsSupportQueryGrantWaitSeconds }; $todo = @(Get-EpsSupportQueryGrantPlan -ReaderPrincipal "$($rd.PrincipalId)" -SupportAppPrincipal "$senderFor" -Held (& $raOf $qp) -AcrHeld (& $raOf $acrId)); if (-not $todo.Count) { break } }
+            for ($i = 0; $i -lt 6; $i++) { if ($i) { Start-Sleep -Seconds $script:EpsSupportQueryGrantWaitSeconds }; $todo = @(& $planOf); if (-not $todo.Count) { break } }
             # 2.1.127 (2.1.126 review follow-up c): the update identity MAY assign roles and gave them itself - grants that do not read
             # back within the wait are an ERROR (the stored row is kept), never "waits for a one-time grant" (nobody else must act)
             # (build (1) review A MEDIUM: flagged here, answered only AFTER the consent-none removal below - a withdrawn consent never
@@ -1174,42 +1207,64 @@ function Invoke-EpsSupportQueryConverge {
             if ($todo.Count) { $ownGrantLate = $true }
         }
         if ($sendWant -eq $false) {
-            # consent none: the Support app's Sender comes off this queue (only the Support app's - the consent's app, the app
-            # tagged InvardiaSupport, or SUP-02's holder; never another principal)
-            $tagRead = $true
-            $offIds = @(@($appSp) + @(try { @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=id" -All) | ForEach-Object { "$($_.id)" } } catch { $tagRead = $false; @() }) | Where-Object { "$_" } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
-            $heldBy = @(& $raOf $qp | Where-Object { $_ -like "*|$($script:EpsRole.QueueSender)".ToLowerInvariant() } | ForEach-Object { ($_ -split '\|')[0] })
-            # build (4) review A: the Support app not identified (Graph failed, no app id, SUP-02's queue gone, the tag lookup threw)
-            # while a Message Sender holder is on the queue = the removal is NOT confirmed (never read as confirmed)
-            $removalOk = -not ((-not "$appSp".Trim() -or -not $tagRead -or -not $appRead) -and $heldBy.Count)
-            $offIds = @($offIds | Where-Object { $heldBy -contains $_ })
-            if ($offIds.Count) {
-                if (Test-EpsArmActionAllowed -Permissions $perm -Action 'Microsoft.Authorization/roleAssignments/delete') {
+            # 2.1.140 SUPPORT-NONE-QUEUE-1 (agreed with Invardia 2026-12-16): at none the QUEUE goes - the update identity's
+            # Contributor on the resource group may delete it, so the Support app has nothing to send to, whatever role
+            # assignment it still holds. Read back: gone = confirmed (RemovalChecked). No queue = nothing to do.
+            # The old removal of the Support app's Message Sender is kept ONLY where the update identity may delete role
+            # assignments (Contributor may not, so most installs never try it); it runs before the queue goes, best effort - the
+            # queue read back gone is what confirms "none". Only the Support app's (the consent's app, the app tagged
+            # InvardiaSupport, or SUP-02's holder; never another principal).
+            if ($qHave -and (Test-EpsArmActionAllowed -Permissions $perm -Action 'Microsoft.Authorization/roleAssignments/delete')) {
+                $offIds = @(@($appSp) + @(try { @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=id" -All) | ForEach-Object { "$($_.id)" } } catch { @() }) | Where-Object { "$_" } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+                $heldBy = @(try { @(& $raOf $qp | Where-Object { $_ -like "*|$($script:EpsRole.QueueSender)".ToLowerInvariant() } | ForEach-Object { ($_ -split '\|')[0] }) } catch { @() })
+                $offIds = @($offIds | Where-Object { $heldBy -contains $_ })
+                if ($offIds.Count) {
                     $gone = 0; foreach ($p0 in $offIds) { $gone += [int](Remove-EpsSupportQuerySender -Scope $qp -PrincipalId $p0) }
                     $lines.Add("support query: the customer's support consent is none - the Invardia Support app's Message Sender on $q removed ($gone)"); $made = $true
-                    if ($gone -lt $offIds.Count) { $removalOk = $false; $lines.Add("WARNING support query: the customer's support consent is none, but only $gone of $($offIds.Count) Message Sender removals on $q were confirmed - the next update run checks again") }
-                    # 2.1.127 (2.1.126 review follow-up a): the queue's role assignments READ AGAIN after the removal - a removed holder
-                    # that still holds Message Sender (an assignment made higher up, which the delete on the queue did not reach) = the
-                    # removal is NOT confirmed; a read that fails confirms nothing either
-                    # (the flag, not $null: an empty list assigned from a try statement would read as $null)
-                    $afterRead = $true; $after = @()
-                    try { $after = @(& $raOf $qp | Where-Object { $_ -like "*|$($script:EpsRole.QueueSender)".ToLowerInvariant() } | ForEach-Object { ($_ -split '\|')[0] }) } catch { $afterRead = $false }
-                    $still = if (-not $afterRead) { @($offIds) } else { @($offIds | Where-Object { $after -contains $_ }) }
-                    if ($still.Count) { $removalOk = $false; $lines.Add("WARNING support query: the customer's support consent is none, but $($still.Count) removed holder(s) $(if (-not $afterRead) { 'could not be read back on' } else { 'still hold Message Sender on' }) $q$(if ($afterRead) { ' (an assignment made higher up)' }) - the removal is not confirmed; the next update run checks again") }
-                } else { $lines.Add("WARNING support query: the customer's support consent is none, but the Invardia Support app still holds Message Sender on $q and the update identity may not remove it - a person with Owner (or User Access Administrator) on the resource group removes it, or runs the install again with -SupportAccess none") }
+                }
             }
-        } elseif ($null -eq $sendWant) { $lines.Add("support query: the customer's support consent could not be read from Invardia - the Support app's Message Sender on $q is left as it is") }
+            if ($qHave) {
+                if (-not (Test-EpsArmActionAllowed -Permissions $perm -Action 'Microsoft.Storage/storageAccounts/queueServices/queues/delete')) {
+                    $lines.Add("WARNING support query: the customer's support level is none, but the update identity may not delete its queue $q - the next update run checks again")
+                } else {
+                    [void](Invoke-EpsArm -Method DELETE -Path $qp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1)
+                    $qHave = [bool](Invoke-EpsArm -Path $qp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1)
+                    if ($qHave) { $lines.Add("WARNING support query: the customer's support level is none, but its queue $q still reads back after the delete - the next update run checks again") }
+                    else { $lines.Add("support query: the customer's support level is none - its queue $q deleted and read back gone: no support query queue, nothing can be sent to $($n.SupportReadJob)"); $made = $true }
+                }
+            } else { $lines.Add("support query: the customer's support level is none - no support query queue (nothing to do)") }
+            # 2.1.140 review B (blocking): SUP-02's old read path (its queue, its job, the Support app's Sender on that queue) stays
+            # until the support query proved itself - which never happens at none. At none its QUEUE goes too (Contributor may),
+            # read back gone; it is NEVER made again at a higher level (the retired path - nothing in this converge makes it). Its
+            # job is left as it is: with no queue it is never started (and a run started by hand finds no queue: outcome none).
+            $oldHave = [bool](Invoke-EpsArm -Path $oldQp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1)
+            if ($oldHave) {
+                $oldQn = Get-EpsJobQueueName $n.LegacySupportReadJob
+                if (-not (Test-EpsArmActionAllowed -Permissions $perm -Action 'Microsoft.Storage/storageAccounts/queueServices/queues/delete')) {
+                    $lines.Add("WARNING support query: the customer's support level is none, but the update identity may not delete SUP-02's old queue $oldQn - the next update run checks again")
+                } else {
+                    [void](Invoke-EpsArm -Method DELETE -Path $oldQp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1)
+                    $oldHave = [bool](Invoke-EpsArm -Path $oldQp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1)
+                    if ($oldHave) { $lines.Add("WARNING support query: the customer's support level is none, but SUP-02's old queue $oldQn still reads back after the delete - the next update run checks again") }
+                    else { $lines.Add("support query: the customer's support level is none - SUP-02's old queue $oldQn deleted and read back gone (never made again: the retired path)"); $made = $true }
+                }
+            }
+            $removalOk = -not $qHave -and -not $oldHave
+        } elseif ($null -eq $sendWant) { $lines.Add("support query: the customer's support consent could not be read from Invardia - its queue $q and the Support app's Message Sender on it are left as they are") }
         $removalChecked = if ($sendWant -eq $false) { [bool]$removalOk } else { $true }
         if ($ownGrantLate) { return @{ State = 'error'; SenderWanted = $sendWant; SenderUnknown = $senderUnknown; RemovalChecked = $removalChecked; ObjectId = "$($rd.PrincipalId)"; Remade = $remade; NeedsGrant = @(); Lines = @(@($lines) + "WARNING support query: the update identity gave $($todo.Count) right(s) on $q / $($n.Registry) itself, but they do not read back yet - the next update run checks again") } }
-        if ($todo.Count) { return @{ State = 'needsgrant'; SenderWanted = $sendWant; SenderUnknown = $senderUnknown; RemovalChecked = $removalChecked; GrantReason = (Get-EpsSupportQueryGrantReason -Todo $todo); ObjectId = "$($rd.PrincipalId)"; Remade = $remade; NeedsGrant = @($n.SupportReadJob); Lines = @(@($lines) + "WARNING support query: $($n.SupportReadJob) waits for a one-time permission grant: $(@($todo | ForEach-Object { "$($script:EpsSupportQueryRoleNames["$($_.Role)"]) on $(if ($_.Scope -eq 'acr') { $n.Registry } else { $q }) for $($_.Who)" }) -join '; '). A person with Owner (or User Access Administrator) on the resource group runs the install again, or Invardia support gives exactly these rights through the Support app; the next update run makes the job after that.") } }
+        if ($todo.Count) { return @{ State = 'needsgrant'; SenderWanted = $sendWant; SenderUnknown = $senderUnknown; RemovalChecked = $removalChecked; GrantReason = $(if ($carried -eq $false) { "queue made again, grants not carried over: $((Get-EpsSupportQueryGrantReason -Todo $todo) -replace '^waits for a one-time grant: ', '')" } else { Get-EpsSupportQueryGrantReason -Todo $todo }); ObjectId = "$($rd.PrincipalId)"; Remade = $remade; NeedsGrant = @($n.SupportReadJob); Lines = @(@($lines) + "WARNING support query: $($n.SupportReadJob) waits for a one-time permission grant: $(@($todo | ForEach-Object { "$($script:EpsSupportQueryRoleNames["$($_.Role)"]) on $(if ($_.Scope -eq 'acr') { $n.Registry } else { $q }) for $($_.Who)" }) -join '; '). A person with Owner (or User Access Administrator) on the resource group runs the install again, or Invardia support gives exactly these rights through the Support app; the next update run makes the job after that.") } }
         # 4. the job, exactly as the installer makes it
         $jp = "$rg/providers/Microsoft.App/jobs/$($n.SupportReadJob)"
-        if (-not (Invoke-EpsArm -Path $jp -ApiVersion $script:EpsApi.acajob -AllowNotFound -TimeoutRetry 1)) {
+        # 2.1.140 SUPPORT-NONE-QUEUE-1: a job that is there is left as it is at none (its queue rule finds no queue = it is never
+        # started); a MISSING job is made only while its queue is there (from read up)
+        if ($qHave -and -not (Invoke-EpsArm -Path $jp -ApiVersion $script:EpsApi.acajob -AllowNotFound -TimeoutRetry 1)) {
             $image = "$(@($f.Self.properties.template.containers | Where-Object { "$($_.name)" -eq 'eps' })[0].image)"
             if (-not $image) { return @{ State = 'error'; SenderWanted = $sendWant; RemovalChecked = $removalChecked; NeedsGrant = @(); Lines = @(@($lines) + "WARNING support query: the update job's image could not be read - $($n.SupportReadJob) not made") } }
             $ctx = @{ TenantId = $TenantId; SubscriptionId = $SubscriptionId; Location = $f.Location; Names = $n; Identities = $f.Identities; Web = @{ ClientId = '' } }
             $body = @(Get-EpsJobBodies -Ctx $ctx -Image $image | Where-Object { "$($_.Name)" -eq $n.SupportReadJob })[0]
             if (-not $body) { return @{ State = 'error'; SenderWanted = $sendWant; RemovalChecked = $removalChecked; NeedsGrant = @(); Lines = @(@($lines) + "WARNING support query: this version has no body for $($n.SupportReadJob)") } }
+            $body.Body.tags[$script:EpsTriggerMark.Tag] = New-EpsTriggerMarkValue   # 2.1.146 ACA-WRITE-API-1 point 3: a new queue trigger, unproven until a start is seen
             [void](Invoke-EpsArm -Method PUT -Path $jp -ApiVersion $script:EpsApi.acajob -Body $body.Body -TimeoutRetry 1)
             $back = Invoke-EpsArm -Path $jp -ApiVersion $script:EpsApi.acajob -AllowNotFound -TimeoutRetry 1
             $bq = "$(@($back.properties.configuration.eventTriggerConfig.scale.rules)[0].metadata.queueName)"
@@ -1241,8 +1296,9 @@ function Invoke-EpsSupportQueryConverge {
         if ($proven) {
             if ($oldJ) { [void](Invoke-EpsArm -Method DELETE -Path $oldJp -ApiVersion $script:EpsApi.acajob -AllowNotFound -TimeoutRetry 1); $lines.Add("support query: it proved itself - SUP-02's job $($n.LegacySupportReadJob) removed"); $made = $true }
             if ($oldQ) { [void](Invoke-EpsArm -Method DELETE -Path $oldQp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1); $lines.Add("support query: SUP-02's queue $($n.LegacySupportReadJob -replace '^caj-', '') removed"); $made = $true }
-        } elseif ($oldJ -or $oldQ) { $lines.Add("support query: SUP-02's read path is KEPT beside it until $($n.SupportReadJob) has completed a trusted run") }
-        if (-not $made) { $lines.Add("support query: $($n.SupportReadJob), its identity, queue and rights are there - nothing to do") }
+        } elseif ($sendWant -eq $false -and $oldJ -and -not $oldQ) { $lines.Add("support query: SUP-02's job $($n.LegacySupportReadJob) is kept until $($n.SupportReadJob) has completed a trusted run; its queue is gone at support level none, so it is never started") }
+        elseif ($oldJ -or $oldQ) { $lines.Add("support query: SUP-02's read path is KEPT beside it until $($n.SupportReadJob) has completed a trusted run") }
+        if (-not $made -and $sendWant -ne $false) { $lines.Add("support query: $($n.SupportReadJob), its identity, queue and rights are there - nothing to do") }
         @{ State = $(if ($made) { 'converged' } else { 'ok' }); SenderWanted = $sendWant; SenderUnknown = $senderUnknown; RemovalChecked = $removalChecked; DbPending = $dbPending; NeedsGrant = @(); Lines = @($lines); Proven = $proven; ObjectId = "$($rd.PrincipalId)"; Remade = $remade }
     } catch {
         @{ State = 'error'; SenderWanted = $sendWant; RemovalChecked = $removalChecked; NeedsGrant = @(); Lines = @(@($lines) + "WARNING support query: could not be converged ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again") }
@@ -1612,6 +1668,7 @@ function Invoke-EpsUpdateQueueReadConverge {
         [void](Invoke-EpsArm -Method PATCH -Path $jp -ApiVersion $script:EpsApi.acajob -Body @{ properties = @{ configuration = $p.Configuration } } -TimeoutRetry 1)
         $back = Invoke-EpsArm -Path $jp -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1
         if (Get-EpsUpdateQueueScalePatch -Job $back -IdentityId $target) { return @{ State = 'error'; Reader = $plan.Reader; Lines = @(@($lines) + "WARNING update queue: the scale rule was set to the $($plan.Reader) identity but does not read back - the next run tries again") } }
+        [void](Set-EpsTriggerMark -JobPath $jp -Value (New-EpsTriggerMarkValue))   # 2.1.146 ACA-WRITE-API-1 point 3: the next update check looks for a start
         $lines.Add("update queue: $($plan.Text); the queue scale rule now counts as the $($plan.Reader) identity - written and read back")
         @{ State = $(if ($plan.Reader -eq 'updater') { 'converged' } else { 'waiting' }); Reader = $plan.Reader; Lines = @($lines) }
     } catch {
@@ -2052,16 +2109,8 @@ function Invoke-EpsWebAppAlwaysOnConverge {
     }
 }
 
-function Test-EpsForeignCodeImage {
-    <# PURE. Is -Image (the 'eps' container's image now) on OTHER code than -RunningVersion (its first three parts)? Only a
-       readable version tag counts; a digest, no tag or an unreadable one = $false (as before: swapped). #>
-    param([AllowEmptyString()][string]$Image, [AllowEmptyString()][string]$RunningVersion)
-    if ("$Image" -match '@sha256:' -or "$Image" -notmatch ':([^:/]+)$') { return $false }
-    $iv = ConvertTo-EpsImageVersion -Tag $Matches[1]
-    $rv = $null
-    if (-not $iv -or -not [version]::TryParse("$RunningVersion".Trim(), [ref]$rv)) { return $false }
-    -not ($iv.Major -eq $rv.Major -and $iv.Minor -eq $rv.Minor -and $iv.Build -eq $rv.Build)
-}
+# ~~the foreign-code image check (the short path's check that a component was not moved to other code)~~ DROPPED 2.1.141
+# (SHARED-METHOD-1 v2: the apply's image-only mode is retired)
 
 function Get-EpsRevisionVerdict {
     <#
@@ -2098,7 +2147,7 @@ function Invoke-EpsRevisionConverge {
     <#
       SEC-PATCH-PIPELINE-1 point 6: the LAST step after every swap (the normal update and the image-only path) - nothing old
       may answer from the internet. For every container app of the product in the group (today ca-eps-web): read the mode,
-      the traffic and the revisions (Get-EpsRevisionVerdict); wrong = put right with the updater's existing right (PATCH
+      the traffic and the revisions (Get-EpsRevisionVerdict); an app Entra Policy Suite did not make is left (Test-EpsOwnApp); wrong = put right with the updater's existing right (PATCH
       activeRevisionsMode Single + the traffic block - the configuration as read, without secrets; POST .../revisions/<name>/
       deactivate for every other active revision) and read back again. Never throws: @{ Ok; Apps; Single; MaxActive;
       Fact (Invardia's soft Update.revisions); Lines; Reason }. A read that fails = Ok $false and NO Fact (never a guess).
@@ -2111,6 +2160,9 @@ function Invoke-EpsRevisionConverge {
     $lines = [System.Collections.Generic.List[string]]::new()
     try {
         $apps = @(@(Get-EpsArmAll -Path "$rg/providers/Microsoft.App/containerApps" -ApiVersion $script:EpsApi.aca) | Where-Object { $_ -and "$($_.name)" -like 'ca-eps-*' })
+        # OWN-RESOURCE-1 (2.1.139): a container app that only has such a name is somebody else's - named, never changed or counted
+        foreach ($x in @($apps | Where-Object { -not (Test-EpsOwnApp -App $_) })) { $lines.Add("$($x.name): not made by Entra Policy Suite (no product tag) - left as it is") }
+        $apps = @($apps | Where-Object { Test-EpsOwnApp -App $_ })
         $bad = [System.Collections.Generic.List[string]]::new(); $maxAct = 0; $allSingle = $true
         foreach ($a in $apps) {
             $ap = "$rg/providers/Microsoft.App/containerApps/$($a.name)"
@@ -2352,7 +2404,10 @@ function Get-EpsUpdateRetry {
       false: the stop does not read the components back (Invardia treats it as not proven). willRetry: the tick starts
       the update again.
     #>
-    param([string]$Step, [string]$Reason, [string]$RunningVersion)
+    # 2.1.136 RETRY-NEXTTRY-1 (framework TRANSIENT-RETRY-1): -NextTryUtc = when the update is started again, when EPS knows it
+    # (the Update job's next scheduled start, Get-EpsUpdateNextTryUtc) - nextTryUtc in ISO 8601 UTC (Z), at most 7 days ahead of
+    # -NowUtc; not known or out of range = left out (never a guess)
+    param([string]$Step, [string]$Reason, [string]$RunningVersion, $NextTryUtc, [datetime]$NowUtc = [datetime]::UtcNow)
     if ("$Step" -notin 'download', 'verify', 'build') { return $null }
     if ("$RunningVersion" -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { return $null }
     $t = "$Reason"
@@ -2363,7 +2418,10 @@ function Get-EpsUpdateRetry {
              elseif ($t -match '-> 5\d\d\b|\b5\d\d: ') { 'server-error' }
              else { $null }
     if (-not $cause) { return $null }
-    [ordered]@{ transient = $true; priorVersion = "$RunningVersion"; priorHealthy = $false; willRetry = $true; cause = $cause }
+    $r = [ordered]@{ transient = $true; priorVersion = "$RunningVersion"; priorHealthy = $false; willRetry = $true; cause = $cause }
+    $nt = if (Get-Command ConvertTo-EpsRetryNextTry -ErrorAction SilentlyContinue) { ConvertTo-EpsRetryNextTry -Value $NextTryUtc -NowUtc $NowUtc }   # (EPS-Uplink.ps1)
+    if ($nt) { $r.nextTryUtc = $nt }
+    $r
 }
 
 # ---- 2.1.96 (review C M4): the health of a roll is PROVEN, not only read - the new version must start and report; a roll that
@@ -2445,10 +2503,11 @@ function Invoke-EpsUpdateApply {
     param([Parameter(Mandatory)]$Target, [Parameter(Mandatory)][string]$RunningVersion, [Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId,
           [Parameter(Mandatory)][string]$ResourceGroup, [string]$SelfKey = 'caj-eps-update', [scriptblock]$Emit = { param($s, $st, $m) }, [scriptblock]$Log = { param($l, $m) },
           [scriptblock]$Fetch, [int]$PollSeconds = 15, [hashtable]$Prune = $null,
-          # SEC-LANE-1 short path: the caller proved the release IMAGE-ONLY against what this install runs (Test-EpsImageOnlyMarker
-          # on the signed package) - no database step; the setup job's image is swapped too (never started); the previous images
-          # stay (the rollback point) until a job SUCCEEDED on the new image (the follow-up). The release is still downloaded, verified and built here.
-          [switch]$ImageOnly,
+          # ~~SEC-LANE-1 short path: the ImageOnly switch - the caller proved the release IMAGE-ONLY against what this install runs
+          # (the image-only marker check on the signed package) - no database step; the setup job's image is swapped too ...~~
+          # DROPPED 2.1.141 (SHARED-METHOD-1 v2, re-walk 2026-12-14 point 1: "every product adopts the shared image-update job ...
+          # and retires its own image path"): the security image swap is the shared image-update job's alone (EPS-ImageUpdate.ps1,
+          # vendor/image-update). Every apply is the full update of a released version.
           # 2.1.75 review M1: @{ SetMine { param([bool]$on) }; OtherActive { } -> bool; Sleep { param($s) } (optional) } -
           # New-EpsRollGuard (EPS-Updater.ps1). A normal update holds 'rolling' from before its database step to its last
           # read-back and waits while a short swap holds 'swapping'; a short swap holds 'swapping' and stops before ANY PATCH
@@ -2481,8 +2540,6 @@ function Invoke-EpsUpdateApply {
         $work = $a.WorkDir
         if (-not $a.Ok) { return (& $fail 'verify' $a.Reason) }
         & $Emit 'download' 'ok' $a.Reason; & $Emit 'verify' 'ok' 'the size, SHA-256 and VERSION are as signed'
-        # SEC-LANE-1: the short path proves its marker on the package THIS apply downloaded, before anything is built or moved
-        if ($ImageOnly) { $mk = Test-EpsImageOnlyMarker -Root $a.Root -Version $Target.Version -RunningVersion $RunningVersion; if (-not $mk.ImageOnly) { return (& $fail 'verify' "the image-only marker does not hold on the downloaded package ($($mk.Reason)) - nothing was built or moved") } }
         $step = 'build'
         $f = Get-EpsUpdateFacts -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SelfKey $SelfKey
         $n = $f.Names
@@ -2491,11 +2548,12 @@ function Invoke-EpsUpdateApply {
         # that adds a resource type never 409s on an existing install) - registered and waited for where the updater may;
         # one it may not register stops HERE, named, before anything is built or moved. A state the updater cannot read is
         # said and left to Invoke-EpsArm's register-and-retry-once on a refused create.
-        if (-not $ImageOnly) {
-            $pv = Wait-EpsProvidersRegistered -SubscriptionId $SubscriptionId -Providers @(Get-EpsRequiredProviders) -Log { param($l) & $Log 'Info' "resource providers: $l" }
-            if (@($pv.Unknown).Count) { & $Log 'Info' "resource providers: the state of $(@($pv.Unknown) -join ', ') could not be read as the updater - a create Azure refuses as not registered is registered and sent once more then" }
-            if (-not $pv.Ok) { return (& $fail 'build' "$($pv.Why) - nothing was built or moved") }
-        }
+        # support fix a58693ac (2.1.140): the wrapper calls the updater's log under ANOTHER name - Wait-EpsProvidersRegistered's own -Log
+        # parameter would otherwise be the $Log the wrapper finds, and the wrapper would call itself (call depth overflow)
+        $updLog = $Log
+        $pv = Wait-EpsProvidersRegistered -SubscriptionId $SubscriptionId -Providers @(Get-EpsRequiredProviders) -Log ({ param($l) & $updLog 'Info' "resource providers: $l" }.GetNewClosure())
+        if (@($pv.Unknown).Count) { & $Log 'Info' "resource providers: the state of $(@($pv.Unknown) -join ', ') could not be read as the updater - a create Azure refuses as not registered is registered and sent once more then" }
+        if (-not $pv.Ok) { return (& $fail 'build' "$($pv.Why) - nothing was built or moved") }
         # IMAGE-PRUNE CONTRACT point 2: what ran BEFORE the roll, read now (before anything is built or moved)
         $ranBefore = if ($Prune) { Get-EpsInstallRunningImages -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup } else { $null }
         $image = "$($n.Registry).azurecr.io/$($n.Image):$($Target.Version)"
@@ -2522,15 +2580,31 @@ function Invoke-EpsUpdateApply {
                 if ($VendorPull.OnResult) { try { & $VendorPull.OnResult $vp "$($Target.Version)" } catch { & $Log 'Warning' "vendor part (VENDOR-ONLY-PART-1): the pending state could not be kept ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
             } catch { & $Log 'Warning' "vendor part (VENDOR-ONLY-PART-1): not taken ($((("$($_.Exception.Message)") -split "`n")[0])) - the update goes on without it" }
         }
+        # 2.1.142 rule 11g.3 (DELIVERY-CONTRACT-1): a private registry's build pool is converged FIRST - a missing one is made, a
+        # recreate a run began is finished, an S1 one is made again at S2 when no build runs on it; no pool to build on = stop here
+        if ($f.PrivateRegistry) {
+            $pc = Invoke-EpsBuildPoolConverge -RegistryId $f.RegistryId -PoolName $n.AgentPool -ResourceGroupId "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup" -NeedBuild -PollSeconds $PollSeconds
+            foreach ($l in @($pc.Lines)) { & $Log $(if ("$l" -like 'WARNING*') { 'Warning' } else { 'Info' }) "$l" }
+            if (-not $pc.Ready) { return (& $fail 'build' "the build pool $($n.AgentPool) is not ready ($($pc.State)) - nothing was built or moved; the roll retry runs it again") }
+        }
         $ctxFile = New-EpsBuildContext -SolutionRoot $a.Root
         try { $b = Invoke-EpsAcrBuild -RegistryId $f.RegistryId -ContextPath $ctxFile -DockerFile 'SOLUTIONS/EntraPolicySuite/tools/eps-engine/Dockerfile' -ImageName "$($n.Image):$($Target.Version)" -BuildArgs (Get-EpsImageBuildArgs -Root $a.Root -Version "$($Target.Version)") -PollSeconds $PollSeconds -AgentPoolName $(if ($f.PrivateRegistry) { $n.AgentPool } else { '' }) }
         finally { Remove-Item -LiteralPath $ctxFile -ErrorAction SilentlyContinue }
         & $Emit 'build' 'ok' "built ($($b.Digest))"
         }
+        # UPDATE-1.6 (h) (2.1.142): a setup run by a person marks itself on the update job while it changes anything - the install of
+        # this version defers while the mark is there (read FRESH here, after the build and before the database step: nothing of the
+        # install has moved). A mark older than its stale time was left behind by a setup that died: said, and the update goes on.
+        if (Get-Command Get-EpsDeployMarkState -ErrorAction SilentlyContinue) {
+            $selfNow = try { Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$($f.SelfName)" -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1 } catch { $f.Self }
+            $dm = Get-EpsDeployMarkState -Tags $selfNow.tags
+            if ($dm.Active) { return (& $fail 'wait' "a setup run by a person is changing this install now (marked $($dm.Since.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) UTC) - nothing was migrated or moved; the roll retry installs $($Target.Version) when setup has ended (UPDATE-1.6 h)") }
+            if ($dm.Stale) { & $Log 'Warning' "a setup mark on the update job is left behind ('$($dm.Value)', older than $($script:EpsDeployMark.StaleHours) h or not readable) - the update goes on (UPDATE-1.6 h)" }
+        }
         # 2.1.56 (FRONT-CODE-REMOVE, SECURE-WEB-1): no sign-in front is built or moved (IMAGE-PATCH-1 step 2 is retired)
         # 2.1.75 review M1 (normal side): OUR mark first, THEN theirs - from here (before the setup job is put on the new
         # image) to the last read-back no short swap PATCHes: one that already holds its mark is waited for (minutes)
-        if ($RollGuard -and -not $ImageOnly) {
+        if ($RollGuard) {
             try { & $RollGuard.SetMine $true; $guardHeld = $true } catch { & $Log 'Warning' "roll guard: the rolling mark could not be set ($((("$($_.Exception.Message)") -split "`n")[0])) - the final read-back re-rolls anything not on $($Target.Version)" }
             $gWait = 0; $gMax = [int]$(if ($RollGuard.WaitSeconds) { $RollGuard.WaitSeconds } else { $script:EpsRollMarks.WaitSeconds }); $gPoll = [int]$(if ($null -ne $RollGuard.PollSeconds) { $RollGuard.PollSeconds } else { $script:EpsRollMarks.PollSeconds })
             $gSleep = if ($RollGuard.Sleep) { $RollGuard.Sleep } else { { param($s) Start-Sleep -Seconds $s } }
@@ -2544,19 +2618,18 @@ function Invoke-EpsUpdateApply {
         }
         # 2.1.75 re-review L-b: the rolling mark's time is refreshed at every step (after the database step and before every
         # PATCH), so a long migration never lets it read as a crashed run's (its bound is 120 min; the setup job's limit 30)
-        $refreshMark = { if ($guardHeld) { try { & $RollGuard.SetMine $true } catch { } } }
+        # -NoTag: right before the PATCH of the update job ITSELF no tag is written on it (that write would make the PATCH a 409)
+        $refreshMark = { param([switch]$NoTag) if ($guardHeld) { try { & $RollGuard.SetMine $true } catch { } }; if ($script:EpsIuMark -and -not $NoTag) { [void](Update-EpsIuUpdaterMark) } }
         # SQL-AUDIT (2.1.89, framework SECURITY-BASELINE-1): every normal update converges the SQL server's auditing - the 10 groups
         # to the install's own workspace, the engine and the web app (their client ids read now, per install) left out - and
         # reads it back. As the updater (Contributor on the resource group - no new right); a failure is a warning, never a stop.
-        if (-not $ImageOnly) {
-            $lawU = try { Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.OperationalInsights/workspaces/$($n.Logs)" -ApiVersion $script:EpsApi.law -AllowNotFound } catch { $null }
-            $sqlAu = Invoke-EpsSqlAuditConverge -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -ServerName $n.SqlServer -TenantId $TenantId -WorkspaceId "$($lawU.id)" -ExcludeClientIds @("$($f.Identities.EngineIdentity.ClientId)", "$($f.Identities.WebIdentity.ClientId)" | Where-Object { $_ }) -KeepClientIds @("$($f.Identities.UpdaterIdentity.ClientId)", "$($f.Identities.DbInitIdentity.ClientId)" | Where-Object { $_ }) -PollSeconds $PollSeconds
-            foreach ($l in $sqlAu.Lines) { & $Log $(if ($l -match 'WARNING') { 'Warning' } else { 'Info' }) $l }
-        }
+        $lawU = try { Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.OperationalInsights/workspaces/$($n.Logs)" -ApiVersion $script:EpsApi.law -AllowNotFound } catch { $null }
+        $sqlAu = Invoke-EpsSqlAuditConverge -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -ServerName $n.SqlServer -TenantId $TenantId -WorkspaceId "$($lawU.id)" -ExcludeClientIds @("$($f.Identities.EngineIdentity.ClientId)", "$($f.Identities.WebIdentity.ClientId)" | Where-Object { $_ }) -KeepClientIds @("$($f.Identities.UpdaterIdentity.ClientId)", "$($f.Identities.DbInitIdentity.ClientId)" | Where-Object { $_ }) -PollSeconds $PollSeconds
+        foreach ($l in $sqlAu.Lines) { & $Log $(if ($l -match 'WARNING') { 'Warning' } else { 'Info' }) $l }
         $step = 'migrate'
         # 2.1.96 (review C H2): a job the new version adds that cannot start without a one-time grant stops the update HERE -
         # before the database moves (never a migrated database waiting on a grant)
-        if (-not $ImageOnly -and -not $resume.Done) {
+        if (-not $resume.Done) {
             $sf = Join-Path $a.Root 'SOLUTIONS/EntraPolicySuite/engine/_shared/EPS-Scheduler.ps1'
             $ng = Test-EpsNewJobGrants -Facts $f -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SchedulerText $(if (Test-Path -LiteralPath $sf) { Get-Content -LiteralPath $sf -Raw } else { '' })
             foreach ($l in $ng.Lines) { & $Log $(if ($l -like 'WARNING*') { 'Warning' } else { 'Info' }) $l }
@@ -2565,11 +2638,15 @@ function Invoke-EpsUpdateApply {
         # SHARED-IMAGE-JOB-MERGE-1 (b) (2.1.123): the roll marker - the shared image-update job builds and swaps nothing while the
         # update job says 'rolling' (from before the database step to the end of this apply; the finally below says 'idle')
         if (Get-Command Set-EpsIuUpdaterPhase -ErrorAction SilentlyContinue) {
-            $iuPh = Set-EpsIuUpdaterPhase -JobPath "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$($f.SelfName)" -Phase 'rolling'
-            $iuRolling = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$($f.SelfName)"
-            if ($iuPh.Line) { & $Log $(if ($iuPh.Ok) { 'Info' } else { 'Warning' }) $iuPh.Line }
+            $iuJobs = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs"
+            $iuRolling = "$iuJobs/$($f.SelfName)"
+            $iuPh = Enter-EpsIuRoll -JobPath $iuRolling -ImageJobPath "$iuJobs/$($script:EpsIu.Job)" -RunSeenHours $(if ($RollGuard) { $RollGuard.RunSeenHours })
+            if ($iuPh.Line) { & $Log $(if ($iuPh.Ok -and $iuPh.Line -notlike 'WARNING*') { 'Info' } else { 'Warning' }) $iuPh.Line }
+            # 2.1.138: no mark AND an image update that runs now = nothing is moved, the next try goes on when it has ended; no mark and none
+            # running = the update goes on (Enter-EpsIuRoll) - it is never held for good by the mark
+            if (-not $iuPh.Ok) { return (& $fail 'wait' 'an image update runs now and the mark that keeps it away could not be set - nothing was migrated or moved; the roll retry runs it again when it has ended') }
         }
-        if ($ImageOnly) { & $Emit 'migrate' 'ok' "image-only ($RunningVersion -> $($Target.Version), the same code): no database step" } elseif ($resume.Done) { & $Emit 'migrate' 'ok' "already applied ($($n.DbInitJob) $($resume.Execution) Succeeded on $($Target.Version))" } else {
+        if ($resume.Done) { & $Emit 'migrate' 'ok' "already applied ($($n.DbInitJob) $($resume.Execution) Succeeded on $($Target.Version))" } else {
         # framework §4.5 SQL-ADMIN-GROUP G2-G4 (the owner: "both setup and upd"): the database setup identity's membership of
         # the SQL admin group converged and renewed BEFORE its job starts; refused both ways = the job is NOT started
         try { $cv = Invoke-EpsSqlAdminGroupConverge -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup; foreach ($l in $cv.Lines) { & $Log $(if ($l -match '^(WARNING|FINDING)|WARNING:') { 'Warning' } else { 'Info' }) "SQL admin group: $l" } }
@@ -2589,41 +2666,15 @@ function Invoke-EpsUpdateApply {
         $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
         $rolled = [System.Collections.Generic.List[string]]::new(); $left = [System.Collections.Generic.List[string]]::new()
         $patched = [System.Collections.Generic.List[string]]::new()   # 2.1.75 re-review N1: the components THIS run PATCHed
-        $foreign = [System.Collections.Generic.List[string]]::new()
-        $normalRolling = [System.Collections.Generic.List[string]]::new()
-        # 2.1.75 review M1 (short side): OUR swap mark first, THEN the normal update's - set and checked before the first
-        # PATCH; a normal update that starts after this waits for our mark to go (New-EpsRollGuard)
-        if ($ImageOnly -and $RollGuard) {
-            $gStop = $false
-            try { & $RollGuard.SetMine $true; $guardHeld = $true; $gStop = [bool](& $RollGuard.OtherActive) } catch { $gStop = $true }
-            if ($gStop) { return (& $fail 'wait' "$($script:EpsNormalRollingText) - nothing was swapped") }
-        }
+        # ~~2.1.75 review M1 (short side) and the short path's fresh read before each swap (SEC-PATCH-PIPELINE-1)~~ DROPPED 2.1.141
+        # (SHARED-METHOD-1): the apply has no image-only mode any more - the shared image-update job swaps images
         $roll = {
             param($path, $api, $template, $label, $cfg)
-            if ($ImageOnly -and $normalRolling.Count) { $left.Add("$label (not swapped: $($script:EpsNormalRollingText))"); return }
-            if ($ImageOnly) {
-                # SEC-PATCH-PIPELINE-1: the short path never waits for a normal update, so it never undoes one - each component
-                # is read FRESH just before its swap; one already on OTHER code (a normal update moving the install) stops the
-                # swap there: nothing more is swapped, the normal update finishes the install. No settings converge (no $cfg).
-                $cfg = $null
-                if ($foreign.Count) { $left.Add("$label (not swapped: another update moves the install to other code)"); return }
-                $cur = Invoke-EpsArm -Path $path -ApiVersion $api -TimeoutRetry 1
-                $curImg = "$(@($cur.properties.template.containers | Where-Object { "$($_.name)" -eq 'eps' })[0].image)"
-                if (Test-EpsForeignCodeImage -Image $curImg -RunningVersion $RunningVersion) { $foreign.Add($label); $left.Add("$label ($curImg - another update moved it to other code; not swapped)"); return }
-                if ($cur.properties.template) { $template = $cur.properties.template }
-                # 2.1.75 review M1: immediately before EVERY PATCH - our mark refreshed, the normal update's read again; set =
-                # stop here (nothing more is swapped; all of it is on the same code), the normal update installs it whole
-                if ($RollGuard) {
-                    $gStop = $false
-                    try { & $RollGuard.SetMine $true; $gStop = [bool](& $RollGuard.OtherActive) } catch { $gStop = $true }
-                    if ($gStop) { $normalRolling.Add($label); $left.Add("$label (not swapped: $($script:EpsNormalRollingText))"); return }
-                }
-            }
             $s = Set-EpsEpsContainerImage -Template $template -Image $image
             # 2.1.107 PROBE-TOLERANCE: a NORMAL update also brings the web app's health probes to this version's values, in the
             # SAME template PATCH as its image (only when they differ; read back below). The short image-only path changes no setting.
             $probeSet = $null
-            if (-not $ImageOnly -and "$label" -eq "$($n.WebApp)") {
+            if ("$label" -eq "$($n.WebApp)") {
                 $probeSet = Set-EpsWebProbeValues -Template $s.Template
                 if ($probeSet.Changed) { $s.Template = $probeSet.Template; $s.Changed = $true; & $Log 'Info' "$label`: health probes $($probeSet.Text)" }
             }
@@ -2632,22 +2683,26 @@ function Invoke-EpsUpdateApply {
             # every roll write carries the template (the image) AND the full tag set (every tag the resource has, read fresh just
             # before the write, + invardia-image / invardia-code-version = this version); never one without the other. Both are
             # read back together below. The image-update job itself is not mapped (no tags).
-            $rt = $null
+            $rt = $null; $live = $null
             if ((Get-Command Get-EpsIuRollTags -ErrorAction SilentlyContinue) -and "$label" -ne "$($script:EpsIu.Job)") {
-                $tagsNow = if ($ImageOnly -and $cur) { $cur.tags } else { (Invoke-EpsArm -Path $path -ApiVersion $api -TimeoutRetry 1).tags }
+                $live = Invoke-EpsArm -Path $path -ApiVersion $api -TimeoutRetry 1; $tagsNow = $live.tags
                 $rt = Get-EpsIuRollTags -Existing $tagsNow -Code "$($Target.Version)"
             }
             $props = @{}; if ($s.Changed -or ($rt -and $rt.Changed)) { $props.template = $s.Template }
             # JOB-RUN-LIMIT: a job an older release capped is raised to 7 days here too - in the same PATCH as its image
             if ($cfg) { $props.configuration = $cfg.Configuration; & $Log 'Info' "$label`: $(if ($cfg.Text) { $cfg.Text } else { "replicaTimeout $($cfg.From) -> $($cfg.To) s" })" }
-            if ($props.Count -and -not $ImageOnly) { & $refreshMark }
+            if ($props.Count) { & $refreshMark -NoTag:("$label" -eq "$($f.SelfName)") }
             if ($props.Count) {
                 $rollBody = @{ properties = $props }
                 if ($rt) { $props.template = $s.Template; $rollBody.tags = $rt.Tags }   # the image and its code tag: one write
+                # 2.1.146 ACA-WRITE-API-1 point 3: this write also changes what starts the job = the unproven mark rides in it; the next run proves it
+                $trigChanged = $cfg -is [System.Collections.IDictionary] -and "$($cfg.Configuration.triggerType)" -eq 'Event' -and $(if ($live) { (Get-EpsTriggerShape -Job $live) -cne (Get-EpsTriggerShape -Job @{ properties = @{ configuration = $cfg.Configuration } }) } else { $cfg.Contains('PollTo') })
+                if ($trigChanged -and $rollBody.tags -is [System.Collections.IDictionary]) { $rollBody.tags[$script:EpsTriggerMark.Tag] = New-EpsTriggerMarkValue; $trigChanged = $false }
                 # 2.1.125 security review 9(c): only the tags differ (the template as read) = a fixed revisionSuffix is left out of the
                 # PATCH, so the same template never asks for a revision name that already exists
                 if ($props.template -and -not $s.Changed -and $rt -and $rt.Changed) { $props.template = Remove-EpsTemplateRevisionSuffix -Template $props.template }
                 [void](Invoke-EpsArm -Method PATCH -Path $path -ApiVersion $api -Body $rollBody -PollSeconds $PollSeconds -TimeoutRetry 1); $patched.Add($label)
+                if ($trigChanged) { [void](Set-EpsTriggerMark -JobPath $path -Value (New-EpsTriggerMarkValue)) }
             }
             $back = Invoke-EpsArm -Path $path -ApiVersion $api -TimeoutRetry 1
             $now = "$(@($back.properties.template.containers | Where-Object { "$($_.name)" -eq 'eps' })[0].image)"
@@ -2663,9 +2718,6 @@ function Invoke-EpsUpdateApply {
         # was canceled ..." named no job; only the activity log showed which)
         $rollAt = ''
         $others = @($f.Jobs | Where-Object { "$($_.name)" -notin $f.SelfName, $n.DbInitJob, $n.InsideCheckJob })
-        # SEC-LANE-1: on the short path the setup job is not run, so its IMAGE is swapped here like any job (a later full update
-        # still migrates: its newest execution ran the old image, Get-EpsMigratedImage)
-        if ($ImageOnly) { $others = @($others) + @($f.Jobs | Where-Object { "$($_.name)" -eq $n.DbInitJob }) }
         $allLabels = @(@($others | ForEach-Object { "$($_.name)" }) + @(if ($f.Web) { $n.WebApp }) + @($f.SelfName))
         foreach ($x in $others) { $rollAt = "$($x.name)"; & $roll "$rg/providers/Microsoft.App/jobs/$($x.name)" $script:EpsApi.acajob $x.properties.template $x.name (Get-EpsJobTimeoutPatch -Job $x -Key "$($x.name)") }
         if ($f.Web) { $rollAt = "$($n.WebApp)"; & $roll "$rg/providers/Microsoft.App/containerApps/$($n.WebApp)" $script:EpsApi.aca $f.Web.properties.template $n.WebApp $null }
@@ -2676,7 +2728,7 @@ function Invoke-EpsUpdateApply {
         # image-only swap then never waits in the queue behind a normal update); the short path changes no setting
         # 2.1.75 review M1 (b): a NORMAL update ends with ONE more read-back of every component it rolled, and rolls again any
         # that is not on its version (whatever moved it) - so a normal update never ends "done" on a mixed install
-        if (-not $ImageOnly -and -not $left.Count) {
+        if (-not $left.Count) {
             $sweep = @(@($others | ForEach-Object { @{ Path = "$rg/providers/Microsoft.App/jobs/$($_.name)"; Api = $script:EpsApi.acajob; Label = "$($_.name)" } }) + @(if ($f.Web) { @{ Path = "$rg/providers/Microsoft.App/containerApps/$($n.WebApp)"; Api = $script:EpsApi.aca; Label = "$($n.WebApp)" } }))
             foreach ($c in $sweep) {
                 $rollAt = $c.Label
@@ -2685,13 +2737,9 @@ function Invoke-EpsUpdateApply {
                 if ($curImg -ne $image) { & $Log 'Warning' "final read-back: $($c.Label) runs $curImg, not $image - rolled again"; [void]$rolled.Remove($c.Label); & $roll $c.Path $c.Api $cur.properties.template $c.Label $null }
             }
         }
-        if (-not $left.Count) { $rollAt = "$($f.SelfName)"; & $roll "$rg/providers/Microsoft.App/jobs/$($f.SelfName)" $script:EpsApi.acajob $f.Self.properties.template $f.SelfName $(if (-not $ImageOnly) { Get-EpsUpdateJobSelfPatch -Job $f.Self -Key $SelfKey }) }
+        # ~~the update job's own image was set HERE, before the start proof~~ MOVED 2.1.142 (framework DEPLOY-3 v2): it is set
+        # only after the start proof below passed (Invoke-EpsUpdateSelfRoll); a failed proof leaves it on its previous image
         $rollAt = ''
-        # 2.1.75 review M1: the short swap stopped because a normal update is rolling - no fault, the caller says it
-        if ($ImageOnly -and $normalRolling.Count) {
-            $r = & $fail 'wait' "$($script:EpsNormalRollingText) (stopped before $($normalRolling[0]); $($rolled.Count) swapped before on the same code)"
-            $r.Rolled = @($rolled); $r.Patched = @($patched); $r.Image = $image; return $r
-        }
         $step = 'health'
         if ($left.Count) {
             $r = & $fail 'health' "not on $($Target.Version): $($left -join ', ') - $(Get-EpsMixedRollText -Rolled @($rolled) -All $allLabels -Version $Target.Version -From $RunningVersion)"
@@ -2700,7 +2748,7 @@ function Invoke-EpsUpdateApply {
         & $Emit 'apply' 'ok' "$($rolled.Count) rolled: $($rolled -join ', ')"
         # 2.1.96 (review C M4): the start proof - the support link started on the new image must finish, and the web app's new
         # revision must run (at most -ProofMinutes); a roll that does not come up is rolled back (add-only database step) or HELD
-        if (-not $ImageOnly -and $ProofMinutes -gt 0) {
+        if ($ProofMinutes -gt 0) {
             $proofAt = [datetime]::UtcNow
             $ulJob = @(@($f.Jobs) | ForEach-Object { "$($_.name)" } | Where-Object { $_ -eq 'caj-eps-uplink' })[0]
             if ($ulJob) { try { [void](Invoke-EpsArm -Method POST -Path "$rg/providers/Microsoft.App/jobs/$ulJob/start" -ApiVersion $script:EpsApi.acajob -Body @{} -WaitSeconds 60); $ulProofStarted = $true } catch { $ulJob = $null } }
@@ -2708,7 +2756,7 @@ function Invoke-EpsUpdateApply {
             do {
                 if ($waited) { Start-Sleep -Seconds ([Math]::Max(1, $PollSeconds)); if (Get-Command Invoke-EpsWaitBeat -ErrorAction SilentlyContinue) { Invoke-EpsWaitBeat } }
                 $web = try { if ($f.Web) { $wp = "$rg/providers/Microsoft.App/containerApps/$($n.WebApp)"; @{ App = (Invoke-EpsArm -Path $wp -ApiVersion $script:EpsApi.aca -TimeoutRetry 1); Revisions = @(Get-EpsArmAll -Path "$wp/revisions" -ApiVersion $script:EpsApi.aca) } } } catch { $null }
-                $ex = try { if ($ulJob) { @(@(Get-EpsArmAll -Path "$rg/providers/Microsoft.App/jobs/$ulJob/executions" -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1) | Where-Object { $_ -and ([datetime]::TryParse("$($_.properties.startTime)", [ref]([datetime]::MinValue))) -and ([datetime]"$($_.properties.startTime)").ToUniversalTime() -ge $proofAt.AddMinutes(-1) } | Sort-Object { [datetime]"$($_.properties.startTime)" } -Descending) } else { $null } } catch { $null }
+                $ex = try { if ($ulJob) { @(Select-EpsExecutionsSince -SinceUtc $proofAt.AddMinutes(-1) -Executions @(@(Get-EpsArmAll -Path "$rg/providers/Microsoft.App/jobs/$ulJob/executions" -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1))) } else { $null } } catch { $null }
                 $pf = Get-EpsRollProof -Web $web -Executions $ex -Image $image
                 $waited += [Math]::Max(1, $PollSeconds)
             } while ($pf.State -eq 'pending' -and $waited -lt ($ProofMinutes * 60))
@@ -2727,7 +2775,12 @@ function Invoke-EpsUpdateApply {
                     foreach ($x in @($others) + @(if ($f.Web) { @{ name = $n.WebApp; web = $true } })) {
                         $pp = if ($x.web) { "$rg/providers/Microsoft.App/containerApps/$($x.name)" } else { "$rg/providers/Microsoft.App/jobs/$($x.name)" }; $api = if ($x.web) { $script:EpsApi.aca } else { $script:EpsApi.acajob }
                         # 2.1.125: the roll back moves the image AND its code tag (the previous version) in the same write
-                        try { $cur = Invoke-EpsArm -Path $pp -ApiVersion $api -TimeoutRetry 1; $s = Set-EpsEpsContainerImage -Template $cur.properties.template -Image $prevImage
+                        # 2.1.142 UPDATE-1.6 (h) compare-and-restore: only what THIS update set (the component runs $image) is put back -
+                        # an image someone else set meanwhile is left as it is and said
+                        try { $cur = Invoke-EpsArm -Path $pp -ApiVersion $api -TimeoutRetry 1
+                            $curImg = "$(@($cur.properties.template.containers | Where-Object { "$($_.name)" -eq 'eps' })[0].image)"
+                            if ($curImg -ne $image) { & $Log 'Warning' "roll back: $($x.name) runs $curImg, not what this update set ($image) - left as it is (UPDATE-1.6 h)"; continue }
+                            $s = Set-EpsEpsContainerImage -Template $cur.properties.template -Image $prevImage
                             $rbt = if (Get-Command Get-EpsIuRollTags -ErrorAction SilentlyContinue) { Get-EpsIuRollTags -Existing $cur.tags -Code "$RunningVersion" } else { $null }
                             if ($s.Changed -or ($rbt -and $rbt.Changed)) { $rbBody = @{ properties = @{ template = $s.Template } }; if ($rbt) { $rbBody.tags = $rbt.Tags }; [void](Invoke-EpsArm -Method PATCH -Path $pp -ApiVersion $api -Body $rbBody -PollSeconds $PollSeconds -TimeoutRetry 1) }; $back.Add("$($x.name)") } catch { & $Log 'Warning' "roll back: $($x.name) could not be put back ($((("$($_.Exception.Message)") -split "`n")[0]))" }
                     }
@@ -2739,7 +2792,57 @@ function Invoke-EpsUpdateApply {
                 $r.Rolled = @($rolled); $r.Patched = @($patched); $r.Image = $image; $r.Held = $true; return $r
             }
         }
-        & $Emit 'health' 'ok' "every job and the web app read back on $image"
+        # 2.1.145 DEPLOY-3 (Invardia ruling 2026-12-17): the shared image-update job runs the release image, so it is a component of
+        # the release - its converge (image = THIS release's image, settings, the tags it groups by) and its read-back run HERE,
+        # before the update job's own move; the update job stays last. Its own ring (no -Stage), the roll marker left to the
+        # finally below (-NoPhase). Not proven on this release - busy (an execution runs, its image is never moved under it), an error,
+        # a throw - = a component left behind like any other: the update job does NOT move itself, the run stops at 'health' and
+        # ROLL-RETRY-1 runs the roll again (minutes, then hourly, at most 24 h, then the nightly); a retry finds the build and the
+        # database step done. Proven on the image (ImageOk) but something beside it failed (a tag, a setting) = said in the result, the
+        # roll goes on: that alone never holds every later update - the fix included - for good.
+        $iuWhy = ''; $iuLeft = $false
+        if (Get-Command Invoke-EpsImageUpdateConverge -ErrorAction SilentlyContinue) {
+            try {
+                $iuDone = Invoke-EpsImageUpdateConverge -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SelfKey $SelfKey -NoPhase -Image $image
+                foreach ($l in @($iuDone.Lines)) { if ("$l") { & $Log $(if ("$l" -like 'WARNING*') { 'Warning' } else { 'Info' }) "$l" } }
+                if ("$($iuDone.State)" -in 'error', 'busy') {
+                    $iuLeft = -not $iuDone.ImageOk
+                    $iuWhy = if ("$($iuDone.State)" -eq 'busy') { "the image-update job is busy, its image was not moved: $(@(@($iuDone.Lines) | Where-Object { "$_" -match 'is running' })[0])" }
+                             elseif ($iuLeft) { "the image-update job did not read back on this release: $(@(@($iuDone.Lines) | Where-Object { "$_" -like 'WARNING*' })[0])" }
+                             else { "the image-update job is on this release, but a setting beside its image is not right: $(@(@($iuDone.Lines) | Where-Object { "$_" -like 'WARNING*' })[0])" }
+                }
+            } catch { $iuLeft = $true; $iuWhy = "the image-update job's converge could not run ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+            if ($iuLeft) {
+                $iuName = "$($script:EpsIu.Job)"; [void]$rolled.Remove($iuName)
+                $r = & $fail 'health' "not on $($Target.Version): $iuName ($iuWhy) - the update job did not move itself (DEPLOY-3); $(Get-EpsMixedRollText -Rolled @($rolled) -All @(@($iuName) + $allLabels | Select-Object -Unique) -Version $Target.Version -From $RunningVersion)"
+                $r.Rolled = @($rolled); $r.Patched = @($patched); $r.Image = $image; $r.Mixed = $true; $r.ImageUpdateJob = $iuWhy; return $r
+            }
+            if ($iuWhy) { $iuWhy = "$iuWhy - the update job's next run tries again (DEPLOY-3)"; try { & $Log 'Warning' $iuWhy } catch { } }
+        }
+        # DEPLOY-3 v2 (2.1.142; framework DEPLOY-3 "never rolls itself"): the update job's OWN image is set for its NEXT execution as
+        # the LAST step - only now, after every other component was rolled, read back and its start proof passed. This execution
+        # goes on in the old image. A self-move that does not take keeps the previous image and is REPORTED (the 'health' and
+        # 'done' lines to Invardia); this update stays done - the next run (its VERSION still the old one) moves it again.
+        $selfPath = "$rg/providers/Microsoft.App/jobs/$($f.SelfName)"
+        $selfBefore = "$(@($f.Self.properties.template.containers | Where-Object { "$($_.name)" -eq 'eps' })[0].image)"
+        $selfLeftN = $left.Count; $selfWhy = ''
+        try { & $roll $selfPath $script:EpsApi.acajob $f.Self.properties.template $f.SelfName (Get-EpsUpdateJobSelfPatch -Job $f.Self -Key $SelfKey) }
+        catch { $selfWhy = "the write failed ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+        if (-not $selfWhy -and $left.Count -gt $selfLeftN) { $selfWhy = "it reads back $($left[$selfLeftN])" }
+        while ($left.Count -gt $selfLeftN) { $left.RemoveAt($selfLeftN) }   # the update job is never a component left behind
+        if ($selfWhy) {
+            # a failed self-update keeps the PREVIOUS image: read back; on the new image after all = done; on anything else than
+            # the image it had before this run = put back to that image (one write, read back by the next run)
+            try {
+                $sb = Invoke-EpsArm -Path $selfPath -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1
+                $sbImg = "$(@($sb.properties.template.containers | Where-Object { "$($_.name)" -eq 'eps' })[0].image)"
+                if ($sbImg -eq $image) { $selfWhy = ''; if (-not $rolled.Contains("$($f.SelfName)")) { $rolled.Add("$($f.SelfName)") } }
+                elseif ($selfBefore -and $sbImg -ne $selfBefore) { $pb = Set-EpsEpsContainerImage -Template $sb.properties.template -Image $selfBefore; [void](Invoke-EpsArm -Method PATCH -Path $selfPath -ApiVersion $script:EpsApi.acajob -Body @{ properties = @{ template = $pb.Template } } -PollSeconds $PollSeconds -TimeoutRetry 1) }
+            } catch { & $Log 'Warning' "$($f.SelfName): the read-back after its own move failed ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+        }
+        $rollAt = ''
+        if ($selfWhy) { $selfWhy = "the update job stays on its previous image $selfBefore - its own move to $($Target.Version) did not take: $selfWhy; its next run moves it (DEPLOY-3)"; & $Log 'Warning' $selfWhy }
+        & $Emit 'health' 'ok' "every job and the web app read back on $image$(if ($iuWhy) { "; $iuWhy" })$(if ($selfWhy) { "; $selfWhy" })"
         & $Log 'Info' "updated $RunningVersion -> $($Target.Version): $($rolled.Count) components on the new image"
         # IMAGE-PRUNE (contract point 1): only here - the update read back healthy; never fails the update (point 6)
         # 2.1.76 (owner FINAL 2026-11-16, framework IMAGE-PATCH-1: "current only, no previous, ever"): this clean-up keeps
@@ -2755,19 +2858,9 @@ function Invoke-EpsUpdateApply {
         }
         # the clean-up's totals ride on 'done' (one event per stage: a repeated stage Invardia might refuse would stop the
         # run's tracking before 'done'); an incomplete clean-up says so in the text - the update itself IS healthy
-        & $Emit 'done' 'ok' "$RunningVersion -> $($Target.Version)$(if ($pr) { "; image clean-up: $($pr.Summary)" })"
-        # 2.1.124 (found live on internal 2026-12-13): the shared image-update job and the tags it groups by follow the new code
-        # NOW - its image goes to the update job's image just read back (the running code), every mapped job and the web app get
-        # invardia-code-version - not at the update job's next run that installs nothing. Its own ring (no -Stage), the roll
-        # marker left to the finally below (-NoPhase), as this run's identity (the job write the converge already makes). Never
-        # fails the update (the converge never throws; its lines are logged).
-        # 2.1.125 review: in its own try/catch - 'done' is already said, so nothing after it may turn the update into a stop
-        if (Get-Command Invoke-EpsImageUpdateConverge -ErrorAction SilentlyContinue) {
-            try {
-                $iuDone = Invoke-EpsImageUpdateConverge -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SelfKey $SelfKey -NoPhase
-                foreach ($l in @($iuDone.Lines)) { if ("$l") { & $Log $(if ("$l" -like 'WARNING*') { 'Warning' } else { 'Info' }) "$l" } }
-            } catch { try { & $Log 'Warning' "image update: the converge after the update could not run ($((("$($_.Exception.Message)") -split "`n")[0])) - the update job's next run does it" } catch { } }
-        }
+        & $Emit 'done' 'ok' "$RunningVersion -> $($Target.Version)$(if ($pr) { "; image clean-up: $($pr.Summary)" })$(if ($iuWhy) { "; a setting of the image-update job is not right yet (DEPLOY-3)" })$(if ($selfWhy) { "; the update job stays on its previous image (DEPLOY-3)" })"
+        # ~~2.1.124: the image-update converge ran HERE, after 'done' and after the update job's own move~~ MOVED 2.1.145
+        # (framework DEPLOY-3, Invardia 2026-12-17): it runs before the update job's own move, above
         # UPLINK-SLOT-1 (framework §8.4, 2.1.48): the support link is started NOW on the new image (as this identity - the
         # tick may not), so its heartbeat reports the new version within minutes, not at the next 4-hourly slot. Never fails
         # the update: a start that does not go = the next normal run reports it.
@@ -2776,7 +2869,7 @@ function Invoke-EpsUpdateApply {
             try { [void](Invoke-EpsArm -Method POST -Path "$rg/providers/Microsoft.App/jobs/$ulName/start" -ApiVersion $script:EpsApi.acajob -Body @{} -WaitSeconds 60); & $Log 'Info' "support link: started now on $($Target.Version) - the new version goes to Invardia within minutes (UPLINK-SLOT-1)" }
             catch { & $Log 'Warning' "support link: not started now ($((("$($_.Exception.Message)") -split "`n")[0])) - its next run reports $($Target.Version)" }
         }
-        return @{ Ok = $true; Step = 'done'; Reason = "updated to $($Target.Version)"; Rolled = @($rolled); Patched = @($patched); Image = $image; Prune = $pr; Resent = @($resent); Resumed = [bool]$resume.Done; ImageOnly = [bool]$ImageOnly; ChangedScopes = $a.ChangedScopes }
+        return @{ Ok = $true; Step = 'done'; Reason = "updated to $($Target.Version)"; Rolled = @($rolled); Patched = @($patched); Image = $image; Prune = $pr; Resent = @($resent); SelfUpdate = $(if ($selfWhy) { $selfWhy } else { 'ok' }); ImageUpdateJob = $(if ($iuWhy) { $iuWhy } else { 'ok' }); Resumed = [bool]$resume.Done; ChangedScopes = $a.ChangedScopes }
     } catch {
         $msg = "$((("$($_.Exception.Message)") -split "`n")[0])"
         if ($step -eq 'apply' -and $rollAt) {
@@ -3002,6 +3095,13 @@ function Select-EpsImagePrune {
     $keep = @(foreach ($d in $why.Keys) { @{ digest = $d; tags = @($byD[$d].tags); why = $why[$d] } })
     @{ Ok = $true; Reason = "keeps $nRec recorded image(s) + $nChild child/index + $nRef referrer(s) + $nBase base(s) + $nExtra other"; Keep = $keep; Delete = $del; Deferred = [Math]::Max(0, $sorted.Count - $del.Count)
        Counts = @{ Images = $ms.Count; Kept = $keep.Count; Recorded = $nRec; Children = $nChild; Referrers = $nRef; Bases = $nBase; Extra = $nExtra; ToDelete = $sorted.Count } }
+}
+
+function Select-EpsExecutionsSince {
+    # PURE. Of a job's executions those started at or after -SinceUtc, the newest first. The time is read the same in every culture; one that cannot be read is left out
+    param([object[]]$Executions = @(), [Parameter(Mandatory)][datetime]$SinceUtc)
+    $at = { param($x) $d = [datetime]::MinValue; if ([datetime]::TryParse("$($x.properties.startTime)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$d)) { $d } }
+    @($Executions | Where-Object { $_ -and ($s = & $at $_) -and $s -ge $SinceUtc.ToUniversalTime() } | Sort-Object { & $at $_ } -Descending)
 }
 
 function Test-EpsSecurityReleaseMarker {
@@ -3250,22 +3350,8 @@ function Invoke-EpsForceCancel {
     }
 }
 
-function Test-EpsImageOnlyMarker {
-    <#
-      PURE (reads one file). SEC-LANE-1 point 7 (Invardia 2026-11-14 + EPS's binding): the signed package's tools/eps-engine/image-only.json
-      { imageOnly: true, version, fromVersion, imageDiff } allows the SHORT path only when imageOnly is true, its version is
-      THIS release and its fromVersion is EXACTLY the version this install runs (the same code). Anything else = the full
-      update. @{ ImageOnly; Reason }.
-    #>
-    param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$RunningVersion)
-    $p = Join-Path $Root 'tools\eps-engine\image-only.json'   # under tools/ - in both packages (Community stage, Pro allow-list)
-    if (-not (Test-Path -LiteralPath $p)) { return @{ ImageOnly = $false; Reason = 'no image-only marker in the release' } }
-    $j = try { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } catch { $null }
-    if (-not $j -or $j.imageOnly -isnot [bool] -or -not $j.imageOnly) { return @{ ImageOnly = $false; Reason = 'the image-only marker cannot be read' } }
-    if ("$($j.version)" -ne $Version) { return @{ ImageOnly = $false; Reason = "the image-only marker names $($j.version), not this release ($Version)" } }
-    if ("$($j.fromVersion)" -ne $RunningVersion) { return @{ ImageOnly = $false; Reason = "image-only from $($j.fromVersion), this install runs $RunningVersion (other code) - the full update" } }
-    @{ ImageOnly = $true; Reason = "image-only from $RunningVersion (the same code)" }
-}
+# ~~the image-only marker check (SEC-LANE-1 point 7: the package's tools/eps-engine/image-only.json allowed the short path)~~
+# DROPPED 2.1.141 (SHARED-METHOD-1 v2): EPS's own image-only update path is retired - the shared image-update job swaps images
 
 function ConvertTo-EpsRunningImageItems {
     <#
@@ -3593,15 +3679,20 @@ function Test-EpsVaultPrivateShape {
     if ("$($p.publicNetworkAccess)" -ne 'Disabled') { $d.Add("public access $($p.publicNetworkAccess)") }
     if ("$($a.defaultAction)" -ne 'Deny') { $d.Add("default action $(if ($a.defaultAction) { $a.defaultAction } else { 'none' })") }
     if ("$($a.bypass)" -ne 'AzureServices') { $d.Add("bypass $(if ($a.bypass) { $a.bypass } else { 'none' })") }
-    if (@($a.ipRules).Where({ $_ }).Count -or @($a.virtualNetworkRules).Where({ $_ }).Count) { $d.Add('IP / network rules present') }
-    @{ Ok = -not $d.Count; Drift = @($d) }
+    # OWN-RESOURCE-1 (2.1.139): a network rule on the vault is the customer's (Entra Policy Suite sets none) - reported, no drift:
+    # with public access off it opens nothing, and it is never cleared
+    @{ Ok = -not $d.Count; Drift = @($d); Rules = @(Get-EpsVaultUnknownRules -Resource $Vault) }
 }
 
 function Invoke-EpsVaultShapeCheck {
     <#
       framework installer rule 11 (Invardia 2026-11-04, 2f1d6534): on EVERY update run the updater enforces and READS BACK the
       private Key Vault shape - a recovered vault loses its networkAcls. Only a private install (its environment is
-      cae-eps-vnet); a public install: n/a. Never throws: @{ State (n/a | ok | fixed | failed); Reason }.
+      cae-eps-vnet); a public install: n/a. OWN-RESOURCE-1 (2.1.139): only on a vault that is PROVEN to be this install's own -
+      the calculated name, the product's mark (on every vault Entra Policy Suite ever made) and the install's own jobs that use it.
+      Not proven = nothing is written, the update goes on ('unproven'). An IP / network rule on it is kept and reported.
+      Never throws: @{ State (n/a | ok | fixed | unproven | failed); Reason; Note } - Note: one short line without names or
+      addresses for the heartbeat's existing setup step (keyvault-purge-protection), '' when there is nothing to say.
     #>
     param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$SelfKey = 'caj-eps-update')
     try {
@@ -3610,11 +3701,19 @@ function Invoke-EpsVaultShapeCheck {
         $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.KeyVault/vaults/$($f.Names.KeyVault)"
         $v = Invoke-EpsArm -Path $path -ApiVersion $script:EpsWeb.KvApi
         $t = Test-EpsVaultPrivateShape -Vault $v
-        if ($t.Ok) { return @{ State = 'ok'; Reason = "$($f.Names.KeyVault): private shape read back" } }
-        [void](Invoke-EpsArm -Method PATCH -Path $path -ApiVersion $script:EpsWeb.KvApi -Body @{ properties = @{ publicNetworkAccess = 'Disabled'; networkAcls = @{ defaultAction = 'Deny'; bypass = 'AzureServices'; ipRules = @(); virtualNetworkRules = @() } } })
+        $own = Get-EpsOwnProof -Resource $v -ExpectedId $path -InstallKey "$($f.Names.Suffix)" -UsedBy @(Get-EpsVaultUsers -Jobs @($f.Jobs) -VaultName $f.Names.KeyVault)
+        if (-not $own.Own) {
+            $dr = if ($t.Ok) { 'its network setting is private' } else { "its network setting is not private ($($t.Drift -join ', '))" }
+            return @{ State = 'unproven'; Reason = "$($f.Names.KeyVault) $($script:EpsOwnStopText): $($own.Why) - nothing was changed on it; $dr. Run setup once at a prompt to confirm it"
+                      Note = "the Key Vault is not proven to be this install's own: its network setting is only reported, not changed" }
+        }
+        $rt = if ($t.Rules.Count) { "; $($t.Rules.Count) network rule(s) on it that Entra Policy Suite did not set, kept: $($t.Rules -join ', ')" } else { '' }
+        $note = if ($t.Rules.Count) { "$($t.Rules.Count) network rule(s) on the Key Vault that Entra Policy Suite did not set (kept)" } else { '' }
+        if ($t.Ok) { return @{ State = 'ok'; Reason = "$($f.Names.KeyVault): private shape read back$rt"; Note = $note } }
+        [void](Invoke-EpsArm -Method PATCH -Path $path -ApiVersion $script:EpsWeb.KvApi -Body (Get-EpsPrivateNetworkPatch -Resource $v))
         $t2 = Test-EpsVaultPrivateShape -Vault (Invoke-EpsArm -Path $path -ApiVersion $script:EpsWeb.KvApi)
-        if ($t2.Ok) { return @{ State = 'fixed'; Reason = "$($f.Names.KeyVault) had drifted ($($t.Drift -join ', ')): the private shape set again and read back" } }
-        @{ State = 'failed'; Reason = "$($f.Names.KeyVault) still not private after the fix: $($t2.Drift -join ', ')" }
+        if ($t2.Ok) { return @{ State = 'fixed'; Reason = "$($f.Names.KeyVault) had drifted ($($t.Drift -join ', ')): the private shape set again and read back$rt"; Note = $note } }
+        @{ State = 'failed'; Reason = "$($f.Names.KeyVault) still not private after the fix: $($t2.Drift -join ', ')"; Note = $note }
     } catch { @{ State = 'failed'; Reason = "not checked: $((("$($_.Exception.Message)") -split "`n")[0])" } }
 }
 
@@ -3640,7 +3739,8 @@ function Measure-EpsPlainSecrets {
         # named ca-eps-web, and only while a container says which bundle it holds (EPS_CUSTOMER_TRUST_SHA256); anywhere else it counts.
         $rName = if ("$($r.name)") { "$($r.name)" } else { ("$($r.id)" -split '/')[-1] }
         # (2.1.115, framework v4 point 13: the UPDATE job holds it the same way - only a job tagged job = Update, with the same marker)
-        $ctOk = (($isApp -and $rName -ceq 'ca-eps-web') -or (-not $isApp -and "$($r.tags.job)" -ceq 'Update' -and "$($r.id)$($r.type)" -match 'Microsoft\.App/jobs')) -and [bool]@(@($r.properties.template.containers | Where-Object { $_ }) | ForEach-Object { @($_.env) } | Where-Object { $_ -and "$($_.name)" -ceq 'EPS_CUSTOMER_TRUST_SHA256' -and "$($_.value)" }).Count
+        # (2.1.143, framework v6 point 10: the shared IMAGE-UPDATE job too - only the job caj-eps-image-patch tagged job = ImagePatch, same marker)
+        $ctOk = (($isApp -and $rName -ceq 'ca-eps-web') -or (-not $isApp -and "$($r.tags.job)" -ceq 'Update' -and "$($r.id)$($r.type)" -match 'Microsoft\.App/jobs') -or (-not $isApp -and "$($r.tags.job)" -ceq 'ImagePatch' -and $rName -ceq 'caj-eps-image-patch' -and "$($r.id)$($r.type)" -match 'Microsoft\.App/jobs')) -and [bool]@(@($r.properties.template.containers | Where-Object { $_ }) | ForEach-Object { @($_.env) } | Where-Object { $_ -and "$($_.name)" -ceq 'EPS_CUSTOMER_TRUST_SHA256' -and "$($_.value)" }).Count
         foreach ($s in @($r.properties.configuration.secrets | Where-Object { $_ })) { if (-not "$($s.keyVaultUrl)" -and -not ($isApp -and $notSecret -contains "$($s.name)") -and -not ($ctOk -and "$($s.name)" -ceq 'customer-trust-ca')) { $n++ } }
         foreach ($c in @($r.properties.template.containers | Where-Object { $_ })) {
             foreach ($e in @($c.env | Where-Object { $_ })) {
@@ -3672,6 +3772,117 @@ function Get-EpsKeyVaultSetupFact {
     } catch { @{ Fact = $null; Reason = "not read: $((("$($_.Exception.Message)") -split "`n")[0])" } }
 }
 
+# ---- 2.1.142 DELIVERY-CONTRACT-1 / INSTALL-STANDARD rule 11g.3 + 11d (the updater's half) ------------------------------------
+# 11g.3: the updater recreates an existing S1 pool at S2 only when no build runs, and reads it back; the recreate is ONE intent
+# kept across runs (a registry tag eps-pool-recreate = the pool's subnet id): delete -> wait until it is really gone -> create (at
+# count 1, Azure refuses 0) -> scale to 0. A run that finds the pool missing while the intent is there FINISHES it; an update that
+# needs a build while the pool is missing makes it first (the subnet from the intent, else the registry's private endpoint). Never
+# an install left without a pool: a pool whose subnet is outside the install's resource group (the updater has Contributor there
+# only - no new right) is never deleted, only reported. The pool is SHARED with the image-update job (POOL-SHARED): a run on it
+# (queued / running) = nothing deleted.
+$script:EpsPoolRecreateTag = 'eps-pool-recreate'
+
+function Invoke-EpsBuildPoolConverge {
+    <# -> @{ Ready (a build can run on the pool now); State (ok | recreating | made | missing | kept | unknown); Lines }. -NeedBuild:
+       this run builds next - waits for a delete and a create (the apply); without it each run does the step that is due and
+       goes on (the every-run check). Never throws. #>
+    param([Parameter(Mandatory)][string]$RegistryId, [Parameter(Mandatory)][string]$PoolName, [Parameter(Mandatory)][string]$ResourceGroupId,
+          [switch]$NeedBuild, [int]$PollSeconds = 10)
+    $api = $script:EpsBuildPool.ApiVersion; $pp = "$RegistryId/agentPools/$PoolName"; $lines = [System.Collections.Generic.List[string]]::new()
+    $out = { param($ready, $state) @{ Ready = [bool]$ready; State = $state; Lines = @($lines) } }
+    $ownRg = { param($id) "$id".StartsWith("$ResourceGroupId/providers/Microsoft.Network/", [StringComparison]::OrdinalIgnoreCase) }
+    $setIntent = { param($v) [void](Invoke-EpsArm -Method PATCH -Path "$RegistryId/providers/Microsoft.Resources/tags/default" -ApiVersion '2021-04-01' -Body @{ operation = $(if ($v) { 'Merge' } else { 'Delete' }); properties = @{ tags = @{ $script:EpsPoolRecreateTag = $(if ($v) { $v } else { "$intent" }) } } }) }
+    try {
+        $reg = Invoke-EpsArm -Path $RegistryId -ApiVersion $script:EpsApi.acr
+        $intent = if ($reg.tags -is [System.Collections.IDictionary]) { "$($reg.tags[$script:EpsPoolRecreateTag])" } elseif ($reg.tags) { "$($reg.tags.$($script:EpsPoolRecreateTag))" } else { '' }
+        $p = Invoke-EpsArm -Path $pp -ApiVersion $api -AllowNotFound
+        # a delete that is still going on: the apply waits for it (rule 11g.3: ~15 min), the every-run check goes on
+        if ($p -and "$($p.properties.provisioningState)" -eq 'Deleting') {
+            if (-not $NeedBuild) { $lines.Add("build pool ${PoolName}: being deleted to be made again at $($script:EpsBuildPool.Tier) - the next run finishes it"); return (& $out $false 'recreating') }
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            while ($p -and "$($p.properties.provisioningState)" -eq 'Deleting' -and $sw.Elapsed.TotalMinutes -lt $script:EpsBuildPool.WaitMinutes) { Start-Sleep -Seconds ([Math]::Max(1, $PollSeconds)); Invoke-EpsWaitBeat; $p = Invoke-EpsArm -Path $pp -ApiVersion $api -AllowNotFound }
+            if ($p) { $lines.Add("WARNING build pool ${PoolName}: still being deleted after $($script:EpsBuildPool.WaitMinutes) min - the next run finishes making it again"); return (& $out $false 'recreating') }
+        }
+        if ($p) {
+            if ("$($p.properties.tier)" -eq $script:EpsBuildPool.Tier) {
+                if ($intent) { try { & $setIntent '' } catch { } }
+                return (& $out ("$($p.properties.provisioningState)" -eq 'Succeeded') 'ok')
+            }
+            # an S1 (or other tier) pool: made again at S2 only when that is safe (rule 11g.3)
+            $sub = "$($p.properties.virtualNetworkSubnetResourceId)"
+            if (-not (& $ownRg $sub)) { $lines.Add("build pool ${PoolName}: $($p.properties.tier), not $($script:EpsBuildPool.Tier) - kept as it is: its subnet is outside the install's resource group, where the updater may not make it again (run setup again to make it at $($script:EpsBuildPool.Tier))"); return (& $out $true 'kept') }
+            if ("$($p.properties.provisioningState)" -ne 'Succeeded') { $lines.Add("build pool ${PoolName}: $($p.properties.tier), '$($p.properties.provisioningState)' - not made again now"); return (& $out $false 'kept') }
+            $act = Get-EpsBuildPoolActiveRuns -RegistryId $RegistryId -PoolName $PoolName
+            if ($null -eq $act -or @($act).Count) { $lines.Add("build pool ${PoolName}: $($p.properties.tier), not $($script:EpsBuildPool.Tier) - not made again now: $(if ($null -eq $act) { "the registry's build runs could not be read" } else { "$(@($act).Count) build run(s) on it" }); a later run does it"); return (& $out $true 'kept') }
+            # review 2.1.142: the image-update job shares the pool (POOL-SHARED) - right before the delete, a pool someone raised (count
+            # above 0) or an image-update run going on now (its executions; one that cannot be read counts as running) = kept
+            if ([int]"0$($p.properties.count)" -gt 0) { $lines.Add("build pool ${PoolName}: $($p.properties.tier), not $($script:EpsBuildPool.Tier) - not made again now: it is raised to $($p.properties.count) (a build on it); a later run does it"); return (& $out $true 'kept') }
+            $iuName = if ($script:EpsIu -and "$($script:EpsIu.Job)") { "$($script:EpsIu.Job)" } else { 'caj-eps-image-patch' }
+            $iuEx = try { @(Get-EpsArmList -Path "$ResourceGroupId/providers/Microsoft.App/jobs/$iuName/executions" -ApiVersion $script:EpsApi.acajob -AllowNotFound) } catch { $null }
+            $iuBusy = if ($null -eq $iuEx) { 'its runs could not be read' } elseif (Get-Command Test-EpsIuJobBusy -ErrorAction SilentlyContinue) { "$(Test-EpsIuJobBusy -Executions $iuEx)" } elseif (Get-Command Get-EpsRunningExecution -ErrorAction SilentlyContinue) { "$(Get-EpsRunningExecution -Executions $iuEx)" } else { '' }
+            if ($iuBusy) { $lines.Add("build pool ${PoolName}: $($p.properties.tier), not $($script:EpsBuildPool.Tier) - not made again now: the image-update job runs ($iuBusy); a later run does it"); return (& $out $true 'kept') }
+            if ($sub.Length -gt 256) { $lines.Add("build pool ${PoolName}: $($p.properties.tier) - kept: its subnet id is too long to keep the intent across runs"); return (& $out $true 'kept') }
+            & $setIntent $sub; $intent = $sub
+            $lines.Add("build pool ${PoolName}: $($p.properties.tier) -> made again at $($script:EpsBuildPool.Tier) (no build runs on it; the intent kept on the registry until it is done)")
+            try { [void](Invoke-EpsArm -Method DELETE -Path $pp -ApiVersion $api -PollSeconds ([Math]::Max(1, $PollSeconds)) -WaitSeconds $(if ($NeedBuild) { $script:EpsBuildPool.WaitMinutes * 60 } else { 60 })) }
+            catch { if ("$($_.Exception.Message)" -match 'still running after') { $lines.Add("build pool ${PoolName}: the delete goes on - the next run finishes making it again"); return (& $out $false 'recreating') } else { throw } }
+            $p = Invoke-EpsArm -Path $pp -ApiVersion $api -AllowNotFound
+            if ($p) { $lines.Add("build pool ${PoolName}: the delete goes on - the next run finishes making it again"); return (& $out $false 'recreating') }
+        }
+        # no pool: made when the intent says so, or when this run must build (the subnet from the registry's private endpoint)
+        $sub = $intent
+        if (-not $sub -and $NeedBuild) {
+            $pe = @(@($reg.properties.privateEndpointConnections) | ForEach-Object { "$($_.properties.privateEndpoint.id)" } | Where-Object { $_ })[0]
+            if ($pe) { $sub = "$((Invoke-EpsArm -Path $pe -ApiVersion '2023-11-01').properties.subnet.id)" }
+        }
+        if (-not $sub) { $lines.Add("WARNING build pool ${PoolName}: there is none on this private registry$(if ($NeedBuild) { ' and its subnet could not be found' }) - the next update that builds makes it"); return (& $out $false 'missing') }
+        if (-not (& $ownRg $sub)) { $lines.Add("WARNING build pool ${PoolName}: there is none, and its subnet is outside the install's resource group - the updater may not make it there; run setup again"); return (& $out $false 'missing') }
+        $mk = "$($script:EpsBuildPool.CreateCount)|$([datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))Z"
+        try { $p = Invoke-EpsArm -Method PUT -Path $pp -ApiVersion $api -Body @{ location = "$($reg.location)"; tags = @{ product = 'EntraPolicySuite'; ($script:EpsBuildPool.MarkerTag) = $mk }; properties = @{ count = $script:EpsBuildPool.CreateCount; tier = $script:EpsBuildPool.Tier; os = 'Linux'; virtualNetworkSubnetResourceId = $sub } } -PollSeconds ([Math]::Max(1, $PollSeconds)) -WaitSeconds $(if ($NeedBuild) { [int]$script:EpsBuildPool.CreateWaitMinutes * 60 } else { 60 }) }
+        catch { if ("$($_.Exception.Message)" -match 'still running after') { $lines.Add("build pool ${PoolName}: being made at $($script:EpsBuildPool.Tier) - the next run finishes it"); return (& $out $false 'recreating') } else { throw } }
+        if ("$($p.properties.provisioningState)" -ne 'Succeeded') { $lines.Add("build pool ${PoolName}: being made at $($script:EpsBuildPool.Tier) ('$($p.properties.provisioningState)') - the next run finishes it"); return (& $out $false 'recreating') }
+        # made: back to 0 between builds (it was made at 1 - the marker says EPS raised it), read back; then the intent is done
+        $down = Invoke-EpsBuildPoolDown -PoolPath $pp -PollSeconds $PollSeconds
+        $lines.Add("build pool ${PoolName}: made at $($script:EpsBuildPool.Tier) in its subnet and read back; $($down.Reason)")
+        if ($intent) { try { & $setIntent '' } catch { $lines.Add("WARNING build pool ${PoolName}: the recreate intent could not be cleared - the next run clears it") } }
+        & $out $true 'made'
+    } catch { $lines.Add("WARNING build pool ${PoolName}: not converged ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again"); & $out $null 'unknown' }
+}
+
+function Get-EpsUpdateJobDeployMark {
+    <# 2.1.142 UPDATE-1.6 (h): setup's mark on the update job (eps-deploy-running, Get-EpsDeployMarkState) as read NOW, for the
+       start of the update cycle - while it is active the cycle writes nothing in Azure. Reads only; a read that fails = no
+       mark (never a hold on a guess; the install step reads it again before anything moves). -> Get-EpsDeployMarkState's answer
+       + Read ($false when not read). #>
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$SelfKey = 'caj-eps-update', [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $n = Resolve-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+        $self = Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$(Get-EpsAcaJobResourceName -Names $n -Key $SelfKey)" -ApiVersion $script:EpsApi.acajob -TimeoutRetry 1
+        $s = Get-EpsDeployMarkState -Tags $self.tags -NowUtc $NowUtc; $s.Read = $true; $s
+    } catch { @{ Active = $false; Stale = $false; Since = $null; Value = ''; Read = $false } }
+}
+
+function Get-EpsReturnRouteFact {
+    <# rule 11d (the updater's half): a private install whose network is peered (hub and spoke) needs a return route on its apps
+       subnet - the updater only REPORTS one that is missing, never makes one (the next hop is the customer's value). Reads
+       only. -> @{ State = none (public / not peered) | ok | missing | unknown; Line }. Never throws. #>
+    param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [Parameter(Mandatory)][string]$SelfJobName)
+    try {
+        $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
+        $self = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$SelfJobName" -ApiVersion $script:EpsApi.acajob
+        $cae = Invoke-EpsArm -Path "$($self.properties.environmentId)" -ApiVersion $script:EpsApi.aca
+        $sid = "$($cae.properties.vnetConfiguration.infrastructureSubnetId)"
+        if (-not $sid) { return @{ State = 'none'; Line = 'return route (rule 11d): not a private network install' } }
+        $vid = $sid -replace '/subnets/[^/]+$', ''; $api = '2023-11-01'
+        $vnet = try { Invoke-EpsArm -Path $vid -ApiVersion $api } catch { $null }
+        $sub = try { Invoke-EpsArm -Path $sid -ApiVersion $api } catch { $null }
+        if (-not $vnet -or -not $sub) { return @{ State = 'unknown'; Line = "return route (rule 11d): the apps subnet $(($sid -split '/')[-1]) could not be read (it is outside the install's resource group) - left out of this run's report" } }
+        if (-not @(@($vnet.properties.virtualNetworkPeerings) | Where-Object { $_ }).Count) { return @{ State = 'none'; Line = 'return route (rule 11d): the network is not peered to a hub - none needed' } }
+        if ("$($sub.properties.routeTable.id)") { return @{ State = 'ok'; Line = "return route (rule 11d): the apps subnet $(($sid -split '/')[-1]) has the route table $(("$($sub.properties.routeTable.id)" -split '/')[-1])" } }
+        @{ State = 'missing'; Line = "WARNING return route (rule 11d): the apps subnet $(($sid -split '/')[-1]) of this hub-and-spoke network has NO route table - replies to the customer's own network take Azure's default route and time out; the customer adds the route (their internal ranges -> their hub firewall), or setup runs again with them. The updater never makes it." }
+    } catch { @{ State = 'unknown'; Line = "return route (rule 11d): not read ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+}
+
 function Get-EpsBuildPoolFact {
     <#
       framework rule 11g (5): the registry build pool AS READ NOW, for the heartbeat's BuildPool { tier, count, building,
@@ -3679,14 +3890,33 @@ function Get-EpsBuildPoolFact {
       the uplink sends what it stored. No pool (a public install) = @{ None = $true } (the field is then LEFT OUT - absent
       means "no pool, shared builders"; count 0 would claim a pool). Never throws: @{ None; Fact; Reason }.
     #>
-    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$SelfKey = 'caj-eps-update', [datetime]$NowUtc = [datetime]::UtcNow)
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [string]$SelfKey = 'caj-eps-update', [datetime]$NowUtc = [datetime]::UtcNow,
+          # POOL-SHARED (shared image-update 0.2.21 rule, Invardia 2026-12-15): a pool EPS raised (its marker) and an earlier
+          # build had to leave up (a run was still on it) is lowered here, behind the same checks (Invoke-EpsBuildPoolDown)
+          [switch]$LowerEpsRaise,
+          # 2.1.142 rule 11g.3 + 11d: on a private registry the pool is converged first (Invoke-EpsBuildPoolConverge: the step that
+          # is due - an S1 pool made again at S2, a recreate finished; no long waits) and a missing return route is REPORTED
+          [switch]$Converge)
     try {
         $f = Get-EpsUpdateFacts -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SelfKey $SelfKey
-        $p = Invoke-EpsArm -Path "$($f.RegistryId)/agentPools/$($f.Names.AgentPool)" -ApiVersion $script:EpsBuildPool.ApiVersion -AllowNotFound
-        if (-not $p) { return @{ None = $true; Fact = $null; Reason = 'no build pool (a public install builds on shared builders)' } }
+        $pp = "$($f.RegistryId)/agentPools/$($f.Names.AgentPool)"
+        $conv = ''
+        if ($Converge -and $f.PrivateRegistry) {
+            $pc = Invoke-EpsBuildPoolConverge -RegistryId $f.RegistryId -PoolName $f.Names.AgentPool -ResourceGroupId "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
+            if (@($pc.Lines).Count) { $conv = "; $(@($pc.Lines) -join '; ')" }
+            $rr = Get-EpsReturnRouteFact -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SelfJobName $f.SelfName
+            $conv += "; $($rr.Line)"
+        }
+        $p = Invoke-EpsArm -Path $pp -ApiVersion $script:EpsBuildPool.ApiVersion -AllowNotFound
+        if (-not $p) { return @{ None = $true; Fact = $null; Reason = "$(if ($f.PrivateRegistry) { 'WARNING no build pool on this private registry - the next update that builds makes it' } else { 'no build pool (a public install builds on shared builders)' })$conv" } }
+        $lowered = ''
+        if ($LowerEpsRaise -and [int]$p.properties.count -gt 0 -and (Get-EpsBuildPoolMarker -Pool $p)) {
+            $d = Invoke-EpsBuildPoolDown -PoolPath $pp -PollSeconds 10; $lowered = "; $($d.Reason)"
+            if ($d.Down) { $p = Invoke-EpsArm -Path $pp -ApiVersion $script:EpsBuildPool.ApiVersion -AllowNotFound; if (-not $p) { return @{ None = $true; Fact = $null; Reason = "no build pool$lowered" } } }
+        }
         $n = [int]$p.properties.count
         $fact = [ordered]@{ tier = "$($p.properties.tier)"; count = $n; building = ($n -gt 0); checkedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }
-        @{ None = $false; Fact = $fact; Reason = "$($f.Names.AgentPool): $($fact.tier), $n instance(s)" }
+        @{ None = $false; Fact = $fact; Reason = "$($f.Names.AgentPool): $($fact.tier), $n instance(s)$lowered$conv" }
     } catch { @{ None = $null; Fact = $null; Reason = "not read: $((("$($_.Exception.Message)") -split "`n")[0])" } }
 }
 
@@ -3808,9 +4038,11 @@ function Invoke-EpsWebAudienceConverge {
         foreach ($k in 'id', 'name', 'type', 'systemData') { [void]$body.Remove($k) }
         $body.properties.identityProviders.azureActiveDirectory.validation.allowedAudiences = $want
         [void](Invoke-EpsArmOn409 { Invoke-EpsArm -Method PUT -Path $AuthPath -ApiVersion $script:EpsWeb.AuthApi -Body $body })
+        # WEBAPP-ONDEMAND-1 point 7 (2.1.138): as the install does - the new replicas run before the read back and the checks after it
+        $rdy = Wait-EpsWebAfterSigninWrite -AppPath ($AuthPath -replace '/authConfigs/current$', '')
         $back = Invoke-EpsArm -Path $AuthPath -ApiVersion $script:EpsWeb.AuthApi -AllowNotFound
         $b = @($back.properties.identityProviders.azureActiveDirectory.validation.allowedAudiences) -join ','
-        if ($b -eq ($want -join ',')) { return @{ State = 'converged'; Line = "sign-in: allowedAudiences set to api://<client id> only (v1 access tokens, framework SECURITY-BASELINE-1 point 2) - read back" } }
+        if ($b -eq ($want -join ',')) { return @{ State = 'converged'; Line = "sign-in: allowedAudiences set to api://<client id> only (version 1 access tokens, framework SECURITY-BASELINE-1 point 2) - read back$(if ($rdy.Ok) { '; the web app runs with it' } else { " (the web app's new replica: $($rdy.State) - the next check judges it)" })" } }
         @{ State = 'error'; Line = "WARNING sign-in: allowedAudiences was set to api://<client id> only but reads back '$b' - the next update run tries again" }
     } catch { @{ State = 'error'; Line = "WARNING sign-in: allowedAudiences could not be set to api://<client id> only ($((("$($_.Exception.Message)") -split "`n")[0])) - the next update run tries again" } }
 }
@@ -3890,4 +4122,48 @@ function Remove-EpsRetiredFrontImages {
         if ($after.Count) { return @{ State = 'error'; Lines = @("WARNING retired sign-in front images: $($before.Count) stored, $($after.Count) still there after the clean-up (read back)$(if ($failed.Count) { "; not deleted: $($failed -join ', ')" }) - the next update run tries again") } }
         @{ State = 'removed'; Lines = @("retired sign-in front images: $($before.Count) removed from $LoginServer/$repo (read back: none left)") }
     } catch { @{ State = 'error'; Lines = @("WARNING retired sign-in front images: $((("$($_.Exception.Message)") -split "`n")[0]) - the next update run tries again") } }
+}
+
+function Invoke-EpsImageStateRefresh {
+    <#
+      2.1.149 IU-STATE-HOURLY (owner 2026-12-17: "security must be visible at once, every install"): the update job's SHORT
+      'image-state' run (EPS_UPDATE_MODE=ImageState, asked by the support link's regular heartbeat through this job's own queue).
+      A READ only, as the identity that already reads the shared image-update job (id-eps-updater, -UpdaterClientId): the same
+      Save-EpsRunningImagesState as every update run (what each job runs + the shared job's state, merged over EPS's own entries,
+      never replacing them) - no update check, no install, no run row, no write to Azure. When the stored state CHANGED (the
+      support link's hash: phase, result, set, error, bases, running digests), the support link job is started now (the updater's
+      existing start right, as after an update - UPLINK-SLOT-1), so its heartbeat carries it within minutes. A read that fails
+      keeps the last stored state with its time (Add-EpsIuStateKept). Never throws: -> @{ Changed; Started; Lines }.
+      -Save / -StartUplink: the store and the start (tests give their own; the defaults are the real ones).
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) },
+          [AllowEmptyString()][AllowNull()][string]$UpdaterClientId = "$env:EPS_UPDATER_CLIENT_ID", [AllowNull()][object]$InstallKey = $null,
+          [scriptblock]$Save = $null, [scriptblock]$StartUplink = $null)
+    $out = @{ Changed = $false; Started = $false; Lines = [System.Collections.Generic.List[string]]::new() }
+    $say = { param($l, $m) $out.Lines.Add($m); try { & $Log $l $m } catch { } }
+    try {
+        if (-not "$UpdaterClientId".Trim()) { & $say 'Warning' 'image update state: not read - this update job has no updater identity (EPS_UPDATER_CLIENT_ID); the daily update run reads it'; return $out }
+        $before = Get-EpsUplinkIuStored -ConnectionString $ConnectionString
+        if ($null -eq $InstallKey) { $k = try { Get-EpsUplinkKey } catch { $null }; $InstallKey = "$($k.Key)" }
+        $uid = "$UpdaterClientId".Trim()
+        $tp = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $uid }.GetNewClosure()
+        if (-not $Save) { $Save = { param($cs, $tok, $key, $lg) Save-EpsRunningImagesState -ConnectionString $cs -TokenProvider $tok -InstallKey "$key" -Log $lg } }
+        & $Save $ConnectionString $tp "$InstallKey" $Log
+        $after = Get-EpsUplinkIuStored -ConnectionString $ConnectionString
+        $out.Changed = [bool]($after -and "$($after.Fingerprint)" -and "$($after.Fingerprint)" -cne "$(if ($before) { $before.Fingerprint })")
+        if (-not $out.Changed) { & $say 'Info' "image update state: read fresh - unchanged$(if ($after -and $after.AtUtc) { " (stored $(ConvertTo-EpsUplinkIso $after.AtUtc))" }); the next regular heartbeat carries it"; return $out }
+        if (-not $StartUplink) {
+            $StartUplink = {
+                $ul = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT TOP (1) AcaJobName FROM eps.JobSchedule WHERE Job = N'Uplink'")" } catch { '' }
+                if ($ul -notmatch '^caj-eps-[a-z0-9-]{1,40}$') { $ul = 'caj-eps-uplink' }
+                $s = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $tp
+                try { [void](Invoke-EpsArm -Method POST -Path "/subscriptions/$env:EPS_SUBSCRIPTION_ID/resourceGroups/$env:EPS_RESOURCE_GROUP/providers/Microsoft.App/jobs/$ul/start" -ApiVersion $script:EpsApi.acajob -Body @{} -WaitSeconds 60) }
+                finally { $global:EPS_TokenProvider = $s }
+                $ul
+            }
+        }
+        try { $ulName = & $StartUplink; $out.Started = $true; & $say 'Info' "image update state: CHANGED - the support link ($ulName) started now, its heartbeat carries it within minutes" }
+        catch { & $say 'Warning' "image update state: changed, but the support link could not be started now ($((("$($_.Exception.Message)") -split "`n")[0])) - its next hourly run sends it" }
+    } catch { & $say 'Warning' "image update state: not read ($((("$($_.Exception.Message)") -split "`n")[0])) - the state stored before stays, with its time" }
+    $out
 }

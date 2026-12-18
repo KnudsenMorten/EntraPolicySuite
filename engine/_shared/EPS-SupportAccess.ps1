@@ -35,6 +35,35 @@ $script:EpsSupportDenySql = @(
 # (e) the grant procedure: OFF unless the job carries EPS_SUPPORT_SIGNED_GRANT=1 (set only after the one-time step is proven
 # on internal) - the job then grants through eps.SupportJitGrant (no principal parameter) instead of its own statement
 function Test-EpsSupportSignedGrantOn { "$env:EPS_SUPPORT_SIGNED_GRANT" -eq '1' }
+# 2.1.143 (security release; SECAUDIT-1a 4c, Invardia ruling 2026-12-16: a separate support job that grants directly is NOT
+# accepted - the grant goes through the procedure built for it). The job cannot make the procedure itself (that is the one-time
+# support-session step per install, internal, never in a published file - CLAUDE.md rule 7), but it READS BACK every run whether
+# the step was done at this install: the procedure is there AND at the version the job calls (its definition names the version
+# mark). Only presence and version - no other detail of the step is read here. 'current' = the step is done at the version the
+# job calls; 'older' = an earlier version (the step is run again); 'missing' = never done; 'unread' = the read failed.
+# The switch on with the procedure not 'current' = the job's own grant with a WARNING (SECAUDIT-1a 4b: a consenting customer is
+# always supported - never exit 1 because the step is missing).
+# 2.1.143 review A (minor 1): 'current' also needs the procedure to be really signed - an ALTER PROCEDURE keeps the version mark in
+# its text but drops the signature, and the job would then call a procedure that fails.
+# 2.1.145 (SUPPORT-APP-DB-1, as PIM reads it): 'current' also needs to know WHO signed it - the procedure is signed by the support
+# step's own signer (the name the one-time step gives it, eps_support_signer...) and that signer can sign nothing again
+# (its pvt_key_encryption_type = 'NA'), and nothing else signed it. No signature of the step's signer = 'changed' (changed after the
+# step: the step repairs it). A signature by any other signer, or by one that could still sign = 'extra-signature': it must be
+# removed first - the step sees its own signature and repairs nothing. Both = the job's own grant with a WARNING. Only reads.
+$script:EpsSupportSignedGrantMark = 'eps-support-jit signed v3'
+$script:EpsSupportSignerName = 'eps[_]support[_]signer%'   # the LIKE pattern of the signer's name (the one-time step's prefix)
+$script:EpsSupportSignedGrantStateSql = "SELECT CASE WHEN OBJECT_ID(N'eps.SupportJitGrant') IS NULL THEN 0 WHEN ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'eps.SupportJitGrant')), N'') NOT LIKE N'%$($script:EpsSupportSignedGrantMark)%' THEN 1 WHEN EXISTS (SELECT 1 FROM sys.crypt_properties cp LEFT JOIN sys.certificates c ON c.thumbprint = cp.thumbprint WHERE cp.class = 1 AND cp.major_id = OBJECT_ID(N'eps.SupportJitGrant') AND (c.name IS NULL OR c.name NOT LIKE N'$($script:EpsSupportSignerName)' OR c.pvt_key_encryption_type <> 'NA')) THEN 4 WHEN NOT EXISTS (SELECT 1 FROM sys.crypt_properties cp JOIN sys.certificates c ON c.thumbprint = cp.thumbprint WHERE cp.class = 1 AND cp.major_id = OBJECT_ID(N'eps.SupportJitGrant') AND c.name LIKE N'$($script:EpsSupportSignerName)' AND c.pvt_key_encryption_type = 'NA') THEN 3 ELSE 2 END AS State"
+function ConvertTo-EpsSupportSignedGrantState {
+    # PURE. The state query's answer (0 - 4, a row or a scalar) -> missing / older / current / changed / extra-signature; anything else -> unread
+    param([AllowNull()]$Value)
+    $v = if ($Value -and $Value.PSObject.Properties['State']) { $Value.State } else { $Value }
+    switch ("$v".Trim()) { '0' { 'missing' } '1' { 'older' } '2' { 'current' } '3' { 'changed' } '4' { 'extra-signature' } default { 'unread' } }
+}
+function Get-EpsSupportSignedGrantState {
+    # The read-back of the one-time step at this install (never throws): current | older | missing | changed | extra-signature | unread
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try { ConvertTo-EpsSupportSignedGrantState (@(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsSupportSignedGrantStateSql)[0]) } catch { 'unread' }
+}
 
 function Get-EpsSupportConsentFromInvardia {
     <#
@@ -482,16 +511,41 @@ function Get-EpsSupportAccessRunRow {
     @{ Status = 'Succeeded'; Text = "$Last" }
 }
 
+function Write-EpsSupportSessionEndAudit {
+    <# SUPPORT-CLOSE-AUDIT-1 (2.1.139; found live 2026-12-15: an 8-hour access ended by itself with no audit row). Every END of a
+       support access - its time ran out, it was closed, or the level was lowered - gets ONE audit row 'support.session.end': the
+       ticket, who opened it, the level, when it opened, its planned end, when it really ended and which sweeper ended it. Any
+       sweeper may have ended it (the support job, the engine check, the heartbeat, the web app); the support job writes the row on
+       its next run (every 5 minutes), once per access (the row's target names it). The last 30 days only. Never throws.
+       -> the number of rows written (-1 = could not be read) #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l) })
+    $iso = { param($d) if ($d -is [datetime]) { [datetime]::SpecifyKind($d, 'Utc').ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } }
+    $n = 0
+    try {
+        $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (50) m.MarkerId, m.AddedUtc, m.ExpiresUtc, m.RevokedUtc, m.RevokedBy, m.ClosedUtc, m.SessionLevel, m.Ticket, m.OpenedBy FROM eps.SupportJitMarker m WHERE m.PreExisting = 0 AND m.RevokedUtc IS NOT NULL AND m.RevokedUtc >= DATEADD(DAY, -30, SYSUTCDATETIME()) AND NOT EXISTS (SELECT 1 FROM eps.AuditEvent a WHERE a.Action = N'support.session.end' AND a.Target = CONCAT(N'SupportSession|', m.MarkerId)) ORDER BY m.RevokedUtc")
+        foreach ($e in @($rows | Where-Object { $_ -and $_.PSObject.Properties['MarkerId'] })) {
+            $how = if ($e.ClosedUtc -is [datetime]) { 'closed before its end' } elseif ($e.RevokedUtc -is [datetime] -and $e.ExpiresUtc -is [datetime] -and $e.RevokedUtc -ge $e.ExpiresUtc) { 'its time ran out' } else { 'ended before its planned end' }
+            $tk = "$($e.Ticket)".Trim(); $ob = "$($e.OpenedBy)".Trim()
+            [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'support.session.end' -Actor 'caj-eps-support (support access job)' -ActorSource 'job' -Target "SupportSession|$($e.MarkerId)" `
+                -Reason "the Invardia support access ended: $how" -Outcome 'ok' `
+                -After ([ordered]@{ ticket = $(if ($tk) { $tk }); openedBy = $(if ($ob) { $ob }); level = "$($e.SessionLevel)"; openedUtc = (& $iso $e.AddedUtc); plannedEndUtc = (& $iso $e.ExpiresUtc); endedUtc = (& $iso $e.RevokedUtc); endedBy = "$($e.RevokedBy)"; how = $how }))
+            $n++
+        }
+    } catch { & $Log "WARNING: the end of a support access could not be written to the audit trail: $((("$($_.Exception.Message)") -split "`n")[0]) - tried again at the next run"; return -1 }
+    if ($n) { & $Log "$n ended support access(es) written to the audit trail" }
+    $n
+}
+
 function Invoke-EpsSupportAccess {
     <#
       The job's run: Invoke-EpsSupportAccessOnce, tried ONCE more in the run when the database did not answer (2.1.122,
       -RetryDelaySeconds apart; the job converges from what it reads, so a second try is safe). Exit 0 / 1 as the run; 3 = the
       database did not answer this run either time - one plain line, the next run tries again (Get-EpsSupportAccessRunRow).
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Log, [scriptblock]$Http, [AllowNull()][object]$Key = $null, [datetime]$NowUtc = [datetime]::UtcNow, [int]$RetryDelaySeconds = 20)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Log, [scriptblock]$Http, [AllowNull()][object]$Key = $null, [datetime]$NowUtc = [datetime]::UtcNow, [int]$RetryDelaySeconds = 20, [scriptblock]$Progress)   # -Progress: 2.1.146 JOB-PROGRESS { param($done, $total) }
     $fixedNow = $PSBoundParameters.ContainsKey('NowUtc')
     for ($try = 1; $try -le 2; $try++) {
-        try { return (Invoke-EpsSupportAccessOnce -ConnectionString $ConnectionString -Log $Log -Http $Http -Key $Key -NowUtc $(if ($fixedNow) { $NowUtc } else { [datetime]::UtcNow }) -PassTransient) }
+        try { return (Invoke-EpsSupportAccessOnce -ConnectionString $ConnectionString -Log $Log -Http $Http -Key $Key -NowUtc $(if ($fixedNow) { $NowUtc } else { [datetime]::UtcNow }) -PassTransient -Progress $Progress) }
         catch {
             $line = Get-EpsFirstErrorLine $_
             if ($try -eq 1) { & $Log "the settings database did not answer ($line) - tried once more in $RetryDelaySeconds s"; if ($RetryDelaySeconds -gt 0) { Start-Sleep -Seconds $RetryDelaySeconds } }
@@ -509,7 +563,9 @@ function Invoke-EpsSupportAccessOnce {
       added; then the sessions end) -> the user / read role / DENY statements -> GRANT (marker + role in one transaction) ->
       the sweep (this job is a sweeper too) -> end the sessions of a revoke -> read back -> store -> audit.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Log, [scriptblock]$Http, [AllowNull()][object]$Key = $null, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$PassTransient)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Log, [scriptblock]$Http, [AllowNull()][object]$Key = $null, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$PassTransient, [scriptblock]$Progress)
+    # 2.1.146 JOB-PROGRESS: the run's four parts - the consent read, the access set, the expired access ended, the read-back; never fails it
+    $pg = { param($done) if ($Progress) { try { & $Progress $done 4 } catch { } } }
     $readCur = { $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsSupportCurrentSql -Parameters @{ tk = $(if ($ticket) { "$ticket" } else { $null }); ob = $(if ($by) { "$by" } else { $null }) })[0]; if ($r) { @{ Exists = $true; Sid = "$($r.Sid)"; InRead = ([int]"0$($r.InRead)" -eq 1); InOwner = ([int]"0$($r.InOwner)" -eq 1); PerfView = [bool]($r.PSObject.Properties['PerfView'] -and [int]"0$($r.PerfView)" -ge 1); PerfProc = [bool](-not $r.PSObject.Properties['PerfProc'] -or [int]"0$($r.PerfProc)" -ge 1); SecretsDenied = ([int]"0$($r.Denied)" -ge [int]"0$($r.DenyWanted)"); OpenMarkers = [int]"0$($r.OpenMarkers)"; OpenAdded = [int]"0$($r.OpenAdded)"; MarkersEver = [int]"0$($r.MarkersEver)"; NewestPre = $(if ($r.PSObject.Properties['NewestPre'] -and $r.NewestPre -isnot [DBNull] -and $null -ne $r.NewestPre) { [int]"0$($r.NewestPre)" } else { -1 }); CoverMarkers = $(if ($r.PSObject.Properties['CoverMarkers']) { [int]"0$($r.CoverMarkers)" } else { 0 }); JitUntil = $(if ($r.JitUntil -is [datetime]) { [datetime]::SpecifyKind($r.JitUntil, 'Utc') }); JitAddedUtc = $(if ($r.PSObject.Properties['JitAddedUtc'] -and $r.JitAddedUtc -is [datetime]) { [datetime]::SpecifyKind($r.JitAddedUtc, 'Utc') }); KeyFirstUtc = $(if ($r.PSObject.Properties['KeyFirstUtc'] -and $r.KeyFirstUtc -is [datetime]) { [datetime]::SpecifyKind($r.KeyFirstUtc, 'Utc') }); CappedKey = $(if ($r.PSObject.Properties['CappedKey'] -and $r.CappedKey -isnot [DBNull]) { "$($r.CappedKey)" } else { '' }) } } else { @{ Exists = $false; Sid = ''; InRead = $false; InOwner = $false; OpenMarkers = 0; OpenAdded = 0; MarkersEver = 0 } } }
     $sweep = { param($q) $row = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $q)[0]; if ($row -and $row.PSObject.Properties['Found']) { @{ Found = [int]"0$($row.Found)"; Revoked = [int]"0$($row.Revoked)"; Failed = [int]"0$($row.Failed)"; LastError = "$($row.LastError)" } } else { @{ Found = 0; Revoked = 0; Failed = 0; LastError = '' } } }
     try {
@@ -533,6 +589,7 @@ function Invoke-EpsSupportAccessOnce {
         try {
             [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ e = $(if ($c.Ok -and $c.EnvironmentId) { "$($c.EnvironmentId)" } else { $null }) } -Query "IF OBJECT_ID(N'eps.SupportQueryInstall') IS NOT NULL AND OBJECT_ID(N'eps.LicensePull') IS NOT NULL BEGIN $($script:EpsSupportQueryInstallIdSql) MERGE eps.SupportQueryInstall AS t USING (SELECT 1 AS Id) AS s ON t.Id = s.Id WHEN MATCHED AND (ISNULL(t.EnvironmentId, N'') <> ISNULL(@e, ISNULL(t.EnvironmentId, N'')) OR ISNULL(t.InstallId, N'') <> ISNULL(@sq_iid, N'')) THEN UPDATE SET EnvironmentId = ISNULL(@e, t.EnvironmentId), InstallId = @sq_iid, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Id, EnvironmentId, InstallId) VALUES (1, @e, @sq_iid); END")
         } catch { & $Log "the support query's install values could not be kept: $((("$($_.Exception.Message)") -split "`n")[0])" }
+        & $pg 1
         $cur = & $readCur
         $jit = [System.Collections.Generic.List[string]]::new()
         # the one-time adoption (2.1.88 and older gave db_owner without a marker)
@@ -544,6 +601,8 @@ function Invoke-EpsSupportAccessOnce {
         }
         $p = Get-EpsSupportAccessPlan -Level $level -AppId $app -SessionUntil $until -Current $cur -NowUtc $NowUtc -SessionId $sessId -OpenedUtc $sessOpened -SessionKey "$(ConvertTo-EpsSupportJitText $ticket 40)|$(ConvertTo-EpsSupportJitText $by 120)"
         $revoked = 0; $failedRevoke = 0; $revokeErr = ''
+        # 2.1.143 (SECAUDIT-1a 4c): the one-time step read back at this install, every run (said below, and it decides the grant path)
+        $sgState = Get-EpsSupportSignedGrantState -ConnectionString $ConnectionString
         $kill = {
             $k0 = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query (Get-EpsSupportSessionKillSql))[0]
             if ($k0 -and [int]"0$($k0.Ended)") { $jit.Add("$([int]$k0.Ended) open session(s) of the Support app ended") }
@@ -566,7 +625,14 @@ function Invoke-EpsSupportAccessOnce {
             $isCap = { param($e) "$e" -match '8-hour limit of this support session is reached|must lie in the future' }   # 51203 / 51214 / review S: 51202 at the cap
             $ownGrant = { try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query (Get-EpsSupportJitGrantSql) -Parameters @{ until = $p.AdminUntil; grant = [guid]::NewGuid(); ticket = $(if ($ticket) { $ticket } else { $null }); by = $(if ($by) { $by } else { $null }); adopt = 0; session = $(if ($sessId -and $p.SessionCap) { $sessId } else { $null }); cap = $(if ($sessId -and $p.SessionCap) { $p.SessionCap } else { $null }); at = $NowUtc; level = $level })[0] }
                           catch { if (& $isCap $_.Exception.Message) { & $capRefused } else { throw } } }
-            if (Test-EpsSupportSignedGrantOn) {
+            # 2.1.143 review B (4): 'unread' (one dropped read) is no proof the step is missing - the procedure is TRIED first; only a real
+            # error from it falls back to the job's own grant, with its WARNING
+            if ((Test-EpsSupportSignedGrantOn) -and $sgState -notin 'current', 'unread') {
+                # 2.1.143: switched on, but the one-time step is not done (or not at this version) at this install - the job's own
+                # grant, said as a WARNING; a consenting customer is never left without support (SECAUDIT-1a 4b)
+                $jit.Add("WARNING: the signed grant is switched on, but its procedure is $(switch ($sgState) { 'older' { 'an older version' } 'missing' { 'not' } 'changed' { 'there but changed after the one-time step' } 'extra-signature' { 'there but carries a signature that does not belong on it' } default { 'not readable' } }) on this database - the job's own grant was used; $(if ($sgState -eq 'extra-signature') { 'that signature must be removed from eps.SupportJitGrant first (the one-time step alone does not repair this), then the one-time support-session step is run again' } else { 'the one-time support-session step is needed here' })")
+                $g = & $ownGrant
+            } elseif (Test-EpsSupportSignedGrantOn) {
                 # (e) the procedure (no principal parameter; it reads the Support app and the session end from eps.SupportAccess)
                 # the procedure trusts only eps.SupportAccess: this run's consent is written there first (by this job, the owner)
                 [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ l = $level; a = $app } -Query 'UPDATE eps.SupportAccess SET Level = @l, AppId = @a WHERE Id = 1')
@@ -577,12 +643,14 @@ function Invoke-EpsSupportAccessOnce {
                          $em = "$($_.Exception.Message)"
                          if (& $isCap $em) { & $capRefused }
                          # review Q nit: a v1 procedure still deployed (it takes only @UntilUtc) = the job's own grant, with a warning - never exit 1
-                         elseif ($em -match 'too many arguments|is not a parameter for procedure') { $jit.Add('WARNING: the signed grant procedure on this database is an older version (v1 / v2) - the job''s own grant was used; run the one-time support-session step again'); & $ownGrant }
+                         elseif ($em -match 'too many arguments|is not a parameter for procedure') { $jit.Add('WARNING: the signed grant procedure on this database is an older version - the job''s own grant was used; run the one-time support-session step again'); & $ownGrant }
+                         elseif ($sgState -eq 'unread') { $jit.Add("WARNING: the signed grant is switched on, its procedure could not be read back this run and calling it failed ($((($em -split "`n")[0]).Trim())) - the job's own grant was used; the one-time support-session step is needed here if this stays"); & $ownGrant }
                          else { throw }
                      }
             } else { $g = & $ownGrant }
             if ($g -and "$($g.PreExisting)" -in '1', 'True') { $jit.Add('db_owner was held before this grant - recorded as pre-existing, never removed by it') }
         }
+        & $pg 2
         # this job is a sweeper too: an expired marker (also one an earlier run could not close) is revoked here
         $ownBeforeSweep = [bool](& $readCur).InOwner
         $sRow = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'EXEC eps.SupportJitSweep @Source = N''support-job''')[0]
@@ -597,11 +665,17 @@ function Invoke-EpsSupportAccessOnce {
             $ssJ = ConvertTo-EpsSupportSessionsJson -Rows $ssRows
             [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = 'support.sessions'; v = $ssJ } -Query 'MERGE eps.UplinkState AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);')
         } catch { }
+        # SUPPORT-CLOSE-AUDIT-1 (2.1.139): every end of a support access is in the audit trail (never fails the job)
+        # support fix a58693ac (2.1.140): the job's own $Log is passed as it is - a wrapper { & $Log } inside a function whose parameter is
+        # also named $Log calls ITSELF (PowerShell finds $Log in the callee's scope first): call depth overflow, the job failed
+        [void](Write-EpsSupportSessionEndAudit -ConnectionString $ConnectionString -Log $Log)
         $revoked += $s.Revoked; $failedRevoke += $s.Failed; if ($s.LastError) { $revokeErr = $s.LastError }
         if ($s.Revoked -and -not $killed -and $ownBeforeSweep -and -not [bool](& $readCur).InOwner) { & $kill; $killed = $true }   # N12: only after a role was removed
         if ($revoked -and $p.Want -ne 'none') { $jit.Add("$revoked just-in-time grant(s) closed") }
         if ($failedRevoke) { $jit.Add("$failedRevoke grant(s) could NOT be closed ($revokeErr) - every sweeper tries again") }
+        & $pg 3
         $after = & $readCur
+        & $pg 4
         # 4c: a db_owner no grant added (held before) is never removed - it does not fail the read-back of 'read'
         $preOwner = $after.InOwner -and -not $after.OpenAdded
         # 2.1.110: EXECUTE on eps.SupportPerfStats is read back too - held at troubleshoot / setup (once the schema has it), not at read
@@ -629,6 +703,7 @@ WHEN NOT MATCHED THEN INSERT (Id, Level, AppId, SessionUntil, Applied, ReadUser,
         }
         # gate gate2190a: a WARNING is always its own line - the applied summary is cut at 400 characters and must never swallow it
         foreach ($w in @($jit | Where-Object { "$_" -like 'WARNING*' })) { & $Log $w }
+        & $Log "the signed grant procedure at this install: $sgState (the switch is $(if (Test-EpsSupportSignedGrantOn) { 'on' } else { 'off' }))"
         & $Log "applied: $applied; read back $(if ($ok) { 'ok' } else { 'NOT as wanted' })"
         return $(if ($ok) { 0 } else { 1 })
     } catch { if ($PassTransient -and (Test-EpsSqlTransientError $_)) { throw }; & $Log "failed: $($_.Exception.Message)"; return 1 }

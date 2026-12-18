@@ -30,13 +30,13 @@
     Azure Resource Manager. First a DNS check inside the network: every private name must resolve to its endpoint and
     answer; when not, the install WAITS (exit 10) and prints the exact A records your hub needs, or the blocked
     connections (source subnet -> destination:port) - run the same command again afterwards; it resumes. The image is
-    built by the registry's build pool inside the network; the database is set up by the job caj-eps-dbinit inside the
+    built by the registry's build pool inside the network; the database is set up by the database setup job inside the
     network (never SQL from this machine). At the end a one-time check INSIDE the network proves private DNS, the web
     app and every job queue; only then is the install reported as done. A re-run continues from the first missing step
     and never makes again what Azure already shows complete. What the network blocked is printed at the end
     ("Blocked by the network: ...") for your network admin. The network hand-off list (peering, DNS zones and records, the
     outbound hosts, the check to run) is printed and written to network-hand-off.txt in the state folder, and with
-    -HubVnetId a script for the hub owner (prepare-hub-entrapolicysuite.ps1) next to it.
+    -HubVnetId the hub owner's command (the published hub network script, with your values filled in) in it.
     Outbound from the network the jobs reach graph.microsoft.com, login.microsoftonline.com, outlook.office365.com,
     management.azure.com and invardia.com (default outbound, or allow them on your firewall). The registry's build pool
     runs in the endpoints subnet and needs a way out too (mcr.microsoft.com for the base images, archive.ubuntu.com and security.ubuntu.com on TCP 80 for the
@@ -44,7 +44,7 @@
     makes has default outbound access on; your own subnet needs a NAT gateway, a 0.0.0.0/0 route to your firewall, or
     default outbound access - the install checks it before it creates anything.
     PUBLIC -> PRIVATE: run the same command with -PrivateNetwork on a public install. A Container Apps environment cannot
-    move into a network, so a new one (cae-eps-vnet) is created, the jobs and the web app are re-created in it (same
+    move into a network, so a new one (the network environment) is created, the jobs and the web app are re-created in it (same
     identities, database and queues; the web app gets a new address), the data resources get their private endpoints,
     and only after the inside check is the old environment removed and public access turned off. -WhatIf shows the plan.
 .PARAMETER TenantId
@@ -62,7 +62,8 @@
     The object id of YOUR admin group (Entra security group) to be the Azure SQL server's Entra admin. Without it a new
     server gets the group grp-eps-sql-admins (found, else created). Either way the install adds the database setup job's
     identity id-eps-dbinit to the group and the job does the database work - you need no SQL right. An EXISTING server
-    always keeps the admin it has - a re-run never changes it (a group admin gets id-eps-dbinit added).
+    always keeps the admin it has - a re-run never changes it (a group admin gets id-eps-dbinit added). Setup stops, before
+    it changes anything, when the Invardia Support app has access to the group.
 .PARAMETER RenameJobs
     On an install made before 2.0.55: move the scheduler job and the update job to the standard job names - only when
     you give this switch. Each new job is made from the old one's own settings, proven with one run, and only then is the
@@ -71,7 +72,7 @@
 .PARAMETER ReplaceSqlAdminGroup
     Replace an existing SQL admin group that is NOT role-assignable (framework §4.5 G1 / G3a) - only when you give this
     switch; a run never does it by itself. The old group is renamed '<name>-old' and kept; a new role-assignable
-    grp-eps-sql-admins is made and the old group's members are copied into it. The server's admin moves to the new
+    grp-eps-sql-admins is made and the old group's members are copied into it (never the Invardia Support app). The server's admin moves to the new
     group only when its members have been in it for 24 hours (a managed identity's token keeps its old groups that long)
     - run the install with this switch again after the time it names. Right after the move the database setup job runs;
     if it cannot sign in, the admin is moved back and read back. Plan it first with -WhatIf.
@@ -128,12 +129,13 @@
 .PARAMETER EndpointsSubnetPrefix
     Its range, when the subnet is created. Default in a network the install makes: the second /26.
 .PARAMETER PrivateDnsZonesResourceGroupId
-    The resource group of your central private DNS zones (resource id). Its zones are USED, never created, and nothing
-    is written there; a zone missing there is on the hand-off list. Empty: the zones are made in the install's resource
+    The resource group of your central private DNS zones (resource id). Its zones are USED, never created, changed or
+    linked. The private endpoints of the install add their own address records there when your sign-in may; otherwise the
+    records are on the hand-off list, as is a missing zone. Empty: the zones are made in the install's resource
     group and linked to the network. The web app's own zone always stays in the install's resource group.
 .PARAMETER HubVnetId
     Your hub network (resource id, may be in another subscription). Nothing is written in it unless -PeerToHub or
-    -LinkZonesToHub is given; it makes the hand-off list exact and the hub owner's script possible.
+    -LinkZonesToHub is given; it makes the hand-off list exact and names the hub owner's command (values filled in).
 .PARAMETER InternalRanges
     Your internal address ranges (e.g. 10.0.0.0/8, 192.168.0.0/16) that reach the web app through your hub firewall.
     With -FirewallIp, on a network the install makes, it creates the route table rt-eps on the apps subnet: each range
@@ -189,7 +191,7 @@
       - Rights of the person running it: Owner (the subscription).
       - Rights of the person running it: Global Administrator or Privileged Role Administrator (the tenant).
       - Rights of the person running it: Exchange Administrator (or Global Administrator) for the alert mail sender of a new install (the tenant) - without it that last step is named, not done.
-      - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com, outlook.office365.com (the alert mail sender of a new install), <server>.database.windows.net, ca-eps-web.<environment>.<region>.azurecontainerapps.io (the verify step); private install: login.microsoftonline.com, management.azure.com, graph.microsoft.com and the registry's build-context upload address only - no private name (the DNS check and the database steps run inside your network as jobs, through Azure Resource Manager).
+      - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com, outlook.office365.com (the alert mail sender of a new install), <server>.database.windows.net, the web app's address <web app>.<environment>.<region>.azurecontainerapps.io (the verify step); private install: login.microsoftonline.com, management.azure.com, graph.microsoft.com and the registry's build-context upload address only - no private name (the DNS check and the database steps run inside your network as jobs, through Azure Resource Manager).
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -208,8 +210,8 @@ param(
     # a run by itself (old renamed '<name>-old' and kept, members copied, the admin moved only after 24 h, moved back if
     # the setup job cannot sign in)
     [switch]$ReplaceSqlAdminGroup,
-    # NAMING-PROGRAMME-1: move an older install's scheduler and update jobs to the standard names (caj-eps-engine,
-    # caj-eps-updater) - a step the operator starts once the install's plan is approved; without it the plan is shown only
+    # NAMING-PROGRAMME-1: move an older install's scheduler and update jobs to the standard names (the engine job and
+    # the updater job, as the naming table names them) - a step the operator starts once the install's plan is approved; without it the plan is shown only
     [switch]$RenameJobs,
     # the update ring (framework §3; TEL-01: the heartbeat's Ring; INSTALL-1 point 4: -UpdateRing, ring 3 for a new install -
     # the engine's own default when none is set) - empty = a re-run keeps the install's ring. -Ring is the older name, kept.
@@ -219,7 +221,7 @@ param(
     [ValidateSet('User.ReadWrite.All', 'Device.ReadWrite.All', 'GroupMember.Read.All', 'Organization.Read.All', 'AuditLog.Read.All', 'Policy.Read.All', 'RoleManagement.Read.Directory', 'DeviceManagementManagedDevices.Read.All', 'Application.Read.All', 'Policy.ReadWrite.ConditionalAccess', 'Group.ReadWrite.All', 'AdministrativeUnit.ReadWrite.All', 'Policy.ReadWrite.AuthenticationMethod')][string[]]$ExcludeGraphRole = @(),
     [switch]$Quiet,
     # the Invardia Support app, named by its client id - never found by name (as SI / PIM). It then starts with
-    # -SupportAccess (default troubleshoot: read only; setup: read, plus admin only during an open support session); without it nothing is
+    # -SupportAccess (in the database - default troubleshoot: reads only; setup: reads, and is database admin while a support session is open or a support ticket is active, at most 8 hours at a time); without it nothing is
     # granted at the install. From then on the level your organization sets in the Invardia portal applies.
     [ValidatePattern('^$|^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')][string]$SupportAppId = '',
     [ValidateSet('troubleshoot', 'setup', 'read', 'none')][string]$SupportAccess = 'troubleshoot',
@@ -284,6 +286,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $docUrl = 'https://invardia.com/docs/eps/scripts/Install-EntraPolicySuite'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
 Write-Host "Documentation: $docUrl"
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Install-EntraPolicySuite' -Parameters $PSBoundParameters -Quiet:$Quiet)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-Onboarding', 'EPS-EnginePermissions', 'EPS-Exchange', 'EPS-ExchangeTagRole') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $version = (Get-Content -LiteralPath (Join-Path $sol 'VERSION') -Raw).Trim()
@@ -294,11 +297,14 @@ $script:EpsInstallStartUtc = [datetime]::UtcNow   # DEPLOY-REPORT-1 (b): the sta
 $script:EpsReportInstallId = ''
 $script:EpsStepReport = { param($ev) if ($StepReporter -and $ev -and -not $what) { try { & $StepReporter $ev | Out-Null } catch { Write-Verbose "step reporter failed: $($_.Exception.Message)" } } }
 $script:EpsSubGrant = $null   # SUPPORT-JIT-SUB-GRANT-1: this run's own subscription grant, removed on EVERY way out (Finish)
+$script:EpsSetupRun = $null   # 2.1.146 UPLINK-FIX: the report of a setup run again (Open-EpsSetupReport), sent on every way out
 # SCRIPT-PLUS-PREFILLED-COMMAND (2.1.121, Invardia 2026-12-11): a STOP where another team must act exits 10, the framework code;
 # 2.1.122: 4 (the code before 2.1.121, kept as an alias for ONE release) is no longer a STOP - 10 only
 $script:EpsStopExitCode = 10
 $script:EpsStopExitCodes = @(10)
 function Finish([int]$code, [string]$msg) {
+    # 2.1.146 UPLINK-FIX: a setup run again reports itself through the install's own support link job (started here, not waited for)
+    if ($script:EpsSetupRun) { $rp = $script:EpsSetupRun; $script:EpsSetupRun = $null; $rr = Send-EpsSetupReport -Report $rp -Result $(if ($code -eq 0) { 'completed' } elseif ($code -in $script:EpsStopExitCodes) { 'waiting' } else { 'failed' }); Write-Verbose "setup report: $($rr.Reason)" }
     if ($script:EpsSubGrant) { $rm = Remove-EpsSupportSubscriptionGrant; if ($rm) { $msg = "$msg`n$rm" } }
     if ($msg) { Write-Host $msg -ForegroundColor $(if ($code -in $script:EpsStopExitCodes) { 'Yellow' } elseif ($code) { 'Red' } else { 'Green' }) }
     if ($StepReporter -and -not $what) { & $script:EpsStepReport (ConvertTo-EpsInstallStepEvent -InstallId $script:EpsReportInstallId -StepId 'install' -Title 'Entra Policy Suite install' -State $(if ($code -eq 0) { 'completed' } elseif ($code -in $script:EpsStopExitCodes) { 'waiting' } else { 'failed' }) -Message "$msg") }
@@ -373,6 +379,9 @@ $se = Get-EpsSignInEvent -State ok
 Write-Host "Signed in as $($person.Upn) ($($se.Message))" -ForegroundColor Cyan
 # SUPPORT-JIT-SUB-GRANT-1 (2.1.104): the Support app's own just-in-time Contributor on this subscription, before the first read
 # (a plan with -WhatIf grants nothing); every way out of this script removes it again (Finish)
+# 2.1.138 (Invardia's audit): ONE try from here to the end of the script - its finally removes the grant and reads it back on EVERY way out:
+# an error before the install's own try, "exit", Finish, the end, and Ctrl+C
+try {
 if ($SupportGrantsSubscription -and -not $what) {
     $sg = try { Request-EpsSupportSubscriptionGrant -TenantId "$TenantId" -SubscriptionId "$SubscriptionId" } catch { Finish 2 "$($_.Exception.Message)" }
     Write-Host "The Support app holds Contributor on subscription $SubscriptionId for this run only$(if ($sg.existing) { ' (it held it already - nothing new granted)' }) - removed again at the end of the run." -ForegroundColor Cyan
@@ -444,9 +453,22 @@ elseif ($Edition -eq 'Pro') { Write-Host 'Edition: Entra Policy Suite Pro. After
 # OPT-IN-1: a Community install stays ANONYMOUS - it sends Invardia nothing beyond the nightly "which release" question -
 # unless its user says yes here. A yes claims a Community install key at the update job's first run (the support link's
 # health reports + "update now"). A re-run keeps a yes given before; -ConnectToInvardia no takes it back. Pro / trial: not asked.
+# a person at the keyboard: the only run that is ever asked something
+$interactive = -not $what -and -not $Quiet -and -not $global:EPS_TokenProvider -and -not [Console]::IsInputRedirected -and [Environment]::UserInteractive
+# OWN-RESOURCE-1 (2.1.139): a resource that is there under this install's name but is not proven its own - setup names it, says
+# what it would change, and the person types its NAME once (never a plain yes). A run without a person has neither question: it
+# stops and changes nothing on it.
+if ($interactive) {
+    $ctx.AskTyped = { param([string]$Text, [string]$Name)
+        Write-Host ''; Write-Host $Text -ForegroundColor Yellow
+        Write-Host "To go on, type its name: $Name" -ForegroundColor Yellow
+        Write-Host 'Press Enter to stop. Nothing is then changed on it.'
+        "$(Read-Host 'Name')" }
+    $ctx.AskYes = { param([string]$Text) Write-Host ''; "$(Read-Host "$Text [y/N]")".Trim() -match '^(?i)y(es)?$' }
+}
 if ($ctx.Edition -eq 'community') {
     $ans = $ConnectToInvardia
-    if (-not $ans -and -not $what -and -not $Quiet -and -not $global:EPS_TokenProvider -and -not [Console]::IsInputRedirected -and [Environment]::UserInteractive) {
+    if (-not $ans -and $interactive) {
         Write-Host ''
         Write-Host 'Connect this install to Invardia: health reports + updates on request?' -ForegroundColor Cyan
         Write-Host '  Yes: Invardia gets this install''s health (numbers and states only - never a user, device, tag or name) and can' 
@@ -475,9 +497,15 @@ if (-not $StatePath) {
 }
 $stateFile = Join-Path $StatePath 'state.json'
 if ($netPlan.Private) { $ctx.Network = $netPlan; $ctx.Network.Notes = @(); $ctx.StatePath = $(if ($what) { '' } else { $StatePath }) }
-$completed = @()
+$completed = @(); $ctx.Made = @()
 if (Test-Path -LiteralPath $stateFile) {
     $st = Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json
+    # OWN-RESOURCE-1 (2.1.139): the setup record - 'made' = what setup itself MADE in this resource group. A file from an older
+    # setup has no such list and proves nothing: its finished Key Vault step may have used a vault it only found
+    if ($st.resourceGroup -eq $rgName) {
+        $ctx.Made = @(@($st.made) | Where-Object { "$_" })
+
+    }
     if ($st.resourceGroup -eq $rgName -and $st.version -eq $version) { $completed = @($st.completed) ; if ($completed) { Write-Host "Resuming: $($completed.Count) step(s) already done ($stateFile)" -ForegroundColor Cyan } }
 }
 # -Resume (as SI / PIM): only when an interrupted install of THIS version and resource group is there to continue
@@ -505,6 +533,8 @@ if ($reg.Accepts -eq $false) {
 $pf = Test-EpsInstallPreflight -Ctx $ctx -RgOnly $rgOnly -ResourceGroup $rgName
 foreach ($x in @($pf.Notes)) { if ($x) { Write-Host "Note: $x" -ForegroundColor DarkYellow } }
 if (@($pf.Missing).Count) { Finish 2 ("`nNot ready to install - NOTHING was created. Missing ($(@($pf.Missing).Count)):`n" + ((@($pf.Missing) | ForEach-Object { "  - $_" }) -join "`n") + "`nFix these and run the same command again.") }
+# SQLADMIN-SUPPORT-NEVER-1 (2.1.147): the Invardia Support app never has access to the SQL admin group - checked before anything is made
+try { Assert-EpsSupportNotSqlAdmin -Ctx $ctx } catch { Finish 2 "`n$($_.Exception.Message)" }
 # Installer rule 8 (framework §0, a real install 2026-11-03): every prerequisite of the chosen network options, checked
 # BEFORE anything is created - ALL missing ones in one list, and nothing made (also with -WhatIf, so the plan shows it)
 if ($netPlan.Private) {
@@ -530,16 +560,24 @@ if ($unregistered.Count) {
     if (-not $pw.Ok) { Finish 2 "`nNOTHING was created: $($pw.Why)." }
 }
 New-Item -ItemType Directory -Force -Path $StatePath | Out-Null
+$ctx.Done = @($completed)
+# the setup log: who confirmed a found resource, and when (one JSON line each; kept after the install, unlike the state file)
+$setupLog = Join-Path $StatePath 'setup-log.jsonl'
+$ctx.OnConfirm = { param($Entry) Add-Content -LiteralPath $setupLog -Value ($Entry | ConvertTo-Json -Compress) -Encoding utf8 -ErrorAction Stop }.GetNewClosure()
+$ctx.OnMade = { [ordered]@{ schema = 1; product = 'EntraPolicySuite'; version = $version; resourceGroup = $rgName; completed = @($ctx.Done); made = @($ctx.Made); updatedUtc = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding utf8 }.GetNewClosure()
 $journal = { param($e) & $print $e
     & $script:EpsStepReport (ConvertTo-EpsInstallStepEvent -Event $e -InstallId $script:EpsReportInstallId)   # UPLINK-FIX
-    if ($e.State -eq 'ok') { [ordered]@{ schema = 1; product = 'EntraPolicySuite'; version = $version; resourceGroup = $rgName; completed = @($e.Completed); updatedUtc = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json | Set-Content -LiteralPath $stateFile -Encoding utf8 } }
+    Add-EpsSetupReportStep -Report $script:EpsSetupRun -Event $e
+    if ($e.State -eq 'ok') { $ctx.Done = @($e.Completed); & $ctx.OnMade } }
+# a run with a -StepReporter (the Invardia Support app) reports its steps itself, with its own token
+if (-not $StepReporter) { $script:EpsSetupRun = Open-EpsSetupReport -Ctx $ctx }
 try { [void](Invoke-EpsInstall -Ctx $ctx -Completed $completed -OnStep $journal) }
 catch {
     $m = "$($_.Exception.Message)"
     # found live 2026-10-30: a new subscription may be refused a region ("not accepting new customers")
     $hint = if ($m -match '(?i)Microsoft.Sql/servers.*not accepting creation') { "`nAzure SQL does not take new servers in '$(if ($SqlLocation) { $SqlLocation } else { $Location })' now: run again with -SqlLocation <another region> (e.g. swedencentral) - the steps already done are kept." } elseif ($m -match '(?i)locationineligible|not accepting new customers|SkuNotAvailable|LocationNotAvailableForResourceType') { "`nAzure does not take new resources in '$Location' for this subscription: run again with another -Location (e.g. northeurope, swedencentral) - the steps already done are kept." } else { '' }
     if ($ctx.Network.Private -and -not $ctx.Network.HandoffPath -and (Test-Path -LiteralPath (Join-Path $StatePath 'network-hand-off.txt'))) { $ctx.Network.HandoffPath = Join-Path $StatePath 'network-hand-off.txt' }
-    if ($ctx.Network.HandoffPath) { $hint += "`nThe network hand-off for your network team: $($ctx.Network.HandoffPath)$(if ($ctx.Network.HubScriptPath) { " (and the hub owner's script $($ctx.Network.HubScriptPath))" })" }
+    if ($ctx.Network.HandoffPath) { $hint += "`nThe network hand-off for your network team: $($ctx.Network.HandoffPath)$(if ($ctx.Network.HubVnetId) { " (it names the hub owner's command, values filled in)" })" }
     # IN-VNET-1 point 4: what the in-network jobs found blocked (source -> destination:port), once, at the end - unless the
     # step's own message already carries the list
     $bl = @(Format-EpsBlockedList -Blocked $ctx.Network.Blocked)
@@ -549,7 +587,7 @@ catch {
     # DEPLOY-REPORT-1 (b) (2.1.92): run through an Invardia Support session = its last line is the deploy report's command
     $rmSg = Remove-EpsSupportSubscriptionGrant   # SUPPORT-JIT-SUB-GRANT-1: removed (read back) before the report line names it
     $drl = Get-EpsSupportDeployReportLine -TenantId "$TenantId" -Result stopped -StartedUtc $script:EpsInstallStartUtc -EndedUtc ([datetime]::UtcNow) -ResourceGroup $rgName -Why $m -SupportGrants @($script:EpsSubGrantLines)
-    Finish 1 "`nThe install stopped: $m$hint`nFix the cause and run the same command again - it resumes ($stateFile).$(if ($rmSg) { "`n$rmSg" })$(if ($drl) { "`n$drl" })"
+    Finish 1 "`n$(if ($m -like 'Setup stopped:*') { $m } else { "The install stopped: $m" })$hint`nFix the cause and run the same command again - it resumes ($stateFile).$(if ($rmSg) { "`n$rmSg" })$(if ($drl) { "`n$drl" })"
 }
 if ($ctx.Network.Private) {
     # written again at the end: it then shows the final state (a resumed run may have skipped the step)
@@ -578,3 +616,8 @@ if ($rmSg) { $url += "`n$rmSg" }
 $drl = Get-EpsSupportDeployReportLine -TenantId "$TenantId" -Result succeeded -StartedUtc $script:EpsInstallStartUtc -EndedUtc ([datetime]::UtcNow) -ResourceGroup $rgName -SupportGrants @($script:EpsSubGrantLines)   # DEPLOY-REPORT-1 (b)
 if ($drl) { $url += "`n$drl" }
 Finish 0 "`nEntra Policy Suite $version is installed in $rgName. Every feature that changes your directory is off; switch one on in the settings, preview, then go live.$url"
+} finally {
+    if ($script:EpsSetupRun) { $rp = $script:EpsSetupRun; $script:EpsSetupRun = $null; [void](Send-EpsSetupReport -Report $rp -Result 'failed') }   # stopped by hand (Ctrl+C) or by an error outside the steps
+    # SUPPORT-JIT-SUB-GRANT-1 (2.1.138): whatever ended this run; Finish and the two report lines above have removed it already (then nothing here)
+    if ($script:EpsSubGrant) { $rmLast = Remove-EpsSupportSubscriptionGrant; if ($rmLast) { Write-Host $rmLast -ForegroundColor Yellow } }
+}

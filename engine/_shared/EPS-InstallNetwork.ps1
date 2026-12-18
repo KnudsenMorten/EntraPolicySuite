@@ -21,7 +21,7 @@ $script:EpsRgIdRx = '(?i)^/subscriptions/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 $script:EpsSubnetNameRx = '^[A-Za-z0-9][A-Za-z0-9_.-]{0,78}[A-Za-z0-9_]$'
 # the hosts a private install reaches OUTBOUND (the customer's firewall decides; the installer's help lists them) - 2.1.122
 # walk-through S2: built from the ONE list in EPS-TlsExempt.ps1 (the TLS-exempt hosts, the build's nuget and Ubuntu hosts), never a second list
-$script:EpsOutboundHosts = @($script:EpsTlsExemptHosts) + @('api.nuget.org (the image build)', "$($script:EpsBuildHttpHosts -join ' and ') on TCP 80 (the OS security updates of the image build)")
+$script:EpsOutboundHosts = @($script:EpsTlsExemptHosts) + @('api.nuget.org (the image build)', "$($script:EpsBuildHttpHosts -join ' and ') on TCP 80 (the OS security updates of the image build)", "$(@($script:EpsOptionalTlsHosts.Keys) -join ' and ') (optional: an hourly check by the image update job; updates still work if blocked)")
 
 # ---------------------------------------------------------------- addresses (PURE) ----------------------------------
 function ConvertFrom-EpsCidr {
@@ -359,6 +359,14 @@ function Invoke-EpsNetworkStep {
     if (-not $vnet) {
         if (-not $net.CreateVnet) { throw "the network $vid does not exist (or you cannot read it)" }
         $vnet = Invoke-EpsArm -Method PUT -Path $vid -ApiVersion $api -Body @{ location = $Ctx.Location; tags = @{ product = 'EntraPolicySuite' }; properties = @{ addressSpace = @{ addressPrefixes = @($net.VnetAddressPrefix) } } }
+        Add-EpsMade -Ctx $Ctx -Id $vid
+        if (-not $Ctx.OwnOk) { $Ctx.OwnOk = @{} }; $Ctx.OwnOk[$vid] = @{ Own = $true; Case = 'made'; Why = 'made in this run' }
+    } elseif ($net.CreateVnet) {
+        # OWN-RESOURCE-1 (2.1.139): you asked for a network Entra Policy Suite MAKES, and one of that name is there: it is proven
+        # ours (the mark + the install's own environment in it, or the setup record) before a subnet of it is touched
+        $envN = Invoke-EpsArm -Path "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($Ctx.Names.ResourceGroup)/providers/Microsoft.App/managedEnvironments/$($Ctx.Names.Environment)" -ApiVersion $script:EpsApi.aca -AllowNotFound
+        $used = if ($envN -and "$($envN.properties.vnetConfiguration.infrastructureSubnetId)" -like "$vid/subnets/*") { $Ctx.Names.Environment } else { '' }
+        [void](Confirm-EpsOwnResource -Ctx $Ctx -Resource $vnet -Id $vid -Kind 'network' -UsedBy @($used | Where-Object { $_ }) -Changes "add the subnets $($net.AppsSubnetName) and $($net.EndpointsSubnetName) to it, or change them" -Way 'use your own network with -VnetId, or another name with -VnetName')
     }
     if ("$($vnet.location)" -and "$($vnet.location)".Replace(' ', '').ToLowerInvariant() -ne $Ctx.Location) { throw "the network $($vnet.name) is in '$($vnet.location)', the install in '$($Ctx.Location)' - a private install needs its network in the same region" }
     $space = @(@($vnet.properties.addressSpace.addressPrefixes) | ForEach-Object { ConvertFrom-EpsCidr $_ } | Where-Object { $_ })
@@ -458,10 +466,24 @@ function Get-EpsLinkedZones {
     $out
 }
 
+function Set-EpsOwnZone {
+    # OWN-RESOURCE-1 (2.1.139): a private DNS zone in the install's resource group - MADE when it is not there. One that is there
+    # is never written itself (its tags and settings stay as they are); Entra Policy Suite only adds its own link and records to
+    # it. Returns the note for the hand-off list when the zone is not marked as ours, else nothing.
+    param([Parameter(Mandatory)][string]$ZoneId, [Parameter(Mandatory)]$Ctx)
+    $z = Invoke-EpsArm -Path $ZoneId -ApiVersion $script:EpsNetApi.dns -AllowNotFound
+    if ($z -and "$($z.properties.provisioningState)" -notin 'Failed', 'Canceled') {
+        if ((Get-EpsResourceTag $z 'product') -ne $script:EpsOwnProduct) { return "the private DNS zone $(($ZoneId -split '/')[-1]) was already in $($Ctx.Names.ResourceGroup) and was not made by Entra Policy Suite: the zone is left as it is, only Entra Policy Suite's own link and records are added" }
+        return
+    }
+    $tg = if ($z) { Get-EpsMergedTags -Resource $z -Set @{ product = $script:EpsOwnProduct } } else { @{ product = $script:EpsOwnProduct } }
+    [void](Invoke-EpsArm -Method PUT -Path $ZoneId -ApiVersion $script:EpsNetApi.dns -Body @{ location = 'global'; tags = $tg })
+}
+
 function Invoke-EpsDnsZonesStep {
     <#
-      The privatelink zones. With -PrivateDnsZonesResourceGroupId: the customer's central zones are USED and nothing is
-      written there (a missing zone or a missing link to the spoke goes on the hand-off list); no spoke-local zone of the
+      The privatelink zones. With -PrivateDnsZonesResourceGroupId: the customer's central zones are USED, never made, changed
+      or linked by this step (the private endpoints' zone groups add their own A records there later; a missing zone or a missing link to the spoke goes on the hand-off list); no spoke-local zone of the
       same name is made. Without it: a zone the spoke already links is reused, any other is made in EPS's resource group
       and linked to the spoke. Ambiguous (the spoke links a same-name zone from elsewhere AND central zones are given):
       refused - the names would resolve from two places.
@@ -486,7 +508,7 @@ function Invoke-EpsDnsZonesStep {
         }
         if ($other) { $net.ZoneIds[$z] = $other; $net.ZoneSource[$z] = 'reused'; continue }
         $zid = "$rg/providers/Microsoft.Network/privateDnsZones/$z"
-        [void](Invoke-EpsArm -Method PUT -Path $zid -ApiVersion $api -Body @{ location = 'global'; tags = @{ product = 'EntraPolicySuite' } })
+        $net.Notes += @(Set-EpsOwnZone -ZoneId $zid -Ctx $Ctx)
         [void](Set-EpsZoneLink -ZoneId $zid -VnetId $vid -Ctx $Ctx)   # ZONE-LINK-REUSE-1: a link to the spoke under another name is reused
         $net.ZoneIds[$z] = $zid; $net.ZoneSource[$z] = 'eps'
     }
@@ -498,6 +520,7 @@ function Invoke-EpsPrivateEndpointStep {
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Key)
     $net = $Ctx.Network; Read-EpsNetworkFacts -Ctx $Ctx
     $s = @(Get-EpsPrivateEndpointSpecs -Ctx $Ctx | Where-Object { $_.Key -eq $Key })[0]
+    if ("$($s.Target)" -like '*/Microsoft.KeyVault/vaults/*') { [void](Confirm-EpsOwnVault -Ctx $Ctx) }   # OWN-RESOURCE-1: endpoint and DNS only for our own vault
     $pe = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($Ctx.Names.ResourceGroup)/providers/Microsoft.Network/privateEndpoints/$($s.Name)"
     [void](Invoke-EpsArm -Method PUT -Path $pe -ApiVersion $script:EpsNetApi.net -Body @{ location = $Ctx.Location; tags = @{ product = 'EntraPolicySuite' }
         properties = @{ subnet = @{ id = $net.EndpointsSubnetId }; privateLinkServiceConnections = @(@{ name = $s.Name; properties = @{ privateLinkServiceId = $s.Target; groupIds = @($s.GroupId) } }) } })
@@ -541,8 +564,13 @@ function Invoke-EpsEnvironmentDnsStep {
     if (-not $net.EnvDomain -or -not $net.EnvStaticIp) { throw "the environment $($Ctx.Names.Environment) reports no default domain / static address yet" }
     $api = $script:EpsNetApi.dns
     $zid = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($Ctx.Names.ResourceGroup)/providers/Microsoft.Network/privateDnsZones/$($net.EnvDomain)"
-    [void](Invoke-EpsArm -Method PUT -Path $zid -ApiVersion $api -Body @{ location = 'global'; tags = @{ product = 'EntraPolicySuite' } })
-    foreach ($r in '@', '*', '*.internal') { [void](Invoke-EpsArm -Method PUT -Path "$zid/A/$r" -ApiVersion $api -Body @{ properties = @{ ttl = 300; aRecords = @(@{ ipv4Address = $net.EnvStaticIp }) } }) }
+    $net.Notes += @(Set-EpsOwnZone -ZoneId $zid -Ctx $Ctx)
+    foreach ($r in '@', '*', '*.internal') {
+        $cur = Invoke-EpsArm -Path "$zid/A/$r" -ApiVersion $api -AllowNotFound
+        $ips = @(@($cur.properties.aRecords) | Where-Object { $_ } | ForEach-Object { "$($_.ipv4Address)" })
+        if (($ips -join ',') -eq "$($net.EnvStaticIp)") { continue }
+        [void](Invoke-EpsArm -Method PUT -Path "$zid/A/$r" -ApiVersion $api -Body @{ properties = @{ ttl = 300; aRecords = @(@{ ipv4Address = $net.EnvStaticIp }) } })
+    }
     $vid = Get-EpsSpokeVnetId $Ctx
     # ZONE-LINK-REUSE-1 (a private install, 2026-12-09): this zone already linked to the spoke under an older name is reused
     [void](Set-EpsZoneLink -ZoneId $zid -VnetId $vid -Ctx $Ctx)
@@ -564,7 +592,7 @@ function Find-EpsHubPeering {
 
 function Invoke-EpsHubStep {
     <#
-      Optional, both off by default (the hub owner does them, or runs the generated prepare-hub script). -PeerToHub: both
+      Optional, both off by default (the hub owner does them, or runs the published hub script the hand-off names, values filled in). -PeerToHub: both
       sides of the peering, only when Azure says you may write both (read BEFORE any change); never half a peering - when
       the second side fails, the first is deleted again. -LinkZonesToHub: EPS's own zones linked to the hub (the
       customer's central zones are never touched). Whatever is not done goes on the hand-off list. @{ Peering; Links }
@@ -638,7 +666,8 @@ function Get-EpsNetworkHandoff {
     else {
         $pn = Get-EpsPeeringNames -SpokeVnetId $spoke -HubVnetId $net.HubVnetId
         $L.Add("   To do ($($net.Hub.Peering)): '$($pn.Hub)' on $($net.HubVnetId) -> the spoke, and '$($pn.Spoke)' on the spoke -> the hub;")
-        $L.Add('   allow virtual network access and forwarded traffic, no gateway transit, no remote gateways. prepare-hub-entrapolicysuite.ps1 does it.')
+        $L.Add('   allow virtual network access and forwarded traffic, no gateway transit, no remote gateways. The hub owner runs (the plan first; the same line with -Apply makes it):')
+        foreach ($hl in @(Get-EpsHubCommandLines -Ctx $Ctx)) { $L.Add("     $hl") }
     }
     $L.Add('')
     $L.Add('2. DNS: these names must resolve to these addresses wherever the install, the hybrid worker or your browser resolves them')
@@ -680,87 +709,44 @@ function Get-EpsNetworkHandoff {
     @($L)
 }
 
-function New-EpsHubPrepareScript {
-    <#
-      The script the hub owner runs (PIM's New-PimHubPrepareScript, copied): ONE self-contained file, PowerShell 7, a
-      browser sign-in as the hub owner, no module, no other file. Without -Apply it prints its plan. With -Apply: the hub
-      side of the peering (and the spoke side when that account may write it), EPS's zones linked to the hub, and - when
-      the installing person's object id is baked in - Network Contributor for them on the hub (so a re-run of the
-      install with -PeerToHub / -LinkZonesToHub can finish). It never deletes anything; running it twice is safe.
-      Returns @{ FileName; Text }.
-    #>
-    param([Parameter(Mandatory)]$Ctx)
-    $net = $Ctx.Network; $spoke = Get-EpsSpokeVnetId $Ctx; $hub = $net.HubVnetId
-    if (-not $hub) { throw 'no -HubVnetId: there is no hub to prepare' }
+# 2.1.142 SCRIPT-PLUS-PREFILLED-COMMAND (framework §12.19): the hub owner's step is ONE published script, the same file for every
+# customer (tools/setup/<name>.ps1, at invardia.com/support/eps/<name>.ps1) - the install no longer writes a per-customer
+# script with the ids baked in (New-EpsHubPrepareScript, retired). The install prints the command with the values filled in.
+# THE NAME IS HERE ONLY (the owner decides it; a switch is this line + the file's name - Test-EpsCommandWizard keeps them equal):
+$script:EpsHubScriptName = 'Initialize-EpsHubNetwork'
+
+function Get-EpsHubNetworkPlan {
+    <# PURE. The hub owner's plan from the script's parameters (the same names the install uses): @{ Ok; Reason; Spoke; Hub;
+       HubPeering; SpokePeering; Zones; LinkName; Who; Lines }. A value that is not a resource id of the right kind = not Ok. #>
+    param([string]$SpokeVnetId, [string]$HubVnetId, [string[]]$ZoneId = @(), [string]$InstallerObjectId = '')
+    $spoke = "$SpokeVnetId".Trim().TrimEnd('/'); $hub = "$HubVnetId".Trim().TrimEnd('/')
+    $zoneRx = '(?i)^/subscriptions/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/resourceGroups/[^/]+/providers/Microsoft\.Network/privateDnsZones/[^/]+$'
+    if ($spoke -notmatch $script:EpsVnetIdRx) { return @{ Ok = $false; Reason = "-SpokeVnetId is not a virtual network's resource id ('$spoke')" } }
+    if ($hub -notmatch $script:EpsVnetIdRx) { return @{ Ok = $false; Reason = "-HubVnetId is not a virtual network's resource id ('$hub')" } }
+    if ($spoke -ieq $hub) { return @{ Ok = $false; Reason = 'the spoke and the hub are the same network' } }
+    $zones = @($ZoneId | ForEach-Object { "$_".Trim().TrimEnd('/') } | Where-Object { $_ } | Sort-Object -Unique)
+    $bad = @($zones | Where-Object { $_ -notmatch $zoneRx }); if ($bad.Count) { return @{ Ok = $false; Reason = "-ZoneId is not a private DNS zone's resource id ('$($bad[0])')" } }
+    $who = "$InstallerObjectId".Trim(); if ($who -and $who -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { return @{ Ok = $false; Reason = "-InstallerObjectId is not an object id ('$who')" } }
     $pn = Get-EpsPeeringNames -SpokeVnetId $spoke -HubVnetId $hub
-    $zones = @(@($net.ZoneIds.Keys | Where-Object { $net.ZoneSource[$_] -eq 'eps' } | ForEach-Object { $net.ZoneIds[$_] }) + @($net.EnvZoneId) | Where-Object { $_ })
-    foreach ($v in @($spoke, $hub) + $zones) { if ("$v" -match "['`"``\r\n]") { throw "a value contains a quote or a line break: '$v'" } }
-    $oid = if ("$($Ctx.Person.PrincipalType)" -in '', 'User' -and "$($Ctx.Person.ObjectId)" -match '^[0-9a-fA-F-]{36}$') { "$($Ctx.Person.ObjectId)" } else { '' }
-    # the browser sign-in, exactly as the loaded EPS-SignIn.ps1 defines it (one source; the file carries a copy)
-    $fns = foreach ($f in 'Test-EpsCloudShell', 'ConvertFrom-EpsJwt', 'Save-EpsToken', 'Get-EpsInteractiveToken') {
-        $c = Get-Command -Name $f -CommandType Function -ErrorAction SilentlyContinue
-        if (-not $c) { throw "the sign-in helper $f is not loaded - the hub script would not be complete" }
-        $fd = $c.ScriptBlock.Ast; if ($fd -isnot [System.Management.Automation.Language.FunctionDefinitionAst]) { $fd = $fd.Parent }
-        ($fd.Extent.Text -replace "`r`n", "`n")
-    }
-    $L = [System.Collections.Generic.List[string]]::new()
-    $L.Add('<#'); $L.Add('.SYNOPSIS')
-    $L.Add("    Entra Policy Suite - PREPARE THE HUB NETWORK for the spoke $(($spoke -split '/')[-1]). Generated $([datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm')) UTC by the Entra Policy Suite install.")
-    $L.Add('.DESCRIPTION')
-    $L.Add('    Run it as the owner of the hub network: PowerShell 7 on any machine, a browser sign-in, no Azure CLI, no module, no')
-    $L.Add('    other file. Without -Apply it only shows what it would do. It never deletes anything; running it twice is safe.')
-    $L.Add("      1. the peering '$($pn.Hub)' on the hub -> the spoke (and '$($pn.Spoke)' on the spoke -> the hub when you may write the spoke)")
-    foreach ($z in $zones) { $L.Add("      -  links the private DNS zone $(($z -split '/')[-1]) to the hub") }
-    if ($oid) { $L.Add("      2. Network Contributor on the hub for the person who installs Entra Policy Suite ($oid), so the install can finish its side") }
-    $L.Add('      3. shows the state of both sides of the peering.')
-    $L.Add('.PARAMETER Apply'); $L.Add('    Make the changes. Without it the script prints its plan and changes nothing.')
-    $L.Add('.NOTES')
-    $L.Add('    Needs: Network Contributor (or Owner) on the hub network; Private DNS Zone Contributor on the zones above to link them;')
-    $L.Add('    Owner or User Access Administrator on the hub network for step 2. Reaches login.microsoftonline.com and management.azure.com.')
-    $L.Add('#>')
-    $L.Add('#Requires -Version 7.0')
-    $L.Add('[CmdletBinding()] param([switch]$Apply)')
-    $L.Add('$ErrorActionPreference = ''Stop''')
-    $L.Add("`$HubId = '$hub'"); $L.Add("`$SpokeId = '$spoke'"); $L.Add("`$HubPeering = '$($pn.Hub)'"); $L.Add("`$SpokePeering = '$($pn.Spoke)'")
-    $L.Add("`$Zones = @($(($zones | ForEach-Object { "'$_'" }) -join ', '))"); $L.Add("`$Who = '$oid'"); $L.Add("`$TenantId = '$($Ctx.TenantId)'")
-    $L.Add("`$LinkName = '$(Get-EpsZoneLinkName -VnetId $hub)'")
-    $L.Add('$script:EpsCliClientId = ''04b07795-8ddb-461a-bbee-02f9e1bf7b46''   # Microsoft Azure CLI public client, over REST (the CLI itself is not used)')
-    foreach ($f in $fns) { $L.Add($f) }
-    $L.Add(@'
-function Arm([string]$Method, [string]$Path, [string]$Api, $Body) {
-    $h = @{ Authorization = "Bearer $(Get-EpsInteractiveToken -Resource 'https://management.azure.com' -TenantId $TenantId)" }
-    $a = @{ Method = $Method; Uri = "https://management.azure.com$($Path)?api-version=$Api"; Headers = $h; SkipHttpErrorCheck = $true; StatusCodeVariable = 'sc' }
-    if ($null -ne $Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes(($Body | ConvertTo-Json -Depth 20)); $a.ContentType = 'application/json; charset=utf-8' }   # MAIL-UTF8-1: UTF-8 bytes, charset=utf-8
-    $r = Invoke-RestMethod @a
-    if ($sc -eq 404 -and $Method -eq 'GET') { return $null }
-    if ($sc -ge 400) { throw "$Method $Path -> $sc $($r | ConvertTo-Json -Depth 5 -Compress)" }
-    $r
-}
-$peer = { param($remote) @{ properties = @{ remoteVirtualNetwork = @{ id = $remote }; allowVirtualNetworkAccess = $true; allowForwardedTraffic = $true; allowGatewayTransit = $false; useRemoteGateways = $false } } }
-Write-Host "Hub:   $HubId"; Write-Host "Spoke: $SpokeId"
-Write-Host "Plan:  peering $HubPeering on the hub; $SpokePeering on the spoke if you may; $($Zones.Count) zone link(s) to the hub$(if ($Who) { "; Network Contributor on the hub for $Who" })"
-if (-not $Apply) { Write-Host 'Nothing changed. Run again with -Apply.' -ForegroundColor Yellow; return }
-[void](Arm PUT "$HubId/virtualNetworkPeerings/$HubPeering" '2023-09-01' (& $peer $SpokeId))
-try { [void](Arm PUT "$SpokeId/virtualNetworkPeerings/$SpokePeering" '2023-09-01' (& $peer $HubId)) } catch { Write-Host "The spoke side is left to the Entra Policy Suite install (-PeerToHub): $($_.Exception.Message)" -ForegroundColor Yellow }
-foreach ($z in $Zones) {
-    # a zone already linked to the hub under any name is kept (Azure allows one link per network per zone)
-    $have = @(@((Arm GET "$z/virtualNetworkLinks" '2020-06-01').value) | Where-Object { $_ -and "$($_.properties.virtualNetwork.id)".TrimEnd('/') -ieq $HubId.TrimEnd('/') })
-    if ($have.Count) { Write-Host "Zone $(($z -split '/')[-1]) is already linked to the hub ($($have[0].name)) - kept"; continue }
-    [void](Arm PUT "$z/virtualNetworkLinks/$LinkName" '2020-06-01' @{ location = 'global'; properties = @{ virtualNetwork = @{ id = $HubId }; registrationEnabled = $false } })
-}
-if ($Who) {
-    $role = "/subscriptions/$(($HubId -split '/')[2])/providers/Microsoft.Authorization/roleDefinitions/4d97b98b-1d4f-4787-a291-c67834d212e7"
-    $name = [guid]::new([Security.Cryptography.MD5]::HashData([Text.Encoding]::UTF8.GetBytes("$HubId|$Who".ToLowerInvariant())))
-    try { [void](Arm PUT "$HubId/providers/Microsoft.Authorization/roleAssignments/$name" '2022-04-01' @{ properties = @{ roleDefinitionId = $role; principalId = $Who; principalType = 'User' } }) } catch { if ("$_" -notmatch 'RoleAssignmentExists|409') { throw } }
-}
-$a = Arm GET "$HubId/virtualNetworkPeerings/$HubPeering" '2023-09-01'; $b = Arm GET "$SpokeId/virtualNetworkPeerings/$SpokePeering" '2023-09-01'
-Write-Host "Hub side: $($a.properties.peeringState); spoke side: $(if ($b) { $b.properties.peeringState } else { 'not made yet (the install makes it)' })" -ForegroundColor Cyan
-'@)
-    @{ FileName = 'prepare-hub-entrapolicysuite.ps1'; Text = (($L -join "`n").TrimEnd("`n") + "`n") }
+    $lines = @("peering '$($pn.Hub)' on the hub to the spoke, and '$($pn.Spoke)' on the spoke to the hub if you may write the spoke")
+    $lines += @(foreach ($z in $zones) { "link the private DNS zone $(($z -split '/')[-1]) to the hub (kept when it is already linked)" })
+    if ($who) { $lines += "Network Contributor on the hub for the person who installs Entra Policy Suite ($who)" }
+    @{ Ok = $true; Reason = ''; Spoke = $spoke; Hub = $hub; HubPeering = $pn.Hub; SpokePeering = $pn.Spoke; Zones = $zones; LinkName = (Get-EpsZoneLinkName -VnetId $hub); Who = $who; Lines = @($lines) }
 }
 
+function Get-EpsHubCommandLines {
+    <# The hub owner's command with THIS install's values filled in (framework §12.19 / SECURITY-PACK-1's two lines): line 1
+       downloads the published script, line 2 runs it (the plan; the same line with -Apply makes the changes). @(line1, line2) #>
+    param([Parameter(Mandatory)]$Ctx)
+    $net = $Ctx.Network; $spoke = Get-EpsSpokeVnetId $Ctx
+    $zones = @(@($net.ZoneIds.Keys | Where-Object { $net.ZoneSource[$_] -eq 'eps' } | ForEach-Object { $net.ZoneIds[$_] }) + @($net.EnvZoneId) | Where-Object { $_ })
+    $who = if ("$($Ctx.Person.PrincipalType)" -in '', 'User' -and "$($Ctx.Person.ObjectId)" -match '^[0-9a-fA-F-]{36}$') { "$($Ctx.Person.ObjectId)" } else { '' }
+    $n = $script:EpsHubScriptName
+    $run = ".\$n.ps1 -SpokeVnetId $spoke -HubVnetId $($net.HubVnetId)$(if ($zones.Count) { " -ZoneId $($zones -join ',')" })$(if ($who) { " -InstallerObjectId $who" }) -TenantId $($Ctx.TenantId)"
+    @("Invoke-WebRequest https://invardia.com/support/eps/$n.ps1 -OutFile $n.ps1", $run)
+}
 function Invoke-EpsHandoffStep {
-    # the hand-off list on screen and in <state folder>/network-hand-off.txt; with a hub, the hub owner's script next to it
+    # the hand-off list on screen and in <state folder>/network-hand-off.txt; with a hub it names the hub owner's command (2.1.142: no per-customer script)
     param([Parameter(Mandatory)]$Ctx)
     $net = $Ctx.Network; Read-EpsNetworkFacts -Ctx $Ctx
     $lines = Get-EpsNetworkHandoff -Ctx $Ctx
@@ -769,11 +755,7 @@ function Invoke-EpsHandoffStep {
         New-Item -ItemType Directory -Force -Path $Ctx.StatePath | Out-Null
         $net.HandoffPath = Join-Path $Ctx.StatePath 'network-hand-off.txt'
         Set-Content -LiteralPath $net.HandoffPath -Value $net.HandoffText -Encoding utf8
-        if ($net.HubVnetId) {
-            $h = New-EpsHubPrepareScript -Ctx $Ctx
-            $net.HubScriptPath = Join-Path $Ctx.StatePath $h.FileName
-            [IO.File]::WriteAllText($net.HubScriptPath, $h.Text, [Text.UTF8Encoding]::new($false))
-        }
+
     }
 }
 
@@ -1406,12 +1388,23 @@ function Invoke-EpsAgentPoolStep {
             Start-Sleep -Seconds $poll; $have = Invoke-EpsArm -Path $p -ApiVersion $script:EpsNetApi.acrPool -AllowNotFound }
         if ($have -and "$($have.properties.provisioningState)" -eq 'Deleting') { throw "the registry's build pool $($Ctx.Names.AgentPool) is still being deleted after $($script:EpsBuildPool.WaitMinutes) min - run the install again; it finishes making the pool again" } }
     $tierWrong = $have -and "$($have.properties.tier)" -ne $script:EpsBuildPool.Tier; $sw = $null
+    # POOL-SHARED (shared image-update 0.2.21 rule, Invardia 2026-12-15): a WORKING pool (not Failed / Canceled) is deleted or
+    # made again (both drop its count) only when no ACR run on it is queued or running - the image update job builds on it
+    # too; a run list that cannot be read = nothing changed, the run stops with "run again later, it resumes"
+    $subnetWrong = $have -and "$($have.properties.virtualNetworkSubnetResourceId)" -ne $Ctx.Network.EndpointsSubnetId
+    if (($tierWrong -or $subnetWrong) -and "$($have.properties.provisioningState)" -notin 'Failed', 'Canceled') {
+        $regIdP = $p -replace '/agentPools/[^/]+$', ''
+        $act = Get-EpsBuildPoolActiveRuns -RegistryId $regIdP -PoolName $Ctx.Names.AgentPool
+        if ($null -eq $act) { throw "the registry's build pool $($Ctx.Names.AgentPool) must be made again, but the registry's build runs could not be read - nothing changed; run the install again later, it resumes here" }
+        if (@($act).Count) { throw "the registry's build pool $($Ctx.Names.AgentPool) must be made again, but $(@($act).Count) build run(s) are queued or running on it ($(@($act | Select-Object -First 3) -join ', ')) - nothing changed; run the install again when they are done, it resumes here" }
+    }
     if ($tierWrong -and "$($have.properties.provisioningState)" -notin 'Failed', 'Canceled') { [void](Invoke-EpsArm -Method DELETE -Path $p -ApiVersion $script:EpsNetApi.acrPool -PollSeconds ($Ctx.PollSeconds ?? 10) -WaitSeconds ($script:EpsBuildPool.WaitMinutes * 60)) }
     if (-not $have -or $tierWrong -or "$($have.properties.virtualNetworkSubnetResourceId)" -ne $Ctx.Network.EndpointsSubnetId -or "$($have.properties.provisioningState)" -in 'Failed', 'Canceled') {
         # framework 11g update: Azure refuses to CREATE a pool at count 0 (AgentPoolInvalidCount) - made at 1, then set to
-        # 0 below (PATCH, read back) once it is Succeeded
+        # 0 below (PATCH, read back) once it is Succeeded. POOL-SHARED: the 1 is EPS's own raise - recorded on the pool (MarkerTag)
         $sw = [Diagnostics.Stopwatch]::StartNew()
-        try { $have = Invoke-EpsArm -Method PUT -Path $p -ApiVersion $script:EpsNetApi.acrPool -Body @{ location = $Ctx.Location; tags = @{ product = 'EntraPolicySuite' }; properties = @{ count = $script:EpsBuildPool.CreateCount; tier = $script:EpsBuildPool.Tier; os = 'Linux'; virtualNetworkSubnetResourceId = $Ctx.Network.EndpointsSubnetId } } -WaitSeconds ([int]$script:EpsBuildPool.CreateWaitMinutes * 60) -PollSeconds ($Ctx.PollSeconds ?? 10) }
+        $mk = "$($script:EpsBuildPool.CreateCount)|$([datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))Z"
+        try { $have = Invoke-EpsArm -Method PUT -Path $p -ApiVersion $script:EpsNetApi.acrPool -Body @{ location = $Ctx.Location; tags = @{ product = 'EntraPolicySuite'; ($script:EpsBuildPool.MarkerTag) = $mk }; properties = @{ count = $script:EpsBuildPool.CreateCount; tier = $script:EpsBuildPool.Tier; os = 'Linux'; virtualNetworkSubnetResourceId = $Ctx.Network.EndpointsSubnetId } } -WaitSeconds ([int]$script:EpsBuildPool.CreateWaitMinutes * 60) -PollSeconds ($Ctx.PollSeconds ?? 10) }
         catch {
             if ("$($_.Exception.Message)" -notmatch 'still running after') { throw }
             throw "the registry's build pool $($Ctx.Names.AgentPool) is still being made by Azure (after $([int]$sw.Elapsed.TotalMinutes) min; it can take more than 30 minutes) - run the install again later, it resumes here"
@@ -1424,9 +1417,12 @@ function Invoke-EpsAgentPoolStep {
     while ("$($have.properties.provisioningState)" -notin 'Succeeded', 'Failed', 'Canceled' -and $sw.Elapsed.TotalMinutes -lt [int]$script:EpsBuildPool.CreateWaitMinutes -and $n++ -lt 1000) { Start-Sleep -Seconds ($Ctx.PollSeconds ?? 10); $have = Invoke-EpsArm -Path $p -ApiVersion $script:EpsNetApi.acrPool }
     if ("$($have.properties.provisioningState)" -notin 'Succeeded', 'Failed', 'Canceled') { throw "the registry's build pool $($Ctx.Names.AgentPool) is still being made by Azure ('$($have.properties.provisioningState)' after $([int]$sw.Elapsed.TotalMinutes) min; it can take more than 30 minutes) - run the install again later, it resumes here" }
     if ("$($have.properties.provisioningState)" -ne 'Succeeded') { throw "the registry's build pool $($Ctx.Names.AgentPool) is '$($have.properties.provisioningState)' - without it the image cannot be built in a private registry" }
-    # idle between builds: a pool found running (an earlier run stopped part way) is set back to 0, read back
-    if ([int]$have.properties.count -ne $script:EpsBuildPool.IdleCount) { [void](Set-EpsBuildPoolCount -PoolPath $p -Count $script:EpsBuildPool.IdleCount -PollSeconds ($Ctx.PollSeconds ?? 10)) }
-    @{ Note = "the build pool $($Ctx.Names.AgentPool) ($($script:EpsBuildPool.Tier), 0 instances between builds) in $($Ctx.Network.EndpointsSubnetName); its way out: $($out.Path)" }
+    # idle between builds: a pool EPS raised (made at 1 above, or an earlier EPS run stopped part way - its marker) is set back
+    # to 0, read back - POOL-SHARED: only while it still reads what EPS set and no run on it is queued or running; a pool
+    # someone else raised (the image update job) is left as it is
+    $down = Invoke-EpsBuildPoolDown -PoolPath $p -PollSeconds ($Ctx.PollSeconds ?? 10)
+    if (-not $down.Ok) { Write-Warning $down.Reason }
+    @{ Note = "the build pool $($Ctx.Names.AgentPool) ($($script:EpsBuildPool.Tier), 0 instances between builds) in $($Ctx.Network.EndpointsSubnetName); its way out: $($out.Path)$(if (-not $down.Ok -or "$($down.Reason)" -match 'left as it is') { " ($($down.Reason))" })" }
 }
 
 function Get-EpsInsideCheckScript {
@@ -1589,6 +1585,11 @@ function Invoke-EpsRetireOldEnvStep {
         if ($r -and "$($r.properties.environmentId)" -eq $oldId) { $j }
     })
     if ($still) { throw "still in the old environment $($n.PublicEnvironment): $($still -join ', ') - not removed" }
+    if ((Get-EpsResourceTag $old 'product') -ne $script:EpsOwnProduct) {
+        # OWN-RESOURCE-1 (2.1.139): left and said - an environment that is not marked as ours is never deleted
+        Write-Host "  note     the environment $($n.PublicEnvironment) does not carry Entra Policy Suite's mark: it is left as it is (nothing of Entra Policy Suite runs in it any more)" -ForegroundColor Yellow
+        return @{ Retired = $false; Left = $true }
+    }
     $dom = "$($old.properties.defaultDomain)".ToLowerInvariant()
     if ($dom -and $Ctx.Web.AppObjectId) {
         $reg = Invoke-EpsGraph -Path "v1.0/applications/$($Ctx.Web.AppObjectId)?`$select=web"
@@ -1608,7 +1609,10 @@ function Remove-EpsAppInOtherEnvironment {
     param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$EnvironmentId)
     $api = if ($Path -like '*/jobs/*') { $script:EpsApi.acajob } else { $script:EpsApi.aca }
     $r = Invoke-EpsArm -Path $Path -ApiVersion $api -AllowNotFound
-    if ($r -and "$($r.properties.environmentId)" -and "$($r.properties.environmentId)" -ne $EnvironmentId) { [void](Invoke-EpsArm -Method DELETE -Path $Path -ApiVersion $api -AllowNotFound); return $true }
+    if ($r -and "$($r.properties.environmentId)" -and "$($r.properties.environmentId)" -ne $EnvironmentId) {
+        # OWN-RESOURCE-1 (2.1.139): only our own is ever deleted
+        if (-not (Test-EpsOwnApp -App $r)) { throw "$(($Path -split '/')[-1]) $($script:EpsOwnStopText) (no product tag), and it runs in another environment: it is not deleted. Rename or remove it, or use another resource group, then run setup again." }
+        [void](Invoke-EpsArm -Method DELETE -Path $Path -ApiVersion $api -AllowNotFound); return $true }
     $false
 }
 
@@ -1621,13 +1625,13 @@ function Test-EpsPrivateInstallStep {
     switch ($Id) {
         'network' {
             if ($net.CreateVnet -and -not (& $has $vid $script:EpsNetApi.net)) { return @{ Action = 'create'; Detail = "$($net.VnetName) $($net.VnetAddressPrefix): $($net.AppsSubnetName) $($net.AppsSubnetPrefix) (delegated to Microsoft.App/environments), $($net.EndpointsSubnetName) $($net.EndpointsSubnetPrefix)" } }
-            return @{ Action = 'update'; Detail = "$vid - a missing subnet is created, an empty apps subnet delegated; nothing else changes" }
+            return @{ Action = 'update'; Detail = "$vid - a missing subnet is created, an empty apps subnet delegated; nothing else changes$(if ($net.CreateVnet) { "; if it is not proven to be Entra Policy Suite's own, you type its name once (an unattended run stops)" })" }
         }
-        'dnszones' { return @{ Action = 'run'; Detail = $(if ($net.ZonesRgId) { "use the zones in $($net.ZonesRgId) (nothing is written there): $($script:EpsPrivateZones.Values -join ', ')" } else { "$($script:EpsPrivateZones.Values -join ', ') in $($n.ResourceGroup), linked to the spoke (a zone the spoke already links is reused)" }) } }
+        'dnszones' { return @{ Action = 'run'; Detail = $(if ($net.ZonesRgId) { "use the zones in $($net.ZonesRgId) (no zone or link is made there; the private endpoints add their own address records when your sign-in may): $($script:EpsPrivateZones.Values -join ', ')" } else { "$($script:EpsPrivateZones.Values -join ', ') in $($n.ResourceGroup), linked to the spoke (a zone the spoke already links is reused)" }) } }
         'registry' { if (& $has "$rg/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)" $script:EpsApi.acr) { return @{ Action = 'update'; Detail = "$($n.Registry) -> Premium (AcrPull checked; public access closed by the lockdown step)" } }; return @{ Action = 'create'; Detail = "$($n.Registry) (Premium, public access off, no exception)" } }
         'sql' { if (& $has "$rg/providers/Microsoft.Sql/servers/$($n.SqlServer)/databases/$($n.Database)" $script:EpsApi.sql) { return @{ Action = 'exists'; Detail = "$($n.SqlServer)/$($n.Database) (public access closed by the lockdown step)" } }; return @{ Action = 'create'; Detail = "$($n.SqlServer) (Entra-only, public access off, no firewall rule) + $($n.Database) (S0)" } }
         'queues' { if (& $has "$rg/providers/Microsoft.Storage/storageAccounts/$($n.Storage)" $script:EpsApi.st) { return @{ Action = 'update'; Detail = "$($n.Storage) (queues + who may send / read checked; public access closed by the lockdown step)" } }; return @{ Action = 'create'; Detail = "$($n.Storage) (no shared key, public access off) + one queue per work job" } }
-        'keyvault' { if (& $has "$rg/providers/Microsoft.KeyVault/vaults/$($n.KeyVault)" $script:EpsWeb.KvApi) { return @{ Action = 'exists'; Detail = "$($n.KeyVault) (key checked; public access closed by the lockdown step)" } }; return @{ Action = 'create'; Detail = "$($n.KeyVault) (Standard, RBAC, purge protection, public access off) + RSA key $($script:EpsWeb.KeyName)" } }
+        'keyvault' { if (& $has "$rg/providers/Microsoft.KeyVault/vaults/$($n.KeyVault)" $script:EpsWeb.KvApi) { return @{ Action = 'exists'; Detail = "$($n.KeyVault) (key checked; public access closed by the lockdown step)$(Get-EpsVaultPlanText -Ctx $Ctx)" } }; return @{ Action = 'create'; Detail = "$($n.KeyVault) (Standard, RBAC, purge protection, public access off) + RSA key $($script:EpsWeb.KeyName)" } }
         { $_ -in 'registryendpoint', 'sqlendpoint', 'queueendpoint', 'keyvaultendpoint' } {
             $s = @(Get-EpsPrivateEndpointSpecs -Ctx $Ctx | Where-Object { $_.Step -eq $Id })[0]
             return @{ Action = $(if (& $has "$rg/providers/Microsoft.Network/privateEndpoints/$($s.Name)" $script:EpsNetApi.net) { 'update' } else { 'create' }); Detail = "$($s.Name) in $($net.EndpointsSubnetName) -> $($s.GroupId); records in $($s.Zone): $($s.Fqdns -join ', ')" }
@@ -1639,7 +1643,7 @@ function Test-EpsPrivateInstallStep {
         }
         'environmentdns' { return @{ Action = 'run'; Detail = "the environment's default domain as a zone in $($n.ResourceGroup): @, *, *.internal -> its static address; linked to the spoke" } }
         'hub' { return @{ Action = 'run'; Detail = $(if (-not $net.HubVnetId) { 'no -HubVnetId: nothing (the peering is on the hand-off list)' } else { "peering: $(if ($net.PeerToHub) { 'both sides, after a check of your rights (never half a peering)' } else { 'not asked (hand-off list)' }); zone links to the hub: $(if ($net.LinkZonesToHub) { 'EPS''s zones, after a check of your rights' } else { 'not asked (hand-off list)' })" }) } }
-        'handoff' { return @{ Action = 'run'; Detail = "network-hand-off.txt in the state folder$(if ($net.HubVnetId) { ' + prepare-hub-entrapolicysuite.ps1 for the hub owner' })" } }
+        'handoff' { return @{ Action = 'run'; Detail = "network-hand-off.txt in the state folder$(if ($net.HubVnetId) { " (with the hub owner's $($script:EpsHubScriptName).ps1 command, values filled in)" })" } }
         'dnscheck' {
             return @{ Action = 'run'; Detail = "INSIDE the network: a one-time job $($n.InsideCheckJob) in $($n.Environment) ($($net.AppsSubnetName)), its pinned base image imported into $($n.Registry) through Azure Resource Manager (importImage; a private registry allows trusted Azure services only for the import, closed again and read back) and pulled from there as $($n.EngineIdentity) - never from mcr.microsoft.com inside the network; started and read back through Azure Resource Manager -$(@(Get-EpsPrivateEndpointSpecs -Ctx $Ctx | ForEach-Object { $_.Fqdns }) -join ', ') must resolve to their endpoints and answer, the outbound hosts ($($script:EpsJobEgress -join ', ')) must answer; waits with the A records / the blocked source -> destination:port when not. This machine makes no lookup and no connection to them" }
         }
@@ -1664,16 +1668,23 @@ function Invoke-EpsLockdownStep {
     $n = $Ctx.Names; $rg = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)"
     $targets = @(
         @{ Path = "$rg/providers/Microsoft.Sql/servers/$($n.SqlServer)"; Api = $script:EpsApi.sql; Patch = @{ properties = @{ publicNetworkAccess = 'Disabled' } } }
-        @{ Path = "$rg/providers/Microsoft.KeyVault/vaults/$($n.KeyVault)"; Api = $script:EpsWeb.KvApi; Patch = @{ properties = @{ publicNetworkAccess = 'Disabled'; networkAcls = @{ defaultAction = 'Deny'; bypass = 'AzureServices'; ipRules = @(); virtualNetworkRules = @() } } } }   # rule 11: lockdown keeps the bypass
-        @{ Path = "$rg/providers/Microsoft.Storage/storageAccounts/$($n.Storage)"; Api = $script:EpsApi.st; Patch = @{ properties = @{ publicNetworkAccess = 'Disabled'; networkAcls = @{ defaultAction = 'Deny'; bypass = 'AzureServices'; ipRules = @(); virtualNetworkRules = @() } } } }   # rule 11: lockdown keeps the bypass
+        @{ Path = "$rg/providers/Microsoft.KeyVault/vaults/$($n.KeyVault)"; Api = $script:EpsWeb.KvApi; Keep = 'vault' }   # rule 11: lockdown keeps the bypass; OWN-RESOURCE-1: and every rule already there (Get-EpsPrivateNetworkPatch)
+        @{ Path = "$rg/providers/Microsoft.Storage/storageAccounts/$($n.Storage)"; Api = $script:EpsApi.st; Keep = 'storage' }
         @{ Path = "$rg/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)"; Api = $script:EpsApi.acr; Patch = @{ properties = @{ publicNetworkAccess = 'Disabled'; networkRuleBypassOptions = 'None' } } }
     )
+    # OWN-RESOURCE-1 (2.1.139): the vault is proven ours BEFORE the first door is closed - a stop then leaves everything as it was
+    $va = Invoke-EpsArm -Path $targets[1].Path -ApiVersion $targets[1].Api
+    if ("$($va.properties.publicNetworkAccess)" -ne 'Disabled') { [void](Confirm-EpsOwnVault -Ctx $Ctx) }
     # the public firewall rules of a converted install: read first, removed only when there (IN-VNET-1: a re-run sends no DELETE for what is not there)
     foreach ($fw in 'AllowAllWindowsAzureIps', 'AllowSetupHost') { $fwp = "$($targets[0].Path)/firewallRules/$fw"; if (Invoke-EpsArm -Path $fwp -ApiVersion $script:EpsApi.sql -AllowNotFound) { [void](Invoke-EpsArm -Method DELETE -Path $fwp -ApiVersion $script:EpsApi.sql -AllowNotFound) } }
     $open = @()
     foreach ($t in $targets) {
         $r = Invoke-EpsArm -Path $t.Path -ApiVersion $t.Api
-        if ("$($r.properties.publicNetworkAccess)" -ne 'Disabled') { [void](Invoke-EpsArm -Method PATCH -Path $t.Path -ApiVersion $t.Api -Body $t.Patch); $r = Invoke-EpsArm -Path $t.Path -ApiVersion $t.Api }
+        if ("$($r.properties.publicNetworkAccess)" -ne 'Disabled') {
+            $patch = if ($t.Keep) { Get-EpsPrivateNetworkPatch -Resource $r -Storage:($t.Keep -eq 'storage') } else { $t.Patch }
+            if ($t.Keep) { $kr = @(Get-EpsVaultUnknownRules -Resource $r); if ($kr.Count) { Write-Host "  note     $(($t.Path -split '/')[-1]): $($kr.Count) network rule(s) that Entra Policy Suite did not set are kept: $($kr -join ', ')" -ForegroundColor Yellow } }
+            [void](Invoke-EpsArm -Method PATCH -Path $t.Path -ApiVersion $t.Api -Body $patch); $r = Invoke-EpsArm -Path $t.Path -ApiVersion $t.Api
+        }
         if ("$($r.properties.publicNetworkAccess)" -ne 'Disabled') { $open += ($t.Path -split '/')[-1] }
     }
     if ($open) { throw "public network access is still on for $($open -join ', ') after the change" }

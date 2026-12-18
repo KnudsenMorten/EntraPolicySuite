@@ -2,11 +2,11 @@
   "schema": "invardia.image-map/1",
   "product": "example-product",
   "job": { "name": "caj-example-imageupdate", "identity": "id-example-updater" },
-  "tool": { "version": "0.2.19" },
+  "tool": { "version": "1.0.0" },
   "archive": { "name": "ExampleProduct-{version}.zip", "inner": "pkg/ExampleProduct-{version}.zip", "root": "SOLUTIONS/ExampleProduct" },
   "components": [
     { "component": "engine", "kind": "mixed", "dockerfile": "src/Engine/Dockerfile", "context": "src",
-      "resources": [ { "name": "caj-example-engine", "kind": "job" }, { "name": "caj-example-collect", "kind": "job" },
+      "resources": [ { "name": "caj-example-engine", "kind": "job", "proof": true }, { "name": "caj-example-collect", "kind": "job" },
                      { "name": "ca-example-engineui", "kind": "app" } ] },
     { "component": "web", "kind": "app", "dockerfile": "src/Web/Dockerfile", "context": "src",
       "health": { "path": "/api/me", "ok": [302, 401] },

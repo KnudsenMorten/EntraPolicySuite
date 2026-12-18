@@ -564,7 +564,7 @@ function Get-EpsIdentityViewCatalog {
         # ---- tagging coverage ----
         & $V 'Untagged_Classification' 'Tagging coverage' 'User' 'Medium' 'No Classification tag' 'Enabled users without a Classification - the Conditional Access policies that target classifications do not see them.' 'Add a rule (Rules page) that classifies them, or a fallback on the tag type.' ($u0 + 'ADDN', 'MailType') { param($r, $C) $r.AccountEnabled -and -not $r.UserClassification }
         & $V 'Untagged_Authentication' 'Tagging coverage' 'User' 'Medium' 'No Authentication tag' 'Enabled users without an Authentication tag - no authentication policy targets them.' 'Add a rule (Rules page) for their authentication method.' ($u0 + 'MfaStrength') { param($r, $C) $r.AccountEnabled -and -not $r.UserAuthMethodType }
-        & $V 'Cloud_NotValidated' 'Tagging coverage' 'User' 'Low' 'Cloud users missing HR data' 'Enabled cloud-only users (not guests) without a mobile phone, department or usage location - v1 computed it, now a view.' 'Fill the fields from HR, or check whether the account is a real person.' ($u0 + 'UserIsCloudValidated') { param($r, $C) $r.AccountEnabled -and -not $r.AD_OnPremisesSyncEnabled -and -not (& $C.H.isGuest $r) -and -not (& $C.H.isMailboxOnly $r) -and $r.UserIsCloudValidated -eq $false }
+        & $V 'Cloud_NotValidated' 'Tagging coverage' 'User' 'Low' 'Cloud users missing HR data' 'Enabled cloud-only users (not guests) without a mobile phone, department or usage location.' 'Fill the fields from HR, or check whether the account is a real person.' ($u0 + 'UserIsCloudValidated') { param($r, $C) $r.AccountEnabled -and -not $r.AD_OnPremisesSyncEnabled -and -not (& $C.H.isGuest $r) -and -not (& $C.H.isMailboxOnly $r) -and $r.UserIsCloudValidated -eq $false }
 
         # ---- AD hygiene ----
         & $V 'Ad_DisabledButCloudEnabled' 'AD hygiene' 'User' 'High' 'Disabled in AD, enabled in Entra' 'AD-synced users disabled in AD but still enabled in Entra - the sync has not caught up, or the account was re-enabled in the cloud.' 'Check Entra Connect; disable the cloud account.' ($u0 + 'AD_Enabled', 'ADDN') { param($r, $C) $r.AD_Enabled -eq $false -and $r.AccountEnabled }
@@ -1033,6 +1033,24 @@ function Read-EpsAdUserSnapshotForReport {
     $map
 }
 
+function Get-EpsIdentityAdReadFault {
+    <# 2.1.138 TRUST-1 points 4, 7 and 8: is there no fresh AD snapshot because the hybrid worker's AD READ FAILED? Asked BEFORE this run asks
+       for a new one. '' = no fault: no hybrid worker (absent by design - the run stays complete), the worker was never asked or only
+       just asked, or it answered the last request (that answer is simply older than this report allows). Otherwise the reason in plain words. A read of
+       this state that fails = '' (the run is judged as before, said in the log). -Detail gets the worker's own error, for the run log only. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Detail = @{}, [int]$AnswerHours = 2)
+    try {
+        if ([int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT COUNT(*) FROM eps.WorkerHeartbeat') -lt 1) { return '' }
+        $i = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT RequestedAtUtc, RefreshedAtUtc, Error FROM eps.AdUserSnapshotInfo WHERE Id = 1')[0]
+    } catch { $Detail.Unread = (("$($_.Exception.Message)") -split "`n")[0]; return '' }
+    if (-not $i -or $i.RequestedAtUtc -is [DBNull] -or -not $i.RequestedAtUtc) { return '' }
+    $asked = [datetime]$i.RequestedAtUtc; $read = if ($i.RefreshedAtUtc -isnot [DBNull] -and $i.RefreshedAtUtc) { [datetime]$i.RefreshedAtUtc }
+    $last = if ($read) { "its last good read is from $($read.ToString('yyyy-MM-dd HH:mm'))Z" } else { 'it has never read AD' }
+    if ($i.Error -isnot [DBNull] -and "$($i.Error)".Trim()) { $Detail.Error = ("$($i.Error)".Trim() -split "`n")[0]; return "the hybrid worker could not read AD ($last)" }
+    if ($asked -gt $NowUtc.AddHours(-$AnswerHours) -or ($read -and $read -ge $asked)) { return '' }
+    "the hybrid worker has not read AD since it was asked at $($asked.ToString('yyyy-MM-dd HH:mm'))Z ($last); start it again, or remove it on the page Hybrid worker if the server is gone"
+}
+
 function Write-EpsIdentitySnapshot {
     # one run's snapshot: the rows (JSON), the gap view membership, the counts and pivots; then the oldest beyond -Keep go
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$RunId, [Parameter(Mandatory)][hashtable]$Report,
@@ -1070,8 +1088,9 @@ function Write-EpsIdentitySnapshot {
     }
     # keep the newest -Keep snapshots (the rows and members go with them: ON DELETE CASCADE)
     # 2.1.106 (review: a partial run's snapshot takes a slot - 7 partial runs would push the last COMPLETE report out): the newest
+    # (2.1.138, TRUST-1 point 4: and the two complete ones before it - partial runs never push those out either)
     # snapshot of a run that ended Succeeded is NEVER deleted here, whatever its place (TRUST-1 point 2: the last complete report stays)
-    Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ k = [math]::Max(1, $Keep) } -Query "DELETE FROM eps.IdentitySnapshot WHERE RunId IN (SELECT RunId FROM eps.IdentitySnapshot ORDER BY CreatedAtUtc DESC OFFSET @k ROWS) AND RunId NOT IN (SELECT TOP (1) s.RunId FROM eps.IdentitySnapshot s JOIN eps.Run r ON r.RunId = s.RunId WHERE r.Status = N'Succeeded' ORDER BY s.CreatedAtUtc DESC)" | Out-Null
+    Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ k = [math]::Max(1, $Keep) } -Query "DELETE FROM eps.IdentitySnapshot WHERE RunId IN (SELECT RunId FROM eps.IdentitySnapshot ORDER BY CreatedAtUtc DESC OFFSET @k ROWS) AND RunId NOT IN (SELECT TOP (3) s.RunId FROM eps.IdentitySnapshot s JOIN eps.Run r ON r.RunId = s.RunId WHERE r.Status = N'Succeeded' ORDER BY s.CreatedAtUtc DESC)" | Out-Null
     @{ Rows = $rows.Rows.Count; Members = $mem.Rows.Count; Counts = $counts }
 }
 
@@ -1400,7 +1419,7 @@ function Register-EpsIdentityStalePart {
     <# -> $true when THIS run is the first to report -Part stale since -SinceUtc (the caller adds eps-src-0106); $false when it
        was reported already, or when the register cannot be read / written (never a second report on a doubt: a write that
        failed is retried by the next run). Never throws. #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('exchange', 'intune')][string]$Part, [Parameter(Mandatory)][string]$SinceUtc, [scriptblock]$Log = { param($l, $m) })
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('exchange', 'intune', 'ad')][string]$Part, [Parameter(Mandatory)][string]$SinceUtc, [scriptblock]$Log = { param($l, $m) })
     $name = "identity.stale.$Part"
     try {
         $was = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $name } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')".Trim()
@@ -1420,7 +1439,10 @@ function Invoke-EpsIdentityReportJob {
           [string]$Version = '2.0.0', [scriptblock]$Log = { param($l, $m) }, [datetime]$NowUtc = [datetime]::UtcNow, [hashtable]$Sources)
     $settings = @{}; foreach ($s in Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Name, Value FROM eps.Setting WHERE Name LIKE 'IdentityReport.%'") { $settings[[string]$s.Name] = [string]$s.Value }
     $cfg = Get-EpsIdentityReportConfig -Settings $settings -TagTypes @((Read-EpsTagTypes -ConnectionString $ConnectionString).Values | ForEach-Object { [pscustomobject]$_ })
+    $adDetail = @{}; $adFault = Get-EpsIdentityAdReadFault -ConnectionString $ConnectionString -NowUtc $NowUtc -Detail $adDetail   # 2.1.138: before this run's own request
+    if ($adDetail.Unread) { & $Log 'Warning' "the hybrid worker's AD read state could not be read ($($adDetail.Unread))" }
     $ad = Read-EpsAdUserSnapshotForReport -ConnectionString $ConnectionString -NowUtc $NowUtc
+    if ($null -ne $ad) { $adFault = '' }   # a fresh AD read is there: nothing is held, whatever a later try said
     & $Log 'Info' $(if ($null -eq $ad) { 'no fresh AD snapshot yet (the hybrid worker reads AD on its next cycle) - the AD values are held from the last report that read AD (empty when none did)' } else { "AD snapshot: $($ad.Count) user(s)" })
     $src = if ($Sources) { $Sources.AdUsers = $ad; $Sources } else { Read-EpsIdentitySources -TenantId $TenantId -AdUsers $ad -Log $Log }   # -Sources: a test's data
     # 2.1.106 TRUST-1 point 7 ("holding is per workload / surface: hold only what that unread workload feeds ... keep the readable
@@ -1431,7 +1453,13 @@ function Invoke-EpsIdentityReportJob {
     # it sends no workbook mail and no Log Analytics rows (point 1); the Pro passkey tracker still counts it (it reads only the
     # registration report, read whole); the heartbeat's Published stays the last complete run.
     $why = [System.Collections.Generic.List[string]]::new(); $codes = [System.Collections.Generic.List[string]]::new(); $srcs = [System.Collections.Generic.List[string]]::new()
-    $partial = [bool]($src.IntunePartial -or $src.ExchangePartial)
+    $partial = [bool]($src.IntunePartial -or $src.ExchangePartial -or $adFault)
+    if ($adFault) {
+        # 2.1.138 TRUST-1 points 4 / 7 (Invardia's audit): a hybrid worker whose AD read failed is a source NOT READ, like Intune and Exchange - never
+        # "absent by design": the AD values are held with their date, and the run is partial (after 7 days: eps-src-0106)
+        & $Log 'Warning' "eps-src-0102: partial run - $adFault$(if ($adDetail.Error) { ": $($adDetail.Error)" }). Only the AD values are held: they are kept from the last report that read them, everything else is current; this run sends no workbook mail and no Log Analytics rows; repair the hybrid worker's AD read and the next run is complete"
+        $why.Add("$adFault - check the hybrid worker on its server"); $codes.Add('eps-src-0102'); $srcs.Add('ad-snapshot')
+    }
     if ($src.IntunePartial) {
         & $Log 'Warning' "eps-src-0103: partial run - $($src.IntunePartial). Only the device columns and the Devices list are held: they are kept from the last report that read them (at most 7 days), everything else is current; this run sends no workbook mail and no Log Analytics rows; grant the right and the next run is complete"
         $why.Add('the Intune devices could not be read (403): the approved right DeviceManagementManagedDevices.Read.All is missing'); $codes.Add('eps-src-0103'); $srcs.Add('intune-devices')
@@ -1475,13 +1503,15 @@ function Invoke-EpsIdentityReportJob {
             $adHeld = @{ Kept = [int]$carried.Carried['ad']; Unknown = [int]$carried.Unknown['ad']; LastRead = "$($carried.LastRead['ad'])" }
             $adSince = if ($adHeld.LastRead) { $adHeld.LastRead.Substring(0, 10) } else { 'an earlier read' }
             # the plain note keeps its words 'no AD snapshot' (the next run reads them: this report did not read AD itself)
-            $rep.Notes = @(@($rep.Notes) | ForEach-Object { if ("$_" -like 'no AD snapshot*') { "no AD snapshot (no hybrid worker, or none fresher than 36 h): the AD values are not known since $adSince - held from the last report that read AD, never shown as fixed" } else { $_ } })
+            $rep.Notes = @(@($rep.Notes) | ForEach-Object { if ("$_" -like 'no AD snapshot*') { "no AD snapshot ($(if ($adFault) { $adFault } else { 'no hybrid worker, or none fresher than 36 h' })): the AD values are not known since $adSince - held from the last report that read AD, never shown as fixed" } else { $_ } })
             & $Log 'Info' "AD values not known since $($adSince): held from the last report that read AD for $($adHeld.Kept) user(s); $($adHeld.Unknown) AD-synced user(s) with no earlier AD read are left out of the AD views"
         }
         $rep.Notes = @(@($rep.Notes) + @($carried.Notes))
         if (-not $partial -and -not $carried.Notes.Count) { $carried = $null }   # no AD / Exchange / Intune read ever: nothing held, nothing said (as before)
     }
     # TRUST-1 point 8: a part past 7 days = eps-src-0106 ONCE (its missing name the part's source)
+    # 2.1.138: the AD values have no 7-day limit of their own (point 9), but a FAILED AD read older than 7 days is reported the same way
+    if ($carried -and $adFault -and $carried.LastRead -and "$($carried.LastRead['ad'])" -and (ConvertTo-EpsIdentityAsOf $carried.LastRead['ad']) -lt $NowUtc.ToUniversalTime().AddDays(-$script:EpsIdentityCarryMaxDays)) { $carried.StaleSince['ad'] = "$($carried.LastRead['ad'])" }
     $staleParts = [System.Collections.Generic.List[string]]::new()
     if ($carried) {
         foreach ($p in @($carried.StaleSince.Keys)) {
@@ -1521,7 +1551,7 @@ function Invoke-EpsIdentityReportJob {
         $html = New-EpsMailBody -Summary "The identity report of $($mc.Environment), $($NowUtc.ToString('yyyy-MM-dd HH:mm')) UTC: $(@($rep.Users).Count) users, $(@($rep.Devices).Count) devices, $($gaps.Count) open High / Medium gap view(s). The workbook is attached." `
             -Rows $rows -Columns 'Severity', 'Open gap', 'Count' -WhatToDo $(Get-EpsIdentityMailWhatToDo -AdHeld $adHeld -Carried $carried -HeldParts @(@(if ($absentX) { 'exchange' }) + @(if ($absentI) { 'intune' }))) `
             -ButtonText 'Open the identity report' -ButtonPage 'identity' -Footer @{ Environment = $mc.Environment; TenantName = $mc.TenantName; TenantId = $mc.TenantId; Version = $Version }
-        $mail = Send-EpsMail -Config $mc -Subject (New-EpsMailSubject -Environment $mc.Environment -What 'Identity report') -Html $html -Attachments @(@{ Name = "Users-$($NowUtc.ToString('yyyyMMdd')).xlsx"; Bytes = $bytes; ContentType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
+        $mail = Send-EpsMail -PrefType 'report' -Config $mc -Subject (New-EpsMailSubject -Environment $mc.Environment -What 'Identity report') -Html $html -Attachments @(@{ Name = "Users-$($NowUtc.ToString('yyyyMMdd')).xlsx"; Bytes = $bytes; ContentType = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' })
         & $Log $(if ($mail.Sent) { 'Info' } else { 'Warn' }) "workbook mail: $($mail.Reason)"
         # MAIL-RETRY (2.1.74, Invardia 2026-11-26): the report mail is NOT sent again (the next report is the next mail) - a
         # failed send while mail IS set up is kept as its time for the heartbeat (Mail.identityReportFailedUtc); a sent one clears it
@@ -1533,7 +1563,7 @@ function Invoke-EpsIdentityReportJob {
     # TRUST-1 point 3 (2.1.15): an enrichment that could not be read (a role group not expanded) = its value UNKNOWN, named
     # in the notes, the run whole - with its catalogue code for the run record (eps-src-0102, MissingName role-group-members)
     $unx = @($src.Unexpanded | Where-Object { $_ })
-    if ($unx.Count) { $codes.Add('eps-src-0102'); $srcs.Add('role-group-members') }
+    if ($unx.Count) { if (-not $codes.Contains('eps-src-0102')) { $codes.Add('eps-src-0102') }; $srcs.Add('role-group-members') }
     if ($staleParts.Count) { $codes.Add($script:EpsIdentityStaleCode) }
     $res = [pscustomobject]@{ Users = @($rep.Users).Count; Devices = @($rep.Devices).Count; Gaps = $gaps.Count; Counts = $w.Counts; Mail = $mail; Notes = $rep.Notes; LogAnalytics = $la
         Codes = @($codes); Sources = @($srcs); StaleParts = @($staleParts); AdHeld = $adHeld

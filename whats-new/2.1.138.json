@@ -1,0 +1,50 @@
+{
+  "version": "2.1.138",
+  "date": "2026-12-16",
+  "type": "feature",
+  "summary": "One dialog for the people in a pilot, exceptions that end by themselves, Put back or Keep for a changed policy, a daily analysis of every policy, and people added by hand stay in their groups.",
+  "new": [
+    {
+      "title": "Choose who is in a pilot group",
+      "text": "Pilot members on Conditional Access > Policies shows who the Pilot tag brings in and lets you add people by hand, with an end date if you want, for one or several policies."
+    },
+    {
+      "title": "Exclude a user until a date",
+      "text": "On Conditional Access > Policies, leave one user out of your policies until a day you choose. Put back or Keep answers a policy that was changed outside Entra Policy Suite."
+    },
+    {
+      "title": "Every policy analyzed once a day",
+      "text": "Every policy that is on or report-only is analyzed once a day, so the Impacted column on Conditional Access > Policies shows today's number."
+    },
+    {
+      "title": "Choose how your groups are filled",
+      "text": "Get Started has one choice, Groups: Entra dynamic or EPS-assigned. It decides how new groups are made. Groups and policies you have stay as they are."
+    },
+    {
+      "title": "Simpler pages",
+      "text": "Many pages show less and say it plainer: what matters comes first, details are one click away. Forms say what is missing when a field is empty. No page has moved and no menu has a new name."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "People added by hand stay",
+      "text": "From 2.1.99 to 2.1.137 a run could take people you added by hand out of a group again. Look at Membership history on EPS-assigned groups > Groups, and add them again if needed."
+    },
+    {
+      "title": "Use EPS groups on many policies",
+      "text": "On Conditional Access > Policies, policies whose groups are empty can switch too, each switch is faster, and the policies left out come first, with the reason and what to do."
+    },
+    {
+      "title": "Identity report without your local AD",
+      "text": "When the hybrid worker cannot read your local AD, the identity report says it is not complete, and its mail is not sent. Before, it looked complete with old values."
+    },
+    {
+      "title": "Alerts for every failing job",
+      "text": "A second failing job gets its own mail, also while the first one is still failing. Alerts & reports now also opens when there is exactly one alert recipient."
+    },
+    {
+      "title": "Undo and restore of configuration",
+      "text": "On Commit queue, undo marks what a later change changed again and leaves it alone. The restore on the Backups page is for SuperAdmins."
+    }
+  ]
+}

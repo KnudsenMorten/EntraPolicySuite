@@ -74,15 +74,15 @@ function Get-EpsOnboardPlan {
             $keys = if (@($Names | Where-Object { $_ }).Count) { @($Names) } else { @('FIDO', 'WHfB') }
             foreach ($k in $keys) {
                 $def = $Defaults.authStrengths[$k]
-                if (-not $def) { $items.Add(@{ name = "$k"; do = 'refused'; detail = 'not one of v1''s two strengths (FIDO, WHfB)' }); continue }
+                if (-not $def) { $items.Add(@{ name = "$k"; do = 'refused'; detail = 'not one of the two strengths (FIDO, WHfB)' }); continue }
                 $nm = Get-EpsStrengthName -Key $k -Settings $Settings -Defaults $Defaults -Catalog $Catalog
                 $st = $State.Strengths[$k]
                 if ($null -eq $st -or $null -eq $st.Found) { $items.Add(@{ name = $nm; do = 'refused'; detail = 'not read yet - Check now first' }); continue }
-                if ($st.Found) { $items.Add(@{ name = $nm; do = 'skip'; detail = 'in the tenant - v1 only creates a strength, it never changes one (change it in Entra if it differs)' }); continue }
+                if ($st.Found) { $items.Add(@{ name = $nm; do = 'skip'; detail = 'in the tenant - a strength is only created, never changed (change it in Entra if it differs)' }); continue }
                 $body = [ordered]@{ displayName = $nm; description = "$($def.description)"; allowedCombinations = @($def.allowedCombinations) }
                 $extra = $null
                 if ($def.fido2AllowedAAGUIDs) { $extra = [ordered]@{ '@odata.type' = '#microsoft.graph.fido2CombinationConfiguration'; appliesToCombinations = @('fido2'); allowedAAGUIDs = @($def.fido2AllowedAAGUIDs) } }
-                $items.Add(@{ name = $nm; do = 'create'; detail = "$(@($def.allowedCombinations) -join ' + ')$(if ($extra) { "; FIDO2 limited to v1's $(@($def.fido2AllowedAAGUIDs).Count) key models" })"; body = $body; extra = $extra; key = $k })
+                $items.Add(@{ name = $nm; do = 'create'; detail = "$(@($def.allowedCombinations) -join ' + ')$(if ($extra) { "; FIDO2 limited to $(@($def.fido2AllowedAAGUIDs).Count) recommended key models" })"; body = $body; extra = $extra; key = $k })
             }
         }
         'deniedcountries' {
@@ -92,20 +92,20 @@ function Get-EpsOnboardPlan {
             if ($null -eq $st -or $null -eq $st.Found) { $items.Add(@{ name = $nm; do = 'refused'; detail = 'not read yet - Check now first' }); break }
             if (-not $st.Found) {
                 $body = [ordered]@{ '@odata.type' = '#microsoft.graph.countryNamedLocation'; displayName = $nm; countriesAndRegions = @($dc.countries); includeUnknownCountriesAndRegions = [bool]$dc.includeUnknownCountriesAndRegions; countryLookupMethod = "$($dc.countryLookupMethod)" }
-                $items.Add(@{ name = $nm; do = 'create'; detail = "$(@($dc.countries) -join ', ')$(if ($dc.includeUnknownCountriesAndRegions) { ' and unknown countries' }); looked up by the client's IP address (v1)"; body = $body }); break
+                $items.Add(@{ name = $nm; do = 'create'; detail = "$(@($dc.countries) -join ', ')$(if ($dc.includeUnknownCountriesAndRegions) { ' and unknown countries' }); looked up by the client's IP address"; body = $body }); break
             }
             if ($null -eq $st.Countries) {
                 # the preview has only the check's verdict: the engine reads the list before it adds anything
-                if ($st.Differs) { $items.Add(@{ name = $nm; do = 'update'; detail = 'adds v1''s countries it lacks (the engine reads the list first; none is taken out)' }) }
-                else { $items.Add(@{ name = $nm; do = 'skip'; detail = 'has v1''s countries' }) }
+                if ($st.Differs) { $items.Add(@{ name = $nm; do = 'update'; detail = 'adds the standard countries it lacks (the engine reads the list first; none is taken out)' }) }
+                else { $items.Add(@{ name = $nm; do = 'skip'; detail = 'has the standard countries' }) }
                 break
             }
             $have = @($st.Countries | ForEach-Object { "$_".ToUpperInvariant() })
             $add = @($dc.countries | Where-Object { $have -notcontains $_ })
-            if (-not $add.Count) { $items.Add(@{ name = $nm; do = 'skip'; detail = "has v1's countries ($($have.Count) in it)" }); break }
+            if (-not $add.Count) { $items.Add(@{ name = $nm; do = 'skip'; detail = "has the standard countries ($($have.Count) in it)" }); break }
             $all = @(@($have) + @($add) | Sort-Object -Unique)
             $body = [ordered]@{ '@odata.type' = '#microsoft.graph.countryNamedLocation'; displayName = $nm; countriesAndRegions = $all; includeUnknownCountriesAndRegions = [bool]$st.IncludeUnknown }
-            $items.Add(@{ name = $nm; do = 'update'; detail = "adds $($add -join ', ') (v1's list); the $($have.Count) there are kept"; body = $body; id = $st.Id })
+            $items.Add(@{ name = $nm; do = 'update'; detail = "adds $($add -join ', ') (the standard list); the $($have.Count) there are kept"; body = $body; id = $st.Id })
         }
         'trusted' {
             $L = if ($Location) { $Location } else { @{} }
@@ -132,7 +132,7 @@ function Get-EpsOnboardPlan {
         }
         'breakglass' {
             $acc = @($State.Accounts)
-            if (-not $acc.Count) { return (& $no 'no break-glass account in Entra Policy Suite''s list - add them on Get started, step 2, first') }
+            if (-not $acc.Count) { return (& $no 'no break-glass account in Entra Policy Suite''s list - add them in Conditional Access > Set up > Break-glass accounts first') }
             $want = @($Names | Where-Object { $_ } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
             foreach ($a in $acc) {
                 $upn = "$($a.Upn)".Trim().ToLowerInvariant()
@@ -143,7 +143,7 @@ function Get-EpsOnboardPlan {
                 if ($a.Found) { $items.Add(@{ name = $upn; do = 'skip'; detail = 'in the tenant - an existing account is never changed' }); continue }
                 $dn = "$($a.DisplayName)".Trim(); if (-not $dn) { $dn = $nick }
                 $body = [ordered]@{ accountEnabled = $true; displayName = $dn; userPrincipalName = $upn; mailNickname = $nick; givenName = $nick }
-                $items.Add(@{ name = $upn; do = 'create'; detail = "a cloud account '$dn', enabled; a generated password that must be changed at the first sign-in - Entra Policy Suite never shows, stores or logs it: set its password or Temporary Access Pass in Entra, register its FIDO2 key, make it Global Administrator (as v1, the role is yours to give)"; body = $body })
+                $items.Add(@{ name = $upn; do = 'create'; detail = "a cloud account '$dn', enabled; a generated password that must be changed at the first sign-in - Entra Policy Suite never shows, stores or logs it: set its password or Temporary Access Pass in Entra, register its FIDO2 key, make it Global Administrator (the role is yours to give)"; body = $body })
             }
             if ($want.Count -and -not $items.Count) { return (& $no "not in Entra Policy Suite's break-glass list: $($want -join ', ')") }
         }
@@ -203,6 +203,16 @@ function Get-EpsNamedLocationUse {
     $u
 }
 
+function ConvertTo-EpsMadeTime {
+    # PURE. When an object was made -> 'yyyy-MM-ddTHH:mm:ssZ' (the page sorts and shows it as a time); '' = not known. ConvertFrom-Json
+    # makes a [datetime] of ISO text, and a list stored before 2.1.147 holds 'MM/dd/yyyy HH:mm:ss' (UTC) - both are read
+    param([AllowNull()]$Value)
+    $d = [datetime]::MinValue; $inv = [Globalization.CultureInfo]::InvariantCulture
+    if ($Value -is [datetime]) { $d = if ($Value.Kind -eq 'Local') { $Value.ToUniversalTime() } else { $Value } }
+    elseif (-not [datetime]::TryParse("$Value", $inv, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$d)) { return '' }
+    $d.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", $inv)
+}
+
 function Select-EpsNamedLocationTarget {
     <# PURE. The ONE named location the service-tag job keeps for -Name: the one whose id it stored (-StoredId) first; else the one
        of that name; on a name clash the one a Conditional Access policy uses when exactly one is used (-UsedBy: Get-EpsNamedLocationUse),
@@ -223,7 +233,7 @@ function Select-EpsNamedLocationTarget {
         else { $pick = @($same | Sort-Object { $d = [datetime]::MaxValue; if ("$($_.createdDateTime)") { try { $d = ([datetime]$_.createdDateTime).ToUniversalTime() } catch { } }; $d }, { "$($_.id)" })[0]; $how = 'the oldest' }
     }
     $dups = @($same | Where-Object { "$($_.id)" -ine "$($pick.id)" } | ForEach-Object {
-        [ordered]@{ id = "$($_.id)"; displayName = "$($_.displayName)"; createdDateTime = "$($_.createdDateTime)"; usedBy = @(if ($UseUnread) { } else { @($UsedBy["$($_.id)".ToLowerInvariant()] | Where-Object { $_ }) }); usedKnown = -not $UseUnread } })
+        [ordered]@{ id = "$($_.id)"; displayName = "$($_.displayName)"; createdDateTime = (ConvertTo-EpsMadeTime $_.createdDateTime); usedBy = @(if ($UseUnread) { } else { @($UsedBy["$($_.id)".ToLowerInvariant()] | Where-Object { $_ }) }); usedKnown = -not $UseUnread } })
     @{ Pick = $pick; How = $how; Duplicates = $dups; Refused = '' }
 }
 
@@ -233,7 +243,7 @@ function Get-EpsNamedLocationRows {
     @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Tag, DisplayName, LocationId, HowMatched, DuplicatesJson, MatchedAtUtc FROM eps.NamedLocationId ORDER BY DisplayName' | ForEach-Object {
         $d = @(if ($_.DuplicatesJson -is [string] -and "$($_.DuplicatesJson)") { try { "$($_.DuplicatesJson)" | ConvertFrom-Json } catch { } })
         [pscustomobject]@{ tag = "$($_.Tag)"; name = "$($_.DisplayName)"; locationId = "$($_.LocationId)"; how = "$($_.HowMatched)"; matchedAtUtc = $_.MatchedAtUtc
-            duplicates = @($d | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ id = "$($_.id)"; createdDateTime = "$($_.createdDateTime)"; usedBy = @($_.usedBy | Where-Object { $_ }); usedKnown = ($_.usedKnown -ne $false) } }) } })
+            duplicates = @($d | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ id = "$($_.id)"; createdDateTime = (ConvertTo-EpsMadeTime $_.createdDateTime); usedBy = @($_.usedBy | Where-Object { $_ }); usedKnown = ($_.usedKnown -ne $false) } }) } })
 }
 
 function Get-EpsNamedLocationDuplicatePlan {

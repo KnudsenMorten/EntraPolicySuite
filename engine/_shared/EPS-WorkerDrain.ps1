@@ -1,7 +1,7 @@
 # EntraPolicySuite -- the hybrid worker DRAIN state (2.1.120; owner decision 1ae9f825, 2026-12-11: "Patch tonight; jobs restart
 # by themselves within a minute; PIM and EPS build a drain switch"; framework HYBRID-WORKER-1 "drain", Invardia's ruling agreed
 # with PIM). Two ways in: the PATCH FLOW on the worker server drains before it patches (Invoke-EpsWorkerDrain.ps1 -Wait, the
-# worker's own identity through eps.SetWorkerDrainFromWorker), or an Admin drains by hand (Home > Jobs & schedule > Hybrid worker,
+# worker's own identity through eps.SetWorkerDrainFromWorker), or an Admin drains by hand (Operations > Jobs > Hybrid worker,
 # worker.drain, applied by the engine). The worker takes no new work package (its claim refuses itself in SQL), lets the one it
 # writes finish and puts the claimed-but-not-started ones back in the queue; work queued meanwhile waits and runs after the
 # drain ends. Every drain CLEARS ITSELF: at the worker's first cycle after its server restarted (the patch), or when its hold

@@ -12,7 +12,8 @@ $script:EpsArmRoot = 'https://management.azure.com'
 # (round 8 X1 (c) + round 9 AE L2: an UPDATE run's long ARM waits are progress for its watchdog in every mode - only the update
 # job sets $script:EpsWaitStepWatch (job-entry), so no other job's waits change; only the progress counter moves, which the
 # watchdog writes as ProgressAtUtc; the stall watch never stops an update run, so nothing else an update run does changes)
-function Invoke-EpsWaitBeat { if ($script:EpsWatchOn -and $script:EpsWaitStepWatch) { try { [EpsRunWatchdog]::Step() } catch { } }; if ($script:EpsWaitBeat) { try { & $script:EpsWaitBeat } catch { } } }
+function Invoke-EpsWaitBeat { if ($script:EpsWatchOn -and $script:EpsWaitStepWatch) { try { [EpsRunWatchdog]::Step() } catch { } }; if ($script:EpsWaitBeat) { try { & $script:EpsWaitBeat } catch { } }
+    if ($script:EpsIuMark) { try { [void](Update-EpsIuUpdaterMark) } catch { } } }   # 2.1.138: an update's rolling mark stays fresh through every long wait
 function Get-EpsHeader($r, [string]$name) {
     if (-not $r.Headers) { return $null }
     foreach ($k in @($r.Headers.Keys)) { if ([string]::Equals([string]$k, $name, [StringComparison]::OrdinalIgnoreCase)) { return [string](@($r.Headers[$k])[0]) } }
@@ -81,7 +82,8 @@ function Invoke-EpsArm {
             catch {
                 $canResend = if ($own) { $epsArmResent -lt $TimeoutRetry } else { $epsArmMainResends.Left -gt 0 }
                 if ($m -ne 'POST' -and $canResend -and (Test-EpsHttpTimeout $_)) { $epsArmResent++; if (-not $own) { $epsArmMainResends.Left-- }; $script:EpsArmResentNow = $script:EpsArmResentNow -or -not $own; $line = "ARM $m $($u -replace '\?.*$', '') did not answer ($((("$($_.Exception.Message)") -split "`n")[0])) - sent once more (the same call)"; if ($script:EpsArmNotice) { try { & $script:EpsArmNotice $line } catch { Write-Warning $line } } else { Write-Warning $line }; continue }
-                throw
+                if (-not (Test-EpsTransportError $_)) { throw }
+                throw (New-EpsNoAnswerError -What "ARM $m $($u -replace '\?.*$', '')" -ErrorRecord $_)   # THROTTLE-IS-NORMAL v2: say whose call it was
             }
         }
     }
@@ -156,6 +158,167 @@ function Invoke-EpsArm {
 # ---- INSTALL-PROVIDERS-1 (framework, 2026-11-29; EPS 2.1.92): the resource providers, registered and WAITED for -------------
 $script:EpsProviderApi = '2021-04-01'
 $script:EpsProviderWait = @{ TimeoutSeconds = 900; PollSeconds = 10; LogEverySeconds = 60 }
+
+# ---------------------------------------------------------------------------------------- OWN-RESOURCE-1: is this ours?
+# Framework installer rule 11 (corrected 2026-12-15): Entra Policy Suite writes a resource's network, access, endpoint or DNS,
+# or deletes it, only when it can PROVE the resource is its own. A name is no proof, "the first one in the group" is none.
+# Proof = the calculated name in the install's own resource group AND the product's mark (the tags below, written when Entra
+# Policy Suite makes it) AND one of: made in this very run, used by the install's own jobs, or in the install's own setup record.
+# Anything else is only REPORTED. These functions read; the one write (a person's confirmed mark) is Confirm-EpsOwnResource's.
+$script:EpsOwnProduct = 'EntraPolicySuite'
+$script:EpsOwnInstallTag = 'eps-install'          # the install the mark names (Get-EpsInstallNames' Suffix)
+$script:EpsOwnStopText = 'is not proven to be Entra Policy Suite''s own'
+
+function Get-EpsResourceTag {
+    # PURE. One tag of an ARM resource (object or dictionary); '' when it has none
+    param([AllowNull()]$Resource, [Parameter(Mandatory)][string]$Name)
+    if ($null -eq $Resource) { return '' }
+    $t = if ($Resource -is [System.Collections.IDictionary]) { $Resource['tags'] } else { $Resource.tags }
+    if ($null -eq $t) { return '' }
+    $isD = $t -is [System.Collections.IDictionary]
+    foreach ($k in @(if ($isD) { $t.Keys } else { $t.PSObject.Properties.Name })) { if ("$k" -eq $Name) { return "$(if ($isD) { $t[$k] } else { $t.$k })" } }
+    ''
+}
+
+function Get-EpsMergedTags {
+    # PURE. A resource's own tags kept, Entra Policy Suite's set on top (a customer's cost tags are never lost)
+    param([AllowNull()]$Resource, [System.Collections.IDictionary]$Set = @{})
+    $o = [ordered]@{}
+    $t = if ($null -eq $Resource) { $null } elseif ($Resource -is [System.Collections.IDictionary]) { $Resource['tags'] } else { $Resource.tags }
+    if ($null -ne $t) { $isD = $t -is [System.Collections.IDictionary]; foreach ($k in @(if ($isD) { $t.Keys } else { $t.PSObject.Properties.Name })) { if ("$k") { $o["$k"] = "$(if ($isD) { $t[$k] } else { $t.$k })" } } }
+    foreach ($k in @($Set.Keys)) { $o["$k"] = "$($Set[$k])" }
+    $o
+}
+
+function Get-EpsOwnProof {
+    <# PURE. Is this resource this install's own? -UsedBy: the install's own jobs that use it; -Made: the resource ids the
+       install's setup record says it MADE (a name or an id stored for a resource it only found is no proof); -MadeNow: made in this very run. -> @{ Own; Case; Why } - Case: made | used |
+       record (own) or missing | other-id | other-install | no-mark | unread | unused (not proven: nothing is written). #>
+    param([AllowNull()]$Resource, [string]$ExpectedId = '', [string]$InstallKey = '', [string[]]$UsedBy = @(), [string[]]$Made = @(), [switch]$MadeNow,
+          # 2.1.145: the install's jobs could NOT be read (-UsedBy is then empty for that reason, not because none uses it)
+          [switch]$UsedByUnread)
+    $no = { param($c, $w) @{ Own = $false; Case = $c; Why = $w } }; $yes = { param($c, $w) @{ Own = $true; Case = $c; Why = $w } }
+    if ($null -eq $Resource) { return (& $no 'missing' 'it was not found') }
+    $id = "$($Resource.id)".Trim().TrimEnd('/'); $want = $ExpectedId.Trim().TrimEnd('/')
+    if ($want -and $id -and $id -ne $want) { return (& $no 'other-id' 'it is not the resource this install calculates') }
+    if (-not $id) { $id = $want }
+    if ($MadeNow) { return (& $yes 'made' 'made in this run') }
+    $key = Get-EpsResourceTag $Resource $script:EpsOwnInstallTag
+    if ($key -and $InstallKey -and $key -ne $InstallKey) { return (& $no 'other-install' "its mark names another Entra Policy Suite install ($key)") }
+    if ((Get-EpsResourceTag $Resource 'product') -ne $script:EpsOwnProduct) { return (& $no 'no-mark' 'it does not carry the mark Entra Policy Suite sets when it makes one') }
+    $u = @($UsedBy | Where-Object { "$_" })
+    if ($u.Count) { return (& $yes 'used' "marked, and used by $($u -join ', ')") }
+    if ($id -and @($Made | Where-Object { "$_".Trim().TrimEnd('/') -eq $id }).Count) { return (& $yes 'record' 'marked, and in this install''s setup record') }
+    if ($UsedByUnread) { return (& $no 'unread' 'it carries Entra Policy Suite''s mark, but this install''s jobs could not be read just now, so setup cannot tell whether they use it') }
+    & $no 'unused' 'it carries Entra Policy Suite''s mark, but neither this install''s jobs nor its setup record show that it is this install''s'
+}
+
+function Test-EpsOwnApp {
+    # PURE. A container app or job that is Entra Policy Suite's: the product tag (on every one it makes), or - an app from before
+    # the tag - the install's own web app name with the product's container 'eps' in it
+    param([AllowNull()]$App, [string]$WebApp = 'ca-eps-web')
+    if ($null -eq $App) { return $false }
+    if ((Get-EpsResourceTag $App 'product') -eq $script:EpsOwnProduct) { return $true }
+    "$($App.name)" -eq $WebApp -and @(@($App.properties.template.containers) | Where-Object { $_ -and "$($_.name)" -eq 'eps' }).Count -gt 0
+}
+
+function Get-EpsVaultUsers {
+    # PURE. The install's own jobs (product tag) that use the vault: EPS_KEY_VAULT names it, or a secret points into it
+    param([object[]]$Jobs = @(), [Parameter(Mandatory)][string]$VaultName)
+    @(foreach ($j in @($Jobs)) {
+        if ($null -eq $j -or (Get-EpsResourceTag $j 'product') -ne $script:EpsOwnProduct) { continue }
+        $byName = @(foreach ($c in @($j.properties.template.containers)) { foreach ($v in @($c.env)) { if ($v -and "$($v.name)" -eq 'EPS_KEY_VAULT' -and "$($v.value)" -eq $VaultName) { 1 } } }).Count
+        $bySecret = @(foreach ($s in @($j.properties.configuration.secrets)) { if ($s -and "$($s.keyVaultUrl)" -match '^https://([^./]+)\.' -and $Matches[1] -eq $VaultName) { 1 } }).Count
+        if ($byName + $bySecret) { "$($j.name)" }
+    })
+}
+
+function Get-EpsVaultUnknownRules {
+    # PURE. The IP and network rules on a vault / storage account: Entra Policy Suite never sets one, so each is the customer's
+    param([AllowNull()]$Resource)
+    $a = if ($null -ne $Resource) { $Resource.properties.networkAcls } else { $null }
+    @(@(@($a.ipRules) | Where-Object { $_ } | ForEach-Object { "$($_.value)" }) + @(@($a.virtualNetworkRules) | Where-Object { $_ } | ForEach-Object { "$($_.id)" }) + @(@($a.resourceAccessRules) | Where-Object { $_ } | ForEach-Object { "$($_.resourceId)" }) | Where-Object { "$_" })
+}
+
+function Get-EpsPrivateNetworkPatch {
+    <# PURE. Rule 11's private setting for a vault (or, -Storage, a storage account): public access off, deny, Azure services
+       allowed - and every IP / network rule that is already there KEPT as read (ARM replaces networkAcls as a whole, so they are
+       sent back). A rule Entra Policy Suite does not know is reported, never deleted. #>
+    param([AllowNull()]$Resource, [switch]$Storage)
+    $a = if ($null -ne $Resource) { $Resource.properties.networkAcls } else { $null }
+    $ip = @(foreach ($r in @($a.ipRules)) { if ($r) { $x = @{ value = "$($r.value)" }; if ($Storage -and "$($r.action)") { $x.action = "$($r.action)" }; $x } })
+    $vn = @(foreach ($r in @($a.virtualNetworkRules)) { if ($r) { $x = @{ id = "$($r.id)" }; if ($Storage) { if ("$($r.action)") { $x.action = "$($r.action)" } } elseif ($null -ne $r.ignoreMissingVnetServiceEndpoint) { $x.ignoreMissingVnetServiceEndpoint = [bool]$r.ignoreMissingVnetServiceEndpoint }; $x } })
+    $acl = @{ defaultAction = 'Deny'; bypass = 'AzureServices'; ipRules = $ip; virtualNetworkRules = $vn }
+    # a storage account may also name Azure resources that are let in: sent back as well
+    $ra = @(if ($Storage) { foreach ($r in @($a.resourceAccessRules)) { if ($r) { @{ tenantId = "$($r.tenantId)"; resourceId = "$($r.resourceId)" } } } }); if ($ra.Count) { $acl.resourceAccessRules = $ra }
+    @{ properties = @{ publicNetworkAccess = 'Disabled'; networkAcls = $acl } }
+}
+
+function Add-EpsMade {
+    # the install's setup record: setup MADE this id (kept in the state file's 'made' through $Ctx.OnMade, at once). Called only
+    # after Azure accepted the making call - never for a resource that was found, confirmed by a person, or brought back
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Id)
+    if (@($Ctx.Made) -notcontains $Id) { $Ctx.Made = @(@($Ctx.Made) + $Id | Where-Object { "$_" }) }
+    if ($Ctx.OnMade) { & $Ctx.OnMade }
+}
+
+function Add-EpsConfirmed {
+    # who confirmed a found resource, and when: in the setup log ($Ctx.OnConfirm writes it; a log that cannot be written stops
+    # setup BEFORE the resource is touched). It is a log line, never a proof: a later run needs the mark and our own jobs' use
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][string]$Kind, [string]$Why = '', [string]$Changes = '')
+    $e = [ordered]@{ utc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture); action = 'confirmed-own'; by = "$($Ctx.Person.Upn)"; byObjectId = "$($Ctx.Person.ObjectId)"; kind = $Kind; id = $Id; why = $Why; changes = $Changes }
+    if ($Ctx.OnConfirm) { & $Ctx.OnConfirm $e }
+    $Ctx.Confirmed = @(@($Ctx.Confirmed | Where-Object { $_ }) + $e)
+    Write-Host "  confirmed  the $Kind '$(($Id -split '/')[-1])' by $($e.by) at $($e.utc)" -ForegroundColor Cyan
+}
+
+function Set-EpsOwnMark {
+    # SETUP only (the person's own rights): the mark on a resource, merged - every other tag stays
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$Id)
+    [void](Invoke-EpsArm -Method PATCH -Path "$Id/providers/Microsoft.Resources/tags/default" -ApiVersion '2021-04-01' -Body @{ operation = 'Merge'; properties = @{ tags = @{ product = $script:EpsOwnProduct; ($script:EpsOwnInstallTag) = "$($Ctx.Names.Suffix)" } } })
+}
+
+function Confirm-EpsOwnResource {
+    <#
+      SETUP only: before it writes a resource's network, access or DNS. Proven own = go on. Without proof setup never guesses: it
+      names the resource, says what it would change, and the PERSON types its name once ($Ctx.AskTyped, set by the setup script for
+      a person at the keyboard); who and when goes into the setup log, then the mark is set. An unattended run has no AskTyped:
+      it stops, with nothing written to the resource. A resource marked for ANOTHER install is never confirmed.
+    #>
+    param([Parameter(Mandatory)]$Ctx, [AllowNull()]$Resource, [Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$Changes, [string[]]$UsedBy = @(), [switch]$MadeNow, [string]$Way = '',
+          # the resource is a deleted one that is brought back after this: the caller sets the mark when it is there again
+          [switch]$Deleted,
+          # 2.1.145 DELIVERY-CONTRACT-1 rule 11 (Invardia ruling 2026-12-17): a name a person types is NO proof for a Key Vault -
+          # only the calculated id, the product's mark and the install's own jobs (or its record that setup made it). An unproven
+          # vault is 'unproven': nothing is written to it, and setup says so
+          [switch]$NoTyped, [switch]$UsedByUnread)
+    if ($Ctx.OwnOk -and $Ctx.OwnOk[$Id]) { return $Ctx.OwnOk[$Id] }
+    $p = Get-EpsOwnProof -Resource $Resource -ExpectedId $Id -InstallKey "$($Ctx.Names.Suffix)" -UsedBy $UsedBy -Made @($Ctx.Made) -MadeNow:$MadeNow -UsedByUnread:$UsedByUnread
+    $name = ($Id -split '/')[-1]
+    if ($NoTyped -and -not $p.Own) {
+        # 2.1.145 review: what the person can do next, per reason (a first install that was interrupted and lost its setup record lands in 'unused')
+        $way = if ($p.Case -eq 'other-install') { 'Use another resource group for this install.' }
+               elseif ($p.Case -eq 'unread') { "Run setup again in a few minutes. If it stops here again, check that your account may read the jobs in the resource group $($Ctx.Names.ResourceGroup)." }
+               elseif ($p.Case -eq 'unused') { "Typing its name is no proof for a $Kind. If an earlier setup was interrupted, run setup again on the same computer, as the same user: its setup record there shows that setup made it. If that record is gone, use another resource group, or ask Invardia support to look at it with you." }
+               else { "Typing its name is no proof for a $Kind. If it is not Entra Policy Suite's, $(if ($Way) { $Way } else { 'use another resource group' }); if it is, Invardia support looks at it with you." }
+        throw "the $Kind '$name' is unproven - it $($script:EpsOwnStopText): $($p.Why). Nothing was changed on it (setup would $Changes). $way"
+    }
+    if (-not $p.Own -and $p.Case -in 'no-mark', 'unused' -and $Ctx.AskTyped) {
+        $ans = & $Ctx.AskTyped "The $Kind '$name' is already in the resource group $($Ctx.Names.ResourceGroup), and $($p.Why).`nIf it is Entra Policy Suite's, setup will $Changes." $name
+        if ("$ans".Trim() -ceq $name) {
+            Add-EpsConfirmed -Ctx $Ctx -Id $Id -Kind $Kind -Why $p.Why -Changes $Changes
+            if (-not $Deleted) { Set-EpsOwnMark -Ctx $Ctx -Id $Id }
+            $p = @{ Own = $true; Case = 'confirmed'; Why = 'confirmed by the person who runs setup' }
+        }
+    }
+    if (-not $p.Own) {
+        $way = if ($p.Case -eq 'other-install') { 'Use another resource group for this install.' } else { "Run setup yourself at a prompt (without -Quiet): it names the $Kind and asks you to confirm it once by typing its name. If it is not Entra Policy Suite's, $(if ($Way) { $Way } else { 'use another resource group' })." }
+        throw "the $Kind '$name' $($script:EpsOwnStopText): $($p.Why). Nothing was changed on it (setup would $Changes). $way"
+    }
+    if (-not $Ctx.OwnOk) { $Ctx.OwnOk = @{} }
+    $Ctx.OwnOk[$Id] = $p
+    $p
+}
 
 function Get-EpsRequiredProviders {
     # PURE. Point 1: the ONE list of every resource provider EPS creates resources with (its own code's truth - the install
@@ -240,14 +403,16 @@ function Invoke-EpsAcrBuild {
     $poolPath = ''
     if ($AgentPoolName) {
         $body.agentPoolName = $AgentPoolName
-        # framework rule 11g (owner 2026-11-05): the pool runs ONLY while it builds - 2 instances for this build, back to 0
-        # in the finally below, both read back; a build on the pool may take up to 90 minutes before it is given up
+        # framework rule 11g (owner 2026-11-05): the pool runs ONLY while it builds; a build on the pool may take up to 90
+        # minutes before it is given up. POOL-SHARED (shared image-update 0.2.21 rule, Invardia 2026-12-15): the pool is SHARED
+        # with the image update job - EPS raises it only from 0 (recorded on the pool), and lowers it in the finally below only
+        # when it still reads what EPS set and no run on it is queued or running (Invoke-EpsBuildPoolUp / -Down)
         $poolPath = "$RegistryId/agentPools/$AgentPoolName"
         if ($TimeoutSeconds -lt $script:EpsBuildPool.MinTimeoutSeconds) { $TimeoutSeconds = $script:EpsBuildPool.MinTimeoutSeconds; $body.timeout = $TimeoutSeconds }
-        [void](Set-EpsBuildPoolCount -PoolPath $poolPath -Count $script:EpsBuildPool.BuildCount -PollSeconds $PollSeconds)
     }
-    $poolDown = $null
+    $poolDown = $null; $poolUp = $null
     try {
+        if ($poolPath) { $poolUp = Invoke-EpsBuildPoolUp -PoolPath $poolPath -Count $script:EpsBuildPool.BuildCount -PollSeconds $PollSeconds }
         $run = Invoke-EpsArm -Method POST -Path "$RegistryId/scheduleRun" -ApiVersion $script:EpsAcrTasksApi -Body $body
         $runId = if ($run.properties.runId) { $run.properties.runId } elseif ($run.runId) { $run.runId } else { $run.name }
         if (-not $runId) { throw 'the registry returned no build run id' }
@@ -256,38 +421,265 @@ function Invoke-EpsAcrBuild {
             Start-Sleep -Seconds $PollSeconds; Invoke-EpsWaitBeat
             $r = Invoke-EpsArm -Path "$RegistryId/runs/$runId" -ApiVersion $script:EpsAcrTasksApi
             $st = [string]$r.properties.status
+            # 2.1.138 POOL-SHARED: the image update job can lower ITS raise between this build's read of the pool and its queued run - a
+            # run queued on a pool at 0 never starts. While this run is queued a pool at 0 is raised again, by the same rule
+            if ($poolPath -and $st -eq 'Queued') { try { $pu2 = Invoke-EpsBuildPoolUp -PoolPath $poolPath -Count $script:EpsBuildPool.BuildCount -PollSeconds $PollSeconds; if ($pu2.Raised) { $poolUp = $pu2 } } catch { } }
         } while ($st -notin 'Succeeded', 'Failed', 'Canceled', 'Error', 'Timeout' -and $sw.Elapsed.TotalSeconds -lt ($TimeoutSeconds + 300))
         $log = try { $l = Invoke-EpsArm -Method POST -Path "$RegistryId/runs/$runId/listLogSasUrl" -ApiVersion $script:EpsAcrTasksApi -Body @{}; (& $script:EpsHttp 'GET' $l.logLink @{} $null).Body } catch { '' }
         if ($st -ne 'Succeeded') { throw "the image build $runId ended '$st': $($r.properties.runErrorMessage)`n$(([string]$log).Split("`n") | Select-Object -Last 25 | Out-String)" }
         $digest = @($r.properties.outputImages | Where-Object { $_ }).digest | Select-Object -First 1
     } finally {
         if ($poolPath) {
-            # never throws from here (it would hide the build's own result) - a pool left running is said loudly
-            $poolDown = try { Set-EpsBuildPoolCount -PoolPath $poolPath -Count 0 -PollSeconds $PollSeconds } catch { @{ Ok = $false; Reason = "$($_.Exception.Message)" } }
-            if (-not $poolDown.Ok) { Write-Warning "the build pool $AgentPoolName could NOT be set back to 0 instances: $($poolDown.Reason) - it costs while it runs; set its count to 0" }
+            # never throws from here (it would hide the build's own result). POOL-SHARED: lowered only when EPS raised it (this
+            # build, or an earlier EPS run's marker), it still reads that count and no run on it is queued or running; a pool
+            # EPS raised and left up is said loudly (the marker stays: the next EPS build, install step or update run retries)
+            $poolDown = Invoke-EpsBuildPoolDown -PoolPath $poolPath -SetCount $(if ($poolUp -and $poolUp.Raised) { [int]$poolUp.Count } else { 0 }) -PollSeconds $PollSeconds
+            if (-not $poolDown.Ok) { Write-Warning "the build pool $AgentPoolName was NOT set back to 0 instances: $($poolDown.Reason)" }
         }
     }
-    [pscustomobject]@{ RunId = $runId; Status = $st; Digest = $digest; Log = $log; PoolDown = $poolDown }
+    [pscustomobject]@{ RunId = $runId; Status = $st; Digest = $digest; Log = $log; PoolDown = $poolDown; PoolUp = $poolUp }
+}
+
+# 2.1.146 ACA-WRITE-API-1 point 3: how long a trigger change waits to see a waiting message start a run; and the mark (a tag with
+# the UTC time of the change) a job carries while its changed trigger is NOT proven - every update check looks at a marked job
+# again (Invoke-EpsTriggerFollowUp) and takes the mark off only when a run was seen to start
+$script:EpsTriggerProofSeconds = 90
+$script:EpsTriggerMark = @{ Tag = 'eps-trigger-unproven'; TagApi = '2021-04-01' }
+
+function Get-EpsTriggerShape {
+    <# PURE. What starts a job, as one comparable text: the trigger type and, for an Event job, the polling interval, the execution
+       limits and every queue scale rule (type, identity, account, queue, length, strategy). Two jobs with the same text start the
+       same way; a setting Azure leaves out in one of them counts as a difference (then the trigger is proven once too often). #>
+    param($Job)
+    $c = $Job.properties.configuration; if (-not $c) { return '' }
+    if ("$($c.triggerType)" -ne 'Event') { return "$($c.triggerType)" }
+    $s = $c.eventTriggerConfig.scale
+    $rules = @(@($s.rules) | Where-Object { $_ } | ForEach-Object { (@("$($_.type)", "$($_.identity)", "$($_.metadata.accountName)", "$($_.metadata.queueName)", "$($_.metadata.queueLength)", "$($_.metadata.queueLengthStrategy)") -join ',').ToLowerInvariant() } | Sort-Object)
+    "Event|$([int]"0$($s.pollingInterval)")|$([int]"0$($s.minExecutions)")|$([int]"0$($s.maxExecutions)")|$($rules -join ';')"
+}
+
+function Get-EpsTriggerIdentityGap {
+    <# PURE. The queue scale rules of an Event job whose identity is missing or is not -IdentityId (empty = any identity) -> their
+       names; an Event job without a queue scale rule is a gap too. Empty = every rule carries its identity (or no Event job). #>
+    param($Job, [AllowEmptyString()][string]$IdentityId = '')
+    $cfg = $Job.properties.configuration
+    if ("$($cfg.triggerType)" -ne 'Event') { return @() }
+    $rules = @(@($cfg.eventTriggerConfig.scale.rules) | Where-Object { $_ -and "$($_.type)" -eq 'azure-queue' })
+    if (-not $rules.Count) { return @('(no queue scale rule)') }
+    @($rules | Where-Object { $id = "$($_.identity)"; -not $id -or ($IdentityId -and -not [string]::Equals($id, $IdentityId, [StringComparison]::OrdinalIgnoreCase)) } | ForEach-Object { "$($_.name)" })
+}
+
+function Test-EpsTriggerChangeProof {
+    <# ACA-WRITE-API-1 point 3 (2.1.142): after a live change of a job's trigger or scale rule - (a) every queue scale rule's
+       identity READ BACK with a GET at 2025-01-01 or newer (-IdentityId: the one it must be; empty = any identity), and (b) an
+       execution seen to START (or the queue seen to drain), within -WaitSeconds while a message waits. A run a person or a script
+       started by hand with its own variables is no proof. Reads only; never throws.
+       2.1.146: no message waiting and no run since the change = NOT proven (Ok $false, Started $null) - never called done.
+       -> @{ Ok (identity read back AND a start seen); IdentityOk; Started ($true | $false | $null = nothing to see yet); Text } #>
+    param([Parameter(Mandatory)][string]$JobPath, [string]$IdentityId = '', [datetime]$ChangedUtc = [datetime]::UtcNow, [int]$WaitSeconds = 90, [int]$PollSeconds = 10)
+    try {
+        $api = "$($script:EpsApi.acajob)"; if (-not $api -or [string]::CompareOrdinal($api, '2025-01-01') -lt 0) { $api = '2025-01-01' }
+        $name = ($JobPath -split '/')[-1]
+        $j = Invoke-EpsArm -Path $JobPath -ApiVersion $api -TimeoutRetry 1
+        $cfg = $j.properties.configuration
+        if ("$($cfg.triggerType)" -ne 'Event') { return @{ Ok = $true; IdentityOk = $true; Started = $null; Text = "$name`: trigger $($cfg.triggerType) - no queue scale rule to read back" } }
+        $bad = @(Get-EpsTriggerIdentityGap -Job $j -IdentityId $IdentityId)
+        $idOk = -not $bad.Count
+        $idText = if ($idOk) { "the scale rule identity reads back ($api)" } else { "WARNING the scale rule identity does NOT read back on: $($bad -join ', ')" }
+        # (b) a start: the job's executions since the change, and while a message waits the queue's own count (ARM, Reader)
+        $r0 = @(@($cfg.eventTriggerConfig.scale.rules) | Where-Object { $_ -and "$($_.type)" -eq 'azure-queue' }) | Select-Object -First 1
+        $rgId = ($JobPath -split '/providers/Microsoft\.App/')[0]
+        $qp = if ($r0 -and "$($r0.metadata.accountName)" -and "$($r0.metadata.queueName)") { "$rgId/providers/Microsoft.Storage/storageAccounts/$($r0.metadata.accountName)/queueServices/default/queues/$($r0.metadata.queueName)" } else { '' }
+        $count = { if (-not $qp) { return $null }; $q = try { Invoke-EpsArm -Path $qp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1 } catch { $null }; if ($q -and $null -ne $q.properties.approximateMessageCount) { [int]$q.properties.approximateMessageCount } else { $null } }
+        $own = @(@($j.properties.template.containers) | Where-Object { $_ } | ForEach-Object { $_.env } | Where-Object { $_ } | ForEach-Object { "$($_.name)" })
+        $seen = {
+            $ex = try { @(Get-EpsArmList -Path "$JobPath/executions" -ApiVersion $api -AllowNotFound) } catch { @() }
+            foreach ($x in $ex) {
+                $st = [datetime]::MinValue
+                if (-not [datetime]::TryParse("$($x.properties.startTime)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$st) -or $st -lt $ChangedUtc.ToUniversalTime().AddSeconds(-5)) { continue }
+                if (@(@($x.properties.template.containers) | Where-Object { $_ } | ForEach-Object { $_.env } | Where-Object { $_ -and $own -notcontains "$($_.name)" }).Count) { continue }   # started by hand with its own variables
+                return $true
+            }
+            $false
+        }
+        $c0 = & $count
+        $started = [bool](& $seen)
+        if (-not $started -and -not $c0) { return @{ Ok = $false; IdentityOk = $idOk; Started = $null; Text = "$name`: $idText; NOT PROVEN YET: $(if ($null -eq $c0) { 'its queue could not be read' } else { 'no message waits' }) and no run has started since the change" } }
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $started) {
+            if ((& $count) -eq 0) { $started = $true; break }
+            if ($sw.Elapsed.TotalSeconds -ge $WaitSeconds) { break }
+            Start-Sleep -Seconds ([Math]::Max(1, $PollSeconds)); if (Get-Command Invoke-EpsWaitBeat -ErrorAction SilentlyContinue) { Invoke-EpsWaitBeat }
+            $started = [bool](& $seen)
+        }
+        @{ Ok = ($idOk -and $started); IdentityOk = $idOk; Started = $started; Text = "$name`: $idText; $(if ($started) { "$(if ($c0) { "$c0 waiting message(s): " })an execution started (or the queue drained)" } else { "WARNING $c0 message(s) wait and no execution started within $WaitSeconds s" })" }
+    } catch { @{ Ok = $false; IdentityOk = $false; Started = $null; Text = "$(($JobPath -split '/')[-1]): WARNING the trigger change could not be read back ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+}
+
+function Get-EpsTriggerMark {
+    # PURE. The unproven-trigger mark of a job as ARM read it ('changed|<UTC time>': never a bare time, which ConvertFrom-Json would turn
+    # into a date) -> @{ Value; Since (UTC) } or $null (no mark, or not one)
+    param($Job)
+    $t = $Job.tags; $k = $script:EpsTriggerMark.Tag
+    $v = if ($t -is [System.Collections.IDictionary]) { "$($t[$k])" } elseif ($t) { "$($t.$k)" } else { '' }
+    $at = [datetime]::MinValue
+    if ($v -notmatch '^changed\|(?<t>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)$' -or -not [datetime]::TryParse($Matches.t, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$at)) { return $null }
+    @{ Value = $v; Since = $at }
+}
+function New-EpsTriggerMarkValue { param([datetime]$AtUtc = [datetime]::UtcNow) "changed|$($AtUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))Z" }
+
+function Set-EpsTriggerMark {
+    # The mark on a job (a tag MERGE; -Clear = a DELETE of that name and value only - every other tag stays). Never throws -> $true written
+    param([Parameter(Mandatory)][string]$JobPath, [Parameter(Mandatory)][string]$Value, [switch]$Clear)
+    try { [void](Invoke-EpsArm -Method PATCH -Path "$JobPath/providers/Microsoft.Resources/tags/default" -ApiVersion $script:EpsTriggerMark.TagApi -Body @{ operation = $(if ($Clear) { 'Delete' } else { 'Merge' }); properties = @{ tags = @{ $script:EpsTriggerMark.Tag = $Value } } }); $true } catch { $false }
+}
+
+function Confirm-EpsTriggerChange {
+    <# 2.1.146 ACA-WRITE-API-1 point 3: the proof of ONE trigger change AND its record. Proven = the mark (-MarkValue, when the job
+       carries one) is taken off; not proven = the job carries the mark, so the next update check looks again. Never throws.
+       -> Test-EpsTriggerChangeProof's answer; its Text says when a later look follows. #>
+    param([Parameter(Mandatory)][string]$JobPath, [string]$IdentityId = '', [datetime]$ChangedUtc = [datetime]::UtcNow, [int]$WaitSeconds = $script:EpsTriggerProofSeconds, [int]$PollSeconds = 10, [string]$MarkValue = '')
+    $p = Test-EpsTriggerChangeProof -JobPath $JobPath -IdentityId $IdentityId -ChangedUtc $ChangedUtc -WaitSeconds $WaitSeconds -PollSeconds $PollSeconds
+    if ($p.Ok) { if ($MarkValue -and -not (Set-EpsTriggerMark -JobPath $JobPath -Value $MarkValue -Clear)) { $p.Text += ' (its mark could not be taken off - the next update check does)' }; return $p }
+    $kept = [bool]$MarkValue -or (Set-EpsTriggerMark -JobPath $JobPath -Value (New-EpsTriggerMarkValue $ChangedUtc))
+    $p.Text += if ($kept) { ' - not done: the next update check looks again' } else { ' - not done, and the mark for a later look could not be written' }
+    $p
+}
+
+function Invoke-EpsTriggerFollowUp {
+    <# 2.1.146 ACA-WRITE-API-1 point 3 ("a change is not done until both are seen"): every job that still carries the unproven-trigger
+       mark is looked at once more, against the time of its change - without waiting. Never throws. -> the lines (none = no mark) #>
+    param([object[]]$Jobs = @(), [Parameter(Mandatory)][string]$JobsPath)
+    @(foreach ($j in @($Jobs | Where-Object { $_ })) {
+        $m = Get-EpsTriggerMark -Job $j; if (-not $m) { continue }
+        $p = Confirm-EpsTriggerChange -JobPath "$JobsPath/$($j.name)" -ChangedUtc $m.Since -WaitSeconds 0 -MarkValue $m.Value
+        "$(if ($p.Started -eq $false -or -not $p.IdentityOk) { 'WARNING ' })work job trigger changed $($m.Since.ToString('u')) (ACA-WRITE-API-1): $(if ($p.Ok) { 'PROVEN now - ' })$($p.Text)"
+    })
 }
 
 # framework rule 11g (owner 2026-11-05): a private install's registry build pool - tier S2, 0 instances between builds,
-# 2 while one builds; a build on it waits at least 90 minutes
+# 2 while one builds; a build on it waits at least 90 minutes. POOL-SHARED (shared image-update 0.2.21 rule, Invardia
+# 2026-12-15): MarkerTag is the pool tag EPS writes when IT raised the pool ("<count>|<UTC time>"; '' = none)
 $script:EpsBuildPool = @{ Tier = 'S2'; IdleCount = 0; CreateCount = 1; BuildCount = 2; MinTimeoutSeconds = 5400; ApiVersion = '2019-06-01-preview'; WaitMinutes = 20
-    CreateWaitMinutes = 45 }   # HWLAB-1 (live 2026-11-29): Azure took more than 25 min to CREATE a pool in a private network
+    CreateWaitMinutes = 45   # HWLAB-1 (live 2026-11-29): Azure took more than 25 min to CREATE a pool in a private network
+    MarkerTag = 'eps-pool-raised' }
 
 function Set-EpsBuildPoolCount {
     <#
-      Sets the build pool's instance count (PATCH properties.count), waits until the pool is Succeeded again and READS BACK
-      the count. @{ Ok = $true; Count } or throws with the state it found. -PollSeconds 0 in tests.
+      Sets the build pool's instance count (PATCH properties.count; -Tags: the pool's tags in the same PATCH), waits until the
+      pool is Succeeded again and READS BACK the count. @{ Ok = $true; Count } or throws with the state it found. -PollSeconds
+      0 in tests. POOL-SHARED: callers decide WHETHER to write (Invoke-EpsBuildPoolUp / -Down); this only writes.
     #>
+    param([Parameter(Mandatory)][string]$PoolPath, [Parameter(Mandatory)][int]$Count, [int]$PollSeconds = 10, [System.Collections.IDictionary]$Tags)
+    $api = $script:EpsBuildPool.ApiVersion
+    $b = @{ properties = @{ count = $Count } }; if ($Tags) { $b.tags = $Tags }
+    [void](Invoke-EpsArm -Method PATCH -Path $PoolPath -ApiVersion $api -Body $b)
+    Wait-EpsBuildPoolCount -PoolPath $PoolPath -Count $Count -PollSeconds $PollSeconds
+}
+
+function Wait-EpsBuildPoolCount {
+    # waits until the pool is Succeeded again and READS BACK -Count. @{ Ok = $true; Count } or throws with the state it found.
     param([Parameter(Mandatory)][string]$PoolPath, [Parameter(Mandatory)][int]$Count, [int]$PollSeconds = 10)
     $api = $script:EpsBuildPool.ApiVersion
-    [void](Invoke-EpsArm -Method PATCH -Path $PoolPath -ApiVersion $api -Body @{ properties = @{ count = $Count } })
     $max = [math]::Max(1, [int](($script:EpsBuildPool.WaitMinutes * 60) / [math]::Max(1, $PollSeconds)))
     $p = Invoke-EpsArm -Path $PoolPath -ApiVersion $api
     for ($i = 0; "$($p.properties.provisioningState)" -notin 'Succeeded', 'Failed', 'Canceled' -and $i -lt $max; $i++) { Start-Sleep -Seconds $PollSeconds; Invoke-EpsWaitBeat; $p = Invoke-EpsArm -Path $PoolPath -ApiVersion $api }
     if ("$($p.properties.provisioningState)" -ne 'Succeeded' -or [int]$p.properties.count -ne $Count) { throw "the build pool reads back '$($p.properties.provisioningState)', $($p.properties.count) instance(s) - not $Count" }
     @{ Ok = $true; Count = $Count }
+}
+
+# ---- POOL-SHARED (shared image-update 0.2.21 rule, Invardia 2026-12-15) ---------------------------------------------------
+# The registry's agent pool is SHARED: EPS's own image builds AND Invardia's image update job (0.2.21) run on it. The same rule
+# for both: raise ONLY from 0 and record it; lower ONLY what you raised, while it still reads that count and no run on it is
+# Queued / Running / Started; a count or a run list that cannot be read = nothing lowered.
+
+function Get-EpsBuildPoolMarker {
+    <# PURE. EPS's raise marker on a pool object (tag MarkerTag = "<count>|<yyyy-MM-ddTHH:mm:ssZ>") -> @{ Count; At } or $null
+       (no tag, '' = cleared, or malformed). #>
+    param($Pool)
+    $k = $script:EpsBuildPool.MarkerTag; $t = if ($Pool) { $Pool.tags } else { $null }
+    $v = if ($t -is [System.Collections.IDictionary]) { "$($t[$k])" } elseif ($t -and $t.PSObject.Properties[$k]) { "$($t.$k)" } else { '' }
+    if ($v -notmatch '^(?<c>[1-9]\d{0,2})\|(?<t>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ)$') { return $null }
+    @{ Count = [int]$Matches.c; At = $Matches.t }
+}
+
+function Get-EpsBuildPoolTags {
+    <# PURE. The pool's own tags as they are, with EPS's marker set to -Marker ('' = cleared) - a PATCH of tags replaces them
+       all, so every other tag is carried. #>
+    param($Pool, [AllowEmptyString()][string]$Marker)
+    $h = [ordered]@{}; $t = if ($Pool) { $Pool.tags } else { $null }
+    if ($t -is [System.Collections.IDictionary]) { foreach ($k in @($t.Keys)) { $h["$k"] = "$($t[$k])" } }
+    elseif ($t) { foreach ($pp in $t.PSObject.Properties) { $h[$pp.Name] = "$($pp.Value)" } }
+    $h[$script:EpsBuildPool.MarkerTag] = $Marker
+    $h
+}
+
+function Get-EpsBuildPoolActiveRuns {
+    <# The registry's ACR runs that are Queued / Running / Started on -PoolName (a run that names no pool counts too - fail
+       safe) -> their run ids (an EMPTY list = none active), or $null when the list cannot be read. The list is asked FILTERED
+       on those states (ACR runs API: GET <registry>/runs?$filter=...&$top=100, every page) and filtered again here. #>
+    param([Parameter(Mandatory)][string]$RegistryId, [Parameter(Mandatory)][string]$PoolName)
+    $flt = [uri]::EscapeDataString("Status eq 'Queued' or Status eq 'Running' or Status eq 'Started'")
+    $all = try { @(Get-EpsArmList -Path "$RegistryId/runs?`$filter=$flt&`$top=100" -ApiVersion $script:EpsAcrTasksApi) } catch { return $null }
+    # (the comma keeps an EMPTY list a list - an empty answer is "none active", never "not readable")
+    , @(foreach ($r in $all) {
+            $pr = if ($r.PSObject.Properties['properties']) { $r.properties } elseif ($r -is [System.Collections.IDictionary] -and $r['properties']) { $r['properties'] } else { $r }
+            if ("$($pr.status)" -in 'Queued', 'Running', 'Started' -and (-not "$($pr.agentPoolName)" -or "$($pr.agentPoolName)" -ieq $PoolName)) { "$($pr.runId)" } })
+}
+
+function Invoke-EpsBuildPoolUp {
+    <# POOL-SHARED: raise the pool to -Count ONLY when it reads EXACTLY 0, with EPS's marker ("<count>|<UTC time>") in the SAME
+       PATCH (read back). A pool above 0 is someone else's raise (the image update job) - used as it is, never touched. A
+       count that cannot be read THROWS (the build is not started; nothing was written). -> @{ Raised; Count; Marker; Reason } #>
+    param([Parameter(Mandatory)][string]$PoolPath, [int]$Count = $script:EpsBuildPool.BuildCount, [int]$PollSeconds = 10, [datetime]$NowUtc = [datetime]::UtcNow)
+    $name = ($PoolPath -split '/')[-1]
+    $p = try { Invoke-EpsArm -Path $PoolPath -ApiVersion $script:EpsBuildPool.ApiVersion } catch { throw "the build pool $name's count could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the build is not started, nothing changed" }
+    $n = 0
+    if (-not $p -or -not $p.properties -or -not [int]::TryParse("$($p.properties.count)", [ref]$n)) { throw "the build pool $name's count could not be read - the build is not started, nothing changed" }
+    if ($n -ne 0) { return @{ Raised = $false; Count = $n; Marker = ''; Reason = "the build pool $name is already at $n (raised by another build): used as it is, not raised by EPS" } }
+    $marker = "$Count|$($NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))Z"
+    [void](Set-EpsBuildPoolCount -PoolPath $PoolPath -Count $Count -PollSeconds $PollSeconds -Tags (Get-EpsBuildPoolTags -Pool $p -Marker $marker))
+    @{ Raised = $true; Count = $Count; Marker = $marker; Reason = "the build pool $name raised 0 -> $Count by EPS (recorded: $marker)" }
+}
+
+function Invoke-EpsBuildPoolDown {
+    <# POOL-SHARED: the pool back to 0 ONLY when EPS raised it (-SetCount from this run's raise, else the marker on the pool)
+       AND (a) it still reads exactly that count AND (b) no ACR run on it is Queued / Running / Started. A count or a run list
+       that cannot be read = left as it is (the marker kept, the next EPS build / install step / update run tries again). A
+       count someone else changed = left, the marker dropped (no longer EPS's). After the write the runs are listed AGAIN: a
+       run that appeared in between (or a list that cannot be read) = raised back to the count EPS set, the marker kept. Read
+       back. NEVER throws. -> @{ Ok (nothing of EPS's left up); Down (EPS lowered it now); Reason } #>
+    param([Parameter(Mandatory)][string]$PoolPath, [int]$SetCount = 0, [int]$PollSeconds = 10)
+    $api = $script:EpsBuildPool.ApiVersion; $name = ($PoolPath -split '/')[-1]
+    $regId = $PoolPath -replace '/agentPools/[^/]+$', ''
+    $left = { param($why) @{ Ok = $false; Down = $false; Reason = "the build pool $name was raised by EPS and is left as it is: $why (it is tried again by the next EPS build, install step or update run)" } }
+    try {
+        $p = try { Invoke-EpsArm -Path $PoolPath -ApiVersion $api -AllowNotFound } catch { return (& $left "its count could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))") }
+        if (-not $p) { return @{ Ok = $true; Down = $false; Reason = "no build pool $name" } }
+        $n = 0
+        if (-not $p.properties -or -not [int]::TryParse("$($p.properties.count)", [ref]$n)) { return (& $left 'its count could not be read') }
+        $m = Get-EpsBuildPoolMarker -Pool $p
+        $set = if ($SetCount -gt 0) { $SetCount } elseif ($m) { [int]$m.Count } else { 0 }
+        if ($set -lt 1) { return @{ Ok = $true; Down = $false; Reason = "the build pool $name is at $n and EPS did not raise it: left as it is" } }
+        $clear = { try { [void](Invoke-EpsArm -Method PATCH -Path $PoolPath -ApiVersion $api -Body @{ tags = (Get-EpsBuildPoolTags -Pool $p -Marker '') }) } catch { } }
+        if ($n -eq 0) { if ($m) { & $clear }; return @{ Ok = $true; Down = $false; Reason = "the build pool $name is at 0" } }
+        if ($n -ne $set) { if ($m) { & $clear }; return @{ Ok = $true; Down = $false; Reason = "the build pool $name is at $n, not the $set EPS set - someone else changed it: left as it is" } }
+        $act = Get-EpsBuildPoolActiveRuns -RegistryId $regId -PoolName $name
+        if ($null -eq $act) { return (& $left "the registry's runs could not be read") }
+        if (@($act).Count) { return (& $left "$(@($act).Count) run(s) still queued or running on it ($(@($act | Select-Object -First 3) -join ', '))") }
+        $keep = if ($m) { "$set|$($m.At)" } else { "$set|$([datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss', [Globalization.CultureInfo]::InvariantCulture))Z" }
+        [void](Invoke-EpsArm -Method PATCH -Path $PoolPath -ApiVersion $api -Body @{ properties = @{ count = 0 }; tags = (Get-EpsBuildPoolTags -Pool $p -Marker '') })
+        # a run queued between the list and the write would never start on a pool at 0 - list again
+        $again = Get-EpsBuildPoolActiveRuns -RegistryId $regId -PoolName $name
+        if ($null -eq $again -or @($again).Count) {
+            $why = if ($null -eq $again) { 'the runs could not be listed again right after the scale-down' } else { "a run appeared on it right after the scale-down ($(@($again | Select-Object -First 3) -join ', '))" }
+            try { [void](Invoke-EpsArm -Method PATCH -Path $PoolPath -ApiVersion $api -Body @{ properties = @{ count = $set }; tags = (Get-EpsBuildPoolTags -Pool $p -Marker $keep) }) }
+            catch { return (& $left "$why, and raising it back to $set failed ($((("$($_.Exception.Message)") -split "`n")[0]))") }
+            return (& $left "$why - raised back to $set")
+        }
+        try { [void](Wait-EpsBuildPoolCount -PoolPath $PoolPath -Count 0 -PollSeconds $PollSeconds) } catch { return (& $left "it does not read back at 0: $((("$($_.Exception.Message)") -split "`n")[0])") }
+        @{ Ok = $true; Down = $true; Reason = "the build pool $name set back $set -> 0 by EPS (no run on it; read back)" }
+    } catch { & $left "$((("$($_.Exception.Message)") -split "`n")[0])" }
 }
 
 function New-EpsBuildContext {

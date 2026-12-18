@@ -42,6 +42,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Set-EpsCustomerTrustCa'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Set-EpsCustomerTrustCa' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false
@@ -64,6 +65,10 @@ if (-not $Remove) {
     }
     Write-Host "`n$(@($check.Certs).Count) CA certificate(s):" -ForegroundColor Cyan
     foreach ($c in $check.Certs) { Write-Host "  $($c.Subject)  SHA-256 $($c.Thumbprint)  expires $($c.NotAfter)" }
+    # 2.1.143 (CUSTOMER-TRUST-LAYER-1 v7 point 4, the shared helper 1.0.6): a self-signed root CA with an RSA key of 1024..2047 bits is
+    # accepted WITH A WARNING, shown here to the customer and support (CT-SCRIPT-WEAK, word for word); the update job records it in the
+    # audit trail as accepted-weak when it first reads the bundle
+    foreach ($w in @($check.Warnings)) { if ("$w") { Write-Host "  $(& $ct 'CT-SCRIPT-WEAK' @{ warning = "$w" })" -ForegroundColor Yellow } }
 }
 
 # 2. the install (the Support app's sign-in, the install's own names)
@@ -123,4 +128,5 @@ if ($r.State -eq 'error' -or $notOn.Count) {
     & $notDone
 }
 Write-Host "`n$(& $ct 'CT-SCRIPT-RESULT-ADD' @{ n = $carry.Count })" -ForegroundColor Green
+if ($check -and $check.AcceptedWeak) { Write-Host "$(& $ct 'CT-SCRIPT-WEAK-END')" -ForegroundColor Yellow }   # 2.1.143 (v7 point 4)
 Write-Host "$(& $ct 'CT-SCRIPT-RESULT-GUI')" -ForegroundColor Green

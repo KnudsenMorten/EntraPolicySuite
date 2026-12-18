@@ -1,0 +1,21 @@
+{
+  "version": "2.1.143",
+  "date": "2026-12-17",
+  "type": "fix-only",
+  "summary": "The image-update job trusts your root certificates, a weaker root certificate is accepted with a warning, and user tagging in Preview no longer adds a reason for the Exchange role.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Preview tagging no longer needs the Exchange role",
+      "text": "User tagging in Preview writes nothing, so it no longer adds a reason for the Exchange Recipient Administrator role. A default install still holds the role, because the identity report reads mailbox types."
+    },
+    {
+      "title": "The image-update job trusts your root certificates",
+      "text": "On a private installation that trusts your own root certificates, the job that installs Microsoft's image updates now trusts them too, so its calls work behind your TLS inspection. It gets no new permission."
+    },
+    {
+      "title": "Weaker root certificates accepted with a warning",
+      "text": "On a private installation, your own self-signed root certificate with a 1024 to 2047-bit RSA key is now accepted with a warning, on your company's responsibility. Some connections may still refuse it; reissue it with 2048 bits or more."
+    }
+  ]
+}

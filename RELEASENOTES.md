@@ -2,6 +2,190 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.149 - Requests are checked more strictly, and the image an install runs is reported within the hour
+- Security: Requests are checked more strictly.
+- Security: The image an install runs is reported within the hour.
+
+## 2.1.148 - Move many Conditional Access policies to a stage at once, and deploy the templates that are ready
+- In short: you no longer move your policies to the next stage one at a time.
+- New: tick policies on Conditional Access > Policies and choose "Move to a stage ...". A list shows each policy, from which stage to which, its break-glass check and whether it can be moved. Those that cannot are left out by name and do not stop the others.
+- New: the policies are moved one after another, the break-glass policies first and the ones that block or ask for a managed device last. The list shows the result of each, and "Try the rest again".
+- New: when Security defaults is on in Microsoft Entra, the move stops at the first answer and says it in plain words.
+- New: the Deploy window reads the groups by itself, also after Create. "Deploy the ... that are ready" deploys the templates whose groups are there and leaves the others out by name with the reason.
+- New: the list in the Deploy window can be sorted and filtered. On Templates, a search or a filter keeps the rows you ticked.
+- Fix: groups with names over 120 characters are found and created. Microsoft Graph refuses to look up such a name the usual way, and one of them made other groups unreadable.
+- Fix: a new policy is no longer reported as different from its template when Microsoft only added its own defaults. A deployment of many templates no longer waits for it.
+
+## 2.1.147 - An alert when a break-glass account is gone, one roll back for a whole switch, and faster group pages
+- In short: you get a critical mail when a break-glass account on your list is deleted or disabled, one Roll back undoes a whole switch to the EPS groups, and the Groups pages have their filters and saved views back.
+- New: Entra Policy Suite checks the break-glass accounts on your list, at most every 10 minutes, also when Conditional Access is off here. A deleted or disabled account gives a critical mail and shows on Home and on the list: which account, how many working ones are left, and what to do.
+- New: Roll back on a Conditional Access policy undoes every group of the same switch together and names them first. With a second approver on, groups still roll back one at a time.
+- New: the Conditional Access and Intune Groups pages have quick filters and saved views again. On EPS-assigned groups > Groups you pause, resume or delete several groups at once, also with twins side by side.
+- New: Get Started asks an installation in use to confirm once who fills the groups and how new names start.
+- Fix: a person who was deleted in Entra no longer makes a whole membership run fail. The run goes on, and its log says who it was. Any other change that fails is logged with its reason.
+- Fix (framework SQLADMIN-SUPPORT-NEVER-1): setup stops before it changes anything when the Support app has access to the SQL admin group.
+- Fix: the pages that show groups open faster.
+- Fix: Create on the Groups page says when another change is running, instead of naming a role you have.
+- Fix (framework SECURITY-PACK-1): the script that drains a hybrid worker before a patch keeps a local log.
+
+## 2.1.146 - A shorter Get Started, new group names, and nothing deployed before its groups are there
+- In short: Get Started asks only what every installation needs, Entra Policy Suite 2 runs side by side with the older Entra Policy Suite scripts with its own names, and a policy or assignment is deployed only when its groups exist.
+- New: Get Started has seven steps - access, tenant and rights, mail, Conditional Access for this app, who fills the groups, names, and modules. Groups are no longer asked for, checked or created there. What only one module needs is set up in that module, when you want to use it.
+- New: one Groups page. The administrative units come first, then the groups of the type you chose, also before they exist, each with a light: green means the group has exactly the expected people. Create one, the selected or all missing groups. Where older groups exist, their member numbers and the difference show next to the new ones.
+- Change: on the Conditional Access and Intune Groups pages the column filters take the place of the quick filters and saved views. Pausing or deleting several groups at once is on EPS-assigned groups > Groups, with "Twins side by side" off.
+- Change: with EPS-assigned chosen, a policy that was moved to the EPS groups goes back with Roll back in its Actions menu.
+- New: Intune > Assignments says what it is for and leaves out the Microsoft defaults that cannot be assigned.
+- New: the top menu follows the order of the work: Tagging, EPS-assigned groups, Conditional Access, Intune. Every link still works.
+- New: you choose one prefix for names, EPS_ by default, and see the real names before you save. New groups and new Conditional Access policies get it. Groups and policies already in use keep their names.
+- New: what the older scripts made is never taken over, renamed or deleted, and a policy of theirs with the same CA number does not stop a deployment. While the scripts tag your users, Entra Policy Suite 2 only reads the tags.
+- New: Conditional Access and Intune check the same three things before anything is deployed: the prefix is chosen, the group type is chosen, and every group needed is in the tenant. Missing groups are listed and can be created in the same window. Switching a policy off or rolling it back is never stopped.
+- Change: groups are created only when a person presses Create. Entra Policy Suite no longer makes missing EPS groups by itself; it still fills and checks the ones that exist.
+- New: undo takes back exactly the change you choose and marks what others have changed since. A change made before its details were recorded can only be restored from a backup.
+- New: the Runs page shows how far the service jobs are and when they are expected to end.
+- Fix: when several groups had the same name, the page called the group missing and Create made one more. The groups are now shown with what to do, and Create does not make another one. A create that Microsoft Entra does not answer is not sent again in the same run.
+- Fix: setup checks that every job it changes can still start.
+- Fix (framework ALERT-MAIL-1): warning mails follow the alert level you choose in Settings. Critical mails, and mails about changed tags and changed Conditional Access policies, are always sent.
+- Fix: the scripts that export and import the configuration and install the hybrid worker are complete files. They download nothing.
+- Fix (framework DEPLOY-3): an update moves the image-update job and reads it back before the update job moves itself, so the update job is always the last part to change. A problem with the image-update job is shown in the update's result.
+- Fix (framework DELIVERY-CONTRACT-1): setup uses an existing key vault only when it can prove the vault belongs to this installation. A vault name typed at the prompt is no longer enough. A setup resumed on another computer without its setup record now stops at the vault and says why.
+- Fix (framework GUARD-1): a guard that holds a change is recorded in the audit trail as guard.event.trip, and a released hold as guard.release.approve. Older entries keep their names and are still shown.
+- Fix (framework SUPPORT-APP-DB-1): the support access check also confirms who signed the support procedure and that its signing key is gone.
+- Fix (framework CUSTOMER-TRUST-LAYER-1): a root certificate that becomes weak again is recorded in the audit trail again, and the warning on the Settings card stays while a weak root is in use.
+- Fix (framework SETTING-INFO-1): the full syncs to wait before a targeting switch has its own setting, with More info, and is saved.
+- Fix: a backup's details are shown only to the people who may see that backup, also when it is opened directly.
+- Fix: an "update now" request made while setup is running stays waiting, instead of being marked done.
+- Fix: the setup scripts' local logs hide every secret value, also lists and values from a called script.
+- Fix: a job you switched off is no longer reported to Invardia with its last failed run.
+- Fix: two settings no longer show a "Read more" link to a page that does not exist.
+
+## 2.1.144 - Security fixes, on the Microsoft base image your installation runs
+- Fix: the security fixes of 2.1.143 (below), built on the Microsoft base image your installation already runs, so the update installs without waiting for the newer Microsoft image. The newer image follows through the image-update job as soon as Invardia releases it to your ring.
+- Fix (framework SEC-NO-LIMITS-1): the image-update job uses Invardia's shared tool 1.0.0, so a security image update has no 1-hour or 24-hour hold.
+
+## 2.1.143 - Security fixes
+- Fix (framework RIGHTS-1.7): user tagging in **Preview** writes nothing, so it is no longer a reason for the setup to grant the engine the Exchange rights (Exchange.ManageAsApp and the Exchange Recipient Administrator role). They are still granted when user tagging writes (**Apply**), when the identity report runs (it reads mailbox types) or when a rule reads mailbox types - so a default installation still holds them, because the identity report is on by default. A right already held is kept and reported as not needed; nothing is removed.
+- Fix (framework CUSTOMER-TRUST-LAYER-1): on a private installation that trusts your own root certificates, the image-update job (the job that installs Microsoft's image updates) now trusts them too, so its calls work behind your TLS inspection. It holds its own checked copy, like the web app and the update job, compared with the copy in your key vault after every change and renewed with the web app's. Its identity gets no new permission.
+- Fix (framework CUSTOMER-TRUST-LAYER-1 v7): on a private installation, your own self-signed root certificate with an RSA key of 1024 to 2047 bits is now accepted, on your company's responsibility, with a warning - shown when it is set up and on the Settings card, and recorded in the audit trail with its subject, SHA-256 thumbprint and key size. A key under 1024 bits, and any intermediate certificate under 2048 bits, are still refused. 2048 bits or more is recommended; the security level of the installation's own connections is not lowered, so some connections may still refuse a key under 2048 bits - reissue the certificate with 2048 bits or more when you can.
+
+## 2.1.142 - One alert level, a local log for every setup script, one hub network script, full documentation on GitHub and safer updates
+- Owner decision 2026-12-16 (155babf9, by mail): the hub network script is named "Initialize-EpsHubNetwork.ps1 (recommended: same pattern as our other scripts)". Framework items are preapproved ("when things ae defined in the framework, then it is preapproved", 2026-12-16).
+- In short: one alert level for the whole installation, every setup script keeps a local log, one hub network script for every customer, the full documentation in the GitHub release, and setup and updates that never run into each other.
+- Fix (review 2.1.142, framework UPDATE-1.6 h): while setup run by a person holds its mark on the update job, the update job's whole run changes nothing in Azure (no license step, no build pool, jobs, image-update or web app step, no install) - it says so and the next run goes on. Setup starts the update job at its end only after it took its mark off.
+- Fix (review 2.1.142): the alert that the Conditional Access check failed reaches everyone it is addressed to, like the break-glass alert it guards; a guard-hold mail every recipient switched off counts as not sent (it is mailed again at the next hold); the mail about non-managed users follows the Notifications page.
+- Fix (review 2.1.142): with **Request the license from Invardia automatically** off, the update job also leaves an enrollment key unclaimed (only says it); the switch is named in the Switched off bar. The build pool is not made again while the image-update job runs or the pool is in use. An installation that had Pro and is now Community can still remove a custom package it made (making and changing one stay Pro).
+- Fix (framework DEPLOY-3 v2): the update job moves itself to the new version only as the very last step - after every other job and the web app are on the new version, read back, and the start check of the new version passed. When that check fails, the other parts go back and the update job stays on its previous version. A move of the update job itself that does not take keeps its previous version, is said in the update's report, and is tried again by its next run.
+- Fix (framework UPDATE-1.6 h): setup run again by a person and the automatic update never change the installation at the same time. Setup stops at once while the update job runs, and marks itself on the update job while it changes anything; the update installs nothing while that mark is there (a mark left by a setup that died runs out after 6 hours). A rollback puts back only the parts the update itself moved.
+- Fix (framework DELIVERY-CONTRACT-1, installer rule 11g.3 and 11d; private network installations): the update job makes a missing build pool before it builds, finishes a pool it began to make again, and makes an older S1 pool again at S2 when no build runs on it - only in the installation's own network, never leaving it without a pool. A missing return route on a hub-and-spoke network is reported in the update run; the update never makes one.
+- Fix (framework JOB-PROGRESS point 1, Invardia's ruling 2026-12-16): the three service jobs - the job that applies saved changes, the database setup and the support access job - now write their progress while they run (their step, and their end) to a table of their own (schema v57, add only: eps.ServiceRun). The Runs page shows them above the runs as service jobs with their step, and the heartbeat sends them as running steps. They never write a running row to the run table, so nothing that waits for, stops or cleans up running jobs (the update hold, the hung-run stop, the urgent update, the image clean-up, the run limit, the stall watch) sees them - also the older version that runs the update to this one. Their one finished run row stays as before.
+- Fix (framework UPDATE-1.6 g): a new switch, **Settings > Updates > Request the license from Invardia automatically** (on by default). Off, the update job still runs and says in its run what it would request or claim, but sends nothing to Invardia for the licence and changes nothing; a licence the installation already holds keeps working.
+- Fix (framework ACA-WRITE-API-1 point 3): after the update job changes a job's queue trigger, and after a job rename, the queue rule's identity is read back and a waiting message is seen to start a run before the change counts as done; otherwise it is said in the run.
+- New (framework ALERT-MAIL-1 point 3): one alert level for the whole installation - **Settings > Alert mail > Alert level**: **Critical only**, **Standard** (critical and warnings, the default) or **Everything**. Once it is saved, every alert mail on **Administration > Alerts & reports** mails at it (the alert mail's own level is shown greyed with a link to the setting) and the installation reports it to Invardia. Until it is saved, each alert mail keeps the level it was saved with. Critical alerts are mailed at every level; a lower level only mails less, every alert stays on its page. A change is audited.
+- Fix (framework MAIL-2 points 1 + 2): each person's **Notifications** settings now apply to every mail Entra Policy Suite sends, not only to the alert and report mails of Alerts & reports and the Get Started reminder: the tamper mail (Tamper Detection), the Conditional Access mails (Conditional Access findings), guard holds and the data quality alert (Runs needing attention), held group removals (Changes waiting for a grant or an approver) and the identity report, the Targeting reports and the passkey rollout digest (reports). A type switched off, or an alert under the person's lowest severity, is not mailed to them; the mail's button opens the page they chose. Three security mails still reach everyone they are addressed to: a HIGH tamper value, a policy without the break-glass exclusion and a change of which account is a break-glass account. With nothing set, every mail is as before. The PDF of point 3 is the print page's Export PDF, linked from the report (Invardia's ruling 2026-12-16).
+- Fix (framework ENV-REPORT-1): the **System Documentation** now names, read live, the app registration (from the running web app, with its object id), the SQL admin group (from the SQL server), each break-glass account and the mail sender, beside the managed identities. Its feature list now holds every feature of the settings catalog, also one that was never saved and runs at its default (marked "default (never saved)").
+- Behind the scenes (framework ENDPOINTS + HEARTBEAT-FIELDS v14, live at Invardia 2026-12-16): the hourly health report and the setup report to Invardia carry the installation's own resource group, and the setup report also its addresses (the web app and its API), so Invardia holds them per environment.
+- Behind the scenes (framework ASSET-COUNTS + TELEMETRY-SAME-1): the users count reported to Invardia is the enabled member users, as in every product, counted from the same read the user tagging already makes (no new scan); the guests and every user object are reported beside it. A run that is going now reports its expected end. Nothing changes at your installation.
+- Fix (framework SETTING-INFO-1): every field of a package's settings (**EPS fills groups**, the stops, the first fill, the group types, who creates groups, the name prefixes and the name tokens) has its own **More info**: what it does, what on and off mean, the risk, who may change it and the default - the settings catalog's text, as on the Settings page. The per-package settings for the group types (Intune), who creates groups and the name tokens are now in the settings catalog too, so the Settings page shows them read-only with where they are set.
+- Fix (framework CONFIG-1): on **Backups / Undo** the list of commits shows a SuperAdmin every commit, an Admin only the commits they made, and a Reader none. Before, every role saw everyone's commits (an Admin could already undo only their own).
+- Fix (framework CONFIG-1): a change the product makes itself - the v1 import (one commit id for the whole import), the update job, the engine closing a stop it no longer needs, the cleared relay address after a test mail and the hybrid worker's drain - now gets a commit id in the change journal like every change a person makes. The worker's drain carries the same id on its audit row.
+- Fix (framework SECURITY-PACK-1): the **License** page and **Get Started** link the security review pack on invardia.com, for your security team.
+- Behind the scenes (framework PUB-6): custom targeting packages are a Pro feature, so their code and their license check now live only in the Pro package; the Community copy refuses a custom package without it. The publish check now also finds a Pro feature's license check left in a free file.
+- Behind the scenes (framework SUPPORT-ADD-PERSON-1): the suite for Invardia support adding a person now names the rule's core points in one check.
+- New (framework SECURITY-PACK-1, the scripts): every script you run to install or set up Entra Policy Suite writes a local log of the run on your own machine - the script, the version, who ran it, its parameters (a key value hidden) and every line it printed - and prints where the log is (Entra Policy Suite/logs in your local application data folder). A script another one starts writes into the same log. One shared helper, no module; the install launcher carries it inline.
+- New (framework SCRIPT-PLUS-PREFILLED-COMMAND): the hub owner's step of a private install is one published script, `Initialize-EpsHubNetwork.ps1` (the same file for every installation, at invardia.com/support/eps/): -SpokeVnetId, -HubVnetId, -ZoneId, -InstallerObjectId and -TenantId; it shows its plan first and makes the hub side of the peering, the zone links and the installing person's role with -Apply. The install no longer writes a script of its own for the hub owner: its network hand-off names this command with the values filled in.
+- New (framework DOCS-1): the Community release on GitHub carries the documentation pages (docs/public) with their screenshots, and the README links each page. Only the sources of the invardia.com product pages stay out.
+- Docs (owner decision): the published pages describe the Support app without the description of its rights for now - it is optional, does not exist until you create it, and Invardia tells you what it can do at each level before you do. The security pack follows the same text.
+- Fix (framework DOC-NAMES-1): the install script's help and the script pages name the jobs, the web app and the Container Apps environment by their role (the database setup job, the web app, ...), never by an Azure name; the names stay in the naming table of the install guide.
+- Behind the scenes (framework INSTALL-1 point 6, switched OFF): the Pro install launcher can ask for the narrow "Invardia Install" sign-in for the package download instead of the Azure sign-in, sign in once more when the tenant has not approved it yet, and else stop with the administrator approval link. It stays off until Invardia confirms the first-install flow; until then the launcher signs in as before.
+- Behind the scenes (framework PERF-REGRESS-1 points 1 and 4): the speed check of a release now compares user tagging, device tagging and the targeting groups step by step too - each of those runs stores the version it ran on and the heartbeat sends them as steps of the last run - and the ring call carries the numbers of every step that moved by more than 10 %.
+- Behind the scenes (framework RELEASE-FLOW-2 point 6): a content check that fails only on findings the released version already had is taken out of the release gate (the same check is run on the previous release and must fail the same way) and named in the ring call; its fix ships as its own text release. A new finding still stops the release.
+- Behind the scenes (framework RELAPPROVE-1): the ring approval watcher no longer has its own publish mode - Invardia releases rings 2 and 3 at the owner's click; the watcher only reads back and confirms.
+
+## 2.1.141 - Held group changes counted in the menu, a clearer switched-off bar, the v1 culture from a list, and engine fixes
+- Fix (framework PENDING-1): every open safety stop - for a group, a package or the whole tenant, whether it holds additions, removals or a mass change - is now a red count on **Operations > Guards** in the menu and its group, and Home has a line "N safety stops wait for a review" that opens Guards. Counted on every page load; it clears when they are let through. Before, such a run ended Succeeded with only a "Partly held" line and nothing in the menu.
+- Fix (framework SETTING-OFF-BAR-1): the "Switched off" bar picks its switches by a mark in the settings catalog instead of by a name ending in "Enabled". It now also names **Restore foreign changes automatically** and the two **tag at once when it changes** switches (users, devices) when they are off. A switch inside a feature that is itself off is left to the feature's line.
+- Fix (framework NON-INTRUSIVE): on a Community installation the "Switched off" bar no longer lists the Pro features. A Pro feature is named only where it lives: its menu entry marked (Pro) and the License page.
+- Fix (framework WIZARD-1): the v1 server's culture (Import v1, the import step of Get Started, and the rules' CSV import) is picked from a list you can search by language or code, instead of a plain text box. The culture you used last stays filled in; empty still means the invariant culture.
+- Behind the scenes: every job of your installation has its own starting size. The database setup job and the image-update job start at 0.5 vCPU / 1 GiB, the support access job and the network checks at 0.25 vCPU / 0.5 GiB. Before, they had no row and would have read as too small and been raised to 2 vCPU / 4 GiB when size raising is switched on. Nothing changes at your installation.
+- Behind the scenes (Invardia's own environment only): the monthly job that watches Microsoft's Conditional Access templates gets the 7-day run limit every job has, and no longer stops its own work after 25 minutes. Your installation's jobs already had the 7-day limit.
+- Behind the scenes: the update job's own security-image path is taken out. Microsoft's image updates are installed only by the image-update job every installation already runs (every 15 minutes), the one Invardia shares across its products. The update job now installs released versions only. Nothing changes in how fast a security image reaches you.
+- Behind the scenes: the daily data health report to Invardia no longer reports a source you have switched off as unread - also when all jobs or the job's own schedule are switched off, not only the feature itself. It is named as not used. The report now also carries the installation's id, so Invardia files it under the right installation.
+- Fix: a Pro installation that takes part in a pre-release wave now shows **Ring <N> - Pre-release (<name>)** in its header and reports the wave to Invardia. Before, the Pro update read the version of a wave but not its name, so the header and the report said nothing about the wave. Community installations already showed it.
+- Internal (TEST-RUN-1): a release's test gate starts at most 2 parallel test runs (was 3); a selection of more parts is merged into 2 by the suites' measured times.
+- Internal (BRANCH-HYGIENE-1): the branch clean-up keeps a merged branch without a version in its name until the first release that carries it is live, and keeps every branch an open hand-over, a release candidate or an open review points at, each with its reason.
+- Internal (BACKLOG-1): the backlog pushed to Invardia shows an item as ring 2 or ring 3 once the version it was built in runs there, read from Invardia's release state; before, it stayed at ring 1.
+- Script documentation (SCRIPT-DOC-1): every handed-over script description carries the version it was handed over with (many said 2.0.0), and a script that first downloads its release prints its documentation link as its very first line.
+- API reference (APIDOC-1): every MCP tool in the reference has one example call, generated from its route; the API and MCP page shows it per tool (the page stays closed while the MCP server is off).
+- Internal (RIGHTS-1): a test proves that every Azure role the installer assigns goes to the identity, at the scope, that the rights list names, and that every always-needed Azure role on the list is assigned that way. No right changed.
+
+## 2.1.140 - Support level none closes its request queue, and support can add a person you ask for (not in use yet)
+- Owner decision 2026-12-16 (5fc9dae0, option C): "Build a logged support "add a person" action (next release)".
+- In short: at support level none, Invardia support can no longer send read requests to your installation. The support action that adds a person you asked for is built but not in use yet.
+- Fix: at support level **none**, the update job removes the queues Invardia support sends its read requests to (also the one of the earlier support read job, on an older installation), and checks that they are gone, so nothing can be sent. This happens where the installation reads its support level from Invardia (it has its install key). When you raise the level to read or higher, the support read queue is made again and checked; the earlier one is not. If Azure has not kept the Support app's earlier right on the new queue, the update says so, and a one-time grant is needed: run the install again, or Invardia support gives it. Before, at none the Support app could still send a request to those queues; nothing answered it.
+- Built, not in use yet: during a support session you allowed at the **setup** level, Invardia support will be able to give an existing person of your own tenant the role Reader, Admin or SuperAdmin, or a higher role than they have. It never removes or lowers anyone, never changes the last SuperAdmin, never adds a group, a guest or an account of another tenant, and never creates an account. Every SuperAdmin gets a mail naming the person, the role, the ticket and the reason; **People & roles > App access** marks the row "added by Invardia support" with the date and the ticket, and the audit trail has the change. It starts working only when Invardia opens its support connection to installations; until then nothing changes.
+- Behind the scenes: no new Entra or Azure permission and no new database right. A support change is signed by Invardia and checked by Entra Policy Suite itself; a person is added with the same step as a save on People & roles.
+
+## 2.1.139 - The daily analysis on the Jobs page, and the end of a support access in the audit trail
+- In short: the Jobs page shows the daily analysis of your policies, the audit trail shows when a support access ended, and smaller fixes.
+- Fix: **Operations > Jobs** shows that CA Policy Analyzer analyzes every policy once a day, and when it runs next. Before, it said **Only by Run now**.
+- Fix: **Operations > Audit** has a row when the access of Invardia support ends: which ticket, who opened it and when it ended.
+- Change: a password or access key is never typed into the web app. The way to type one there was never switched on at any installation and is taken out. Keep the SMTP password and the Git access key in your own Key Vault, as before: the settings page explains how, with Microsoft's own steps.
+- Change: when you run setup again, it changes only resources it made itself or that you confirm. For one it cannot recognise, it asks you to type its name; with -Quiet it stops and says why. Doors you closed stay closed.
+- Behind the scenes: no new Entra or Azure permission. The web app reads, but no longer changes, the passkey rollout tables (the engine applies those changes, as since 2.1.138). The web app and the engine lose their database rights on the table that could hold typed values; nothing in this version uses it. Because rights are taken away, an update that cannot finish stays held for Invardia support and does not go back to the version you had. Your installation updates by itself.
+
+## 2.1.138 - Pilot members in one dialog, exceptions until a date, every policy analyzed daily, and people added by hand stay
+- In short: one dialog shows and changes who is in a pilot; one user can be left out of your policies until a date; a policy changed outside Entra Policy Suite can be put back or kept; every policy that is on is analyzed once a day; switching many policies to EPS groups is faster and says first what is left out and why. **People you add to a group by hand now stay in it - please check your groups, see below.**
+- Fix: people you add to a group by hand stay in it. From 2.1.99 to 2.1.137, a person added by hand in Entra Policy Suite could be taken out again at its next run, when the group was set to keep people added by hand, or when the definition was set to that but the group itself was still on automatic. **What to check:** open EPS-assigned groups > Groups, choose the group and look at **Membership history** for a person who was added by hand and removed by Entra Policy Suite soon after. Add them again if they should be in the group. Undo of that run does not keep them: add them by hand. A group that is kept strictly from its definition still takes out everyone the definition does not want.
+- New: **Pilot members ...** shows who the Pilot tag brings in and lets you add people by hand, with an end date if you want, for one or several policies. You find it on a pilot group, on the Targeting card of a policy and on the selection bar of Conditional Access > Policies. The preview names who comes in and who goes out before anything is sent.
+- New: **Exclude until a date** on Conditional Access > Policies leaves one user out of your policies for at most 90 days and ends by itself. The preview lists the groups and policies first. A SuperAdmin does it, one user at a time, never a break-glass account.
+- New: **Put back ...** and **Keep ...** on a policy that was changed outside Entra Policy Suite. Put back shows every setting first, checks the break-glass accounts, makes a backup and writes the recorded version. Keep makes the policy as it is now the recorded version; nothing in your tenant changes.
+- New: every policy that is on or report-only is analyzed once a day (Settings > CA Policy Analyzer > Analyze every policy daily). It only reads. The Impacted column is then normally from today; an older number shows its date, and a policy without an analysis says **not analyzed**.
+- New: one choice, **Groups: Entra dynamic or EPS-assigned**, in Get Started and in Settings. It decides how new groups are made, and only the groups your policies need are made. Until you choose, nothing changes; groups and policies you have are never changed by the choice.
+- Change: **Use EPS groups ...** on many policies shows the policies that are left out first, with how many there are per reason and what to do, and the result repeats it. Groups that still have to be compared are compared by the dialog itself, once each, also when many policies share them.
+- Fix: a policy whose Entra dynamic group and EPS group are both empty can be switched. Both groups are read again right before the change.
+- Fix: a switch to EPS groups is confirmed at once. Before, it waited up to a minute per group and was recorded as different although it was right. The include and the exclude groups of one policy are now changed together in one step. A change that waits for its turn in a large batch is no longer closed as failed while the others are still being applied.
+- Change: a change that has waited for more than 24 hours is refused. Make it again.
+- Change: the restore on the Backups page is for SuperAdmins. An undo marks what a later change changed again and leaves it alone.
+- Fix: when the hybrid worker cannot read your local AD, the identity report says it is not complete, and its mail is not sent. Before, it looked complete with old values.
+- Fix: a second failing job gets its own mail, also while the first one is still failing. An alert source that could not be read is no longer reported as solved. "Microsoft throttled this run" is said only when Microsoft did throttle it.
+- Fix: from 2.1.120 to 2.1.137, the page Alerts & reports opened only with none or with two or more alert recipients. It now also opens with exactly one.
+- Fix: on Get Started, the Create button of a group that Entra Policy Suite does not manage is now greyed also when there is only one such group.
+- Fix: switching user or device tagging on while differences against v1 are open asks you to confirm exactly those differences, on every page.
+- Fix: the passkey rollout counts no people for a persona nobody has, and its changes show their progress like every other change.
+- Fix: a normal start of the web app is no longer reported to Invardia as a failed health check.
+- Change: many pages show less and say it plainer. The state of a page comes first; rare columns and technical details are one click away. The biggest changes: the page of one policy, moving a policy to another stage, and Templates (Conditional Access); Move to EPS groups and the Groups page; Waiting for approval, Test runs and Tag history; Runs, Jobs, Hybrid worker and Backups / Undo; Tamper Detection; Settings. No page has moved and no menu has a new name.
+- Change: forms now say what is missing when a field is empty.
+- Change: some buttons have plainer names: Review and stage is now **Review and send**, Build twins is **Make EPS groups**, Apply (writes tags) is **Write tags ...**, and Hand over to the update job is **Save secret**.
+- Change: a filter on a column can show only the values you pick, and an Admin can set one number format for everyone (Settings > Platform).
+- Behind the scenes: no new Entra or Azure permission. The database gets two new tables for the exceptions; the update adds them by itself. New settings: Analyze every policy daily (on), Groups (not set) and Number format for everyone (automatic). Your installation updates by itself.
+
+## 2.1.137 - Security update: more reliable updates of the Microsoft base image
+- In short: Security update: the job that keeps Microsoft's base image up to date on each install is more reliable. No feature changes.
+- Fix: the job that takes Microsoft's newest base image every 15 minutes now tells a network fault from a faulty image, and starts the build pool of a private install itself when it needs it.
+- Microsoft's base image itself did not change with this update.
+- Behind the scenes: no new Entra or Azure permission, no setting and no database change. Your installation updates by itself.
+
+## 2.1.136 - Fix: changes you save are applied again
+- In short: in 2.1.135, changes saved in the web app (for example **Use EPS groups**) stayed on **Applying** and were not applied. Saving works again. Changes saved while on 2.1.135 were not applied: make them again after this update.
+- Fix: in 2.1.135 a change saved in the web app, for example **Use EPS groups** on Conditional Access > Policies, stayed on **Applying** and nothing was changed. Fixed: saved changes are applied again. **Changes saved while on 2.1.135 were not applied: make them again after this update.** A change that waited for over 60 minutes is shown as failed.
+- Fix: a run that cannot take a waiting change is now shown as **Failed** on Operations > Runs, with the reason, and an alert is sent when the database refuses it. Before, it ended as succeeded and nobody was told.
+- Fix: when one person saves many changes at once, the run stays until all of them are taken, instead of leaving some to wait.
+- Behind the scenes: no new Entra or Azure permission, no setting and no database change. Your installation updates by itself.
+
+## 2.1.135 - Templates with several break-glass accounts, an Operations menu, faster saves, simpler views
+- In short: creating policies from templates works again when more than one break-glass account is switched on; Conditional Access policies are checked every hour and a changed policy names who changed it; saves apply faster and show their progress; a new Operations menu; simpler tables and dialogs; and smaller fixes for named locations, device tagging, requested runs, break-glass accounts and the hybrid worker.
+- Fix: creating policies from templates was refused when more than one break-glass account was switched on. Fixed: the templates are created again, and every break-glass account is still excluded from each policy as before.
+- New: your Conditional Access policies are read and checked every hour, inside the existing hourly run - no extra job and no extra cost. The break-glass check covers every policy, also the ones you have not adopted, and lists its findings. A changed adopted policy shows **Changed by**: who changed it, from the Entra audit log. The check only reads; it never changes a policy.
+- Change: saves apply faster. The run that starts when you save now applies your change itself, instead of waiting for the next configuration run, and checks the result sooner. A progress tray at the bottom of the page shows each save that is still running until it is done.
+- New: an **Operations** menu holds Jobs, Runs, Guards and Audit (with the **Support reads** button). **Home** is one link again, and Security keeps Tamper Detection of Attribute Changes, Identity Gaps and Release timeline. Bookmarks and links to the old places still work.
+- Change: simpler tables and dialogs. A small table shows only the controls it needs, about six columns at first, and counts before lists. A dialog says in one sentence what will happen, shows the list and has one main button; "nothing to do" is no longer shown as an error. This covers Get Started's create dialogs, Home, Conditional Access > Policies, Package settings, Guards and more.
+- Change: **Tagging > Rules** is easier to read: the first view is called **List**, each condition is on its own line, and the side panel opens only for the rule you select (close it with the x).
+- Change: the result of a bulk action is grouped by reason, so you see for example how many items were done and how many were skipped for the same reason, instead of one line per item.
+- Change: Settings > Alert mail fills in the command to set up the mail sender, so you can copy it as it is.
+- Fix: a named location is no longer reported as failed right after it was created successfully. Device tagging no longer fails when there are no devices to tag.
+- Fix: a run you request is shown at once on Operations > Runs, with the reason it is waiting when it cannot start yet. A dry run that was changed from a real run says so on its row.
+- Fix: a break-glass account that is switched off can now be removed from Entra Policy Suite's list (the account in Entra is not touched), and searching in Add a break-glass account finds the accounts in your tenant again.
+- Fix: the hybrid worker is optional when you have no users synced from Active Directory, and buttons on the Groups page that cannot be used are greyed with the reason.
+
 ## 2.1.134 - Security update: the Microsoft base image and the image update
 - In short: Security update: Microsoft's base image is updated to its newest version, and the image update that applies such patches on each install now handles a healthy web app correctly and retries short platform faults. No feature changes.
 - Behind the scenes: no new Entra or Azure permission, no setting and no database change. Your installation updates by itself.
@@ -353,7 +537,7 @@ v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 - New: switching tagging on while differences against your v1 import are open asks you to confirm them by name.
 - Off by default (built, switched off until decided): the mail when a guard holds a run, the daily Data quality alert mail, releasing a held run from the Guards view, raising job sizes by themselves, setting secret values in the web app, and sending setup, health and guard records to Invardia.
 - Fix: the update ring follows Invardia's record of it; a license that could not be installed is shown on the License page; deleting a group checks its live Intune use (and stops when Intune cannot be read); Undo this run is refused when the run's changes are not the ones shown; every interval job counts its next start from when it finished.
-## 2.1.103.2 - Security update: Microsoft's newest base image (IMAGE-PATCH)
+## Security update: Microsoft's .NET 10.0.16 SDK image (8 Dec)
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.16), with the security fixes Microsoft published. The same code as 2.1.103.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
@@ -515,7 +699,7 @@ FIX-ONLY: defects only - no feature, right, setting or schema change
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Fix: What's new for 2.1.84 no longer says that 2.1.82 is listed as fixes only. 2.1.82 is listed as a feature update.
 
-## 2.1.85.1 - Security update: Microsoft's newest base image (IMAGE-PATCH)
+## Security update: Microsoft's .NET 10.0.15 SDK image (3 Dec)
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.85.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
@@ -532,7 +716,7 @@ FIX-ONLY: defects only - no feature, right, setting or schema change
 - Fix: What's new for 2.1.75 to 2.1.82 is reworded to say what changed, and lists 2.1.82 as fixes only.
 - Correction in 2.1.86: 2.1.82 is listed as a feature update, because it also changed the database; this item covers 2.1.75 to 2.1.81.
 
-## 2.1.83.2 - Security update: Microsoft's newest base image (IMAGE-PATCH)
+## Security update: Microsoft's .NET 10.0.15 SDK image (2 Dec)
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.83.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
@@ -661,12 +845,12 @@ FIX-ONLY: defects only - no feature, right, setting or schema change
 - Docs: the 2.1.59 release notes and What's new now say what 2.1.59 fixed: it completed the 2.1.58 fix for the 4-hour reports to Invardia.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
-## 2.1.62.2 - Security update: Microsoft's newest base image (IMAGE-PATCH)
+## Security update: Microsoft's .NET 10.0.15 SDK image (23 Nov, rebuilt)
 FIX-ONLY: defects only - no feature, right, setting or schema change
-- Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.62.1.
+- Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.62.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
-## 2.1.62.1 - Security update: Microsoft's newest base image (IMAGE-PATCH)
+## Security update: Microsoft's .NET 10.0.15 SDK image (23 Nov)
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.62.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
@@ -681,7 +865,7 @@ FIX-ONLY: defects only - no feature, right, setting or schema change
 - Docs: the Jobs and runs page's Update row now says what 2.1.60 does - a job run that has stopped working is stopped so the update can go on; a run that still writes to its log is never stopped.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
 
-## 2.1.60.1 - Security update: Microsoft's newest base image (IMAGE-PATCH)
+## Security update: Microsoft's .NET 10.0.15 SDK image (23 Nov, on 2.1.60)
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.60.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
@@ -712,7 +896,7 @@ FIX-ONLY: defects only - no feature, right, setting or schema change
 - Fix: the install steps and the settings texts name the scheduler job by its role ("the scheduler job", "the next scheduler check").
 - Docs: the install and security pages describe Microsoft's built-in sign-in (no sign-in key in the Key Vault, no Key Vault right for the web app, the one sign-in session container), and the tamper monitor page says that an accepted change closes at the next monitor run, after the engine checks your own sign-in.
 - Not changed: features, permissions, settings and the database.
-## 2.1.55.1 - Security update: Microsoft's newest base image (IMAGE-PATCH)
+## Security update: Microsoft's .NET 10.0.15 SDK image (19 Nov)
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Security update: the engine's container image moves to Microsoft's newest base image (.NET 10.0.15), with the security fixes Microsoft published. The same code as 2.1.55.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
@@ -867,12 +1051,12 @@ FIX-ONLY: defects only - no feature, right, setting or schema change
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Fix: when an update stops while preparing the new version, your installation now tells Invardia support right away.
   Before, it waited for its next scheduled report, up to four hours later.
-- Fix: a security update numbered with a fourth part (for example 2.1.28.2) is recognised by the update check the same way in every Invardia product.
-## 2.1.28.2 - Security update for the sign-in page
+- Fix: a security update of Microsoft's image on the code you already run is recognised by the update check the same way in every Invardia product.
+## Security update for the sign-in page: Microsoft's ASP.NET Core 10.0.15 security release (14 Nov, second try)
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Security update: the web app's sign-in front moves to 2.1.2 - its ASP.NET Core packages are on Microsoft's security release 10.0.15. The same engine code as 2.1.28.
-- Fix: 2.1.28.1 could not be installed - the update stopped while preparing the new version and the installation kept running 2.1.28. This version installs.
-## 2.1.28.1 - Security update: Microsoft's newest base image (IMAGE-PATCH)
+- Fix: the first try of this security update could not be installed - the update stopped while preparing the new version and the installation kept running 2.1.28. This version installs.
+## Security update for the sign-in page: Microsoft's ASP.NET Core 10.0.15 security release (14 Nov)
 FIX-ONLY: defects only - no feature, right, setting or schema change
 - Security update: the web app's sign-in front moves to 2.1.2 - its ASP.NET Core packages are on Microsoft's security release 10.0.15. The same engine code as 2.1.28.
 - Nothing else changes: no feature, setting, permission or database change. Your installation updates by itself.
@@ -1067,8 +1251,8 @@ FIX-ONLY: defects only - no feature, right, setting or schema change
 - Only the licensed features and where the package comes from differ between Pro and Community.
 
 ## 2.1.5 - Ready for same-day security patches of Microsoft's base images
-- Your installation, its update and its hybrid worker now accept a security patch numbered with four parts (for
-  example 2.1.5.1). When Microsoft publishes a new base image with security fixes, Invardia releases it as such a patch
+- Your installation, its update and its hybrid worker now accept a security patch of Microsoft's base image on the code
+  they already run. When Microsoft publishes a new base image with security fixes, Invardia releases it as such a patch
   - the same code on the new image - and it reaches your installation within a day, without waiting for the next release.
 - The update check is the same one PIM Manager uses (3.1.8), so every Invardia product reads these versions alike.
 

@@ -18,7 +18,7 @@
     { "name": "WebClientId", "required": false, "default": null, "help": "the application id of the web app's sign-in registration, only when the web app does not name it itself" }
   ],
   "readsOnly": [ "the Entra Policy Suite web app: who you are in it and the configuration export" ],
-  "network": [ "login.microsoftonline.com", "<your Entra Policy Suite web address>", "https://invardia.com (the signed release record - the published launcher)", "https://github.com/KnudsenMorten/EntraPolicySuite (the release download - the published launcher)" ],
+  "network": [ "login.microsoftonline.com", "<your Entra Policy Suite web address>" ],
   "whatIf": "Signs in, reads the configuration and shows how many items of each section the file would hold; no file is written.",
   "undo": "Nothing to undo: it only writes the file you name (delete the file).",
   "docUrl": "https://invardia.com/docs/eps/scripts/Export-EpsConfig"

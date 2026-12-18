@@ -23,6 +23,189 @@ function Update-EpsWebAccessObjectIds {
     $n
 }
 
+# ---- 2.1.135 D10 (DESIGN §15.3, owner 2026-12-14 "creating a few groups in delta mode should take max 1 min"; Invardia as framework
+# owner 2026-12-14): THE ONE Config apply loop - run by the Config job (caj-eps-config) AND by the wake job (caj-eps-wake) after
+# its engine check, so a save no longer waits for a second cold start. Both are the engine identity (id-eps-engine): no new right.
+$script:EpsConfigLinger = @{ Seconds = 25; PollSeconds = 2; WakeMaxSeconds = 60; WaitingMaxSeconds = 720 }
+# the claim of the next Config request (2.1.135 D10): the OLDEST first; a Dispatched one always (as before), a Pending one only
+# when @p = 1 (the caller checked the update hold itself); never one of a person whose earlier request another execution is
+# applying right now (one person's clicks stay in order with two executions - READCOMMITTEDLOCK: the committed row, never a
+# snapshot from before the other execution's claim); the request names this run (RunId).
+# 2.1.135 (2.1.134 review A LOW): never a person's request while an EARLIER one of theirs still waits (Pending / Dispatched) -
+# with READPAST a row another execution is claiming is skipped, so without this the later click could overtake it. A waiting
+# row older than a day no longer blocks (a stranded row never stops a person for good).
+# 2.1.136 (owner 2026-12-15, "4 changes in the background" stayed on Applying): the UPDATE names eps.JobRequest itself, never a CTE.
+# The engine holds UPDATE on named columns only (sql/eps-grants.json): 2.1.135's UPDATE through a CTE is denied with those grants,
+# this form is not (tests/Test-EpsSaveSpeed.ps1 runs both as eps_engine). Likely why: the CTE exposed columns the engine may not
+# update (Mode, Scope - denied in sql/eps-schema.sql).
+# (2.1.138) the earlier-waiting rule stands in BOTH places: in x (else one person's blocked newest row, picked as the oldest, would stop
+# everybody's claims) and on the updated row (the committed state). It also closes the update-hold flip: a run without Pending rights
+# leaves a person's newer Dispatched request while an older Pending one waits.
+$script:EpsConfigClaimSql = @'
+UPDATE TOP (1) q SET Status = N'Running', RunId = @r, UpdatedAtUtc = SYSUTCDATETIME(), SignedToken = NULL
+OUTPUT INSERTED.RequestId, INSERTED.Mode, INSERTED.Scope, INSERTED.RequestedBy, DELETED.SignedToken, INSERTED.SignedVerifiedAtUtc, INSERTED.CorrelationId
+FROM eps.JobRequest q WITH (READPAST, UPDLOCK, ROWLOCK)
+WHERE q.Job = N'Config' AND (q.Status = N'Dispatched' OR (@p = 1 AND q.Status = N'Pending'))
+  AND q.RequestId = (SELECT TOP (1) x.RequestId FROM eps.JobRequest x
+      WHERE x.Job = N'Config' AND (x.Status = N'Dispatched' OR (@p = 1 AND x.Status = N'Pending'))
+        AND NOT EXISTS (SELECT 1 FROM eps.JobRequest o WHERE o.Job = N'Config' AND o.Status = N'Running' AND o.RequestedBy = x.RequestedBy AND o.UpdatedAtUtc > DATEADD(MINUTE, -10, SYSUTCDATETIME()))
+        AND NOT EXISTS (SELECT 1 FROM eps.JobRequest e WHERE e.Job = N'Config' AND e.Status IN (N'Pending', N'Dispatched') AND e.RequestedBy = x.RequestedBy AND e.RequestId <> x.RequestId AND e.RequestedAtUtc < x.RequestedAtUtc AND e.RequestedAtUtc > DATEADD(DAY, -1, SYSUTCDATETIME()))
+      ORDER BY x.RequestedAtUtc, x.RequestId)
+  AND NOT EXISTS (SELECT 1 FROM eps.JobRequest o WITH (READCOMMITTEDLOCK) WHERE o.Job = N'Config' AND o.Status = N'Running' AND o.RequestedBy = q.RequestedBy AND o.UpdatedAtUtc > DATEADD(MINUTE, -10, SYSUTCDATETIME()))
+  AND NOT EXISTS (SELECT 1 FROM eps.JobRequest e WITH (READCOMMITTEDLOCK) WHERE e.Job = N'Config' AND e.Status IN (N'Pending', N'Dispatched') AND e.RequestedBy = q.RequestedBy AND e.RequestId <> q.RequestId AND e.RequestedAtUtc < q.RequestedAtUtc AND e.RequestedAtUtc > DATEADD(DAY, -1, SYSUTCDATETIME()));
+'@
+
+# 2.1.136: how the text of a run that could not take a saved change starts (EPS-Uplink.ps1 Test-EpsConfigClaimRefused reads it)
+$script:EpsConfigClaimFailText = 'saved changes could not be taken from the queue: '
+# 2.1.136: the dispatched Config requests nobody has taken yet (the Config job does not end while there are any)
+$script:EpsConfigWaitingSql = "SELECT COUNT(*) FROM eps.JobRequest WHERE Job = N'Config' AND Status = N'Dispatched'"
+
+function Test-EpsConfigPendingAllowed {
+    # 2.1.135 D10 item 3: may a Config apply take a PENDING request itself (one the engine check has not dispatched)? Only while no
+    # update holds the dispatch - the normal / image-only hold (Test-EpsUpdateHold) and the forced one (Test-EpsForceHold), the
+    # same two the engine check reads before it dispatches. Never throws: a failed read = not now (the engine check decides).
+    # 2.1.135 (2.1.134 review A LOW): it FAILS CLOSED as this comment says - Test-EpsUpdateHold and Test-EpsForceHold answer "no hold"
+    # on a failed read (right for the engine check, which must never stop on it), so this reads the update hold itself (a throw =
+    # not now), refuses when the forced-update state row cannot be read, and a missing library is "not now" too.
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        foreach ($c in 'Get-EpsUpdateHoldSql', 'Get-EpsForceState', 'Test-EpsForceHold') { if (-not (Get-Command $c -ErrorAction SilentlyContinue)) { return $false } }
+        if ([int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query (Get-EpsUpdateHoldSql)) -gt 0) { return $false }
+        if (-not (Get-EpsForceState -ConnectionString $ConnectionString).Read) { return $false }
+        if (Test-EpsForceHold -ConnectionString $ConnectionString) { return $false }
+        $true
+    } catch { $false }
+}
+
+function Invoke-EpsConfigQueue {
+    <#
+    .SYNOPSIS
+        2.1.135 D10: THE Config apply loop (SEC-AUDIT-1 S1) - every waiting Config request, one after another, each verified
+        (Confirm-EpsJobRequest) and applied by Invoke-EpsEngineConfigRequest as the requester, with its own status, audit row,
+        Support mail and run item; then ONE finished run row (Job Config) that names the job that applied it (SummaryJson
+        AppliedBy) and that every applied request names (JobRequest.RunId). The Config job and the wake job both run THIS.
+    .PARAMETER AppliedBy
+        'Config' (caj-eps-config) or 'Wake' (caj-eps-wake, after its engine check).
+    .PARAMETER TakePending
+        Also take a Pending request the engine check has not dispatched yet - only while Test-EpsConfigPendingAllowed (no hold).
+    .PARAMETER LingerSeconds
+        Stay this long after the last request for new ones (the Config job: 25 s), polling every $script:EpsConfigLinger.PollSeconds.
+    .PARAMETER Sleep / Now / PendingAllowed
+        A test's own clock and hold answer.
+    .OUTPUTS
+        @{ Taken; Done; Failed; Refused; RunId; Status }
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('Config', 'Wake')][string]$AppliedBy, [string]$Version,
+          [datetime]$StartedUtc = [datetime]::UtcNow, [switch]$TakePending, [double]$LingerSeconds = 0, [switch]$BindAtStart, [double]$MaxSeconds = 0,
+          [scriptblock]$Say = { param($m) Write-Host $m }, [scriptblock]$Sleep = { param($s) Start-Sleep -Milliseconds ([int]($s * 1000)) },
+          [scriptblock]$Now = { [datetime]::UtcNow }, [scriptblock]$PendingAllowed,
+          # 2.1.146 JOB-PROGRESS: { param($done, $total) } - the requests applied of those known now (applied + waiting), at most every 15 s
+          [scriptblock]$Progress)
+    $pgSt = @{ At = $null }
+    $pg = { param($done, $taken)
+        if (-not $Progress -or ($pgSt.At -and ((& $Now) - $pgSt.At).TotalSeconds -lt 15)) { return }
+        $pgSt.At = & $Now
+        try { $more = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query $script:EpsConfigWaitingSql); & $Progress $done ($taken + $more) } catch { } }
+    $runId = [guid]::NewGuid()
+    $n = 0; $cDone = 0; $cFailed = 0; $cRefused = 0; $cLast = ''; $claimErr = ''; $claimBad = 0; $once = @{ Bound = $false }
+    Reset-EpsRunItems   # 2.1.116 RUN-ITEMS-1: the requests and what they made (groups created ...) are the run's items
+    # the access grants without an object id are bound once per run - at the start (the Config job, as before) or before the
+    # first request the wake job takes (a wake with no Config request reads nothing more)
+    $bind = { if ($once.Bound) { return }; $once.Bound = $true
+        try { $b = Update-EpsWebAccessObjectIds -ConnectionString $ConnectionString; if ($b) { & $Say "bound $b access grant(s) to the person's object id" } } catch { & $Say "could not bind access grants to object ids: $($_.Exception.Message)" } }
+    if ($BindAtStart) { & $bind }
+    $lastWork = & $Now; $began = $lastWork
+    while ($true) {
+        # -MaxSeconds (the wake job: 60 s): no NEW request is taken after it - the wake job runs one execution at a time, so a long
+        # batch would hold the next wake-up (a lookup, a proof part) back; the Config job, whose message the check posted, takes the rest
+        if ($MaxSeconds -gt 0 -and ((& $Now) - $began).TotalSeconds -ge $MaxSeconds) { & $Say "configuration: the $($AppliedBy.ToLowerInvariant()) job's $([int]$MaxSeconds) s are used - the Config job takes the requests still waiting"; break }
+        $p = 0
+        if ($TakePending) { $p = [int][bool]$(if ($PendingAllowed) { & $PendingAllowed } else { Test-EpsConfigPendingAllowed -ConnectionString $ConnectionString }) }
+        $q = try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $runId; p = $p } -Query $script:EpsConfigClaimSql)[0]; $claimErr = ''; $claimBad = 0 }
+             catch { $claimBad++; $claimErr = ("$($_.Exception.Message)" -split "`n")[0]; & $Say "configuration: the next request could not be taken now ($((("$($_.Exception.Message)") -split "`n")[0]))"; $null }
+        if (-not $q) {
+            if ($n) { & $pg $n $n }
+            # 2.1.136: ONE failed try is tried again after a short wait (a deadlock, a dropped connection) - also in the wake job,
+            # which does not linger; only a second failure in a row counts
+            if ($claimBad -eq 1) { & $Sleep ([double]$script:EpsConfigLinger.PollSeconds); continue }
+            # 2.1.135 D10 item 3: the Config job stays ~25 s after its last request for the ones saved meanwhile (no new wake hop)
+            if ($LingerSeconds -gt 0 -and ((& $Now) - $lastWork).TotalSeconds -lt $LingerSeconds) { & $Sleep ([double]$script:EpsConfigLinger.PollSeconds); continue }
+            # 2.1.136: dispatched requests still wait (another execution applies one of the same person's, so this one may not take
+            # the next) - the Config job stays for them instead of leaving them to the 60-min sweep; at most 12 min after its last
+            # work, so a run that died while applying (its row blocks 10 min) is outlasted and this never waits for ever
+            if ($LingerSeconds -gt 0 -and -not $claimErr -and ((& $Now) - $lastWork).TotalSeconds -lt $script:EpsConfigLinger.WaitingMaxSeconds) {
+                $wait = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query $script:EpsConfigWaitingSql) } catch { 0 }
+                if ($wait -gt 0) { & $Sleep ([double]$script:EpsConfigLinger.PollSeconds); continue }
+            }
+            break
+        }
+        & $bind
+        $n++; & $pg ($n - 1) $n; $sm = $null; $claimed = $false; $sc = $null
+        $gate = Confirm-EpsJobRequest -Request $q -ConnectionString $ConnectionString -ChangesOutside
+        $st = 'Refused'; $txt = $gate.Text
+        if ($gate.Verified) {
+            $sc = $q.Scope | ConvertFrom-Json
+            if ("$($sc.path)" -notlike '/api/targeting/move/*') { $script:EpsTgtBgLive = $null }   # 2.1.138: any other change may touch the break-glass setup - read it again
+            $r = Invoke-EpsEngineConfigRequest -ConnectionString $ConnectionString -Scope $sc -Identity $gate.Identity -ObjectId $gate.ObjectId -Token $q.SignedToken -CorrelationId $q.CorrelationId -SupportUse $gate.SupportUse -RequestId "$($q.RequestId)"
+            $st = if ($r.Status -lt 400) { 'Done' } elseif ($r.Status -in 400, 403, 404, 409) { 'Refused' } else { 'Failed' }
+            # 2.1.90 (owner 2026-12-05 "messages is not customer fiendly"): the person sees the answer only; the route
+            # stays in the run log and the Support mail (What)
+            $txt = "$($r.Text)"; if (-not $txt.Trim()) { $txt = $(if ($st -eq 'Done') { 'Done.' } else { "Not done ($st)." }) }
+            & $Say "request $($q.RequestId): $($sc.method) $($sc.path)"
+        } else { $txt = "REFUSED (a configuration change must carry a verified signature): $($gate.Text)" }
+        if ($txt.Length -gt 1000) {
+            # 2.1.140 review A1: a SUPPORT-CHANGE line (the answer Invardia's tool reads) is never cut - the text around it is
+            $scl = @("$txt" -split '\r?\n' | Where-Object { $_ -like 'SUPPORT-CHANGE *' })[0]
+            $txt = if ($scl -and $scl.Length -le 996) { $rest = ("$txt".Replace($scl, '') -replace '\r?\n', ' ').Trim(); $room = 1000 - $scl.Length - 1; "$(if ($rest.Length -gt $room) { $rest.Substring(0, $room - 3) + '...' } else { $rest })`n$scl" } else { $txt.Substring(0, 997) + '...' }
+        }
+        & $Say "request $($q.RequestId) by $($q.RequestedBy): $st - $txt"
+        # §12.30 / §12.32: a change by the Invardia Support app is mailed to the install's admins (never fails the request)
+        if ("$($q.RequestedBy)" -like 'app:*') {
+            $sc0 = try { $q.Scope | ConvertFrom-Json } catch { $null }
+            # 2.1.75 review L3: claim, send, then mark - the claim holds the row against a resend until the status and the mark
+            # are written TOGETHER below (one UPDATE: never a final status without its mark)
+            $claimed = try { Request-EpsSupportNoticeClaim -ConnectionString $ConnectionString -RequestId $q.RequestId } catch { $false }
+            $sm = Send-EpsSupportActionMail -ConnectionString $ConnectionString -RequestedBy "$($q.RequestedBy)" -What "$(if ($sc0) { "$($sc0.method) $($sc0.path)" })" -Reason "$(if ($sc0.body) { $sc0.body.reason })" -Result "$st - $txt" -Version $Version -OldValue "$(if ($sc0.body) { $sc0.body.expected })" -NewValue "$(if ($sc0.body) { $sc0.body.value })"
+            if ($sm.Reason -ne 'not the Support app') { & $Say "Support action mail: $(if ($sm.Sent) { 'sent' } else { 'NOT sent' }) ($($sm.Reason))" }
+        }
+        switch ($st) { 'Done' { $cDone++ } 'Failed' { $cFailed++; $cLast = $txt } default { $cRefused++ } }
+        # (the route with its ids and names replaced - ConvertTo-EpsWebRouteLabel - never a person's name)
+        Add-EpsRunItem -Kind 'request' -Name "$(if ($gate.Verified -and $sc) { "$($sc.method) $(try { ConvertTo-EpsWebRouteLabel -Path "$($sc.path)" } catch { 'a route' })" } else { "$($q.RequestId)" })"
+        # MAIL-RETRY (2.1.74; 2.1.75 review L3): the status and the notice's sent-mark in ONE statement - an unsent notice is
+        # left unmarked with its claim cleared, so the tick sends it again (hourly, and at once after a passed mail probe)
+        # for 7 days, then it is reported as given up (heartbeat Mail, Overview)
+        # 2.1.138 (review A of 2.1.136): this UPDATE and another execution's claim can meet the other way round (a deadlock) - the change IS
+        # applied, so its answer is written again (3 tries), never left Running for the sweep to call it failed
+        foreach ($try in 1..3) { try {
+            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId; s = $st; t = $txt; ns = [int][bool]($sm -and $sm.Sent) } -Query 'UPDATE eps.JobRequest SET Status = @s, StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME(), NoticeSentAtUtc = CASE WHEN @ns = 1 THEN SYSUTCDATETIME() ELSE NoticeSentAtUtc END, NoticeClaimAtUtc = NULL WHERE RequestId = @id' | Out-Null
+            break } catch { if ($try -eq 3 -or "$($_.Exception.Message)" -notmatch '(?i)deadlock') { throw }; & $Say "request $($q.RequestId): its answer met a deadlock - written again"; & $Sleep 1 } }
+        $lastWork = & $Now
+    }
+    if ($n) { [void](Invoke-EpsStatsRefresh -ConnectionString $ConnectionString -Log { param($m) & $Say $m }) }   # framework §12.27 SQL-STATS (an import, many rules), warn-only
+    # 2.1.101 OFFSWITCH-STORED-1: a configuration change can switch something on or off - the web app's stored list follows at once
+    if ($n) { Save-EpsOffSwitchesStored -ConnectionString $ConnectionString -Log { param($l, $m) & $Say "$l $m" } }
+    & $Say "configuration: $n request(s)$(if ($n) { " (applied by the $($AppliedBy.ToLowerInvariant()) job, run $runId)" })"
+    # gap (6): a run that took requests is recorded (none taken = another execution had them: nothing to report). A
+    # refused request (a wrong signature, a 4xx answer) is the check doing its job - counted, never a failure.
+    # 2.1.136: a run whose LAST try to take a request failed (a denied right, the database away) is a FAILED run - it is recorded
+    # and alerted; before, it ended as if nothing waited while the saved changes stayed on "Applying"
+    $cst = $null
+    if ($claimBad -lt 2) { $claimErr = '' }   # one failed try, no second one (the wake job's time was used): not a failure
+    if ($n -or $claimErr) {
+        $cst = if (-not $cFailed -and -not $claimErr) { 'Succeeded' } elseif ($cDone) { 'PartlyFailed' } else { 'Failed' }
+        $text = if ($claimErr) { "$($script:EpsConfigClaimFailText)$claimErr$(if ($cFailed) { "; also $cFailed of $n request(s) failed; last: $cLast" })" } elseif ($cFailed) { "$cFailed of $n request(s) failed; last: $cLast" } else { $null }
+        if ($text -and $text.Length -gt 1000) { $text = $text.Substring(0, 997) + '...' }
+        $ij = Get-EpsRunItemsJson
+        # 2.1.135 D10: the run row has the RunId every request it applied names, and says which job applied them (AppliedBy)
+        $sj = '{"AppliedBy":"' + $AppliedBy + '"' + $(if ($ij) { ',"Items":' + $ij } else { '' }) + '}'
+        try {
+            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; j = 'Config'; t = $StartedUtc; s = $cst; h = $(if ($text) { $text } else { $null }); a = $cDone; f = $cFailed; k = $cRefused; sj = $sj } `
+                -Query "INSERT INTO eps.Run (RunId, Job, Mode, StartedAtUtc, EndedAtUtc, Status, HeldReason, Applied, Failed, Skipped, SummaryJson) VALUES (@id, @j, 'Apply', @t, SYSUTCDATETIME(), @s, @h, @a, @f, @k, @sj)" | Out-Null
+        } catch { & $Say "could not record the run: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    }
+    @{ Taken = $n; Done = $cDone; Failed = $cFailed; Refused = $cRefused; RunId = $runId; Status = $cst }
+}
+
 function Invoke-EpsEngineConfigRequest {
     <#
     .SYNOPSIS
@@ -32,7 +215,7 @@ function Invoke-EpsEngineConfigRequest {
     #>
     # -SupportUse (2.1.121 SUPPORT-CHANGE-SIGNED-1 point 6 d): the one use of an Invardia-signed support change (Confirm-EpsJobRequest's
     # SupportUse) - recorded in eps.SupportChangeUse IN THE SAME TRANSACTION as the change's own writes (Invoke-EpsSupportChangeApply)
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Scope, [Parameter(Mandatory)][string]$Identity, [string]$ObjectId, [string]$Token, $CorrelationId, [System.Collections.IDictionary]$SupportUse)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Scope, [Parameter(Mandatory)][string]$Identity, [string]$ObjectId, [string]$Token, $CorrelationId, [System.Collections.IDictionary]$SupportUse, [string]$RequestId = '')
     $method = "$($Scope.method)".ToUpperInvariant(); $path = "$($Scope.path)"
     # the audit row of a signed support change names the Invardia request, who asked and the ticket - not only app:<appId>
     $scInfo = if ($SupportUse) { [ordered]@{ requestId = "$($SupportUse['RequestId'])"; requestedBy = "$($SupportUse['RequestedBy'])"; ticket = "$($SupportUse['Ticket'])" } } else { $null }
@@ -69,6 +252,12 @@ function Invoke-EpsEngineConfigRequest {
         [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'support.session.close' -Actor $Identity -ActorSource 'job' -Target 'SupportEvent' -Reason "$($Scope.body.reason)" -Outcome $(if ($u.Use -eq 'failed') { 'error' } else { 'refused' }) -OutcomeText (& $scOutcome $u.Reason) -After (& $scAfter $null) -CorrelationId $CorrelationId)
         return $(if ($u.Result -and $u.Use -ne 'failed') { $u.Result } else { @{ Status = 500; Text = "not applied: $($u.Reason)" } })
     }
+    # 2.1.140 SUPPORT-ADD-PERSON-1: Invardia support adds a person - ONLY an application's request whose signed change is an
+    # access-add (its one use from the gate); the engine checks level, session, ticket and the person again and writes with the
+    # Access page's own statement in the change's one transaction (Invoke-EpsSupportAccessAdd)
+    if ("$Identity" -like 'app:*' -and $method -eq 'POST' -and $path -ceq $script:EpsSupportAccessPath) {
+        return (Invoke-EpsSupportAccessAdd -ConnectionString $ConnectionString -Identity $Identity -Body $Scope.body -SupportUse $SupportUse -CorrelationId $CorrelationId)
+    }
     $route = $null; $m = $null
     foreach ($r in Get-EpsWebRoutes) { if ($r.Method -eq $method -and $path -match $r.Pattern) { $route = $r; $m = $Matches; break } }
     # §12.30: a Support fix (the catalog's own route, e.g. Run now of a job that reads the tenant) comes here too, so the
@@ -78,7 +267,7 @@ function Invoke-EpsEngineConfigRequest {
     $role = Get-EpsWebRole -ConnectionString $ConnectionString -Identity $Identity -ObjectId $ObjectId
     $body = if ($Scope.body) { $Scope.body } else { [pscustomobject]@{} }
     $cor = if ($CorrelationId) { [guid]"$CorrelationId" } else { [guid]::NewGuid() }
-    $audit = { param($res, $outcome, $text) [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action $(if ($res.Audit.Guard) { 'guard.trip' } elseif ($res.Audit.Action) { $res.Audit.Action } else { $route.Action }) -Actor $Identity -ActorSource 'job' `
+    $audit = { param($res, $outcome, $text) [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action $(if ($res.Audit.Guard) { 'guard.event.trip' } elseif ($res.Audit.Action) { $res.Audit.Action } else { $route.Action }) -Actor $Identity -ActorSource 'job' `
         -Target $(if ($res.Audit.Target) { $res.Audit.Target } else { "$method $path" }) -Reason "$($body.reason)" -Outcome $outcome -OutcomeText (& $scOutcome $text) -Before $res.Audit.Before -After (& $scAfter $res.Audit.After) -CorrelationId $cor) }
     if (-not (Test-EpsWebRole -Have $role -Need $route.Role)) { & $audit @{} 'refused' "needs $($route.Role), is $role now"; return @{ Status = 403; Text = "refused: this needs the $($route.Role) role ($Identity is $role now)" } }
     # D-1 (2.1.96): the Conditional Access / Intune area role again, as it is NOW (min(app role, package role); a package
@@ -110,13 +299,13 @@ function Invoke-EpsEngineConfigRequest {
         }
     }
     # a reason is optional since 2.0.19 (owner 2026-11-02) - a request without one is applied
-    $c = @{ Ctx = @{ ConnectionString = $ConnectionString; Engine = $true }; Caller = @{ identity = $Identity; objectId = $ObjectId; evidence = $Token; verifiedAtUtc = [datetime]::UtcNow }; Role = $role; Query = @{}; Body = $body; Correlation = $cor }
+    $c = @{ Ctx = @{ ConnectionString = $ConnectionString; Engine = $true }; Caller = @{ identity = $Identity; objectId = $ObjectId; evidence = $Token; verifiedAtUtc = [datetime]::UtcNow; requestId = $RequestId }; Role = $role; Query = @{}; Body = $body; Correlation = $cor }
     # 2.1.104 CONFIG-1.1: the journal rows this request writes carry its commit id (= this request's audit CorrelationId) and,
     # for an undo, the commit it reverses (Get-EpsJournalSql)
     $run = {
         # 2.1.131 (2.1.130 review low): a change on the support path (an Invardia-signed support change, or a setting the enrolled
         # Support app sets) is journaled with its own Source 'support' - never the generic 'gui'
-        $script:EpsJournalContext = @{ CommitId = "$cor"; ApprovedBy = ''; UndoOf = (Get-EpsJournalUndoOf -Reason "$($body.reason)"); Source = $(if ($SupportUse -or $isSupport) { 'support' } else { 'gui' }) }
+        $script:EpsJournalContext = @{ CommitId = "$cor"; ApprovedBy = ''; UndoOf = (Get-EpsJournalUndoOf -Reason "$($body.reason)"); Source = $(if ($SupportUse -or $isSupport) { 'support' } else { Get-EpsJournalSource -Reason "$($body.reason)" }) }
         try { & $route.Handler $c $m } catch { $cid = [guid]::NewGuid(); Write-Host "  [config] ERROR $method $path ($cid): $($_.Exception.Message)"; @{ Status = 500; Body = @{ error = "internal error (reference $cid - see the engine log)" }; Audit = @{ Outcome = 'error'; OutcomeText = "$($_.Exception.Message) ($cid)" } } }
         finally { $script:EpsJournalContext = $null }
     }
@@ -131,5 +320,7 @@ function Invoke-EpsEngineConfigRequest {
     $a = if ($res.Audit) { $res.Audit } else { @{} }
     $outcome = if ($a.Outcome) { $a.Outcome } elseif ($res.Status -ge 400) { 'error' } else { 'ok' }
     & $audit $res $outcome $a.OutcomeText
+    # 2.1.138 CONFIG-1.2 / 1.4: an undo / a restore is also audited as such (a commit of staged changes does it per change, Invoke-EpsCommitQueue)
+    if ($outcome -eq 'ok' -and -not $SupportUse -and -not $isSupport -and $path -notmatch '^/api/queue/') { Write-EpsConfigUndoAudit -ConnectionString $ConnectionString -Reason "$($body.reason)" -Actor $Identity -What "$method $path" -CorrelationId $cor }
     @{ Status = [int]$res.Status; Body = $res.Body; Text = "$(if ($res.Body.text) { $res.Body.text } elseif ($res.Body.error) { $res.Body.error } else { "HTTP $($res.Status)" })" }
 }

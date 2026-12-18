@@ -45,6 +45,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Deploy-EpsAzureMonitorAlerts'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Deploy-EpsAzureMonitorAlerts' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-AzureMonitor') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false
@@ -74,7 +75,7 @@ Write-Host "Inputs: $InputFile (from the web app, $($in.CreatedUtc))" -Foregroun
 $rules = Get-EpsAzureMonitorRules -Accounts $accounts -WatchedAttributes $attrs -EngineAppId $engine.properties.clientId -AllowList $allow -TickJobName $names.TickJob
 $plan = Get-EpsAzureMonitorPlan -SubscriptionId "$SubscriptionId" -ResourceGroup $ResourceGroup -WorkspaceId $WorkspaceResourceId -Location $location -Rules $rules -Email $Email -Sms $Sms
 Write-Host "Break-glass accounts: $(@($accounts | Where-Object Directory -ne 'AD').Count) Entra, $(@($accounts | Where-Object Directory -eq 'AD').Count) AD; watched attributes: $($attrs -join ', ')" -ForegroundColor Cyan
-foreach ($s in $plan.Steps) { Write-Host ("  {0,-7} {1}" -f $s.Action, $s.What) -ForegroundColor $(if ($s.Action -eq 'remove') { 'Yellow' } elseif ($s.Action -eq 'exists') { 'DarkGray' } else { 'Gray' }) }
+foreach ($s in $plan.Steps) { Write-Host ("  {0,-7} {1}" -f $s.Action, $s.What) -ForegroundColor $(if ($s.Action -in 'remove', 'left') { 'Yellow' } elseif ($s.Action -eq 'exists') { 'DarkGray' } else { 'Gray' }) }
 if ($what) { Write-Host "`nWhatIf: nothing was changed." -ForegroundColor Cyan; return }
 Invoke-EpsAzureMonitorDeploy -Plan $plan
-Write-Host "`nDeployed: $(@($rules).Count) rule(s), action group ag-eps-alarm. Test it: sign in once with each break-glass account and check the alert arrives (DESIGN §5.1a step 7)." -ForegroundColor Green
+Write-Host "`nDeployed: $(@($plan.Steps | Where-Object Do -eq 'rule').Count) rule(s), action group ag-eps-alarm. Test it: sign in once with each break-glass account and check the alert arrives (DESIGN §5.1a step 7)." -ForegroundColor Green

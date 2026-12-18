@@ -1,0 +1,31 @@
+{
+  "script": "Initialize-EpsHubNetwork.ps1",
+  "product": "eps",
+  "version": "2.1.142",
+  "title": "Prepare your hub network for a private Entra Policy Suite install",
+  "purpose": "Run by the owner of the hub network. Makes the hub side of the peering with the Entra Policy Suite network (and the spoke side when you may write it), links the install's private DNS zones to the hub, and gives the person who installs Network Contributor on the hub when you name them. The same file for every customer: the values are parameters, and the private install prints the command with them filled in.",
+  "whenToRun": "During a private install with -HubVnetId, when the hub network belongs to another team: the install's hand-off (network-hand-off.txt) names this command with the values filled in. Then the install is run again; it resumes.",
+  "runAs": [
+    { "kind": "azureRbac", "name": "Network Contributor (or Owner)", "scope": "the hub network (and the spoke network for its side; else the install makes it)", "why": "makes the peering" },
+    { "kind": "azureRbac", "name": "Private DNS Zone Contributor", "scope": "the zones named in -ZoneId", "why": "links each zone to the hub" },
+    { "kind": "azureRbac", "name": "Owner or User Access Administrator", "scope": "the hub network, only with -InstallerObjectId", "why": "gives the installing person Network Contributor on the hub" }
+  ],
+  "changes": [
+    { "target": "Azure", "action": "create", "object": "the peering on the hub to the Entra Policy Suite network, and on that network to the hub when you may write it: virtual network access and forwarded traffic allowed, no gateway transit, no remote gateways", "scope": "the hub network (and the spoke network)", "why": "the web app, the jobs and your clients reach each other through the hub", "undo": "delete the peering" },
+    { "target": "Azure", "action": "create", "object": "a link of each named private DNS zone to the hub (a zone already linked to the hub under any name is kept)", "scope": "the zones named in -ZoneId", "why": "names in the private zones resolve wherever the hub resolves", "undo": "delete the zone's link to the hub" },
+    { "target": "Azure", "action": "grant", "object": "the person who installs (-InstallerObjectId)", "permission": "Network Contributor", "scope": "the hub network, only with -InstallerObjectId", "why": "a re-run of the install with -PeerToHub / -LinkZonesToHub can finish its side", "undo": "remove the role assignment" }
+  ],
+  "parameters": [
+    { "name": "SpokeVnetId", "required": true, "default": null, "help": "the Entra Policy Suite network (its resource id), as the install's hand-off names it" },
+    { "name": "HubVnetId", "required": true, "default": null, "help": "your hub network (its resource id)" },
+    { "name": "ZoneId", "required": false, "default": null, "help": "the install's private DNS zones to link to the hub (resource ids), as the hand-off names them" },
+    { "name": "InstallerObjectId", "required": false, "default": null, "help": "the object id of the person who installs: Network Contributor on the hub for them" },
+    { "name": "TenantId", "required": true, "default": null, "help": "the tenant of the hub network (a sign-in to another tenant is refused)" },
+    { "name": "Apply", "required": false, "default": false, "help": "make the changes; without it the script shows its plan and changes nothing" }
+  ],
+  "readsOnly": [ "Azure: the peerings of both networks and each named zone's links" ],
+  "network": [ "login.microsoftonline.com", "management.azure.com" ],
+  "whatIf": "Without -Apply: the plan - the peering names, the zone links and the role - and nothing is changed.",
+  "undo": "Delete the peering, the zone links to the hub and the role assignment. Nothing else is made.",
+  "docUrl": "https://invardia.com/docs/eps/scripts/Initialize-EpsHubNetwork"
+}

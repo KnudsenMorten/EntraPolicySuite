@@ -24,8 +24,30 @@ Set-StrictMode -Off
 
 function Get-EpsTagBaseSelect {
     param([ValidateSet('User', 'Device')][string]$ObjectType)
-    if ($ObjectType -eq 'User') { @('id', 'userPrincipalName', 'displayName', 'onPremisesSyncEnabled', 'onPremisesExtensionAttributes', 'onPremisesUserPrincipalName', 'onPremisesSecurityIdentifier', 'companyName') }
+    # 2.1.142 ASSET-COUNTS: + accountEnabled and userType - two fields of the SAME read (no new scan, the same User.Read.All), so a
+    # whole-tenant run can count its enabled member users and its guests (Get-EpsUserAssetCounts)
+    if ($ObjectType -eq 'User') { @('id', 'userPrincipalName', 'displayName', 'onPremisesSyncEnabled', 'onPremisesExtensionAttributes', 'onPremisesUserPrincipalName', 'onPremisesSecurityIdentifier', 'companyName', 'accountEnabled', 'userType') }
     else { @('id', 'deviceId', 'displayName', 'extensionAttributes') }
+}
+
+function Get-EpsUserAssetCounts {
+    <# PURE. 2.1.142 ASSET-COUNTS (framework §8.11) + TELEMETRY-SAME-1: from the users a whole-tenant run READ (no new scan) ->
+       [ordered]@{ users = the ENABLED MEMBER users (accountEnabled true, userType Member - cloud-only and AD-synced, each once);
+       guests = the guest users, enabled or not }. $null when the read did not CARRY both fields on every object (an older
+       select): the counts are then left out, never guessed. A field that is there but empty counts as neither (the same rule
+       as the CA analyzer's filter userType eq 'Member' and accountEnabled eq true). An object with no id is not a user. #>
+    param([object[]]$Objects = @())
+    $m = 0; $g = 0; $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $has = { param($o, $n) if ($o -is [System.Collections.IDictionary]) { $o.Contains($n) } else { $null -ne $o.PSObject.Properties[$n] } }
+    # one read = one select: the fields are checked on the first and the last object (a 200,000-user tenant stays one pass)
+    $nn = @(foreach ($x in @($Objects)) { if ($null -ne $x) { $x } })
+    foreach ($o in @($(if ($nn.Count) { $nn[0]; $nn[-1] }))) { if (-not (& $has $o 'accountEnabled') -or -not (& $has $o 'userType')) { return $null } }
+    foreach ($o in $nn) {
+        $id = [string](Get-EpsValue $o 'id'); if (-not $id.Trim() -or -not $seen.Add($id)) { continue }
+        $en = Get-EpsValue $o 'accountEnabled'; $ut = [string](Get-EpsValue $o 'userType')
+        if ($ut -ieq 'Guest') { $g++ } elseif ($ut -ieq 'Member' -and "$en" -match '^(?i)true$') { $m++ }
+    }
+    [ordered]@{ users = $m; guests = $g }
 }
 
 function ConvertTo-EpsModifiedValue {
@@ -146,6 +168,8 @@ function Invoke-EpsTagPlan {
     }
 
     foreach ($obj in $Objects) {
+        # 2.1.135 (support fix e5d532d1): an object with no id (a $null from an empty list) is never planned - no change with an empty id
+        if ($null -eq $obj -or -not ([string](Get-EpsValue $obj 'id')).Trim()) { continue }
         $plan.Objects++
         $id = [string](Get-EpsValue $obj 'id')
         $name = if ($isUser) { [string](Get-EpsValue $obj 'userPrincipalName') } else { [string](Get-EpsValue $obj 'displayName') }

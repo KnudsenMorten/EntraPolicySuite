@@ -33,7 +33,7 @@ code { background:var(--code-bg); padding:1px 4px; border-radius:3px; }
 #brand h1 .brand-logo { height:36px; width:auto; display:block; }
 #brand h1 .brand-logo[hidden] { display:none; }
 .brand-sr { position:absolute; width:1px; height:1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; }
-#versionBadge { font-weight:600; font-size:12.5px; color:#fff; background:rgba(255,255,255,.25); border:1px solid rgba(255,255,255,.55); padding:2px 8px; border-radius:10px; }
+#versionBadge { font-weight:600; font-size:11px; color:#fff; background:rgba(255,255,255,.25); border:1px solid rgba(255,255,255,.55); padding:2px 8px; border-radius:10px; }
 .brand-sub { font-size:12.5px; opacity:.85; }
 /* 2.1.128 (owner: the Strict line was "impossible to read"): a short amber chip on the dark bar - dark text on light amber (about 9:1), no underline */
 #brand a.hdr-chip { font-size:12px; font-weight:600; color:#3d2a00; background:#ffd98a; border:1px solid #f0b84a; padding:2px 8px; border-radius:10px; text-decoration:none; white-space:nowrap; }
@@ -67,7 +67,7 @@ code { background:var(--code-bg); padding:1px 4px; border-radius:3px; }
 .badge.danger { background:var(--danger); color:#fff; }
 
 main { flex:1 1 auto; padding:14px 18px; }
-footer#statusBar { display:flex; gap:12px; background:var(--surface-alt); border-top:1px solid var(--border); padding:8px 18px; font-size:13px; color:var(--text-muted); }
+footer#statusBar { display:flex; gap:12px; background:var(--surface-alt); border-top:1px solid var(--border); padding:8px 18px; font-size:11.5px; color:var(--text-muted); }   /* 2.1.136 BRAND-2.3: 11.5 px */
 footer .spacer { flex:1; }
 .c-danger { color:var(--danger); font-weight:600; } .c-warning { color:var(--warning); font-weight:600; } .c-good { color:var(--good); font-weight:600; }
 
@@ -86,14 +86,17 @@ footer .spacer { flex:1; }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .wn-nav-new { background:#4493F8; } }
 :root[data-theme="dark"] .wn-nav-new { background:#4493F8; }
 /* GUI-WALK (owner 2026-11-09 "impossible to read"): a page's explanation shows its first two lines; a click opens all */
-.guide.clamp { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:pointer; position:relative; padding-right:110px; }
-.guide.clamp::after { content:"Read more"; position:absolute; right:12px; bottom:8px; color:var(--link); background:var(--surface-alt); padding-left:6px; }
-.guide.clamp.open { display:block; -webkit-line-clamp:unset; cursor:auto; padding-right:12px; }
+.guide.clamp { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:pointer; position:relative; padding-right:110px; padding-bottom:0; border-bottom:8px solid var(--surface-alt); }   /* a padding would show the top of the third line */
+.guide.clamp::after { content:"Read more"; position:absolute; right:12px; bottom:0; color:var(--link); background:var(--surface-alt); padding-left:6px; }
+.guide.clamp.open { display:block; -webkit-line-clamp:unset; cursor:auto; padding-right:12px; padding-bottom:8px; border-bottom:0; }
 .guide.clamp.open::after { content:none; }
 
 /* tables (BRAND-2.7) */
 .toolbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px; }
 .toolbar .count { color:var(--text-muted); }
+/* 2.1.135 S-1: the filter row of a table of 10 rows or more opens behind a funnel button */
+.tbl-funnel::before { content:''; display:inline-block; width:0; height:0; border-left:6px solid transparent; border-right:6px solid transparent; border-top:8px solid currentColor; margin-right:5px; vertical-align:middle; }
+.tbl-funnel.on { font-weight:600; text-decoration:underline; }
 .toolbar > input[type=search] { flex:1 1 360px; min-width:200px; }   /* WIDTH-1: the search box takes the free width */
 .twrap { overflow:auto; max-height:calc(100vh - 230px); border:1px solid var(--border); border-radius:6px; }
 table.grid { border-collapse:separate; border-spacing:0; width:100%; font-size:13.5px; }
@@ -199,12 +202,14 @@ dialog.dlg-wide .editor h3 { margin:0 0 12px; overflow-wrap:anywhere; }
 .chips { display:flex; flex-wrap:wrap; gap:4px 6px; align-items:center; min-height:24px; }
 .chip { display:inline-flex; align-items:center; gap:6px; max-width:100%; border:1px solid var(--border); border-radius:12px; padding:1px 4px 1px 10px; background:var(--surface-card); overflow-wrap:anywhere; }
 .chip-kind { font-size:12px; color:var(--text-muted); }
+.rx-qchip { border-color:var(--warning); padding:2px 10px; font-weight:600; text-decoration:none; }
 .chip-bg { border-color:var(--warning); }
 .chip-bg .chip-kind { color:var(--warning); font-weight:600; }
 .chip-armed { border-color:var(--danger); background:var(--danger-bg); }
 button.chip-x { background:none; border:0; color:var(--text-muted); padding:0 4px; font-size:16px; line-height:1; }
 button.chip-x:hover { color:var(--danger); }
 .cap-pick { border:1px solid var(--border); border-radius:6px; padding:8px; background:var(--surface-alt); display:flex; flex-direction:column; gap:6px; }
+.cap-pick[hidden] { display:none; }
 .cap-pick > input[type=search] { width:100%; box-sizing:border-box; }
 .cap-pick-list { max-height:240px; overflow:auto; }
 .cap-pick-row { display:flex; gap:8px; align-items:baseline; padding:2px 0; }
@@ -285,6 +290,13 @@ input.prio-in { width:6em; }
 .rx-chip code { background:none; padding:0; }
 .rx-chip-l { display:block; margin:3px 0; }
 .rx-and { font-size:12px; font-weight:700; color:var(--text-muted); }
+/* 2.1.135 RULES-LAYOUT-1: a condition is one readable line ("UPN like x-mok*"); the words never break inside, the value may wrap */
+.rx-conds { display:flex; flex-direction:column; gap:2px; }
+.rx-cond { line-height:1.45; }
+.rx-cf { white-space:nowrap; }
+.rx-cond code { word-break:break-all; }
+.rx-v1 td.rx-condcell { min-width:240px; width:34%; }
+.rx-side-close { align-self:flex-end; font-size:18px; line-height:1; padding:0 4px; margin-bottom:-8px; }
 .rx-st { display:inline-block; font-size:12.5px; font-weight:600; border-radius:9px; padding:1px 8px; }
 .rx-on { background:var(--good-bg); color:var(--good); }
 .rx-off { background:var(--border); color:var(--text); }
@@ -450,7 +462,6 @@ table.grid tr.idrow { cursor:pointer; }
 .gs-fix code, .smeta code { font-size:12.5px; word-break:break-all; }
 /* 2.1.90 UX-B (owner 2026-12-05): info has a colour, the step list on top, a fix command in the "How to fix" column */
 .c-info { color:var(--accent); font-weight:600; }
-.gs-nav { margin:8px 0; line-height:1.8; }
 .gs-network { margin:8px 0; }
 .gs-network-lines { white-space:pre-wrap; overflow-x:auto; margin:6px 0 0; }
 .gs-cmd { margin:2px 0 6px; } .gs-cmd code { font-size:12px; word-break:break-all; }
@@ -545,6 +556,9 @@ td .failline-acts { display:flex; margin:4px 0 0; }
 .wiz-checks { margin-top:12px; }
 .wiz-buttons { display:flex; justify-content:space-between; gap:8px; margin-top:14px; padding-top:10px; border-top:1px solid var(--border); }
 .wiz-right { display:inline-flex; gap:8px; }
+/* 2.1.146: the offer beside Save & finish, and a module's Set up on its own page */
+.wiz-offer { margin-top:16px; max-width:1100px; } .wiz-next-list li { margin:8px 0; }
+.mod-setup { margin:0 0 18px; } .mod-setup:empty { display:none; }
 /* GETSTARTED-WIZARD-1: the finish banner, the real controls of a step, and the "open the full page" line (secondary) */
 .bar-ok { background:var(--surface-alt); color:var(--good); border:1px solid var(--good); }
 .wiz-finished { max-width:1100px; margin:0 0 10px; }
@@ -623,6 +637,8 @@ h4.set-cat-sub { scroll-margin-top:120px; margin:14px 0 6px; }
 .tgt-dlg-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px; }
 .tgt-dlg-head .link { font-size:22px; line-height:1; }
 .tgt-sum { font-weight:600; }
+.tgt-pilot { margin:14px 0; }
+.tgt-pilot > summary { cursor:pointer; margin-bottom:6px; }
 .tgt-pkgs { display:grid; grid-template-columns:repeat(auto-fill, minmax(280px, 1fr)); gap:12px; margin:8px 0 14px; }
 .tgt-card { display:block; border:1px solid var(--border); border-radius:8px; background:var(--surface-card); padding:12px 14px; margin-bottom:12px; color:var(--text); }
 .tgt-card-link { text-decoration:none; }
@@ -681,3 +697,42 @@ table.grid thead th[hidden], table.grid td[hidden] { display:none; }
 /* 2.1.133 CA-SWITCH-SCOPE-1: the users-in-scope line of a switch (one per policy in the bulk preview) */
 .tgt-scope-line { margin:6px 0; }
 .tgt-scope-pol { border-top:1px solid var(--border); padding:6px 0; }
+
+/* 2.1.135 BG-PROGRESS-1: the background tray (bottom right) - one line per change sent, its stage, a rough time; stacks;
+   outside the page, so it stays while the person moves on. The notice bar moves to the top right while the tray shows. */
+.bg-tray { position:fixed; right:16px; bottom:40px; z-index:51; width:min(380px, calc(100% - 32px)); max-height:50vh; overflow:auto; background:var(--surface-card); color:var(--text); border:1px solid var(--border); border-radius:8px; box-shadow:0 4px 16px rgba(0,0,0,.2); padding:8px 10px; font-size:13px; }
+.bg-tray[hidden] { display:none; }
+body.bg-on #noticeBar { bottom:auto; top:72px; }
+.bg-head { font-weight:600; color:var(--text-heading); margin-bottom:4px; }
+.bg-item { border-top:1px solid var(--border); padding:6px 0; }
+.bg-item:first-of-type { border-top:0; }
+.bg-row { display:flex; gap:8px; align-items:baseline; }
+.bg-label { flex:1 1 auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.bg-stage { white-space:nowrap; font-weight:600; color:var(--accent); }
+.bg-done .bg-stage { color:var(--good); }
+.bg-fail .bg-stage { color:var(--danger); }
+.bg-close { padding:0 4px; font-size:16px; line-height:1; }
+.bg-bar { height:4px; background:var(--surface-alt); border-radius:2px; margin:4px 0 2px; overflow:hidden; }
+.bg-fill { display:block; height:100%; background:var(--accent-fill); }
+.bg-fill-wait { width:15%; } .bg-fill-apply { width:55%; } .bg-fill-check { width:85%; }
+.bg-eta { color:var(--text-muted); font-size:12px; }
+.bg-text { color:var(--text-secondary); font-size:12px; white-space:normal; }
+.bg-fail .bg-text { color:var(--danger); }
+.bg-link { font-size:12px; }
+/* 2.1.135 S-2 / S-3: a plan dialog - one sentence with the count, one line per item, How it works folded */
+.grp-light { display:inline-flex; align-items:center; gap:6px; }
+.grp-dot { width:10px; height:10px; border-radius:50%; background:currentColor; display:inline-block; flex:none; }
+.plan-state { margin:6px 0 8px; }
+.plan-lines { margin:4px 0 10px; padding-left:20px; max-height:40vh; overflow:auto; }
+.plan-lines li { margin:2px 0; }
+.plan-how { margin-top:8px; }
+/* 2.1.135 S-5 (TOP 7): Home's verdict line first */
+.home-verdict-line { font-size:15px; margin:2px 0 2px; }
+.home-verdict-line .verdict-item { font-weight:600; }
+.home-data-at { margin:0 0 10px; }
+/* 2.1.135 BULK-RESULT-1: a bulk result grouped by reason - one line per reason, the names folded */
+.reason-lines { margin-top:6px; max-height:40vh; overflow:auto; }
+.reason-line { margin:3px 0; }
+.reason-names summary { cursor:pointer; color:var(--link); font-size:12.5px; }
+.capmove .twrap { max-height:38vh; }
+.capmove progress { width:100%; height:8px; accent-color:var(--accent); }

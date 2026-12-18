@@ -162,9 +162,19 @@ function Invoke-EpsJobRename {
     [void](Invoke-EpsArm -Method DELETE -Path $oldPath -ApiVersion $script:EpsApi.acajob -AllowNotFound)
     if (Invoke-EpsArm -Path $oldPath -ApiVersion $script:EpsApi.acajob -AllowNotFound) { throw "the old job $($Row.Old) still exists after the delete" }
     # 4. the old trigger on the new job, read back
+    $chgAt = [datetime]::UtcNow
     [void](Invoke-EpsArm -Method PATCH -Path $newPath -ApiVersion $script:EpsApi.acajob -Body $made.Trigger)
     $nj = Invoke-EpsArm -Path $newPath -ApiVersion $script:EpsApi.acajob
     $tt = "$($made.Trigger.properties.configuration.triggerType)"
     if ("$($nj.properties.configuration.triggerType)" -ne $tt) { throw "the new job $($Row.New) has trigger $($nj.properties.configuration.triggerType), not $tt - set it (the old job is deleted; the record has its trigger)" }
-    @{ Role = $Row.Role; Old = $Row.Old; New = $Row.New; Proof = "$($s.Execution) Succeeded ($($w.Seconds) s)"; Note = "$($Row.Old) deleted (read back 404); $($Row.New) on the $tt trigger" }
+    # 2.1.142 ACA-WRITE-API-1 point 3: an Event trigger is done only when every queue scale rule's identity reads back as the old
+    # job's (a GET at 2025-01-01) and a waiting message is seen to start a run (or the queue to drain)
+    $proof = ''
+    if ($tt -eq 'Event') {
+        $wantId = "$(@(@($made.Trigger.properties.configuration.eventTriggerConfig.scale.rules) | Where-Object { $_ -and "$($_.identity)" } | ForEach-Object { "$($_.identity)" })[0])"
+        $tp = Confirm-EpsTriggerChange -JobPath $newPath -IdentityId $wantId -ChangedUtc $chgAt -PollSeconds $PollSeconds
+        if (-not $tp.IdentityOk) { throw "the new job $($Row.New): $($tp.Text) - set the identity on its scale rule (the old job is deleted; the record has its trigger)" }
+        $proof = "; $($tp.Text)"
+    }
+    @{ Role = $Row.Role; Old = $Row.Old; New = $Row.New; Proof = "$($s.Execution) Succeeded ($($w.Seconds) s)"; Note = "$($Row.Old) deleted (read back 404); $($Row.New) on the $tt trigger$proof" }
 }

@@ -1,0 +1,29 @@
+{
+  "version": "2.1.141",
+  "date": "2026-12-17",
+  "type": "fix-only",
+  "summary": "Open safety stops are counted in the menu, the switched-off bar is clearer, the v1 culture is picked from a list, and Pro installations show their pre-release wave.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Open safety stops are counted in the menu",
+      "text": "Every open safety stop, for a group, a package or the tenant and for additions, removals or mass changes, now shows as a red count on Operations > Guards. Home links to it. It clears when let through."
+    },
+    {
+      "title": "The switched-off bar names more switches",
+      "text": "The bar at the top of a page now also says when Restore foreign changes automatically, or tagging a user or device at once when it changes, is switched off."
+    },
+    {
+      "title": "No Pro lines in the Community bar",
+      "text": "On a Community installation the switched-off bar no longer lists the Pro features. They are named on the License page and in the menu, as before."
+    },
+    {
+      "title": "Pick the v1 culture from a list",
+      "text": "When you import v1 rules, the v1 server's culture is picked from a list you can search by language or code. The last one you used stays filled in."
+    },
+    {
+      "title": "Pro installations show their pre-release wave",
+      "text": "A Pro installation that takes part in a pre-release wave now shows Ring and Pre-release with the wave name in its header, and reports the wave to Invardia. Community installations already did."
+    }
+  ]
+}

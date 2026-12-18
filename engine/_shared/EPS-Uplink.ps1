@@ -38,6 +38,21 @@ $script:EpsUplinkMaxPosts   = $script:EpsUplinkRoundPosts * $script:EpsUplinkMax
 $script:EpsUplinkSendBacklog = $true
 $script:EpsUplinkPauseMs    = 2500
 $script:EpsUplinkHeartbeatHours = 1       # a product constant, not a setting: owner 2026-10-10 "make it every 4 hr"; 2.1.89 hourly (the Uplink job's default schedule 'every 1h')
+# 2.1.149 IU-STATE-HOURLY (owner 2026-12-17: "security must be visible at once, every install" - two installs applied the
+# Microsoft image at 16:09Z / 16:24Z, Invardia showed "update ready - waiting" for hours because only the DAILY update run read
+# the shared image-update job's state). The support link's identity (the engine) holds no ARM read on that job, and no right
+# is added: every REGULAR heartbeat asks the update job (the identity that already reads it, id-eps-updater) for ONE fresh read
+# through its own queue (the engine's existing Sender on eps-update; action 'image-state'). That short run stores the state
+# ('update.runningImages' + 'update.imageUpdate', the same Save-EpsRunningImagesState as the daily run) and, when it CHANGED,
+# starts the support link (the updater's existing start right, as after an update) - whose heartbeat then goes at once.
+$script:EpsUplinkIuRefreshAfterMinutes = 30   # a stored state younger than this is not asked again
+$script:EpsUplinkIuStaleMinutes = 150         # a state older than this (two hourly reads missed) says its age in imageUpdateWarning
+$script:EpsUplinkImageStateSender = {
+    param([string]$AcaJobName)
+    if (-not (Get-Command Send-EpsJobMessage -ErrorAction SilentlyContinue)) { return @{ Ok = $false; Reason = 'the queue sender is not loaded' } }
+    if (-not "$env:EPS_STORAGE_ACCOUNT") { return @{ Ok = $false; Reason = 'no storage account (EPS_STORAGE_ACCOUNT)' } }
+    Send-EpsJobMessage -StorageAccount "$env:EPS_STORAGE_ACCOUNT" -AcaJobName $AcaJobName -Env @{ EPS_UPDATE_MODE = 'ImageState' }
+}
 function Set-EpsUplinkHeartbeatSlotMirror {
     # 2.1.82 HEARTBEAT-CLOCK-1: the last regular heartbeat's time into eps.Setting 'uplink.heartbeat-slot' (the tick's
     # Test-EpsUplinkHeartbeatDue reads it). Never throws: a failed write leaves the schedule counting from the last start.
@@ -150,6 +165,42 @@ $script:EpsUplinkNewHeartbeatFields = @($script:EpsUplinkNewHeartbeatFields) + @
 # (left out of the liveness resend). Mail.senders rides inside Mail (no new top-level field).
 $script:EpsUplinkFields.heartbeat = @($script:EpsUplinkFields.heartbeat) + @('Telemetry')
 $script:EpsUplinkNewHeartbeatFields = @($script:EpsUplinkNewHeartbeatFields) + @('Telemetry')
+# 2.1.142 ENDPOINTS (framework §8.9) + HEARTBEAT-FIELDS v14 (LIVE at Invardia 2026-12-16, migration 284): ResourceGroup - the
+# install's own resource group name, on the identified heartbeat and the setup report, beside Endpoints; SOFT at Invardia (a bad
+# value is dropped alone). Sent while $script:EpsHeartbeatResourceGroupLive is on; a newer field (left out of the liveness resend)
+$script:EpsUplinkFields.heartbeat = @($script:EpsUplinkFields.heartbeat) + @('ResourceGroup')
+$script:EpsUplinkNewHeartbeatFields = @($script:EpsUplinkNewHeartbeatFields) + @('ResourceGroup')
+$script:EpsHeartbeatResourceGroupLive = $true
+
+function ConvertTo-EpsUplinkResourceGroup {
+    <# PURE. 2.1.142 ENDPOINTS: the install's resource group as Invardia takes it (packages/core endpoints.ts checkResourceGroup:
+       1..90 of letters, digits, '.', '_', '-', '(' and ')', never ending in '.') - else '' (left out, never a guess). #>
+    param([AllowNull()][AllowEmptyString()][string]$Name)
+    $s = "$Name".Trim()
+    if ($s -cmatch '^[A-Za-z0-9._()-]{1,90}$' -and -not $s.EndsWith('.')) { $s } else { '' }
+}
+
+function ConvertTo-EpsUplinkEndpoints {
+    <# PURE. DELIVERY-CONTRACT A / ENDPOINTS: the install's addresses -> [{ kind; url }] (closed kinds, https only, no query string,
+       at most 12) - ONE shape for the heartbeat and (2.1.142) the setup report; none = @(). Invardia refuses the WHOLE list on an
+       unknown key, so nothing else is ever added. #>
+    param([object[]]$Endpoints = @())
+    $out = [System.Collections.Generic.List[object]]::new()
+    foreach ($e in @($Endpoints)) {
+        if (-not $e -or $out.Count -ge 12) { continue }
+        $k = Select-EpsUplinkEnum "$($e.kind)" 'EndpointKind'
+        if ($k -and "$($e.url)" -match '^https://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9._~/-]*)?$' -and -not @($out | Where-Object { $_.kind -eq $k }).Count) { $out.Add([ordered]@{ kind = $k; url = "$($e.url)" }) }
+    }
+    $out.ToArray()   # (each item on the pipeline: callers wrap it in @())
+}
+
+function Get-EpsUplinkOwnEndpoints {
+    <# PURE. The install's own addresses from its web address (EPS_WEB_URL): the web app and its API; none = @(). #>
+    param([string]$WebUrl = $env:EPS_WEB_URL)
+    if ("$WebUrl" -notmatch '^https://') { return }
+    $u = "$WebUrl".TrimEnd('/')
+    @{ kind = 'webapp'; url = $u }; @{ kind = 'api'; url = "$u/api" }   # (callers wrap it in @())
+}
 $script:EpsUplinkFields.guard = $script:EpsUplinkEnvelope + @('Ring', 'GuardId', 'GuardOutcome', 'Severity', 'Area', 'Job', 'Measured', 'Thresholds', 'HeldCount', 'TripCount', 'FirstSeenUtc', 'ActionText', 'Link', 'Strict', 'ConfiguredLimit', 'EffectiveLimit', 'ClearedBy', 'ClearedUtc')
 $script:EpsUplinkLists.Kind = @($script:EpsUplinkLists.Kind) + @('guard')
 # 2.1.76 (framework RIGHTS-LIVE-1 point 4 + the users-in-scope cap; Invardia live f4b054bc 2026-11-26): OptionalComponents
@@ -176,8 +227,9 @@ function ConvertTo-EpsUplinkOptionalComponents {
 # IdentityReport run (one step, eps-identityreport); Published = the newest COMPLETE (Succeeded) one - what customers see
 # (collectionId = its start in unix seconds; no copy step, so no copiedUtc). Every EPS heartbeat.
 function ConvertTo-EpsUplinkLastRun {
-    # PURE. The last finished IdentityReport eps.Run row (RunId, StartedAtUtc, EndedAtUtc, Status, Manual) -> LastRun; $null
-    param($Row)
+    # PURE. The last finished IdentityReport eps.Run row (RunId, StartedAtUtc, EndedAtUtc, Status, Manual) -> LastRun; $null.
+    # -StepRows (2.1.142): the other step jobs' newest runs on its version (LastRunStepRows) - more steps of the same run
+    param($Row, [object[]]$StepRows = @())
     if (-not $Row -or $Row.StartedAtUtc -is [DBNull] -or $Row.EndedAtUtc -is [DBNull] -or -not $Row.StartedAtUtc -or -not $Row.EndedAtUtc) { return $null }
     $res = switch ("$($Row.Status)") { 'Succeeded' { 'complete' } 'PartlyFailed' { 'partial' } 'Failed' { 'failed' } 'Held' { 'cancelled' } 'Cancelled' { 'cancelled' } default { $null } }
     if (-not $res) { return $null }
@@ -206,8 +258,44 @@ function ConvertTo-EpsUplinkLastRun {
         if ("$($fb.CauseClass)" -match '^[a-z][a-z-]{1,40}$') { $step.class = "$($fb.CauseClass)" }
     }
     $o.steps = @($step)
+    # 2.1.142 PERF-REGRESS-1 point 1 (the conformance row: "the run record the speed gate compares holds one step"): the other
+    # measured work - user tagging, device tagging, the targeting groups - rides as more steps of the same LastRun: per job its
+    # newest finished whole-tenant run ON THE SAME VERSION as the identity report run (-StepRows, read by that version; each run
+    # writes the version it ran on). totalSec stays the identity report's (the comparison with earlier runs is unchanged); a job
+    # that is off or has no run on that version is simply not a step. At most 12 steps (Invardia's steps list).
+    if ($o.version) {
+        $seenJob = @{ 'eps-identityreport' = $true }
+        foreach ($sr in @($StepRows | Where-Object { $_ })) {
+            if ($o.steps.Count -ge 12) { break }
+            $sj = "$($sr.Job)".Trim(); if ($sj -notin $script:EpsUplinkLastRunStepJobs) { continue }
+            $sid = Get-EpsUplinkJobId $sj; if ($seenJob.ContainsKey($sid)) { continue }
+            $sv = if ($sr.PSObject.Properties['Version'] -or ($sr -is [System.Collections.IDictionary] -and $sr.Contains('Version'))) { "$($sr.Version)".Trim() } else { '' }
+            if ($sv -ne $o.version -or $sr.StartedAtUtc -is [DBNull] -or $sr.EndedAtUtc -is [DBNull] -or -not $sr.StartedAtUtc -or -not $sr.EndedAtUtc) { continue }
+            $sres = switch ("$($sr.Status)") { 'Succeeded' { 'ok' } 'PartlyFailed' { 'failed' } 'Failed' { 'failed' } 'Held' { 'cancelled' } 'Cancelled' { 'cancelled' } default { $null } }
+            if (-not $sres) { continue }
+            $s1 = [datetime]$sr.StartedAtUtc; $e1 = [datetime]$sr.EndedAtUtc
+            $seenJob[$sid] = $true
+            $o.steps += [ordered]@{ step = $sid; startedUtc = (ConvertTo-EpsUplinkIso $s1); sec = [int][math]::Max(0, [math]::Min(2147483646, [math]::Round(($e1 - $s1).TotalSeconds))); result = $sres }
+        }
+    }
     $o
 }
+# 2.1.142 PERF-REGRESS-1 point 1: the jobs whose newest run on the LastRun's version rides as a step (the proof run asks for the
+# identity report, user and device tagging; the targeting groups follow the cycle's tagging)
+$script:EpsUplinkLastRunStepJobs = @('UserTagging', 'DeviceTagging', 'TargetingMembership')
+# SQL READ: per step job its newest finished whole-tenant run, not a test run, on the version the identity report's newest
+# finished run ran on (both read from SummaryJson's $.Version) - LastRunStepRows: Job, StartedAtUtc, EndedAtUtc, Status, Version
+$script:EpsUplinkLastRunStepSql = @'
+SELECT j.Job, r.StartedAtUtc, r.EndedAtUtc, r.Status, r.Version
+FROM (VALUES (N'UserTagging'), (N'DeviceTagging'), (N'TargetingMembership')) AS j(Job)
+CROSS APPLY (SELECT TOP (1) x.StartedAtUtc, x.EndedAtUtc, x.Status, CASE WHEN ISJSON(x.SummaryJson) = 1 THEN JSON_VALUE(x.SummaryJson, '$.Version') END AS Version
+    FROM eps.Run x
+    WHERE x.Job = j.Job AND x.Scope IS NULL AND x.Status <> N'Running' AND x.EndedAtUtc IS NOT NULL
+      AND ISNULL(CASE WHEN ISJSON(x.SummaryJson) = 1 THEN JSON_VALUE(x.SummaryJson, '$.Test') END, N'false') <> N'true'
+      AND CASE WHEN ISJSON(x.SummaryJson) = 1 THEN JSON_VALUE(x.SummaryJson, '$.Version') END = (SELECT TOP (1) CASE WHEN ISJSON(i.SummaryJson) = 1 THEN JSON_VALUE(i.SummaryJson, '$.Version') END
+          FROM eps.Run i WHERE i.Job = N'IdentityReport' AND i.Status <> N'Running' AND i.EndedAtUtc IS NOT NULL ORDER BY i.StartedAtUtc DESC)
+    ORDER BY x.StartedAtUtc DESC) AS r
+'@
 
 # 2.1.110 HEARTBEAT-FIELDS LastRunByVersion (framework 2026-12-08, every product, SOFT; built at Invardia, NOT live yet): per
 # recorded version the newest finished run of the identity report (LastRun's job) that ended in the last 24 h - LastRun's shape
@@ -216,6 +304,46 @@ function ConvertTo-EpsUplinkLastRun {
 # heartbeat contract, LAST_RUN_BY_VERSION_CONTRACT, soft) default ON; a SuperAdmin can switch it off.
 $script:EpsUplinkFields.heartbeat = @($script:EpsUplinkFields.heartbeat) + @('LastRunByVersion')
 $script:EpsUplinkNewHeartbeatFields = @($script:EpsUplinkNewHeartbeatFields) + @('LastRunByVersion')
+# 2.1.139 SIGNED-MODE-VISIBLE-1 (Invardia heartbeatstate.ts SignedRequests, live 2026-12-15): the mode of signed requests that counts,
+# when it was set and what was checked and refused since - a newer field (a refusal that names it leaves out only it)
+$script:EpsUplinkFields.heartbeat = @($script:EpsUplinkFields.heartbeat) + @('SignedRequests')
+$script:EpsUplinkNewHeartbeatFields = @($script:EpsUplinkNewHeartbeatFields) + @('SignedRequests')
+function ConvertTo-EpsUplinkSignedRequests {
+    <# PURE. -Row @{ Stored ($null = no row; the raw value); SinceUtc; Checked; Refused } -> Invardia's block EXACTLY
+       { mode: observe | enforce; checked; wouldRefuse; refused (whole numbers); sinceUtc: ISO UTC or "" }, or $null:
+       no row = enforce (the default that counts); a value that is neither word = $null (the field is left out until Invardia has
+       a word for it). wouldRefuse is 0: since 2.1.138 a change whose proof does not verify is refused in BOTH modes, so observe
+       lets nothing through that enforce would refuse. #>
+    param($Row)
+    if ($null -eq $Row) { return $null }
+    $raw = $Row.Stored
+    $m = if ($null -eq $raw -or "$raw".Trim() -eq '') { 'enforce' } else { "$raw".Trim().Trim('"').ToLowerInvariant() }
+    if ($m -notin 'observe', 'enforce') { return $null }
+    $n = { param($v) $x = 0; if ([int]::TryParse("$v", [ref]$x) -and $x -ge 0) { $x } else { 0 } }
+    $since = if ($Row.SinceUtc -is [datetime]) { [datetime]::SpecifyKind($Row.SinceUtc, 'Utc').ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } else { '' }
+    [ordered]@{ mode = $m; checked = (& $n $Row.Checked); wouldRefuse = 0; refused = (& $n $Row.Refused); sinceUtc = $since }
+}
+function Get-EpsUplinkSignedRequestsRow {
+    # SQL READ. The stored mode (none = $null), when it was set, the change requests the engine took and refused for a failed proof
+    # since then (the last 30 days when nothing is stored), and how often the product itself stored 'observe' (its journal)
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $s = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Value, UpdatedAtUtc FROM eps.Setting WHERE Name = N'Security.SignedRequests'")[0]
+    $since = if ($s -and $s.UpdatedAtUtc -is [datetime]) { [datetime]$s.UpdatedAtUtc } else { $null }
+    $from = if ($since) { $since } else { [datetime]::UtcNow.AddDays(-30) }
+    $c = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ f = $from } -Query "SELECT SUM(CASE WHEN Mode <> N'Preview' AND Status IN (N'Running', N'Done', N'Failed', N'Refused') THEN 1 ELSE 0 END) AS Checked, SUM(CASE WHEN Status = N'Refused' AND StatusText LIKE N'REFUSED%' THEN 1 ELSE 0 END) AS Refused FROM eps.JobRequest WHERE UpdatedAtUtc >= @f")[0]
+    $j = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT COUNT(*) FROM eps.ConfigChange WHERE Entity = N'Setting' AND EntityKey = N'Security.SignedRequests' AND AfterJson LIKE N'%observe%'")
+    @{ Stored = $(if ($s) { if ($s.Value -is [DBNull]) { '' } else { "$($s.Value)" } } else { $null }); SinceUtc = $since
+       Checked = $(if ($c -and $c.Checked -isnot [DBNull]) { [int]$c.Checked } else { 0 }); Refused = $(if ($c -and $c.Refused -isnot [DBNull]) { [int]$c.Refused } else { 0 }); JournalObserve = $j }
+}
+function Get-EpsSignedModeOutsideAlert {
+    <# PURE. SIGNED-MODE-VISIBLE-1: 'observe' stored while the product itself never stored it (no journal row of a person's save)
+       = it was changed outside the product (straight in the database). -> the alert, or $null. The id is PROPOSED to Invardia: it
+       is raised only once it is in the closed list ($script:EpsUplinkLists.AlertId), never before. #>
+    param($Row)
+    if (-not $Row -or "$($Row.Stored)".Trim().Trim('"').ToLowerInvariant() -ne 'observe' -or [int]"0$($Row.JournalObserve)" -gt 0) { return $null }
+    @{ AlertId = 'eps.security.mode-changed-outside'; Severity = 'critical'; Area = 'security'; Job = 'engine'; Measured = [ordered]@{ mode = 'observe'; savedInProduct = 0 }
+       FirstSeenUtc = $(if ($Row.SinceUtc -is [datetime]) { $Row.SinceUtc } else { [datetime]::UtcNow }); Page = 'settings'; Object = 'Security.SignedRequests' }
+}
 
 function ConvertTo-EpsUplinkLastRunByVersion {
     # PURE. Finished IdentityReport eps.Run rows (as LastRunRow: RunId, StartedAtUtc, EndedAtUtc, Status, Manual, HeldReason,
@@ -264,6 +392,9 @@ function ConvertTo-EpsUplinkLicenceUsage {
 # level filters MAILS, never the record. EPS_UPLINK_ALERTS=0/off leaves the block out (the rollback switch).
 $script:EpsUplinkAlertSeverities = @('critical', 'warning', 'info')
 $script:EpsUplinkAlertsMaxBytes = 8000
+# 2.1.138 ALERTS-READ-1 (decided by Invardia 2026-12-15): Alerts.complete = every source was read without an error and nothing was cut off.
+# LIVE at Invardia since 2026-12-15 16:02Z; $false sends the block exactly as before, without it
+$script:EpsUplinkAlertsCompleteLive = $true
 function ConvertTo-EpsUplinkAlertObject {
     # PURE. An alert's object as Invardia's allow-list takes it: Unicode letters, digits, spaces and . , : ; - _ / ( ) [ ] ' # @ + = %
     # (anything else removed), at most 120 characters; empty = 'install'
@@ -279,16 +410,20 @@ function ConvertTo-EpsUplinkAlerts {
       alert ids an alert subscription mailed (their State); -Level = the install's level. Returns @{ Block; Track } - Block
       exactly Invardia's shape { open [<= 20, the most severe then the newest] { type, object, severity, firstUtc, lastUtc,
       count, mailed }, resolved24h, level }, $null when it would be over 8000 bytes; Track = what to keep for the next one.
+      2.1.138: -Failed = the sources that could not be read (Get-EpsReportMailAlerts -Failed): what the track holds of them stays
+      exactly as it was - not resolved, the same first time and count. Complete = no -Failed and nothing cut off; with
+      $script:EpsUplinkAlertsCompleteLive the block also carries it (complete), and a block that would be too long is cut, the
+      least severe first, instead of left out.
     #>
-    param([object[]]$Open = @(), [System.Collections.IDictionary]$Track = @{}, [string[]]$Mailed = @(), [string]$Level = 'standard', [datetime]$NowUtc = [datetime]::UtcNow)
+    param([object[]]$Open = @(), [System.Collections.IDictionary]$Track = @{}, [string[]]$Mailed = @(), [string]$Level = 'standard', [datetime]$NowUtc = [datetime]::UtcNow, [string[]]$Failed = @())
     $now = $NowUtc.ToUniversalTime(); $nowIso = ConvertTo-EpsUplinkIso $now
     $prev = if ($Track -and $Track['open'] -is [System.Collections.IDictionary]) { $Track['open'] } else { @{} }
-    $items = [System.Collections.Generic.List[object]]::new(); $seen = @{}; $newOpen = [ordered]@{}
+    $items = [System.Collections.Generic.List[object]]::new(); $seen = @{}; $newOpen = [ordered]@{}; $left = 0   # $left: an open alert the block cannot carry - the list is not complete then
     foreach ($a in @($Open)) {
         if (-not $a) { continue }
         $type = "$($a.AlertId)".ToLowerInvariant()
-        if ($type -notmatch '^[a-z0-9._-]{1,48}$') { continue }
-        $sev = "$($a.Severity)".ToLowerInvariant(); if ($sev -notin $script:EpsUplinkAlertSeverities) { continue }
+        if ($type -notmatch '^[a-z0-9._-]{1,48}$') { $left++; continue }
+        $sev = "$($a.Severity)".ToLowerInvariant(); if ($sev -notin $script:EpsUplinkAlertSeverities) { $left++; continue }
         $obj = ConvertTo-EpsUplinkAlertObject -Text $(if ("$($a.Object)") { "$($a.Object)" } elseif ("$($a.Job)") { "$($a.Job)" } else { "$($a.Area)" })
         $k = "$type|$obj"; if ($seen[$k]) { continue }; $seen[$k] = $true
         $p = $prev[$k]
@@ -301,18 +436,27 @@ function ConvertTo-EpsUplinkAlerts {
         if ($first -gt $nowIso) { $first = $nowIso }   # never firstUtc after lastUtc
         $cnt = if ($pn -match '^\d{1,7}$') { [math]::Min(1000000, [int]$pn + 1) } else { 1 }
         $newOpen[$k] = [ordered]@{ f = $first; n = $cnt }
-        $items.Add([ordered]@{ type = $type; object = $obj; severity = $sev; firstUtc = $first; lastUtc = $nowIso; count = $cnt; mailed = [bool]($Mailed -contains "$($a.AlertId)") })
+        $items.Add([ordered]@{ type = $type; object = $obj; severity = $sev; firstUtc = $first; lastUtc = $nowIso; count = $cnt; mailed = [bool]($Mailed -contains "$($a.AlertId)" -or ("$($a.Key)" -and $Mailed -contains "$($a.Key)")) })
     }
     # resolved: what was open at the last heartbeat and is not now; kept 24 h
     $res = [System.Collections.Generic.List[string]]::new()
     foreach ($r in @(if ($Track -and $Track['resolved']) { $Track['resolved'] })) { $t = ConvertFrom-EpsUplinkTime "$r"; if ($t -and ($now - $t).TotalHours -lt 24) { $res.Add((ConvertTo-EpsUplinkIso $t)) } }
-    foreach ($k in @($prev.Keys)) { if (-not $newOpen.Contains("$k")) { $res.Add($nowIso) } }
+    foreach ($k in @($prev.Keys)) {
+        if ($newOpen.Contains("$k")) { continue }
+        if (@($Failed).Count -and (Test-EpsAlertPartFailed -AlertId (("$k" -split '\|', 2)[0]) -Failed $Failed)) { $newOpen["$k"] = $prev[$k]; continue }   # its source was not read: not resolved, kept as it was
+        $res.Add($nowIso)
+    }
     $rank = @{ critical = 0; warning = 1; info = 2 }
     $top = @($items | Sort-Object @{ Expression = { $rank[$_.severity] } }, @{ Expression = { $_.firstUtc }; Descending = $true } | Select-Object -First 20)
     $lvl = if ("$Level" -in 'critical', 'standard', 'everything') { "$Level" } else { 'standard' }
     $block = [ordered]@{ open = [object[]]@($top); resolved24h = [math]::Min(100000, $res.Count); level = $lvl }
-    if ([Text.Encoding]::UTF8.GetByteCount(($block | ConvertTo-Json -Depth 5 -Compress)) -gt $script:EpsUplinkAlertsMaxBytes) { $block = $null }
-    @{ Block = $block; Track = [ordered]@{ open = $newOpen; resolved = @($res | Select-Object -Last 100) } }
+    $complete = -not @($Failed | Where-Object { $_ }).Count -and $items.Count -le 20 -and -not $left
+    $size = { [Text.Encoding]::UTF8.GetByteCount(($block | ConvertTo-Json -Depth 5 -Compress)) }
+    if ($script:EpsUplinkAlertsCompleteLive) {
+        $block.complete = $complete
+        while ((& $size) -gt $script:EpsUplinkAlertsMaxBytes -and @($block.open).Count) { $complete = $false; $block.complete = $false; $block.open = [object[]]@($block.open | Select-Object -First (@($block.open).Count - 1)) }
+    } elseif ((& $size) -gt $script:EpsUplinkAlertsMaxBytes) { $block = $null; $complete = $false }
+    @{ Block = $block; Complete = $complete; Track = [ordered]@{ open = $newOpen; resolved = @($res | Select-Object -Last 100) } }
 }
 # 2.1.103 UPLINK-CAUSES (framework §8.16; Invardia's audit 2026-12-07): the identified heartbeat's Capabilities (CLOSED keys,
 # booleans - Invardia refuses the WHOLE record on an unknown key or a non-boolean) and Licences (SKU part numbers, at most 60,
@@ -341,7 +485,10 @@ function ConvertTo-EpsUplinkCapabilities {
 function Get-EpsUplinkAlertLevel {
     # PURE. The install's alert level for the heartbeat: the WIDEST level among the enabled alert subscriptions (everything >
     # standard > critical) - each subscription keeps its own; none = 'standard' (the default)
-    param([object[]]$Rows = @())
+    # 2.1.142 ALERT-MAIL-1 pt 3: the install's ONE alert level (Settings > Alert mail > Alert level, Mail.AlertLevel) once it is saved
+    # wins - every alert subscription mails at it; not saved = as before
+    param([object[]]$Rows = @(), [string]$InstallLevel = '')
+    $il = "$InstallLevel".Trim().ToLowerInvariant(); if ($il -in 'critical', 'standard', 'everything') { return $il }
     $lv = @($Rows | Where-Object { $_ -and "$($_.Kind)" -eq 'alerts' } | ForEach-Object { $x = "$($_.AlertLevel)".ToLowerInvariant(); if ($x -in 'critical', 'standard', 'everything') { $x } else { 'standard' } })
     if ($lv -contains 'everything') { 'everything' } elseif (-not $lv.Count -or $lv -contains 'standard') { 'standard' } else { 'critical' }
 }
@@ -810,7 +957,7 @@ function Step-EpsWebAppArmState {
       the active revisions; -Prior: the kept state { atUtc; counts { "<rev>/<replica>/<container>" = n }; ev [[minute, n, why]];
       pf [[minute, n]] } or $null. A restart = a container's restartCount above the kept one (a replica made after the last
       read counts from 0; one seen for the first time otherwise is the baseline - never a guess). A failed probe = a running
-      container that is not ready at the read. Returns @{ State; Block } - Block $null on the first read or when the last read
+      container that is not ready at the read (2.1.138: not in the first 60 s of its replica - the app is still starting). Returns @{ State; Block } - Block $null on the first read or when the last read
       is older than 2 h (the hour is not covered).
     #>
     param([object[]]$Replicas = @(), $Prior, [datetime]$NowUtc = [datetime]::UtcNow)
@@ -831,8 +978,10 @@ function Step-EpsWebAppArmState {
     $counts = [ordered]@{}; $inc = 0; $why = $null; $notReady = 0
     foreach ($r in @($Replicas)) {
         if (-not $r) { continue }
-        $made = [datetime]::MinValue; $new = $false
-        if ($pAt -and [datetime]::TryParse("$($r.createdUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$made) -and $made -gt $pAt) { $new = $true }
+        $made = [datetime]::MinValue; $new = $false; $fresh = $false
+        if ([datetime]::TryParse("$($r.createdUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$made)) {
+            $new = [bool]($pAt -and $made -gt $pAt); $upS = ($now - $made).TotalSeconds; $fresh = $upS -ge 0 -and $upS -le 60
+        }
         foreach ($c in @($r.containers)) {
             if (-not $c) { continue }
             $k = "$($r.revision)/$($r.name)/$($c.name)"; $cur = 0; [void][int]::TryParse("$($c.restartCount)", [ref]$cur)
@@ -843,7 +992,7 @@ function Step-EpsWebAppArmState {
                 $d = "$($c.details)"
                 $why = if ($d -match '(?i)probe') { 'probe-failed' } elseif ($d -match '(?i)OOM|out of memory') { 'oom' } elseif (-not $why) { 'unknown' } else { $why }
             }
-            if ("$($c.runningState)" -eq 'Running' -and $c.ready -eq $false) { $notReady++ }
+            if ("$($c.runningState)" -eq 'Running' -and $c.ready -eq $false -and -not $fresh) { $notReady++ }
         }
     }
     if ($inc -gt 0) { $ev.Add(@($min, [int][math]::Min($inc, 10000), "$why")) }
@@ -1001,6 +1150,8 @@ function ConvertFrom-EpsUplinkRunningImages {
                     $b = $Bases[$it.digest]
                     if (-not $it.Contains('baseRepo') -and "$($b.r)" -cmatch '^mcr\.microsoft\.com/[a-z0-9][a-z0-9._/-]{0,79}$') { $it.baseRepo = "$($b.r)" }
                     if (-not $it.Contains('baseDigest') -and "$($b.d)" -cmatch '^sha256:[0-9a-f]{64}$') { $it.baseDigest = "$($b.d)" }
+                    # 2.1.138: a base KEPT after a failed read (the same image digest) goes with the time it was really read
+                    if ($b.k -and "$($b.a)" -cmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') { $it.readUtc = "$($b.a)" }
                 }
                 if ($it.Contains('digest') -and $Commits -and $Commits.ContainsKey($it.digest) -and "$($Commits[$it.digest])" -cmatch '^[0-9a-f]{7,40}$') { $it.commit = "$($Commits[$it.digest])" }
                 $out.Add($it)
@@ -1038,13 +1189,19 @@ function ConvertFrom-EpsUplinkImageUpdate {
       imageUpdateResult, imageUpdateSequence, imageUpdateError, imageUpdateWarning, imageUpdateTool - each only in Invardia's
       vocabulary / shape: a phase or result outside its list, a text with markup or over 200 characters = left out) } or $null.
     #>
-    param([AllowEmptyString()][string]$Text)
+    # 2.1.149 IU-STATE-HOURLY: -NowUtc given = a state whose imageUpdate* fields were last read more than
+    # $script:EpsUplinkIuStaleMinutes ago (stateUtc - a later read failed and kept them) says its age in imageUpdateWarning
+    param([AllowEmptyString()][string]$Text, [Nullable[datetime]]$NowUtc = $null)
     if (-not "$Text".Trim()) { return $null }
-    try { $o = "$Text" | ConvertFrom-Json -AsHashtable -Depth 6 } catch { return $null }
+    try { $o = "$Text" | ConvertFrom-Json -AsHashtable -Depth 6 -DateKind String } catch { return $null }
     if ($o -isnot [System.Collections.IDictionary]) { return $null }
+    if ($null -ne $NowUtc) {
+        $age = Get-EpsUplinkIuStateAgeText -StateUtc "$($o['stateUtc'])" -NowUtc ([datetime]$NowUtc)
+        if ($age) { $w0 = "$($o['imageUpdateWarning'])"; $o['imageUpdateWarning'] = $(if ($w0) { $age + ' | ' + $w0 } else { $age }); if ($o['imageUpdateWarning'].Length -gt 200) { $o['imageUpdateWarning'] = $o['imageUpdateWarning'].Substring(0, 197) + '...' } }
+    }
     $bases = @{}
     if ($o['bases'] -is [System.Collections.IDictionary]) {
-        foreach ($k in @($o['bases'].Keys)) { $b = $o['bases'][$k]; if ("$k" -cmatch '^sha256:[0-9a-f]{64}$' -and $b -is [System.Collections.IDictionary] -and "$($b['r'])" -cmatch '^mcr\.microsoft\.com/[a-z0-9][a-z0-9._/-]{0,79}$' -and "$($b['d'])" -cmatch '^sha256:[0-9a-f]{64}$') { $bases["$k"] = @{ r = "$($b['r'])"; d = "$($b['d'])" } } }
+        foreach ($k in @($o['bases'].Keys)) { $b = $o['bases'][$k]; if ("$k" -cmatch '^sha256:[0-9a-f]{64}$' -and $b -is [System.Collections.IDictionary] -and "$($b['r'])" -cmatch '^mcr\.microsoft\.com/[a-z0-9][a-z0-9._/-]{0,79}$' -and "$($b['d'])" -cmatch '^sha256:[0-9a-f]{64}$') { $bases["$k"] = @{ r = "$($b['r'])"; d = "$($b['d'])"; a = "$($b['a'])"; k = ("$($b['k'])" -eq '1') } } }
     }
     $f = [ordered]@{}
     if ("$($o['imageUpdatePhase'])" -cin 'building', 'swapping', 'proving', 'rollingback', 'done') { $f.imageUpdatePhase = "$($o['imageUpdatePhase'])" }
@@ -1052,8 +1209,117 @@ function ConvertFrom-EpsUplinkImageUpdate {
     $sq = 0; if ([int]::TryParse("$($o['imageUpdateSequence'])", [ref]$sq) -and $sq -ge 1) { $f.imageUpdateSequence = $sq }
     foreach ($k in 'imageUpdateError', 'imageUpdateWarning') { $v = "$($o[$k])"; if ($v -and $v.Length -le 200 -and $v -notmatch '[<>\u0000-\u001f\u007f]') { $f[$k] = $v } }
     if ("$($o['imageUpdateTool'])" -match '^\d+\.\d+\.\d+$') { $f.imageUpdateTool = "$($o['imageUpdateTool'])" }
-    if (-not $bases.Count -and -not $f.Count) { return $null }
-    @{ Bases = $bases; Fields = $f }
+    # 2.1.145 IMAGE-PRUNE CONTRACT point 5: the shared tool's last clean-up (its Update.imagePrune, with swapUtc) - Invardia's shape
+    $ip = ConvertFrom-EpsUplinkIuImagePrune -Value $o['imagePrune']
+    if (-not $bases.Count -and -not $f.Count -and -not $ip) { return $null }
+    @{ Bases = $bases; Fields = $f; ImagePrune = $ip }
+}
+
+function Get-EpsUplinkIuStateAgeText {
+    <# PURE. 2.1.149 IU-STATE-HOURLY: the stored image-update state's read time (stateUtc, yyyy-MM-ddTHH:mm:ssZ) -> '' while it is
+       younger than $script:EpsUplinkIuStaleMinutes (or not known), else the one warning text that says how old it is. #>
+    param([AllowEmptyString()][string]$StateUtc = '', [datetime]$NowUtc = [datetime]::UtcNow)
+    if ("$StateUtc" -cnotmatch '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$') { return '' }
+    $t = [datetime]::ParseExact("$StateUtc", "yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
+    $min = ($NowUtc.ToUniversalTime() - $t).TotalMinutes
+    if ($min -lt $script:EpsUplinkIuStaleMinutes) { return '' }
+    $ago = if ($min -ge 2880) { "$([int][math]::Floor($min / 1440)) days" } else { "$([int][math]::Floor($min / 60)) h" }
+    "image update state as last read $($t.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) UTC ($ago ago) - the later reads failed"
+}
+
+function Get-EpsUplinkIuFingerprint {
+    <# PURE. 2.1.149 IU-STATE-HOURLY: what Invardia's view of the image update turns on - the stored image-update state's phase,
+       result, set sequence, error and bases, and the running images (component = digest) - as one short hash; '' = nothing
+       stored. The support link keeps the hash of what its last heartbeat SENT ('heartbeat.iu'); a different one = the image
+       state changed, and the heartbeat goes at once. Times, warnings and the tool version are not part of it (no resend for them). #>
+    param([AllowEmptyString()][AllowNull()][string]$ImageUpdate = '', [AllowEmptyString()][AllowNull()][string]$RunningImages = '')
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $iu = ConvertFrom-EpsUplinkImageUpdate -Text "$ImageUpdate"
+    if ($iu) {
+        foreach ($k in 'imageUpdatePhase', 'imageUpdateResult', 'imageUpdateSequence', 'imageUpdateError') { if ($iu.Fields.Contains($k)) { $parts.Add("$k=$($iu.Fields[$k])") } }
+        foreach ($d in @($iu.Bases.Keys | Sort-Object)) { $parts.Add("b:$d=$($iu.Bases[$d].d)") }
+    }
+    foreach ($e in @(ConvertFrom-EpsUplinkRunningImages -Text "$RunningImages")) { if ($e) { $parts.Add("r:$($e.component)=$($e['digest'])") } }
+    if (-not $parts.Count) { return '' }
+    $h = [System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($parts -join "`n")))
+    ([Convert]::ToHexString($h)).Substring(0, 16).ToLowerInvariant()
+}
+
+function Get-EpsUplinkIuStored {
+    <# 2.1.149 IU-STATE-HOURLY: the stored image-update state and running images (eps.UplinkState) with the image state's write
+       time -> @{ ImageUpdate; RunningImages; AtUtc ([datetime] or $null); Fingerprint } or $null when the read failed. Never throws. #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Name, Value, UpdatedAtUtc FROM eps.UplinkState WHERE Name IN (N'update.imageUpdate', N'update.runningImages')")
+        $iu = @($rows | Where-Object { "$($_.Name)" -eq 'update.imageUpdate' })[0]; $ri = @($rows | Where-Object { "$($_.Name)" -eq 'update.runningImages' })[0]
+        $iuText = if ($iu -and $iu.Value -isnot [DBNull]) { "$($iu.Value)" } else { '' }
+        $riText = if ($ri -and $ri.Value -isnot [DBNull]) { "$($ri.Value)" } else { '' }
+        $at = if ($iu -and $iu.UpdatedAtUtc -isnot [DBNull] -and $iu.UpdatedAtUtc) { [datetime]::SpecifyKind([datetime]$iu.UpdatedAtUtc, 'Utc') } else { $null }
+        @{ ImageUpdate = $iuText; RunningImages = $riText; AtUtc = $at; Fingerprint = (Get-EpsUplinkIuFingerprint -ImageUpdate $iuText -RunningImages $riText) }
+    } catch { $null }
+}
+
+function Test-EpsUplinkIuRefreshWanted {
+    <# PURE. 2.1.149 IU-STATE-HOURLY: does this regular heartbeat ask the update job for a fresh read of the shared image-update
+       job? Only where a state is stored (an install without the job - a Community install without its yes - has none: never
+       asked, nothing changes there) and it is older than $script:EpsUplinkIuRefreshAfterMinutes. -> @{ Ask; Why } #>
+    param($Stored, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Stored) { return @{ Ask = $false; Why = 'the stored image state could not be read' } }
+    if (-not "$($Stored.ImageUpdate)".Trim()) { return @{ Ask = $false; Why = 'no image-update job state stored at this install' } }
+    if ($Stored.AtUtc -and ($NowUtc.ToUniversalTime() - $Stored.AtUtc).TotalMinutes -lt $script:EpsUplinkIuRefreshAfterMinutes) { return @{ Ask = $false; Why = "the image state was read $([int]($NowUtc.ToUniversalTime() - $Stored.AtUtc).TotalMinutes) min ago" } }
+    @{ Ask = $true; Why = '' }
+}
+
+function Request-EpsUplinkIuRefresh {
+    <# 2.1.149 IU-STATE-HOURLY: asks the update job (its queue, the engine's existing Sender right) for ONE fresh read of the shared
+       image-update job ('image-state'). The job name from the schedule (as the engine check starts it). Never throws: -> the
+       one log line. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, $Stored, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $w = Test-EpsUplinkIuRefreshWanted -Stored $Stored -NowUtc $NowUtc
+        if (-not $w.Ask) { return "image update state: not asked ($($w.Why))" }
+        $aca = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT TOP (1) AcaJobName FROM eps.JobSchedule WHERE Job = N'Update'")" } catch { '' }
+        if ($aca -notmatch '^caj-eps-[a-z0-9-]{1,40}$') { $aca = 'caj-eps-update' }
+        $r = & $script:EpsUplinkImageStateSender $aca
+        if ($r -and $r.Ok) { "image update state: a fresh read asked of the update job ($aca) - its state goes at once when it changed" }
+        else { "image update state: the fresh read could not be asked ($(if ($r) { $r.Reason } else { 'no answer' })) - the state read $(if ($Stored.AtUtc) { ConvertTo-EpsUplinkIso $Stored.AtUtc } else { 'last' }) is sent" }
+    } catch { "image update state: the fresh read could not be asked ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+}
+
+function Select-EpsUplinkImagePrune {
+    # PURE. 2.1.145: which clean-up is sent as Update.imagePrune - the updater's own (-Own) unless the shared tool's (-Tool) is newer
+    param($Own, $Tool)
+    if (-not $Tool) { return $Own }
+    if (-not $Own) { return $Tool }
+    $a = ConvertFrom-EpsUplinkTime "$($Own.atUtc)"; $b = ConvertFrom-EpsUplinkTime "$($Tool.atUtc)"
+    if ($a -and $b -and $b -gt $a) { $Tool } else { $Own }
+}
+
+function ConvertFrom-EpsUplinkIuImagePrune {
+    <#
+      PURE. 2.1.145 (IMAGE-PRUNE CONTRACT point 5, SHARED-METHOD-1 1.0.0): the shared tool's clean-up as stored (Get-IuHeartbeat's
+      imagePrune) -> Invardia's Update.imagePrune: { done; deleted; atUtc; repos [<= 20] { repo; before; kept; deleted; left;
+      failed }; swapUtc (optional: the applied swap the clean-up follows) } - the tool knows no children and no version, they are
+      left out. A count that is not a whole number >= 0 drops its repo; no time or no deleted count = $null (left out).
+    #>
+    param($Value)
+    if ($Value -isnot [System.Collections.IDictionary]) { return $null }
+    $at = ConvertFrom-EpsUplinkTime "$($Value['atUtc'])"; if (-not $at) { return $null }
+    $num = { param($x) $i = 0L; if ($null -eq $x -or $x -is [bool] -or -not [long]::TryParse("$x", [ref]$i) -or $i -lt 0 -or $i -gt [int]::MaxValue) { $null } else { [int]$i } }
+    $del = & $num $Value['deleted']; if ($null -eq $del) { return $null }
+    $repos = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in @($Value['repos'])) {
+        if ($r -isnot [System.Collections.IDictionary] -or $repos.Count -ge 20) { continue }
+        $name = "$($r['repo'])".Trim().ToLowerInvariant()
+        if ($name -notmatch '^[a-z0-9._/-]{1,80}$') { continue }
+        $vals = [ordered]@{ before = (& $num $r['before']); kept = (& $num $r['kept']); deleted = (& $num $r['deleted']); left = (& $num $r['left']); failed = (& $num $r['failed']) }
+        if (@($vals.Values | Where-Object { $null -eq $_ }).Count) { continue }
+        $it = [ordered]@{ repo = $name }; foreach ($k in $vals.Keys) { $it[$k] = $vals[$k] }
+        $repos.Add($it)
+    }
+    $o = [ordered]@{ done = ($Value['done'] -eq $true); deleted = $del; atUtc = (ConvertTo-EpsUplinkIso $at); repos = @($repos) }
+    $sw = ConvertFrom-EpsUplinkTime "$($Value['swapUtc'])"; if ($sw) { $o.swapUtc = (ConvertTo-EpsUplinkIso $sw) }
+    $o
 }
 
 function ConvertTo-EpsUplinkUpdateWaited {
@@ -1485,6 +1751,9 @@ function New-EpsUplinkHeartbeat {
         $jobs = [System.Collections.Generic.List[object]]::new()
         foreach ($j in @($Facts.Jobs)) {
             if (-not $j -or $jobs.Count -ge 30) { continue }
+            # 2.1.145 (Invardia 2026-12-17): a job switched off is left out (Invardia's lastResult has no 'off') - never its last
+            # real run's 'failed'; a run that still runs is said as it is
+            if ($j.Off -and "$($j.Status)" -ne 'Running') { continue }
             $res = Select-EpsUplinkEnum (ConvertTo-EpsUplinkJobResult $j.Status) 'JobResult'
             if (-not $res) { continue }   # its result is not in the closed list: the item is left out
             $it = [ordered]@{ name = (Get-EpsUplinkJobId $j.Job) }
@@ -1509,7 +1778,7 @@ function New-EpsUplinkHeartbeat {
             # SEC-LANE-1 point 9: the images each job and the web app RUN, as the update job last read them (left out when never read)
             # SHARED-IMAGE-JOB-MERGE-1 (d) (2.1.123): + the shared image-update job's baseRepo / baseDigest on the entry of the same
             # digest (never replacing a value) and its imageUpdate* fields (Invardia's names; a value outside its shape = left out)
-            $iux = ConvertFrom-EpsUplinkImageUpdate -Text "$($Facts.Update.ImageUpdate)"
+            $iux = ConvertFrom-EpsUplinkImageUpdate -Text "$($Facts.Update.ImageUpdate)" -NowUtc $NowUtc   # 2.1.149: an old state says its age
             # 2.1.131 HEARTBEAT-FIELDS v10: + commit (the image's OCI revision label, read by the update job) on the entry of that digest
             $rix = ConvertFrom-EpsUplinkRunningImages -Text "$($Facts.Update.RunningImages)" -Bases $(if ($iux) { $iux.Bases } else { @{} }) -Commits (ConvertFrom-EpsUplinkRunningCommits -Text "$($Facts.Update.RunningCommits)")
             if ($rix) { $o.Update.runningImages = @($rix) }
@@ -1517,7 +1786,10 @@ function New-EpsUplinkHeartbeat {
             # TELEMETRY-SAME-1 + IMAGE-PRUNE CONTRACT point 5 (2.1.92): the last clean-up's totals, Invardia's shape (as PIM / SI);
             # never pruned / not this shape = left out
             $ipx = ConvertFrom-EpsUplinkImagePrune -Text "$($Facts.Update.ImagePrune)"
-            if ($ipx) { $o.Update.imagePrune = $ipx }
+            # 2.1.145 IMAGE-PRUNE CONTRACT point 5: the shared tool's clean-up (with swapUtc) when it is NEWER than the updater's own
+            # record (as the tool's -ExistingPrune: the updater's own stays when it is as new or newer) - never two mixed
+            $ipt = Select-EpsUplinkImagePrune -Own $ipx -Tool $(if ($iux) { $iux.ImagePrune })
+            if ($ipt) { $o.Update.imagePrune = $ipt }
             # SEC-PATCH-PIPELINE-1 point 6 (owner: "will an attacker see the new or old image"): the revision read-back of
             # the last swap - Invardia's soft shape { single; activeRevisions; apps; readUtc }; never read = left out
             $rvx = ConvertFrom-EpsUplinkRevisions -Text "$($Facts.Update.Revisions)"
@@ -1652,13 +1924,10 @@ function New-EpsUplinkHeartbeat {
         }
         if ($steps.Count) { $o.SetupSteps = @($steps) }
         # DELIVERY-CONTRACT A: the install's addresses - kind + url only (Invardia refuses the WHOLE list on an unknown key)
-        $eps = [System.Collections.Generic.List[object]]::new()
-        foreach ($e in @($Facts.Endpoints)) {
-            if (-not $e -or $eps.Count -ge 12) { continue }
-            $k = Select-EpsUplinkEnum "$($e.kind)" 'EndpointKind'
-            if ($k -and "$($e.url)" -match '^https://[A-Za-z0-9.-]+(:\d+)?(/[A-Za-z0-9._~/-]*)?$') { $eps.Add([ordered]@{ kind = $k; url = "$($e.url)" }) }
-        }
+        $eps = @(ConvertTo-EpsUplinkEndpoints -Endpoints @($Facts.Endpoints))
         if ($eps.Count) { $o.Endpoints = @($eps) }
+        # 2.1.142 ENDPOINTS / HEARTBEAT-FIELDS v14: the install's own resource group beside its addresses (not a valid name = left out)
+        if ($script:EpsHeartbeatResourceGroupLive) { $rgn = ConvertTo-EpsUplinkResourceGroup -Name "$($Facts.ResourceGroup)"; if ($rgn) { $o.ResourceGroup = $rgn } }
         # DELIVERY-CONTRACT A: a run that goes now, against its usual length (Invardia alerts at 2x)
         $lr = $Facts.LongRun
         if ($lr -and ($st = Select-EpsUplinkEnum "$($lr.state)" 'LongRunState')) {
@@ -1672,15 +1941,34 @@ function New-EpsUplinkHeartbeat {
             $p = [ordered]@{ state = 'running'; step = (Get-EpsUplinkJobId "$($lr.job)") }
             $su = if ($lr.startedUtc) { ConvertTo-EpsUplinkIso $lr.startedUtc }
             if ($su) { $p.startedUtc = $su; $p.stepSinceUtc = $su }
+            # 2.1.142 TELEMETRY-SAME-1 (Pipeline: state, step, progress, ESTIMATED END - the shared Pipeline keys, SI's contract):
+            # estimatedEndUtc + estimateConfidence of the run going now
+            $est = Get-EpsUplinkPipelineEstimate -LongRun $lr -NowUtc $NowUtc
+            if ($est) { $p.estimatedEndUtc = $est.estimatedEndUtc; $p.estimateConfidence = $est.estimateConfidence }
             $p.longRun = $l
             $o.Pipeline = $p
+        }
+        # 2.1.146 JOB-PROGRESS point 3: no work run goes, but a service job does (saved changes, the database setup, support access -
+        # eps.ServiceRun): the Pipeline says running with that job as its step and its expected end; its runningSteps follow below. No
+        # longRun: a service job is never judged a long or stuck run. EPS_UPLINK_RUNNING_STEPS=0/off leaves it out
+        if (-not $o.Contains('Pipeline') -and -not $lr -and "$([Environment]::GetEnvironmentVariable('EPS_UPLINK_RUNNING_STEPS'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
+            $sr = @(@($Facts.RunningRows) | Where-Object { $_ -and "$($_.Job)" -in $script:EpsServiceRunJobs -and (ConvertTo-EpsUplinkIso $_.StartedAtUtc) })[0]
+            if ($sr) {
+                $su = ConvertTo-EpsUplinkIso $sr.StartedAtUtc
+                $o.Pipeline = [ordered]@{ state = 'running'; step = (Get-EpsUplinkJobId "$($sr.Job)"); startedUtc = $su; stepSinceUtc = $su }
+                $um = if ("$($sr.PrevMin)" -match '^\d+(\.\d+)?$') { [double]$sr.PrevMin } else { 0 }
+                $est = Get-EpsUplinkPipelineEstimate -LongRun @{ usualKnown = ($um -gt 0); usualMin = [Math]::Max(1.0, $um); startedUtc = $sr.StartedAtUtc } -NowUtc $NowUtc
+                if ($est) { $o.Pipeline.estimatedEndUtc = $est.estimatedEndUtc; $o.Pipeline.estimateConfidence = $est.estimateConfidence }
+            }
+            # the last heartbeat said "running" and nothing goes now: say idle once (Invardia keeps the last Pipeline it got)
+            elseif ("$($Facts.PipelineWasRunning)" -eq '1') { $o.Pipeline = [ordered]@{ state = 'idle' } }
         }
         # 2.1.103 RUN-WATCHDOG-1 (Invardia 2026-12-06: "send ... Pipeline.nextStartUtc"): when the identity report - EPS's data
         # collection, the run LastRun carries - starts next on its schedule; with no run going the Pipeline is 'idle' with its
         # last end. Off / manual / unreadable = left out (never guessed). EPS_UPLINK_PIPELINE_NEXT=0/off = the rollback switch
         if ("$([Environment]::GetEnvironmentVariable('EPS_UPLINK_PIPELINE_NEXT'))".Trim() -notmatch '^(?i)(0|off|false|no)$') {
             $nx = ConvertTo-EpsUplinkIso $Facts.NextStartUtc
-            if ($o.Contains('Pipeline')) { if ($nx) { $o.Pipeline.nextStartUtc = $nx } }
+            if ($o.Contains('Pipeline') -and "$($o.Pipeline.state)" -eq 'running') { if ($nx) { $o.Pipeline.nextStartUtc = $nx } }
             elseif ($nx) {
                 $p = [ordered]@{ state = 'idle' }
                 $le = if ($Facts.LastRunRow) { ConvertTo-EpsUplinkIso $Facts.LastRunRow.EndedAtUtc }; if ($le) { $p.lastEndedUtc = $le }
@@ -1712,10 +2000,12 @@ function New-EpsUplinkHeartbeat {
         $wk = ConvertTo-EpsUplinkWorkerRollback -Rows @($Facts.Workers)
         if ($wk) { $o.Worker = $wk }
         # 2.1.76 TELEMETRY-SAME-1: every EPS heartbeat (soft at Invardia - a bad value drops the one block)
-        $lrb = ConvertTo-EpsUplinkLastRun -Row $Facts.LastRunRow; if ($lrb) { $o.LastRun = $lrb }
+        $lrb = ConvertTo-EpsUplinkLastRun -Row $Facts.LastRunRow -StepRows @($Facts.LastRunStepRows); if ($lrb) { $o.LastRun = $lrb }
         # 2.1.110 LastRunByVersion: only when the facts carry its rows (read only with Uplink.LastRunByVersion.Enabled)
         if ($Facts.LastRunByVersionRows) { $lbv = ConvertTo-EpsUplinkLastRunByVersion -Rows @($Facts.LastRunByVersionRows) -NowUtc $NowUtc; if ($lbv) { $o.LastRunByVersion = $lbv } }
         $pub = ConvertTo-EpsUplinkPublished -Row $Facts.PublishedRow; if ($pub) { $o.Published = $pub }
+        # 2.1.139 SIGNED-MODE-VISIBLE-1: the mode of signed requests that counts (a damaged stored value = the field left out)
+        $srq = ConvertTo-EpsUplinkSignedRequests -Row $Facts.SignedRequestsRow; if ($srq) { $o.SignedRequests = $srq }
         # 2.1.130: NO Collections - Invardia refuses Collections from EPS (422) and option (a) was agreed: the identity report's
         # runs reach Invardia as LastRun / LastRunByVersion / Published only (the 2.1.92 block and its rollback
         # switch are gone)
@@ -1840,6 +2130,21 @@ function Get-EpsAdDelegationCheckState {
 
 $script:EpsUpdateUsualFloorMin = 30.0   # 2.1.102 UPDATE-USUAL-1: an update run's usual length, at least (minutes)
 
+function Get-EpsUplinkPipelineEstimate {
+    <# PURE. 2.1.142 TELEMETRY-SAME-1: the estimated end of the run going now, in the shared Pipeline keys (Invardia
+       pipelineprogress.ts): estimatedEndUtc + estimateConfidence. The end = the run's start + its USUAL length (the median of
+       the job's last finished runs, Get-EpsUplinkLongRun). Still ahead = 'known'; already passed = 'overdue' with the end
+       "at least now" (Invardia reads overdue as "at least"). No usual length from finished runs (a first run), a run the
+       engine already stopped, or no start = $null (left out, never a guess). #>
+    param($LongRun, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $LongRun -or $LongRun.usualKnown -ne $true -or -not $LongRun.startedUtc) { return $null }
+    $usual = [double]$LongRun.usualMin; if ($usual -le 0) { return $null }
+    $st = [datetime]::SpecifyKind([datetime]$LongRun.startedUtc, 'Utc')
+    $end = $st.AddMinutes($usual); $now = $NowUtc.ToUniversalTime()
+    if ($end -gt $now) { return [ordered]@{ estimatedEndUtc = (ConvertTo-EpsUplinkIso $end); estimateConfidence = 'known' } }
+    [ordered]@{ estimatedEndUtc = (ConvertTo-EpsUplinkIso $now); estimateConfidence = 'overdue' }
+}
+
 function Get-EpsUplinkLongRun {
     <#
       DELIVERY-CONTRACT A (framework §0.1, Pipeline.longRun): the run that goes NOW with the largest ratio of its age to
@@ -1870,7 +2175,8 @@ function Get-EpsUplinkLongRun {
             $noStall = "$($r.Mode)" -eq 'Undo' -or "$($r.Job)" -in $reportOnly
             $stalled = $hasVerdict -and -not $noStall -and (Get-EpsStallVerdict -StartedUtc $r.StartedAtUtc -ProgressAtUtc $r.ProgressAtUtc -Durations $d -NowUtc $NowUtc).Stalled
             $st = if ($stalled) { 'stalled' } elseif ($ratio -ge 4) { 'stuck' } elseif ($ratio -ge 2) { 'long' } else { 'ok' }
-            $c = @{ job = [string]$r.Job; startedUtc = [datetime]::SpecifyKind([datetime]$r.StartedAtUtc, 'Utc'); usualMin = [Math]::Round($usual, 1); ageMin = $age; ratio = $ratio; state = $st; newerWaiting = $false; action = 'none'; at = $NowUtc }
+            # 2.1.142 TELEMETRY-SAME-1: usualKnown = the usual length comes from finished runs (no history = no estimated end)
+            $c = @{ job = [string]$r.Job; startedUtc = [datetime]::SpecifyKind([datetime]$r.StartedAtUtc, 'Utc'); usualMin = [Math]::Round($usual, 1); ageMin = $age; ratio = $ratio; state = $st; newerWaiting = $false; action = 'none'; at = $NowUtc; usualKnown = [bool]$d.Count }
             if (-not $best -or ($st -eq 'stalled' -and $best.state -ne 'stalled') -or (($st -eq 'stalled') -eq ($best.state -eq 'stalled') -and $ratio -gt $best.ratio)) { $best = $c }
         }
         if ($best -and $best.state -eq 'stalled') { return $best }
@@ -2106,18 +2412,43 @@ FROM eps.Setting s WHERE s.Name = N'Platform.WebAppAlwaysOn'
     try { ConvertTo-EpsUplinkSizing -App $app -AlwaysOn $ao -Name $WebApp -NowUtc $NowUtc -Measured $extra -AlwaysOnSource "$(Get-EpsUplinkAlwaysOnSource -Row $srcRow)" -IdleHours $idle } catch { $null }
 }
 
+function Get-EpsUplinkJobsOff {
+    <# 2.1.145 (Invardia 2026-12-17): the jobs switched off at this install - the Jobs page switch (eps.JobSchedule.Enabled = 0)
+       or the feature's own switch <Job>.Enabled (as the scheduler reads it, with the job's default). 'Update' is never off here:
+       Update.Enabled only holds new versions back, the job still runs. Nor is an AlwaysOn job (Config, Wake): the scheduler starts
+       it before it looks at any switch. Never throws; a read that fails = @() (nothing left out). #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Job, Enabled FROM eps.JobSchedule')
+        $def = @{}; $always = @{}; if (Get-Command Get-EpsDefaultJobSchedule -ErrorAction SilentlyContinue) { foreach ($d in @(Get-EpsDefaultJobSchedule)) { $def["$($d.Job)"] = [bool]$d.EnabledDefault; $always["$($d.Job)"] = [bool]$d.AlwaysOn } }
+        @(foreach ($r in $rows) {
+            $jn = "$($r.Job)"
+            if (-not $jn -or $jn -eq 'Update' -or $always[$jn]) { continue }
+            if ($r.Enabled -isnot [DBNull] -and -not [bool]$r.Enabled) { $jn; continue }
+            if (-not $def.ContainsKey($jn)) { continue }   # a row the product does not schedule (a marker row): only its own switch counts
+            $v = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$jn.Enabled" -Default $(if ($def[$jn]) { 'true' } else { 'false' }))".Trim() } catch { 'true' }
+            if ($v -ne 'true') { $jn }
+        })
+    } catch { @() }
+}
+
 function Get-EpsUplinkHeartbeatFacts {
     # What the heartbeat says, read from the product's own database (and the running web app). Each part on its own:
     # a part that cannot be read is left out, never guessed.
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version)
     $q = { param($sql) try { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query $sql } catch { $null } }
-    $users = & $q "SELECT TOP (1) Objects FROM eps.Run WHERE Job = 'UserTagging' AND Scope IS NULL AND Status IN ('Succeeded', 'PartlyFailed', 'Held') ORDER BY StartedAtUtc DESC"
+    # 2.1.142 ASSET-COUNTS + TELEMETRY-SAME-1 (the same meaning in every product): from the SAME row of the last whole-tenant user
+    # tagging run (no new scan) - usersTotal = every user object it read (guests and disabled ones included), users = the ENABLED
+    # MEMBER users of that read, guests = the guest users of it (SummaryJson.AssetCounts, written by the run from the same read).
+    # A run from before 2.1.142 has no AssetCounts: users / guests are left out (never the old meaning, never 0)
+    $uRun = try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) Objects, TRY_CONVERT(BIGINT, JSON_VALUE(SummaryJson, '`$.AssetCounts.users')) AS Members, TRY_CONVERT(BIGINT, JSON_VALUE(SummaryJson, '`$.AssetCounts.guests')) AS Guests FROM eps.Run WHERE Job = 'UserTagging' AND Scope IS NULL AND Status IN ('Succeeded', 'PartlyFailed', 'Held') ORDER BY StartedAtUtc DESC")[0] } catch { $null }
+    $usersTotal = if ($uRun) { $uRun.Objects }; $users = if ($uRun) { $uRun.Members }; $guests = if ($uRun) { $uRun.Guests }
     $devices = & $q "SELECT TOP (1) Objects FROM eps.Run WHERE Job = 'DeviceTagging' AND Scope IS NULL AND Status IN ('Succeeded', 'PartlyFailed', 'Held') ORDER BY StartedAtUtc DESC"
     $ur = & $q 'SELECT COUNT(*) FROM eps.UserTagRule WHERE Enabled = 1'
     $dr = & $q 'SELECT COUNT(*) FROM eps.DeviceTagRule WHERE Enabled = 1'
     # the order is the priority (at most 40 keys)
     $counts = [ordered]@{
-        users = $users; devices = $devices
+        users = $users; usersTotal = $usersTotal; guests = $guests; devices = $devices
         rules = $(if ($null -ne $ur -and $null -ne $dr) { [int]$ur + [int]$dr }); userRules = $ur; deviceRules = $dr
         tamperOpen = (& $q "SELECT COUNT(*) FROM eps.TamperEvent WHERE Status = 'Open'")
         tamperOpenHigh = (& $q "SELECT COUNT(*) FROM eps.TamperEvent WHERE Status = 'Open' AND Severity = 'High'")
@@ -2138,6 +2469,10 @@ function Get-EpsUplinkHeartbeatFacts {
             $jobs.Add(@{ Job = $g.Name; LastStart = $a.StartedAtUtc; LastEnd = $(if ($a.EndedAtUtc -isnot [DBNull]) { $a.EndedAtUtc }); Status = $a.Status
                          DurationMin = (& $min $a); PrevDurationMin = (& $min $b); TimeoutHours = $(if ($g.Name -eq 'Tick') { 0.5 } else { 168 }) })
         }
+        # 2.1.145 (Invardia 2026-12-17): a job the customer switched OFF (its Jobs page switch, or its feature in Settings, e.g. user
+        # tagging off) is marked Off - the heartbeat leaves it out, never its last real run's 'failed'. A read that fails marks nothing
+        $offJobs = @(Get-EpsUplinkJobsOff -ConnectionString $ConnectionString)
+        foreach ($j in $jobs) { if ($offJobs -contains "$($j.Job)") { $j.Off = $true } }
     } catch { }
     $mailMode = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Mail.Mode' -Default 'none')" } catch { $null }
     # 2.1.74: the last send of ANY mail (Save-EpsMailOutcome), else - an install before 2.1.74's first send - the last alert
@@ -2196,10 +2531,13 @@ function Get-EpsUplinkHeartbeatFacts {
                       StatsRefreshedUtc = $(try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'stats.refreshed'")" } catch { '' }) }
         # WORKER-ACL-3: each worker's last update result (the update task writes it), for Worker.updateRolledBack
         Workers = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP (1001) WorkerName, Version, LEFT(ISNULL(UpdateResult, N''''), 1000) AS UpdateResult, UpdateAtUtc FROM eps.WorkerHeartbeat ORDER BY WorkerName') } catch { @() })
-        Endpoints = $(if ("$env:EPS_WEB_URL" -match '^https://') { $u = "$env:EPS_WEB_URL".TrimEnd('/'); @(@{ kind = 'webapp'; url = $u }, @{ kind = 'api'; url = "$u/api" }) })
+        Endpoints = @(Get-EpsUplinkOwnEndpoints)
+        ResourceGroup = "$env:EPS_RESOURCE_GROUP"   # 2.1.142 ENDPOINTS: the install's own resource group (set by the install on every job)
         LongRun = (Get-EpsUplinkLongRun -ConnectionString $ConnectionString)
         # 2.1.104 PROGRESS-TICK-1 + HEARTBEAT-FIELDS ScopedDirectory (EPS-UplinkKinds.ps1; not loaded = left out)
-        RunningRows = $(if (Get-Command Get-EpsUplinkRunningRows -ErrorAction SilentlyContinue) { @(Get-EpsUplinkRunningRows -ConnectionString $ConnectionString) })
+        # 2.1.142 JOB-PROGRESS point 3: + the service jobs running now (eps.ServiceRun - Config, DbInit, SupportAccess), same shape
+        RunningRows = $(if (Get-Command Get-EpsUplinkRunningRows -ErrorAction SilentlyContinue) { @(Get-EpsUplinkRunningRows -ConnectionString $ConnectionString) + @(Get-EpsUplinkServiceRunRows -ConnectionString $ConnectionString) })
+        PipelineWasRunning = $(try { "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'pipeline.running'")" } catch { '' })   # 2.1.146: did the last heartbeat say a run goes
         ScopedDirectory = $(if (Get-Command Get-EpsUplinkScopedDirectory -ErrorAction SilentlyContinue) { Get-EpsUplinkScopedDirectory -ConnectionString $ConnectionString })
         # 2.1.108 WEBAPP-HEALTH-SIGNAL-1: the web app's restarts as the update job last read them (its own read right)
         # (2.1.108 review: or the support link's own ARM read of the replicas on this run, whichever was read last)
@@ -2221,19 +2559,25 @@ function Get-EpsUplinkHeartbeatFacts {
         # 2.1.103 ALERT-MAIL-1 point 4: the open alerts as the app and the mails see them (Get-EpsReportMailAlerts), the alert
         # subscriptions' levels and what they mailed, and the last heartbeat's track (eps.UplinkState alerts.track, kept here)
         Alerts = $(try {
-            $al = if (Get-Command Get-EpsReportMailAlerts -ErrorAction SilentlyContinue) { @(Get-EpsReportMailAlerts -ConnectionString $ConnectionString) } else { @(Get-EpsUplinkAlerts -ConnectionString $ConnectionString) }
-            $subs = @(try { Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Kind, AlertLevel, State FROM eps.ReportMail WHERE Enabled = 1 AND Kind = N'alerts'" } catch { @() })
+            $alertsFailed = [ordered]@{}   # 2.1.138 ALERTS-READ-1: every source that was not read, with why
+            $al = if (Get-Command Get-EpsReportMailAlerts -ErrorAction SilentlyContinue) { @(Get-EpsReportMailAlerts -ConnectionString $ConnectionString -Failed $alertsFailed -PerJob) } else { @(Get-EpsUplinkAlerts -ConnectionString $ConnectionString -Failed $alertsFailed) }
+            $subs = @(try { Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Kind, AlertLevel, State FROM eps.ReportMail WHERE Enabled = 1 AND Kind = N'alerts'" } catch { $alertsFailed['alert subscriptions'] = (("$($_.Exception.Message)") -split "`n")[0]; @() })
             $mailed = @(foreach ($s in $subs) { try { $h = "$($s.State)" | ConvertFrom-Json -AsHashtable; if ($h -is [System.Collections.IDictionary]) { @($h.Keys) } } catch { } })
-            $trk = try { $tt = "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'alerts.track'")"; if ($tt.Trim()) { $tt | ConvertFrom-Json -AsHashtable } else { @{} } } catch { @{} }
+            $trk = try { $tt = "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'alerts.track'")"; if ($tt.Trim()) { $tt | ConvertFrom-Json -AsHashtable } else { @{} } } catch { $alertsFailed['what the last heartbeat sent'] = (("$($_.Exception.Message)") -split "`n")[0]; @{} }
             if ($trk -isnot [System.Collections.IDictionary]) { $trk = @{} }
-            $ax = ConvertTo-EpsUplinkAlerts -Open $al -Track $trk -Mailed $mailed -Level (Get-EpsUplinkAlertLevel -Rows $subs)
-            try { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'alerts.track' -Value ($ax.Track | ConvertTo-Json -Depth 5 -Compress) } catch { }
+            $ax = ConvertTo-EpsUplinkAlerts -Open $al -Track $trk -Mailed $mailed -Level (Get-EpsUplinkAlertLevel -Rows $subs -InstallLevel $(if (Get-Command Get-EpsInstallAlertLevel -ErrorAction SilentlyContinue) { Get-EpsInstallAlertLevel -ConnectionString $ConnectionString })) -Failed @($alertsFailed.Keys)
+            # a track that could not be read is never written over (its first times and counts would be lost)
+            if (-not $alertsFailed.Contains('what the last heartbeat sent')) { try { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'alerts.track' -Value ($ax.Track | ConvertTo-Json -Depth 5 -Compress) } catch { } }
             $ax.Block } catch { $null })
+        AlertsFailed = $alertsFailed   # 2.1.138: for the run log only - never sent
         # 2.1.76 TELEMETRY-SAME-1: the identity report's last finished run and its newest complete one
         LastRunRow = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) r.RunId, r.StartedAtUtc, r.EndedAtUtc, r.Status, r.HeldReason, CASE WHEN EXISTS (SELECT 1 FROM eps.JobRequest q WHERE q.RunId = r.RunId) THEN 1 ELSE 0 END AS Manual, CASE WHEN ISJSON(r.SummaryJson) = 1 THEN JSON_VALUE(r.SummaryJson, '$.Version') END AS Version FROM eps.Run r WHERE r.Job = N'IdentityReport' AND r.Status <> N'Running' AND r.EndedAtUtc IS NOT NULL ORDER BY r.StartedAtUtc DESC")[0] } catch { $null })
+        # 2.1.142 PERF-REGRESS-1 point 1: the step jobs' newest runs on that run's version (more steps of LastRun); a failed read = none
+        LastRunStepRows = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsUplinkLastRunStepSql) } catch { @() })
         # 2.1.110 LastRunByVersion (behind Uplink.LastRunByVersion.Enabled, default ON since 2.1.123 - Invardia's field is live): the identity
         # report's finished runs of the last 24 h, as LastRunRow; off or a failed read = $null (the field is left out)
         LastRunByVersionRows = $(try { if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.LastRunByVersion.Enabled' -Default 'true')" -eq 'true') { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (50) r.RunId, r.StartedAtUtc, r.EndedAtUtc, r.Status, r.HeldReason, CASE WHEN EXISTS (SELECT 1 FROM eps.JobRequest q WHERE q.RunId = r.RunId) THEN 1 ELSE 0 END AS Manual, CASE WHEN ISJSON(r.SummaryJson) = 1 THEN JSON_VALUE(r.SummaryJson, '$.Version') END AS Version FROM eps.Run r WHERE r.Job = N'IdentityReport' AND r.Status <> N'Running' AND r.EndedAtUtc IS NOT NULL AND r.EndedAtUtc >= DATEADD(HOUR, -24, SYSUTCDATETIME()) ORDER BY r.StartedAtUtc DESC") } else { $null } } catch { $null })
+        SignedRequestsRow = $(try { Get-EpsUplinkSignedRequestsRow -ConnectionString $ConnectionString } catch { $null })   # 2.1.139 SIGNED-MODE-VISIBLE-1
         PublishedRow = $(try { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) StartedAtUtc, EndedAtUtc FROM eps.Run WHERE Job = N'IdentityReport' AND Status = N'Succeeded' AND EndedAtUtc IS NOT NULL ORDER BY StartedAtUtc DESC")[0] } catch { $null })
         # 2.1.89 WEBAPP-ONDEMAND-1 point 4: the shared Sizing block (the setting + what ca-eps-web runs)
         Sizing = (Get-EpsUplinkSizing -ConnectionString $ConnectionString)
@@ -2319,19 +2663,24 @@ function Get-EpsJobRunStreak {
 
 # ---------------------------------------------------------------------------------------------------- throttling (2.1.103)
 # THROTTLE-IS-NORMAL (owner 2026-10-10: "it is not to alert me about, except if you cannot handle it, but this is normal"):
-# ONE rule for every job - a run that FAILED only because Microsoft throttled it (429), a service-side 5xx or a timeout is
-# 'throttled' (amber, "it retries automatically"), never failed, never a repeat-failure alert or fix request. ONE alert only
+# ONE rule for every job - a run that FAILED only because Microsoft throttled it (429), or because a Microsoft service did not answer
+# (5xx, a timeout), is amber ("it retries automatically"), never failed, never a repeat-failure alert or fix request. ONE alert only
+# (v2, 2026-12-15, 2.1.138: the words are true - "Microsoft throttled this run" only for a 429 / rate limit; "a Microsoft service did not
+# answer" for the rest; Entra Policy Suite's OWN database or storage timing out is a FAILURE with its real text, its mail as
+# ALERT-QUIET-1 - Get-EpsServiceFaultKind in EPS-SqlStore.ps1 is the one rule of which is which). The alert comes
 # when the product cannot handle it: the same job has not completed for Mail.ThrottleStuckHours (default 6) because of it -
 # the mail says the job is STUCK, not failed; the next completed run clears it.
 $script:EpsThrottleClasses = @('throttled', 'upstream-error', 'timeout')
 $script:EpsThrottleStuckHoursDefault = 6
 function Test-EpsThrottleClass {
-    # PURE. Is this ErrorClass throttling / service-side (429, 5xx, a timeout)?
+    # PURE. A class a throttled or unanswered run can have (429, 5xx, a timeout) - amber only together with Outcome 'warning': the own
+    # database or storage timing out has such a class too, with Outcome 'failed'
     param([string]$ErrorClass)
     "$ErrorClass" -in $script:EpsThrottleClasses
 }
 function Test-EpsThrottledRun {
-    # PURE. A finished eps.Run row (Job, Status, HeldReason) that failed ONLY by throttling / a service-side error (applied nothing)
+    # PURE. A finished eps.Run row (Job, Status, HeldReason) that failed ONLY because Microsoft throttled it or a Microsoft service did not
+    # answer (it applied nothing) - the amber runs
     param($Run)
     if (-not $Run -or "$($Run.Status)" -ne 'Failed') { return $false }
     $c = Get-EpsUplinkErrorClass -Status 'Failed' -Text "$($Run.HeldReason)" -Job "$($Run.Job)"
@@ -2346,19 +2695,22 @@ function Get-EpsThrottleStuckAlert {
     $worst = $null
     foreach ($g in @($Rows | Where-Object { $_ -and $_.EndedAtUtc -and $_.EndedAtUtc -isnot [DBNull] } | Group-Object { "$($_.Job)" })) {
         $runs = @($g.Group | Where-Object { "$($_.Status)" -ne 'Cancelled' } | Sort-Object { [datetime]$_.EndedAtUtc } -Descending)
-        $n = 0; foreach ($r in $runs) { if (Test-EpsThrottledRun $r) { $n++ } else { break } }
+        $n = 0; $n429 = 0; foreach ($r in $runs) { if (Test-EpsThrottledRun $r) { $n++; if ((Get-EpsServiceFaultKind -Text "$($r.HeldReason)") -eq 'throttled') { $n429++ } } else { break } }
         if (-not $n) { continue }
         $e0 = [datetime]$runs[$n - 1].EndedAtUtc
         $since = if ($e0.Kind -eq 'Local') { $e0.ToUniversalTime() } else { [datetime]::SpecifyKind($e0, 'Utc') }   # SQL gives Unspecified = UTC
         $nowU = if ($NowUtc.Kind -eq 'Local') { $NowUtc.ToUniversalTime() } else { [datetime]::SpecifyKind($NowUtc, 'Utc') }
         $h = ($nowU - $since).TotalHours
         if ($h -lt $Hours) { continue }
-        if (-not $worst -or $h -gt $worst.H) { $worst = @{ Job = "$($g.Name)"; N = $n; Since = $since; H = $h } }
+        if (-not $worst -or $h -gt $worst.H) { $worst = @{ Job = "$($g.Name)"; N = $n; N429 = $n429; Since = $since; H = $h } }
     }
     if (-not $worst) { return $null }
     $jid = (Get-EpsUplinkJobId $worst.Job) -replace '^eps-', ''
+    $hrs = [int][math]::Floor($worst.H)
+    $cause = if ($worst.N429 -eq $worst.N) { "Microsoft has throttled it for $hrs hours ($($worst.N) runs in a row)" } elseif (-not $worst.N429) { "a Microsoft service has not answered it for $hrs hours ($($worst.N) runs in a row)" } else { "for $hrs hours Microsoft has throttled it ($($worst.N429) runs) or a Microsoft service did not answer it ($($worst.N - $worst.N429) runs)" }
+    $help = if ($worst.N429) { 'If it goes on, check what else calls Microsoft Graph in your tenant at the same time, or move the job''s schedule on the Jobs page.' } else { 'If it goes on, check the Microsoft 365 and Azure service health for your tenant.' }
     @{ AlertId = 'eps.job.throttle-stuck'; Severity = 'warning'; Area = 'job'; Job = $jid; Measured = [ordered]@{ runs = [int]$worst.N }; FirstSeenUtc = $worst.Since; Page = 'runs'; Object = "$($worst.Job)"
-       ActionText = "The $($worst.Job) job is STUCK, not failed: Microsoft has throttled it for $([int][math]::Floor($worst.H)) hours ($($worst.N) runs in a row) and it has not completed since. Entra Policy Suite retries it by itself. If it goes on, check what else calls Microsoft Graph in your tenant at the same time, or move the job's schedule on the Jobs page. The next completed run clears this." }
+       ActionText = "The $($worst.Job) job is STUCK, not failed: $cause, and it has not completed since. Entra Policy Suite retries it by itself. $help The next completed run clears this." }
 }
 
 # ALERT-QUIET-1 (owner 2026-12-06 "I only want to have mail with 3-5 recurring failed events"; 2.1.103): a job that runs once a
@@ -2420,6 +2772,13 @@ function Test-EpsDbInitSqlRefusal {
 # 297 / 300 (no permission / VIEW permission), 916 (cannot access the database), 15247 (no permission for the action),
 # 33130 / 33134 (Entra principal not allowed / not found), 37353 (contained-user permission)
 $script:EpsSqlPermissionErrors = @(229, 230, 262, 297, 300, 916, 15247, 33130, 33134, 37353)
+function Test-EpsConfigClaimRefused {
+    <# PURE. 2.1.136 (the 2.1.135 fault: no saved change was applied and nobody was told): is this a Config run that could not take a
+       saved change because SQL refused the engine's own statement? The database grants are the PRODUCT's (sql/eps-grants.json), never
+       something the customer gives - so this one text is a product fault and alerts at its first run. No other permission failure. #>
+    param([string]$Job, [string]$Status, [string]$Text)
+    $Job -eq 'Config' -and $Status -in 'Failed', 'PartlyFailed' -and "$Text" -match '^saved changes could not be taken from the queue: (?:(?!; also \d).)*\bThe [A-Z]+ permission was denied on the (object|column) '
+}
 function Get-EpsUplinkErrorClass {
     # PURE. eps.Run -> @{ Outcome; ErrorClass; FixKind } (closed lists). A held run is a warning (the guard did its job).
     param([string]$Status, [string]$Text, [string]$Job, [string]$PartialKind = '')
@@ -2429,6 +2788,7 @@ function Get-EpsUplinkErrorClass {
     # 2.1.97 (review A-4): a held tagging run the v1 order restore's dry run closed as superseded ("replaced by run <id>: ...")
     # is no failure and no forced cancel - ok, no error class
     if ("$Status" -eq 'Cancelled' -and "$Text" -match '^replaced by run [0-9a-fA-F-]{36}: ') { return @{ Outcome = 'ok'; ErrorClass = ''; FixKind = '' } }
+    if (Test-EpsConfigClaimRefused -Job $Job -Status $Status -Text $Text) { return @{ Outcome = 'failed'; ErrorClass = 'sql'; FixKind = 'product-defect' } }   # 2.1.136
     switch ($Status) {
         # 2.1.108 TICK-QUEUE-RETRY-1 (SUP-2026-00968): a tick whose queue post timed out / got a 5xx (retried by the next tick)
         # ended Succeeded with 'queue retry:' - a warning, queue-start-timeout = platform-timeout; never a failure streak
@@ -2453,22 +2813,26 @@ function Get-EpsUplinkErrorClass {
     # "SQL refused the step '<step>' (SQL error <n>)") is class sql - whatever words the message has ("permission", ...)
     if (Test-EpsDbInitSqlRefusal -Job $Job -Text $Text) { return @{ Outcome = 'failed'; ErrorClass = 'sql'; FixKind = '' } }
     if (Test-EpsDbInitSqlRefusal -Job $Job -Text $Text -PermissionOnly) { return @{ Outcome = 'failed'; ErrorClass = 'permission'; FixKind = 'customer-config' } }
+    $fault = Get-EpsServiceFaultKind -Text $Text   # THROTTLE-IS-NORMAL v2 (2.1.138)
     $c = switch -Regex ("$Text") {
         '(?i)run limit'                                          { 'run-limit'; break }
         '(?i)\b(401|403)\b|forbidden|authoriz|insufficient privileges|access is denied|permission' { 'permission'; break }
-        '(?i)\b429\b|throttl|too many requests'                  { 'throttled'; break }
+        { $fault -eq 'own-database' }                            { 'sql'; break }        # its own database: a failure, whatever words the text has
+        { $fault -eq 'throttled' }                               { 'throttled'; break }
         '(?i)\bsql\b|login failed|18456|deadlock|40613|40501'    { 'sql'; break }
         '(?i)time(d)? ?out'                                      { 'timeout'; break }
         '(?i)\b(500|502|503|504)\b|service unavailable|bad gateway' { 'upstream-error'; break }
+        { $fault -eq 'no-answer' }                               { 'upstream-error'; break }   # no answer at all (a connection that was refused, a TLS error)
         default                                                  { 'unclassified' }
     }
     # backlog d review (2026-11-14): a scoped run stopped on the admin's own input (a scope group that is not one group; the
     # rules changed after the test it goes live on) is the customer's to fix - customer-config, so a streak never opens a defect
     $own = "$Text" -match '^group scope: the members of .+ are unknown' -or "$Text" -match '^the rules changed after the test run '
     # THROTTLE-IS-NORMAL (owner 2026-10-10, 2.1.103): a FAILED run (it applied nothing - a partial apply is PartlyFailed above)
-    # whose cause is Microsoft throttling it, a service-side 5xx or a timeout is Outcome 'warning', never 'failed' - no fix
-    # request, no failed count; Invardia shows it as information. Real failures (permission, SQL, bad data, bugs) stay failed.
-    if ((Test-EpsThrottleClass -ErrorClass $c) -and "$Status" -eq 'Failed') { return @{ Outcome = 'warning'; ErrorClass = $c; FixKind = '' } }
+    # whose cause is Microsoft throttling it or a Microsoft service not answering is Outcome 'warning', never 'failed' - no fix
+    # request, no failed count; Invardia shows it as information. Real failures (permission, SQL, bad data, bugs) stay failed - and (v2)
+    # so do its own storage and a timeout whose text does not name a Microsoft service: the same class, Outcome 'failed'.
+    if ((Test-EpsThrottleClass -ErrorClass $c) -and $fault -in 'throttled', 'no-answer' -and "$Status" -eq 'Failed') { return @{ Outcome = 'warning'; ErrorClass = $c; FixKind = '' } }
     @{ Outcome = 'failed'; ErrorClass = $c; FixKind = $(if ($c -eq 'permission' -or $own) { 'customer-config' } else { '' }) }
 }
 
@@ -2538,6 +2902,10 @@ function Get-EpsRunFallbackCode {
         }
         return @{ Code = 'eps-run-0105'; CauseClass = $c5; Action = 'support' }   # 2.1.109 review A L3: the catalogue's whoActs - Invardia support grants the queue role (RELEASE-GRANT-STEP-1), never the customer
     }
+    # 2.1.135 (support fix e5d532d1, eps-run-0102 "unclassified"): a tagging run that failed on an object without a valid id (an empty
+    # list read as one $null object, a planned change with an empty id, [guid]"") is a defect in the product's own data handling -
+    # query-defect, support; never unclassified (the run itself no longer fails on it - such a row is left out with a warning)
+    if ($cc -eq 'unclassified' -and $Job -in 'UserTagging', 'DeviceTagging' -and "$Text" -match '(?i)System\.Guid|Guid should contain|Unrecognized Guid format|without a valid object id') { return @{ Code = 'eps-run-0102'; CauseClass = 'query-defect'; Action = 'support' } }
     @{ Code = 'eps-run-0102'; CauseClass = $cc; Action = $act }
 }
 
@@ -2637,7 +3005,7 @@ function New-EpsUplinkRunRecord {
     if ($c.Count) { $o.Counts = $c }
     # TRANSIENT-RETRY-1: the Update run's own Retry (SummaryJson, Get-EpsUpdateRetry) on a run that did not succeed - exactly
     # Invardia's keys, each checked; the closed field list keeps it off the wire until Invardia accepts it (server-first)
-    $rt = ConvertTo-EpsUplinkRetry -Json $Run.RetryJson
+    $rt = ConvertTo-EpsUplinkRetry -Json $Run.RetryJson -NowUtc $NowUtc
     if ($rt -and $o.Outcome -ne 'ok' -and "$($Run.Job)" -eq 'Update') { $o.Retry = $rt }
     # RUN-MONITOR-STALE-1 (Invardia 2026-11-15): EndedUtc = the run's OWN end (eps.Run.EndedAtUtc), never the send time -
     # a replayed old run is then stored, not ticketed (LastSeenUtc stays the envelope's send clock on every kind). The
@@ -2646,16 +3014,33 @@ function New-EpsUplinkRunRecord {
     if ($eu) { $o.EndedUtc = $eu }
     Select-EpsUplinkRecord $o
 }
+function ConvertTo-EpsRetryNextTry {
+    <# PURE. 2.1.136 RETRY-NEXTTRY-1: a time -> 'yyyy-MM-ddTHH:mm:ssZ' (UTC) when it is not more than 7 days after -NowUtc; else
+       $null. Here (EPS-Uplink, loaded by every job) so the update job (Get-EpsUpdateRetry) and the record builder share it. A string must already be ISO 8601 UTC ending in Z (a run's stored value read back). #>
+    param($Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ($null -eq $Value -or $Value -is [DBNull]) { return $null }
+    $d = $null
+    if ($Value -is [datetime]) { $d = if ($Value.Kind -eq 'Local') { $Value.ToUniversalTime() } else { [datetime]::SpecifyKind($Value, 'Utc') } }
+    elseif ("$Value" -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$') { $x = [datetime]::MinValue; if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$x)) { $d = [datetime]::SpecifyKind($x, 'Utc') } }
+    if (-not $d) { return $null }
+    $now = if ($NowUtc.Kind -eq 'Local') { $NowUtc.ToUniversalTime() } else { [datetime]::SpecifyKind($NowUtc, 'Utc') }
+    if (($d - $now).TotalDays -gt 7) { return $null }
+    $d.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture)
+}
+
 $script:EpsUplinkRetryCauses = @('arm-409', 'image-pull-timeout', 'queue-start-timeout', 'request-timeout', 'throttled', 'server-error', 'other')
 function ConvertTo-EpsUplinkRetry {
     # PURE. SummaryJson.Retry -> Invardia's Retry { transient, priorVersion, priorHealthy, willRetry, cause } or $null when
     # any part is not the contract's (never a partial object: Invardia refuses the whole record on one bad value)
-    param($Json)
+    # 2.1.136 RETRY-NEXTTRY-1: the optional nextTryUtc (ISO 8601 UTC, Z, at most 7 days ahead) - a bad one is dropped alone
+    param($Json, [datetime]$NowUtc = [datetime]::UtcNow)
     if (-not $Json -or $Json -is [DBNull]) { return $null }
     $r = try { "$Json" | ConvertFrom-Json } catch { $null }
     if (-not $r -or $r.transient -ne $true -or $r.priorHealthy -isnot [bool] -or $r.willRetry -isnot [bool]) { return $null }
     if ("$($r.priorVersion)" -notmatch '^\d+\.\d+\.\d+(\.\d+)?$' -or $script:EpsUplinkRetryCauses -notcontains "$($r.cause)") { return $null }
-    [ordered]@{ transient = $true; priorVersion = "$($r.priorVersion)"; priorHealthy = [bool]$r.priorHealthy; willRetry = [bool]$r.willRetry; cause = "$($r.cause)" }
+    $o = [ordered]@{ transient = $true; priorVersion = "$($r.priorVersion)"; priorHealthy = [bool]$r.priorHealthy; willRetry = [bool]$r.willRetry; cause = "$($r.cause)" }
+    if ($r.PSObject.Properties['nextTryUtc']) { $nt = ConvertTo-EpsRetryNextTry -Value $(if ($r.nextTryUtc -is [datetime]) { $r.nextTryUtc } else { "$($r.nextTryUtc)" }) -NowUtc $NowUtc; if ($nt) { $o.nextTryUtc = $nt } }
+    $o
 }
 
 function Get-EpsUplinkRunPlan {
@@ -2735,8 +3120,14 @@ function Get-EpsUplinkAlerts {
         eps.update.blocked (warning)         the newest update gave up waiting for running jobs (STALE-RUN-1) - the
                                              blocking run(s) named in the action text             Measured minutesWaited
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow)
+    # -Failed (2.1.138 ALERTS-READ-1): a dictionary that gets <source> = <why> for every source that could not be read
+    # ($script:EpsAlertParts, EPS-Mail.ps1) - a source that was not read is never "nothing open"
+    # -PerJob (2.1.138 ALERT-MAIL-1, the alert mails only): one alert PER failing job, each with its own Key (<alert id>|<job>), so a second
+    # failing job is a problem of its own; the heartbeat's Alerts list too (one item per type + object: a list that names only the worst
+    # job is not complete). Without it one alert per id - the separate alert records to Invardia stay as they are
+    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow, [System.Collections.IDictionary]$Failed = @{}, [switch]$PerJob)
     $out = [System.Collections.Generic.List[object]]::new()
+    $miss = { param($part, $err) $Failed["$part"] = (("$($err.Exception.Message)") -split "`n")[0] }
     # gap (b): the worst job whose last runs did not complete, 3+ in a row (each job's last 10 finished runs, 14 days)
     try {
         $rfRows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query @'
@@ -2745,68 +3136,84 @@ SELECT Job, Status, HeldReason, EndedAtUtc, PartialKind FROM (
   FROM eps.Run WHERE EndedAtUtc IS NOT NULL AND Status <> 'Running' AND Job <> 'Uplink' AND EndedAtUtc > DATEADD(DAY, -14, SYSUTCDATETIME())) x
 WHERE rn <= 10 ORDER BY Job, EndedAtUtc DESC
 '@)
-        $rf = Get-EpsRepeatFailureAlert -Rows $rfRows
+        $rf = if (-not $PerJob) { Get-EpsRepeatFailureAlert -Rows $rfRows }
         if ($rf) { $out.Add($rf) }
         # THROTTLE-IS-NORMAL (2.1.103): the one alert for throttling - the job is STUCK (Mail.ThrottleStuckHours, default 6).
         # Not in Invardia's alert catalogue (New-EpsUplinkAlertRecord leaves it out): mailed, on the app's alert list and in
         # the heartbeat's Alerts block
         $tsh = $script:EpsThrottleStuckHoursDefault
-        if (Get-Command Get-EpsSetting -ErrorAction SilentlyContinue) { try { $v = 0.0; if ([double]::TryParse("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Mail.ThrottleStuckHours' -Default '6')", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -and $v -ge 1) { $tsh = $v } } catch { } }
-        $ts = Get-EpsThrottleStuckAlert -Rows $rfRows -NowUtc $NowUtc -Hours $tsh
+        if (Get-Command Get-EpsSetting -ErrorAction SilentlyContinue) { try { $v = 0.0; if ([double]::TryParse("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Mail.ThrottleStuckHours' -Default '6')", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$v) -and $v -ge 1) { $tsh = $v } } catch { & $miss 'stuck threshold' $_ } }
+        $ts = if (-not $PerJob) { Get-EpsThrottleStuckAlert -Rows $rfRows -NowUtc $NowUtc -Hours $tsh }
         if ($ts) { $out.Add($ts) }
         # ALERT-QUIET-1 (2.1.103): a job scheduled once a day or less is open at its FIRST failed run (app + mail + heartbeat;
         # not in Invardia's alert catalogue, so its own alert record is never sent)
-        $daily = @(@(try { Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Job, Schedule FROM eps.JobSchedule' } catch { @() }) | Where-Object { $_ -and (Test-EpsScheduleDailyOrRarer -Schedule "$($_.Schedule)") } | ForEach-Object { "$($_.Job)" })
-        $df = Get-EpsDailyFailureAlert -Rows $rfRows -DailyJobs $daily -Skip @(if ($rf) { @($rfRows | Where-Object { ((Get-EpsUplinkJobId "$($_.Job)") -replace '^eps-', '') -eq "$($rf.Job)" } | ForEach-Object { "$($_.Job)" } | Select-Object -Unique) })
+        $daily = @(@(try { Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Job, Schedule FROM eps.JobSchedule' } catch { & $miss 'job schedules' $_; @() }) | Where-Object { $_ -and (Test-EpsScheduleDailyOrRarer -Schedule "$($_.Schedule)") } | ForEach-Object { "$($_.Job)" })
+        if ($PerJob) { foreach ($ja in @(Get-EpsJobAlertsEach -Rows $rfRows -DailyJobs $daily -NowUtc $NowUtc -ThrottleHours $tsh)) { $out.Add($ja) } }
+        $df = if (-not $PerJob) { Get-EpsDailyFailureAlert -Rows $rfRows -DailyJobs $daily -Skip @(if ($rf) { @($rfRows | Where-Object { ((Get-EpsUplinkJobId "$($_.Job)") -replace '^eps-', '') -eq "$($rf.Job)" } | ForEach-Object { "$($_.Job)" } | Select-Object -Unique) }) }
         if ($df) { $out.Add($df) }
-    } catch { }
+    } catch { & $miss 'job runs' $_ }
     # ALERT-QUIET-1: a SILENT run (no progress for 60 min) - the run the long-run check judged stalled
-    try { $sr = Get-EpsSilentRunAlert -LongRun (Get-EpsUplinkLongRun -ConnectionString $ConnectionString -NowUtc $NowUtc); if ($sr) { $out.Add($sr) } } catch { }
+    try { $sr = Get-EpsSilentRunAlert -LongRun (Get-EpsUplinkLongRun -ConnectionString $ConnectionString -NowUtc $NowUtc); if ($sr) { $out.Add($sr) } } catch { & $miss 'running jobs' $_ }
     # BUILD-STOP-ALERT: an update that stopped before the roll alerts at ONCE (not after 3 runs)
     try {
         $us = Get-EpsUpdateStopAlert -Rows @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (10) Status, HeldReason, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND Status <> 'Running' AND EndedAtUtc IS NOT NULL AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY EndedAtUtc DESC")
         if ($us) { $out.Add($us) }
-    } catch { }
+    } catch { & $miss 'update stops' $_ }
     # STALE-RUN-1 (2.1.89): the newest update gave up waiting for running jobs - open until an update run is no longer a give-up
     try {
         $ub = Get-EpsUpdateBlockedAlert -Rows @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (10) Status, HeldReason, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND Status <> 'Running' AND EndedAtUtc IS NOT NULL ORDER BY EndedAtUtc DESC")
         if ($ub) { $out.Add($ub) }
-    } catch { }
+    } catch { & $miss 'update waits' $_ }
     # 2.1.104 LICENCE-REFUSED-ALERT-1: a licence refused here (EPS-Licence Get-EpsLicenceRefused) - the id eps.licence.refused is
     # PROPOSED to Invardia; it is raised only once it is in the closed list (Invardia's catalogue), never before
     if ($script:EpsUplinkLists.AlertId -contains 'eps.licence.refused' -and (Get-Command Get-EpsLicenceRefused -ErrorAction SilentlyContinue)) {
-        try { $lr = Get-EpsLicenceRefusedAlert -Refused (Get-EpsLicenceRefused -ConnectionString $ConnectionString) -NowUtc $NowUtc; if ($lr) { $out.Add($lr) } } catch { }
+        try { [void](Get-EpsStoredLicence -ConnectionString $ConnectionString)   # (Get-EpsLicenceRefused never throws: the read that can fail, first)
+              $lr = Get-EpsLicenceRefusedAlert -Refused (Get-EpsLicenceRefused -ConnectionString $ConnectionString) -NowUtc $NowUtc; if ($lr) { $out.Add($lr) } } catch { & $miss 'licence' $_ }
+    }
+    # 2.1.139 SIGNED-MODE-VISIBLE-1: the mode of signed requests changed outside the product - PROPOSED id, raised only once it is in
+    # Invardia's closed list (as eps.licence.refused)
+    if ($script:EpsUplinkLists.AlertId -contains 'eps.security.mode-changed-outside') {
+        try { $smo = Get-EpsSignedModeOutsideAlert -Row (Get-EpsUplinkSignedRequestsRow -ConnectionString $ConnectionString); if ($smo) { $out.Add($smo) } } catch { & $miss 'signed requests' $_ }
     }
     # 2.1.111 CUSTOMER-TRUST-LAYER-1: the customer's own root certificates - expiry at 30 / 14 / 7 / 0 days, and set but not
     # carried (the update job's stored block; not in Invardia's alert catalogue - Invardia reads the heartbeat's TrustLayer)
     try {
         $tlb = ConvertFrom-EpsUplinkTrustLayer -Text "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = N'trust.layer'")" -NowUtc $NowUtc
         foreach ($ta in @(Get-EpsTrustLayerAlerts -Block $tlb -NowUtc $NowUtc)) { if ($ta) { $out.Add($ta) } }
-    } catch { }
+    } catch { & $miss 'root certificates' $_ }
     # gap (a): records skipped after 3 refusals in a row - open for 24 h after the last skip
     try {
         $sk = Get-EpsUplinkSkippedAlert -Value "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = N'uplink.skipped'")" -NowUtc $NowUtc
         if ($sk) { $out.Add($sk) }
-    } catch { }
-    $t = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT COUNT(*) AS N, SUM(CASE WHEN Severity = 'High' THEN 1 ELSE 0 END) AS H, MIN(FoundAtUtc) AS F, MIN(CASE WHEN Severity = 'High' THEN FoundAtUtc END) AS FH FROM eps.TamperEvent WHERE Status = 'Open'")[0]
+    } catch { & $miss 'support link' $_ }
+    try {
+    $t = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT COUNT(*) AS N, SUM(CASE WHEN Severity = 'High' THEN 1 ELSE 0 END) AS H, MIN(FoundAtUtc) AS F, MIN(CASE WHEN Severity = 'High' THEN FoundAtUtc END) AS FH, SUM(CASE WHEN Attribute = N'breakGlassGone' THEN 1 ELSE 0 END) AS G FROM eps.TamperEvent WHERE Status = 'Open'")[0]
     $n = [int]$t.N; $h = if ($t.H -is [DBNull] -or $null -eq $t.H) { 0 } else { [int]$t.H }
+    # 2.1.147 BG-GONE-1: of them the break-glass accounts deleted or disabled in Entra - no changed tag, said in their own words
+    $g = if ($t.G -is [DBNull] -or $null -eq $t.G) { 0 } else { [int]$t.G }; $n -= $g; $h -= $g
     if ($n -gt 0) {
         $out.Add(@{ AlertId = 'eps.tamper.foreign-change'; Severity = 'warning'; Area = 'tamper'; Job = 'tampermonitor'; Measured = [ordered]@{ events = $n; high = $h }; FirstSeenUtc = $t.F; Page = 'tamper'
             ActionText = "$n change(s) to watched tag attributes were not made by Entra Policy Suite and are still open. Review them on the Tamper page: accept or restore each." })
     }
-    if ($h -gt 0) {
-        $out.Add(@{ AlertId = 'eps.tamper.high'; Severity = 'critical'; Area = 'tamper'; Job = 'tampermonitor'; Measured = [ordered]@{ events = $n; high = $h }; FirstSeenUtc = $t.FH; Page = 'tamper'
-            ActionText = "$h open foreign change(s) set a high-severity tag value, which can change who Conditional Access applies to. Review them at once on the Tamper page." })
+    if ($h + $g -gt 0) {
+        $gt = if ($g) { "$g break-glass account(s) on your list are deleted or disabled in Entra. Restore or enable them in Entra, or take them off the list - the Tamper page says which." }
+        $ht = if ($h) { "$h open foreign change(s) set a high-severity tag value, which can change who Conditional Access applies to. Review them at once on the Tamper page." }
+        $out.Add(@{ AlertId = 'eps.tamper.high'; Severity = 'critical'; Area = 'tamper'; Job = 'tampermonitor'; Measured = [ordered]@{ events = $n + $g; high = $h + $g }; FirstSeenUtc = $t.FH; Page = 'tamper'
+            ActionText = (@($gt, $ht) | Where-Object { $_ }) -join ' ' })
     }
+    } catch { & $miss 'tamper events' $_ }
     $text = @{
         Drift      = @('eps.ca.drift', 'warning', 'adopted Conditional Access policy(ies) changed in the tenant since they were adopted. Review the change on the Conditional Access page.')
         Missing    = @('eps.ca.policy-deleted', 'warning', 'adopted Conditional Access policy(ies) no longer exist in the tenant. Review on the Conditional Access page.')
         BreakGlass = @('eps.ca.breakglass-exclusion-missing', 'critical', 'Conditional Access policy(ies) do not exclude the break-glass accounts or group. Add the exclusion in the tenant.')
     }
+    try {
     foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Kind, COUNT(DISTINCT PolicyId) AS N, MIN(FirstSeenUtc) AS F FROM eps.CaFinding WHERE Status = 'Open' GROUP BY Kind")) {
         $x = $text["$($r.Kind)"]; if (-not $x -or [int]$r.N -lt 1) { continue }
         $out.Add(@{ AlertId = $x[0]; Severity = $x[1]; Area = 'ca'; Job = 'caanalyzer'; Measured = [ordered]@{ policies = [int]$r.N }; FirstSeenUtc = $r.F; Page = 'ca'; ActionText = "$([int]$r.N) $($x[2])" })
     }
+    } catch { & $miss 'Conditional Access findings' $_ }
+    try {
     $seen = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT MAX(LastSeenUtc) FROM eps.WorkerHeartbeat'
     if ($seen -and $seen -isnot [DBNull]) {
         $mins = [int][math]::Floor(($NowUtc - [datetime]::SpecifyKind([datetime]$seen, 'Utc')).TotalMinutes)
@@ -2815,7 +3222,22 @@ WHERE rn <= 10 ORDER BY Job, EndedAtUtc DESC
                 ActionText = "The hybrid worker has not reported for $mins minutes. Changes for AD-synced users wait until it runs again; check the worker's scheduled task on its server." })
         }
     }
+    } catch { & $miss 'hybrid worker' $_ }
     @($out)
+}
+
+function Get-EpsJobAlertsEach {
+    <# PURE. 2.1.138 ALERT-MAIL-1 point 2 (Invardia's audit: "a second failing job gets its own mail while the first is still open"): the same three
+       job rules (3 runs in a row, stuck by throttling, a daily job's first failure), asked for EACH job on its own -> one alert per failing job,
+       Key = <alert id>|<job>. A job in the 3-in-a-row alert is not also in the daily one. #>
+    param([object[]]$Rows = @(), [string[]]$DailyJobs = @(), [datetime]$NowUtc = [datetime]::UtcNow, [double]$ThrottleHours = $script:EpsThrottleStuckHoursDefault)
+    foreach ($g in @($Rows | Where-Object { $_ } | Group-Object { "$($_.Job)" })) {
+        $rep = Get-EpsRepeatFailureAlert -Rows @($g.Group)
+        foreach ($a in @($rep, (Get-EpsThrottleStuckAlert -Rows @($g.Group) -NowUtc $NowUtc -Hours $ThrottleHours), $(if (-not $rep) { Get-EpsDailyFailureAlert -Rows @($g.Group) -DailyJobs $DailyJobs }))) {
+            if (-not $a) { continue }
+            $a.Key = "$($a.AlertId)|$($g.Name)"; $a.Object = "$($g.Name)"; $a
+        }
+    }
 }
 
 function Get-EpsRepeatFailureAlert {
@@ -2827,6 +3249,9 @@ function Get-EpsRepeatFailureAlert {
     foreach ($g in @($Rows | Where-Object { $_ } | Group-Object { "$($_.Job)" })) {
         $runs = @($g.Group | Sort-Object { [datetime]$_.EndedAtUtc } -Descending)
         $n = Get-EpsRunStreak -Runs $runs
+        # 2.1.136: saved changes that cannot be taken are alerted at the FIRST such run, before every other streak (nothing the admin
+        # saves is applied until it is fixed)
+        if ($n -ge 1 -and (Test-EpsConfigClaimRefused -Job "$($g.Name)" -Status "$($runs[0].Status)" -Text "$($runs[0].HeldReason)")) { $worst = @{ Job = "$($g.Name)"; N = $n; First = $runs[$n - 1].EndedAtUtc; Class = 'sql'; Claim = $true }; break }
         if ($n -lt $script:EpsRepeatFailureRuns) { continue }
         # THROTTLE-IS-NORMAL (2.1.103): a streak of runs that ALL failed by throttling is never this alert - only the stuck one
         $nc = @($runs | Where-Object { "$($_.Status)" -ne 'Cancelled' } | Select-Object -First $n)
@@ -2839,7 +3264,8 @@ function Get-EpsRepeatFailureAlert {
     $jid = (Get-EpsUplinkJobId $worst.Job) -replace '^eps-', ''
     if ($script:EpsUplinkLists.AlertJob -notcontains $jid) { $jid = 'engine' }
     @{ AlertId = 'eps.job.repeat-failure'; Severity = 'warning'; Area = 'job'; Job = $jid; Measured = [ordered]@{ runs = [int]$worst.N }; FirstSeenUtc = $worst.First; Page = 'runs'
-       ActionText = "The $($worst.Job) job did not complete its last $($worst.N) runs (last: $($worst.Class)). Invardia treats this as a product fault; open Jobs & runs for the log. The alert ends when a run completes." }
+       ActionText = $(if ($worst.Claim) { 'Changes saved in the web app are not applied: the Config job could not take them from the queue. Invardia treats this as a product fault; open Jobs & runs for the log. The alert ends when a run completes.' }
+                      else { "The $($worst.Job) job did not complete its last $($worst.N) runs (last: $($worst.Class)). Invardia treats this as a product fault; open Jobs & runs for the log. The alert ends when a run completes." }) }
 }
 function Get-EpsUpdateStopAlert {
     <# PURE. BUILD-STOP-ALERT (Invardia 2026-11-13, after every Pro update to 2.1.24 / 2.1.25 stopped at the image build and
@@ -3407,10 +3833,10 @@ COMMIT;
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ t = $NowUtc; s = $State.State; l = (& $nul $State.Level); r = (& $nul $State.Reason); n = (& $nul $State.TicketNumber); o = (& $nul $State.OpenedBy); m = $State.MaxUntilUtc; e = $(if ($State.EnvironmentId) { [guid]$State.EnvironmentId }); sid = (& $nul $sid) } `
             -Query 'INSERT INTO eps.SupportEvent (ReceivedAtUtc, LastSeenUtc, State, AccessLevel, Reason, TicketNumber, OpenedBy, MaxUntilUtc, EnvironmentId, SessionId) VALUES (@t, @t, @s, @l, @r, @n, @o, @m, @e, @sid)' | Out-Null
         [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'support.state.change' -Actor 'Invardia (heartbeat answer)' -ActorSource 'job' -Target 'SupportEvent' `
-            -Reason 'framework SECAUDIT-1a: recorded only - no access is granted from it yet' -Outcome 'ok' `
+            -Reason 'framework SECAUDIT-1a: the support state Invardia reported, recorded - the support access job gives and takes the database access your support level allows' -Outcome 'ok' `
             -Before $(if ($last) { @{ state = "$($last.State)"; ticket = "$($last.TicketNumber)" } }) -After @{ state = $State.State; level = $State.Level; ticket = $State.TicketNumber; openedBy = $State.OpenedBy; maxUntilUtc = (ConvertTo-EpsUplinkIso $State.MaxUntilUtc) })
     }
-    if ($State.State -eq 'open') { "support: OPEN until $(ConvertTo-EpsUplinkIso $State.MaxUntilUtc)$(if ($State.TicketNumber) { " (ticket $($State.TicketNumber))" })$(if ($State.Level) { ", level $($State.Level)" }) - recorded only, nothing granted" }
+    if ($State.State -eq 'open') { "support: OPEN until $(ConvertTo-EpsUplinkIso $State.MaxUntilUtc)$(if ($State.TicketNumber) { " (ticket $($State.TicketNumber))" })$(if ($State.Level) { ", level $($State.Level)" }) - recorded; the support access job gives what the support level allows" }
     else { "$($refusedLine)support: closed - recorded" }
 }
 
@@ -3437,6 +3863,35 @@ function Get-EpsSupportLinkCycleStatus {
     }
     @{ Status = 'Succeeded'; Failed = $n; Text = "$(if ($n -eq 1) { '1 report could not be delivered' } else { "$n cycles in a row could not be delivered" }); it is retried next cycle ($Stopped)" }
 }
+# WRITE-CALLS point 3 (b) (framework; 2.1.139): a heartbeat field Invardia refused (422 naming it) is held back for 24 hours, not only
+# for the one resend - eps.UplinkState 'heartbeat.refused' = { "<Field>": "<UTC time it was refused>" }
+$script:EpsUplinkHoldHours = 24
+function ConvertTo-EpsUplinkHeldTime {
+    # PURE. A stored time (a string, or the DateTime ConvertFrom-Json makes of it) -> UTC, or $null
+    param($Value)
+    if ($Value -is [datetime]) { return $Value.ToUniversalTime() }
+    $t = [datetime]::MinValue
+    if ([datetime]::TryParse("$Value", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$t)) { return $t }
+    $null
+}
+function Get-EpsUplinkHeldFields {
+    # PURE. The heartbeat fields refused less than 24 hours ago (only fields of the newer list; a value that cannot be read = none)
+    param([string]$Value, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not "$Value".Trim()) { return @() }
+    $o = try { $Value | ConvertFrom-Json -AsHashtable } catch { $null }
+    if ($o -isnot [System.Collections.IDictionary]) { return @() }
+    @(foreach ($k in @($o.Keys | Sort-Object)) { $t = ConvertTo-EpsUplinkHeldTime $o[$k]; if ($t -and ($NowUtc - $t).TotalHours -lt $script:EpsUplinkHoldHours -and $script:EpsUplinkNewHeartbeatFields -contains "$k") { "$k" } })
+}
+function New-EpsUplinkHeldValue {
+    # PURE. The stored value after a refusal: the fields still held, plus -Fields refused now
+    param([string]$Value, [string[]]$Fields = @(), [datetime]$NowUtc = [datetime]::UtcNow)
+    $o = [ordered]@{}
+    $old = if ("$Value".Trim()) { try { $Value | ConvertFrom-Json -AsHashtable } catch { $null } }
+    if ($old -is [System.Collections.IDictionary]) { foreach ($k in @(Get-EpsUplinkHeldFields -Value $Value -NowUtc $NowUtc)) { $o[$k] = ConvertTo-EpsUplinkIso (ConvertTo-EpsUplinkHeldTime $old[$k]) } }
+    foreach ($f in @($Fields)) { $o["$f"] = ConvertTo-EpsUplinkIso $NowUtc }
+    ConvertTo-Json -InputObject $o -Compress
+}
+
 function Set-EpsUplinkState {
     # $Value untyped on purpose: a [string] parameter turns $null into '' - $null clears the row's value (NULL)
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Name, [AllowNull()]$Value)
@@ -3623,19 +4078,31 @@ function Invoke-EpsUplinkCycle {
         $hbMin = [int]($script:EpsUplinkHeartbeatHours * 60)
         try { if (Get-Command Get-EpsHeartbeatEveryMinutes -ErrorAction SilentlyContinue) { $hbMin = Get-EpsHeartbeatEveryMinutes -State (Get-EpsGuardStrictNow -ConnectionString $ConnectionString -NowUtc $NowUtc) -NormalMinutes $hbMin } } catch { }
         $hbDue = -not $lastSlot -or ($NowUtc - $lastSlot).TotalMinutes -ge ($hbMin - [math]::Min(10, [math]::Floor($hbMin / 5)))
-        if ($hbDue -or $newVer) {
+        # 2.1.149 IU-STATE-HOURLY: the image update state stored now differs from what the last heartbeat SENT ('heartbeat.iu' - the
+        # update job's fresh read changed it, e.g. the shared job applied a Microsoft image) = the heartbeat goes at once, outside
+        # the hourly clock (never moving it, like a new version's). No hash kept yet (the first cycle on 2.1.149) = the regular one
+        $iuStored = Get-EpsUplinkIuStored -ConnectionString $ConnectionString
+        $iuNow = [bool](-not $hbDue -and -not $newVer -and $iuStored -and "$($iuStored.Fingerprint)" -and "$($st['heartbeat.iu'])" -and "$($iuStored.Fingerprint)" -cne "$($st['heartbeat.iu'])")
+        if ($hbDue -or $newVer -or $iuNow) {
             $facts = Get-EpsUplinkHeartbeatFacts -ConnectionString $ConnectionString -Version $Version
             $script:EpsUplinkCycleSetupSteps = @($facts.SetupSteps)   # 2.1.104 UPLINK-SETUP: the setup record reuses this cycle's read
+            foreach ($p in @(if ($facts.AlertsFailed -is [System.Collections.IDictionary]) { $facts.AlertsFailed.Keys })) { & $say 'Warning' "Invardia support link: the open alerts' $p could not be read ($($facts.AlertsFailed[$p])) - nothing of it counts as resolved" }   # 2.1.138 ALERTS-READ-1
             if ("$($facts.SignInNote)") { & $say 'Info' "$($facts.SignInNote)" }   # 2.1.122: ONE line when SignIn is not sent
             if ($script:EpsUplinkSendBacklog) { $facts.UplinkBacklog = Get-EpsUplinkBacklog -ConnectionString $ConnectionString -State $st -NowUtc $NowUtc }
-            $r = & $post (New-EpsUplinkHeartbeat -Facts $facts -Version $Version -TenantId $TenantId -NowUtc $NowUtc)
+            # WRITE-CALLS 3 (b): what Invardia refused in the last 24 hours stays out
+            $held = @(Get-EpsUplinkHeldFields -Value "$($st['heartbeat.refused'])" -NowUtc $NowUtc)
+            if ($held.Count) { & $say 'Info' "Invardia support link: $($held -join ', ') held back (Invardia refused $(if ($held.Count -eq 1) { 'it' } else { 'them' }) less than $script:EpsUplinkHoldHours hours ago)" }
+            $hbRec = New-EpsUplinkHeartbeat -Facts $facts -Version $Version -TenantId $TenantId -NowUtc $NowUtc -Drop $held
+            $r = & $post $hbRec
+            $hbRun = "$([int]("$($hbRec.Pipeline.state)" -eq 'running'))"
             if (-not $r.Ok -and $r.Status -in 400, 413, 422) {
                 # Invardia names the refused fields (422 { error, fields }): only THOSE are left out of the one resend; a
                 # refusal that names none (or names something else) - the liveness record only, as before (§8.17)
                 $named = @(@($r.Fields) | ForEach-Object { "$_" } | Where-Object { $_ -match '^[A-Za-z]{1,40}$' })
                 if ($named.Count -and -not @($named | Where-Object { $script:EpsUplinkNewHeartbeatFields -notcontains $_ }).Count) {
-                    & $say 'Warning' "Invardia support link: heartbeat refused ($($r.Reason)) - sent once more without $($named -join ', ') (Invardia named them)"
-                    $r = & $post (New-EpsUplinkHeartbeat -Facts $facts -Version $Version -TenantId $TenantId -NowUtc $NowUtc -Drop $named)
+                    & $say 'Warning' "Invardia support link: heartbeat refused ($($r.Reason)) - sent once more without $($named -join ', ') (Invardia named them), and held back for $script:EpsUplinkHoldHours hours"
+                    try { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'heartbeat.refused' -Value (New-EpsUplinkHeldValue -Value "$($st['heartbeat.refused'])" -Fields $named -NowUtc $NowUtc) } catch { & $say 'Warning' "Invardia support link: the refused fields could not be stored: $((("$($_.Exception.Message)") -split "`n")[0])" }
+                    $r = & $post (New-EpsUplinkHeartbeat -Facts $facts -Version $Version -TenantId $TenantId -NowUtc $NowUtc -Drop @(@($held) + @($named) | Select-Object -Unique))
                     if ($r.Ok) { $res.Heartbeat = "ok (without $($named -join ', '))" }
                 } else {
                     & $say 'Warning' "Invardia support link: heartbeat refused ($($r.Reason)) - sent once more without the newer fields (§8.17)"
@@ -3645,6 +4112,9 @@ function Invoke-EpsUplinkCycle {
             } elseif ($r.Ok) { $res.Heartbeat = 'ok' }
             if (-not $r.Ok) { $res.Heartbeat = 'failed'; & $fail 'heartbeat' $r; if ($secMark) { & $secRead 'after the image-only update' }; return (& $finish "identified: heartbeat FAILED ($($r.Reason))") }
             Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'heartbeat' -Value (ConvertTo-EpsUplinkIso $NowUtc)
+            # 2.1.149 IU-STATE-HOURLY: the hash of the image state this heartbeat carried (the at-once check above compares with it)
+            try { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'heartbeat.iu' -Value (Get-EpsUplinkIuFingerprint -ImageUpdate "$($facts.Update.ImageUpdate)" -RunningImages "$($facts.Update.RunningImages)") } catch { }
+            if ("0$($facts.PipelineWasRunning)" -ne "0$hbRun" -and ($hbRun -eq '1' -or "$($facts.PipelineWasRunning)" -eq '1')) { try { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'pipeline.running' -Value $hbRun } catch { } }   # 2.1.146: the next heartbeat says idle once
             # 2.1.59: the at-once heartbeat runs OUTSIDE the 4 h schedule (the update starts the link), so it never sets the
             # slot, due or not - 2.1.58 let a due one set it (internal 12:55Z), and the schedule's 14:00Z cycle was then
             # 1 h 05 min after it: next heartbeat 18:00Z. With no slot kept yet, the regular clock stays where it was (the
@@ -3657,7 +4127,7 @@ function Invoke-EpsUplinkCycle {
             $slotNow = if ($hbDue -and -not $newVer) { $NowUtc } elseif ($newVer -and -not $st['heartbeat.slot'] -and $lastHb) { $lastHb } else { $null }
             if ($slotNow) { Set-EpsUplinkHeartbeatSlotMirror -ConnectionString $ConnectionString -SlotUtc $slotNow }
             if ("$Version" -match '^\d+\.\d+\.\d+(\.\d+)?$') { Set-EpsUplinkState -ConnectionString $ConnectionString -Name 'heartbeat.version' -Value "$Version" }
-            & $say 'Info' "Invardia support link: heartbeat sent ($($res.Heartbeat))$(if ($newVer) { " - at once: the install runs $Version, the last heartbeat did not say it" })"
+            & $say 'Info' "Invardia support link: heartbeat sent ($($res.Heartbeat))$(if ($newVer) { " - at once: the install runs $Version, the last heartbeat did not say it" } elseif ($iuNow) { ' - at once: the image update state changed (the update job read it fresh)' })"
             # framework SUPPORT ACCESS point 2: the customer's consent level from THIS identified heartbeat's answer only
             # (TLS + the install key) - kept in eps.UplinkState (the web app may only read it); absent = the last one kept
             $con = ConvertFrom-EpsUplinkConsent -Body $r.Body
@@ -3680,6 +4150,9 @@ function Invoke-EpsUplinkCycle {
             } else { & $say 'Info' "Invardia support link: environment name not read ($($envr.Reason)) - the last one kept" }
             # SECIMG-1: this install's security image releases, read with each heartbeat (not a POST: outside the POST budget)
             & $secRead 'with the heartbeat'
+            # 2.1.149 IU-STATE-HOURLY: every REGULAR heartbeat asks the update job for one fresh read of the shared image-update job
+            # (the identity that already reads it); a changed state comes back as an at-once heartbeat within minutes
+            if ($hbDue) { & $say 'Info' (Request-EpsUplinkIuRefresh -ConnectionString $ConnectionString -Stored $iuStored -NowUtc $NowUtc) }
         } else { $res.Heartbeat = 'not due'; & $say 'Info' "Invardia support link: heartbeat not due (last regular $(ConvertTo-EpsUplinkIso $lastSlot))" }
         # SECIMG-1: an image-only update's mark and no heartbeat in this cycle - the one read for it
         if ($secMark) { & $secRead 'after the image-only update' }
@@ -3706,8 +4179,9 @@ function Invoke-EpsUplinkCycle {
 
         # 2. the alerts (§8.19) - Uplink.Alerts.Enabled, on by default
         if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Alerts.Enabled' -Default 'true')" -eq 'true') {
-            $open = @(Get-EpsUplinkAlerts -ConnectionString $ConnectionString -NowUtc $NowUtc)
-            $openIds = @($open | ForEach-Object { $_.AlertId })
+            $openFailed = [ordered]@{}   # 2.1.138 ALERTS-READ-1: an alert whose source was not read keeps its episode (else it is sent again as new)
+            $open = @(Get-EpsUplinkAlerts -ConnectionString $ConnectionString -NowUtc $NowUtc -Failed $openFailed)
+            $openIds = @($open | ForEach-Object { $_.AlertId }) + @($st.Keys | Where-Object { $_ -like 'alert:*' } | ForEach-Object { $_.Substring(6) } | Where-Object { $openFailed.Count -and (Test-EpsAlertPartFailed -AlertId $_ -Failed @($openFailed.Keys)) })
             # review (2.1.30): an update run going NOW may have sent eps.update.stopped itself before its own row is written - its episode
             # is never closed under it (else the next cycle would send it a second time)
             $updNow = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = N'Update' AND Status = N'Running' AND StartedAtUtc > DATEADD(HOUR, -3, SYSUTCDATETIME())") } catch { 0 }
@@ -3788,4 +4262,20 @@ function Invoke-EpsUplinkCycle {
         & $say 'Warning' "Invardia support link: the cycle failed: $(ConvertTo-EpsUplinkRedacted -Text "$($_.Exception.Message)" -Key $key -Max 300)"
         & $finish 'error: the cycle failed - see the job log'
     } finally { $script:EpsInvardiaBeat = $null }
+}
+
+$script:EpsServiceRunJobs = @('Config', 'DbInit', 'SupportAccess')   # 2.1.142 JOB-PROGRESS: the jobs that write eps.ServiceRun (job-entry.ps1)
+function Get-EpsUplinkServiceRunRows {
+    <# 2.1.142 JOB-PROGRESS point 3 (framework 12.20; Invardia's ruling 2026-12-16): the service jobs running now - eps.ServiceRun
+       (Config, DbInit, SupportAccess; never a Running eps.Run row) - in the shape of Get-EpsUplinkRunningRows (Job, StartedAtUtc,
+       Progress, ProgressAtUtc, Phase, PhaseDone, PhaseTotal, PrevMin), so the heartbeat's runningSteps carry them as every other
+       running job. A row not ended within 6 hours is an execution that died: left out. Never throws: @() (also before schema v57). #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        @(@(Invoke-EpsSql -ConnectionString $ConnectionString -Query @"
+SELECT TOP (6) s.Job, s.StartedAtUtc, CAST(NULL AS BIGINT) AS Progress, s.PhaseAtUtc AS ProgressAtUtc, s.Phase, s.PhaseDone, s.PhaseTotal,
+       (SELECT TOP (1) DATEDIFF(second, p.StartedAtUtc, p.EndedAtUtc) / 60.0 FROM eps.Run p WHERE p.Job = s.Job AND p.EndedAtUtc IS NOT NULL AND p.Status IN ('Succeeded', 'PartlyFailed') ORDER BY p.StartedAtUtc DESC) AS PrevMin
+FROM eps.ServiceRun s WHERE s.EndedAtUtc IS NULL AND s.StartedAtUtc > DATEADD(HOUR, -6, SYSUTCDATETIME()) ORDER BY s.StartedAtUtc
+"@) | Where-Object { $_ -and $_.PSObject.Properties['Job'] -and "$($_.Job)" -in $script:EpsServiceRunJobs })
+    } catch { @() }
 }

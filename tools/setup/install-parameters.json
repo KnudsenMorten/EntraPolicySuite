@@ -278,7 +278,7 @@
         "privateNetwork": true
       },
       "pattern": "(?i)^/subscriptions/[0-9a-f-]{36}/resourceGroups/[^/]+/?$",
-      "help": "The resource group of your central private DNS zones. Its zones are used, never created, and nothing is written there; a missing zone is on the network hand-off list. Empty: the zones are made in the install's resource group and linked to the network. The web app's own zone always stays in the install's resource group."
+      "help": "The resource group of your central private DNS zones. Its zones are used, never created, changed or linked. The private endpoints of the install add their own address records there when your sign-in may; otherwise the records are on the network hand-off list, as is a missing zone. Empty: the zones are made in the install's resource group and linked to the network. The web app's own zone always stays in the install's resource group."
     },
     {
       "key": "hubVnetId",
@@ -388,7 +388,7 @@
       ],
       "required": false,
       "default": "troubleshoot",
-      "help": "The Support app's starting level: troubleshoot (read only), setup (read, plus admin only during an open support session of at most 8 hours), or none. Used only with -SupportAppId."
+      "help": "The Support app's starting level: none, troubleshoot or setup. In the installation's database, troubleshoot and setup read; none takes the app's access to the database away. At level Setup, an open support session or an active support ticket makes the Support app database admin. Entra Policy Suite closes this access after 8 hours at the latest. While a ticket is active, it opens the access again by itself, after a pause. A ticket is active until 24 hours after its last change; a message from Invardia counts too. What the app can do outside the database is in the security review pack, chapter 5. Used only with -SupportAppId."
     },
     {
       "key": "supportGrantsSubscription",

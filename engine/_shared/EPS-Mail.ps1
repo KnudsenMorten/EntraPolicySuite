@@ -323,7 +323,9 @@ $script:EpsMailAudiences = [ordered]@{
 }
 $script:EpsMailPinnedAlerts = @('eps.tamper.high', 'eps.ca.breakglass-exclusion-missing')
 # 2.1.120 (Invardia 12.32 L2): "cannot be switched off on this page" - never a promise that a mail always arrives
-$script:EpsMailPinnedText = 'Two security alerts cannot be switched off on this page or held back by a severity floor here - they go to the people their alert mail is addressed to: a watched tag changed to a HIGH value outside Entra Policy Suite (Tamper Detection), and a Conditional Access policy that does not exclude the break-glass accounts.'
+# (2.1.142 MAIL-2: + the break-glass account change mail, now that every mail follows the page; was: 'Two security alerts cannot
+# be switched off ... and a Conditional Access policy that does not exclude the break-glass accounts.')
+$script:EpsMailPinnedText = 'Four security mails cannot be switched off on this page or held back by a severity floor here - they go to the people their mail is addressed to: a watched tag changed to a HIGH value outside Entra Policy Suite (Tamper Detection), a Conditional Access policy that does not exclude the break-glass accounts, a break-glass account that is deleted or disabled in Entra, and a change of which account is a break-glass account.'
 $script:EpsMailFloors = [ordered]@{ '' = 'Every alert'; warning = 'Warnings and critical'; critical = 'Critical only' }
 $script:EpsMailSevRank = @{ info = 0; warning = 1; critical = 2 }
 
@@ -365,8 +367,9 @@ function Split-EpsMailRecipients {
       ($script:EpsMailPinnedAlerts), which reaches everyone it is addressed to. -> @{ Groups = @(@{ Audience; To }) in the
       order first met ('' = the mail's own page); Dropped = @(addresses) }. No settings = ONE group, every recipient, in order.
     #>
-    param([object[]]$To = @(), [System.Collections.IDictionary]$Prefs, [string]$Type, [string]$Severity = '', [string]$AlertId = '')
-    $pinned = [bool]("$AlertId" -and $script:EpsMailPinnedAlerts -contains "$AlertId".ToLowerInvariant())
+    param([object[]]$To = @(), [System.Collections.IDictionary]$Prefs, [string]$Type, [string]$Severity = '', [string]$AlertId = '', [switch]$Pinned)
+    # 2.1.142: -Pinned = a security mail that reaches everyone it is addressed to (only the button follows the audience)
+    $pinned = [bool]($Pinned -or ("$AlertId" -and $script:EpsMailPinnedAlerts -contains "$AlertId".ToLowerInvariant()))
     $grp = [ordered]@{}; $drop = [System.Collections.Generic.List[string]]::new()
     $tp = "$Type".ToLowerInvariant(); $sv = "$Severity".Trim().ToLowerInvariant()
     foreach ($t in @($To)) {
@@ -391,6 +394,30 @@ function Get-EpsMailAudienceButton {
     param([string]$Audience)
     if (-not "$Audience" -or -not $script:EpsMailAudiences.Contains("$Audience")) { return $null }
     @{ Text = "$($script:EpsMailAudiences["$Audience"].Button)"; Page = "$($script:EpsMailAudiences["$Audience"].Page)" }
+}
+
+function Set-EpsMailAudienceButton {
+    <# PURE. 2.1.142 MAIL-2 point 1 for EVERY mail of the product: a mail body made by New-EpsMailBody -> the same body with ITS
+       blue button (and the plain "Open in the web app" line under it) leading to the page of the recipient's audience
+       (Get-EpsMailAudienceButton); a mail with no button gets the audience's button before its footer. No audience, no known
+       web address, or not a New-EpsMailBody body = the body unchanged. #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Html, [string]$Audience, [string]$WebUrl = $env:EPS_WEB_URL)
+    $b = Get-EpsMailAudienceButton -Audience $Audience
+    if (-not $b) { return $Html }
+    $link = Get-EpsMailLink -WebUrl $WebUrl -Page "$($b.Page)"
+    if (-not $link) { return $Html }
+    $hl = ConvertTo-EpsHtml $link; $ht = ConvertTo-EpsHtml "$($b.Text)"
+    $btnRx = '(<td style="background:#1B4FE4;border-radius:6px"><a href=")[^"]*(" style="display:inline-block;padding:10px 18px;color:#ffffff;font-weight:600;text-decoration:none">)[^<]*(</a>)'
+    $lineRx = '(<p style="font-size:13px">Open in the web app: <a href=")[^"]*(" style="color:#0969da">)[^<]*(</a></p>)'
+    if ([regex]::IsMatch($Html, $btnRx)) {
+        $o = ([regex]$btnRx).Replace($Html, { param($m) "$($m.Groups[1].Value)$hl$($m.Groups[2].Value)$ht$($m.Groups[3].Value)" }, 1)
+        return ([regex]$lineRx).Replace($o, { param($m) "$($m.Groups[1].Value)$hl$($m.Groups[2].Value)$hl$($m.Groups[3].Value)" }, 1)
+    }
+    $foot = '<hr style="border:0;border-top:1px solid #ddd">'
+    $i = $Html.IndexOf($foot)
+    if ($i -lt 0) { return $Html }
+    $ins = "<table role=""presentation"" style=""border-collapse:collapse;margin:16px 0""><tr><td style=""background:#1B4FE4;border-radius:6px""><a href=""$hl"" style=""display:inline-block;padding:10px 18px;color:#ffffff;font-weight:600;text-decoration:none"">$ht</a></td></tr></table><p style=""font-size:13px"">Open in the web app: <a href=""$hl"" style=""color:#0969da"">$hl</a></p>"
+    $Html.Insert($i, $ins)
 }
 
 function Format-EpsMailTime {
@@ -440,7 +467,43 @@ function Save-EpsMailOutcome {
 }
 
 function Send-EpsMail {
-    # One mail, its outcome recorded (Save-EpsMailOutcome). NEVER throws; returns @{ Sent; Reason } as Send-EpsMailCore.
+    <# One mail, its outcome recorded (Save-EpsMailOutcome). NEVER throws; returns @{ Sent; Reason } as Send-EpsMailCore.
+       2.1.142 MAIL-2 points 1 + 2 for EVERY mail type (was: only the subscriptions and the Get Started mail): -PrefType names the
+       mail's type on the Notifications page (report | an alert kind: runs, tamper, worker, ca, grant, outofstep); with it, each
+       recipient's own settings apply at send time (Split-EpsMailRecipients) - the type switched off, or -Severity under his
+       severity floor = he is left out; the rest get one mail per audience, its blue button to that audience's page
+       (Set-EpsMailAudienceButton). -Pinned / a pinned -AlertId = a security mail that reaches everyone it is addressed to.
+       No -PrefType, or no stored settings = the mail exactly as before. Every recipient switched it off = nothing sent,
+       @{ Sent = $true; Skipped = $true; Reason } (handled: it stays on its page, it is not tried again). #>
+    param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Subject, [Parameter(Mandatory)][string]$Html, [string]$Importance = 'normal', [object[]]$Attachments = @(), [int]$MaxAttachmentBytes = 3000000,
+          [string]$PrefType = '', [string]$Severity = '', [string]$AlertId = '', [switch]$Pinned, [switch]$SecurityAlert)
+    # 2.1.145 ALERT-MAIL-1 pt 3: the install's alert level (Mail.AlertLevel, once SAVED) holds for every warning mail - the data
+    # quality alert, the sign-in impact mail, ... - not only the Alerts & reports subscriptions. "Critical alerts (data at risk,
+    # security, a guard that held data) are always sent at every level": a critical, pinned or -SecurityAlert mail (changed tags,
+    # changed Conditional Access policies) is never held by the level; -SecurityAlert still follows each person's own settings.
+    # A mail without -Severity (a report, the test mail) is no alert; never saved = as before.
+    $always = $Pinned -or $SecurityAlert
+    $lvGate = Test-EpsMailAlertLevelGate -Severity $Severity -Pinned:$always -Level $(if ("$Severity".Trim() -and "$Severity" -ne 'critical' -and -not $always) { Get-EpsInstallAlertLevel -ConnectionString "$($Config.ConnectionString)" } else { '' })
+    if (-not $lvGate.Send) { return @{ Sent = $true; Skipped = $true; Reason = $lvGate.Reason } }
+    $prefs = $Config.RecipientPrefs
+    if ("$PrefType" -and $prefs -is [System.Collections.IDictionary] -and $prefs.Count -and @($Config.Recipients).Count) {
+        $sp = Split-EpsMailRecipients -To @($Config.Recipients) -Prefs $prefs -Type "$PrefType" -Severity "$Severity" -AlertId "$AlertId" -Pinned:$Pinned
+        if (-not @($sp.Groups).Count) { return @{ Sent = $true; Skipped = $true; Reason = "not mailed: every recipient switched this mail off on the Notifications page ($(@($sp.Dropped).Count))" } }
+        $res = @(foreach ($g in @($sp.Groups)) {
+            $c = if ($Config -is [System.Collections.IDictionary]) { $h = [ordered]@{}; foreach ($k in @($Config.Keys)) { $h[$k] = $Config[$k] }; [pscustomobject]$h } else { $Config.PSObject.Copy() }
+            $c.Recipients = @($g.To)
+            $h = Set-EpsMailAudienceButton -Html $Html -Audience "$($g.Audience)" -WebUrl $(if ("$($Config.WebUrl)") { "$($Config.WebUrl)" } else { $env:EPS_WEB_URL })
+            Send-EpsMailOne -Config $c -Subject $Subject -Html $h -Importance $Importance -Attachments $Attachments -MaxAttachmentBytes $MaxAttachmentBytes
+        })
+        $drop = if (@($sp.Dropped).Count) { "; $(@($sp.Dropped).Count) recipient(s) switched it off on the Notifications page" } else { '' }
+        # the mail counts as sent only when every group got it (a failed group = tried again, as the CA analyzer's split)
+        return @{ Sent = -not @($res | Where-Object { -not $_.Sent }).Count; Reason = "$(@($res | ForEach-Object { "$($_.Reason)" }) -join '; ')$drop" }
+    }
+    Send-EpsMailOne -Config $Config -Subject $Subject -Html $Html -Importance $Importance -Attachments $Attachments -MaxAttachmentBytes $MaxAttachmentBytes
+}
+
+function Send-EpsMailOne {
+    # One mail as built, its outcome recorded (Save-EpsMailOutcome). NEVER throws; returns @{ Sent; Reason } as Send-EpsMailCore.
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Subject, [Parameter(Mandatory)][string]$Html, [string]$Importance = 'normal', [object[]]$Attachments = @(), [int]$MaxAttachmentBytes = 3000000)
     $r = Send-EpsMailCore -Config $Config -Subject $Subject -Html $Html -Importance $Importance -Attachments $Attachments -MaxAttachmentBytes $MaxAttachmentBytes
     $tried = $r.Sent -or ("$($r.Reason)" -notmatch '^(Mail\.Mode is |Mail\.Sender is not set|Mail\.Recipients is empty|Mail\.SmtpServer is not set)')
@@ -595,6 +658,15 @@ function Test-EpsMailProbeStore {
     [bool]((& $eq $Config.Sender $Candidate) -and "$Candidate".Trim() -and (& $eq $Config.ProbeMailbox $Probe))
 }
 
+function Resolve-EpsMailProbeMailbox {
+    <# PURE. 2.1.135 UPLINK-SETUP (Invardia task 39d27004): the probe mailbox of the MailProbe job. The setup's ONE after-switch
+       call (-Store) given no probe mailbox uses the one the settings keep, so Test-EpsMailProbeStore sees the stored probe and
+       the check is stored; every other call keeps what it was given (a candidate check is never stored). #>
+    param([bool]$Store, $Config, [string]$Given)
+    if ($Store -and -not "$Given".Trim() -and $Config -and "$($Config.ProbeMailbox)".Trim()) { return "$($Config.ProbeMailbox)".Trim() }
+    "$Given"
+}
+
 function Test-EpsTokenHasMailSend {
     # PURE. Whether a Graph access token's roles claim holds the tenant-wide Mail.Send
     param([string]$Token)
@@ -659,21 +731,23 @@ function Send-EpsTestMail {
     # ONE-SENDER-1 A1 (smtp mode with drift): the test mail is sent FROM the saved Mail.Sender. It passes = the relay accepts
     # it: Mail.Sender is then proven, Mail.SmtpFrom is cleared (journaled + audited) and Mail.Sender is the From of every
     # mail. It fails = nothing changes; the proven From stays the From. @{ Sent; Reason; Promoted }
-    param([Parameter(Mandatory)][string]$ConnectionString, [string]$RequestedBy, [string]$Version = '2.0.0')
+    # 2.1.138: that change of a setting is made only for a request with a VERIFIED sign-in proof (-Verified: the engine's gate said
+    # so); any other request sends its mail and changes nothing
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$RequestedBy, [string]$Version = '2.0.0', [switch]$Verified)
     $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
     $drift = if ($cfg.Mode -eq 'smtp' -and $cfg.Drift -and "$($cfg.Drift.Sender)".Trim()) { $cfg.Drift }
     if ($drift) { $cfg.FromAddress = "$($drift.Sender)".Trim() }
     # MAIL-3 subject + the MAIL-2 body like every other mail (was a hand-made '[EntraPolicySuite] <env>: test mail')
     $how = if ($cfg.Mode -eq 'smtp') { "through the SMTP relay $($cfg.SmtpServer) as $(if ("$($cfg.FromAddress)".Trim()) { $cfg.FromAddress } else { $cfg.Sender })" } else { "as $($cfg.Sender)" }
-    $dSay = if ($drift) { " It comes from the saved sender $($drift.Sender): when the relay accepts it, $($drift.Sender) is the From of every mail (until now $($drift.ProvenFrom))." } else { '' }
+    $dSay = if ($drift -and $Verified) { " It comes from the saved sender $($drift.Sender): when the relay accepts it, $($drift.Sender) is the From of every mail (until now $($drift.ProvenFrom))." } else { '' }
     $html = New-EpsMailBody -Summary "This is a test mail from Entra Policy Suite $Version ($($cfg.Environment)), sent by the engine $how. Requested by $RequestedBy at $([datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm')) UTC. Tamper alerts and every other mail come the same way.$dSay" `
         -ButtonText 'Open the mail settings' -ButtonPage 'settings' -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
     $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What 'Test mail') -Html $html
     $out = @{ Sent = [bool]$r.Sent; Reason = "$($r.Reason)"; Promoted = $false }
     if (-not $drift) { return $out }
     if (-not $r.Sent) { $out.Reason += "; the proven From $($drift.ProvenFrom) stays the From"; return $out }
-    # LOW A#3 (2.1.74 review): the test-mail request runs on its own path before the signed-request check. The promotion
-    # it can make is narrow on purpose - it only clears Mail.SmtpFrom after the relay accepted the Mail.Sender an Admin
+    if (-not $Verified) { $out.Reason += "; the From stays $($drift.ProvenFrom): the change to $($drift.Sender) needs a person's signed-in request - send the test mail from Settings"; return $out }
+    # LOW A#3 (2.1.74 review): the promotion is narrow on purpose - it only clears Mail.SmtpFrom after the relay accepted the Mail.Sender an Admin
     # already saved, with the same mode and relay server, all held under one lock
     $p = Complete-EpsMailFromPromotion -ConnectionString $ConnectionString -Sender "$($drift.Sender)" -ProvenFrom "$($drift.ProvenFrom)" -RequestedBy $RequestedBy -SmtpServer "$($cfg.SmtpServer)"
     $out.Promoted = [bool]$p.Promoted; $out.Reason += "; $($p.Reason)"
@@ -704,8 +778,8 @@ BEGIN
     UPDATE eps.Setting SET Value = N'', UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = @a WHERE Name = N'Mail.SmtpFrom' AND LTRIM(RTRIM(CONVERT(NVARCHAR(400), Value))) = @p;
     SET @n = @@ROWCOUNT;
     IF @n > 0
-        INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source)
-        VALUES (@a, 'Setting', N'Mail.SmtpFrom', 'Update', (SELECT @p AS value FOR JSON PATH, WITHOUT_ARRAY_WRAPPER), (SELECT N'' AS value FOR JSON PATH, WITHOUT_ARRAY_WRAPPER), N'test-mail');
+        INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source, CommitId)
+        VALUES (@a, 'Setting', N'Mail.SmtpFrom', 'Update', (SELECT @p AS value FOR JSON PATH, WITHOUT_ARRAY_WRAPPER), (SELECT N'' AS value FOR JSON PATH, WITHOUT_ARRAY_WRAPPER), N'test-mail', CONVERT(NVARCHAR(64), NEWID()));
 END
 COMMIT;
 SELECT @n AS Cleared;
@@ -737,6 +811,24 @@ function Send-EpsSupportActionMail {
         $sup = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.Setting WHERE Name = N'Security.SupportApp'")".Trim().ToLowerInvariant()
         if (-not $sup -or "$RequestedBy".ToLowerInvariant() -ne "app:$sup") { return @{ Sent = $false; Reason = 'not the Support app' } }
         $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
+        # 2.1.140 SUPPORT-ADD-PERSON-1 point 5: Invardia support's add of a person is mailed to EVERY SuperAdmin of this install (not the
+        # alert recipients): the engine's own sentence ("Invardia support added <person> as <role>, ticket <SUP-...>, reason ...")
+        if ("$What" -ceq 'POST /api/app/support/access') {
+            $supers = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Principal FROM eps.WebAccess WHERE Role = N'SuperAdmin' ORDER BY Principal" | ForEach-Object { "$($_.Principal)".Trim() } | Where-Object { $_ })
+            if (-not $supers.Count) { return @{ Sent = $false; Reason = 'no SuperAdmin to mail' } }
+            $cfg.Recipients = $supers
+            $said = @("$Result" -split "`r?`n")
+            $first = ($said[0] -replace '^(Done|Refused|Failed|Running|Pending) - ', '').Trim()
+            $line = @($said | Where-Object { $_ -like 'SUPPORT-CHANGE *' })[0]
+            $res = if ("$line" -match '\bresult=(\w+)') { $Matches[1] } else { 'unknown' }
+            $tk = if ($first -match '\bticket (SUP-[A-Za-z0-9-]+?)(?=[,;.\s]|$)') { $Matches[1] } else { 'no ticket id' }
+            $added = $res -in 'added', 'raised'
+            $html = New-EpsMailBody -Summary $first `
+                -Rows @([pscustomobject]@{ Ticket = $tk; Result = $res; When = $(if ($At.Kind -eq 'Local') { $At.ToUniversalTime() } else { $At }).ToString('yyyy-MM-dd HH:mm') + ' UTC' }) -Columns 'Ticket', 'Result', 'When' `
+                -WhatToDo $(if ($added) { 'Nothing, if your organization asked Invardia for it. If not, remove the person on People & roles > App access and contact Invardia. The audit trail shows the change.' } else { 'Nothing - nothing was changed. The audit trail shows the request.' }) -ButtonText 'Open People & roles' -ButtonPage 'access' `
+                -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
+            return (Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What $(if ($added) { "Invardia support added a person ($tk)" } else { "Invardia support asked to add a person ($tk)" })) -Html $html)
+        }
         $ticket = if ("$Reason" -match '\bSUP-\d{4}-\d{5}\b') { $Matches[0] } else { 'no ticket id' }
         $setKey = if ("$What" -match '^PUT /api/settings/([A-Za-z.]{3,200})$') { $Matches[1] } else { '' }
         $summary = if ($setKey) { "Invardia Support changed the setting $setKey from $(if ("$OldValue".Trim()) { "$OldValue".Trim() } else { 'its default' }) to $(if ("$NewValue".Trim()) { "$NewValue".Trim() } else { 'unknown' }) in Entra Policy Suite on ticket $ticket, during a support session you allowed. It can only change a short, fixed list of settings, through the same checks and audit trail as a person." }
@@ -834,11 +926,13 @@ function Send-EpsTamperAlert {
     .SYNOPSIS
         The tamper monitor's alert (DESIGN §5.7a): ONE mail for the OPEN events of a run that were not alerted yet, the
         HIGH ones first, each with what it means; the events are then marked AlertedAtUtc (an event is alerted once, a
-        failed send is tried again by the next run). Allowed writers' changes are never alerted.
-        Returns @{ Events; Sent; Reason }.
+        failed send is tried again by the next run). Allowed writers' changes are never alerted. A security alert: mailed at
+        every alert level (ALERT-MAIL-1 pt 3). Not mailed (every recipient switched it off) = Skipped, never marked alerted.
+        Returns @{ Events; Sent; Skipped; Reason }. (A break-glass account deleted, disabled or made again in Entra is no changed tag: it has its
+        own mail, Send-EpsBreakGlassGoneAlert.)
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version = '2.0.0')
-    $open = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT * FROM eps.TamperEvent WHERE Status = 'Open' AND AlertedAtUtc IS NULL ORDER BY CASE Severity WHEN 'High' THEN 0 ELSE 1 END, FoundAtUtc")
+    $open = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT * FROM eps.TamperEvent WHERE Status = 'Open' AND AlertedAtUtc IS NULL AND Attribute NOT IN (N'breakGlassGone', N'breakGlassAccount') ORDER BY CASE Severity WHEN 'High' THEN 0 ELSE 1 END, FoundAtUtc")
     if (-not $open.Count) { return @{ Events = 0; Sent = $false; Reason = 'nothing new to alert' } }
     $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
     $high = @($open | Where-Object Severity -eq 'High').Count
@@ -849,12 +943,15 @@ function Send-EpsTamperAlert {
         -Rows $rows -Columns 'Severity', 'Object', 'Tag', 'Change', 'Who', 'Found' `
         -WhatToDo 'Check each change on the Tamper page. Restore puts the engine''s value back; a known writer (e.g. an HR provisioning app) can be added to the allow list (TamperMonitor.AllowList).' -ButtonText 'Open the Tamper page' -ButtonPage 'tamper' `
         -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version; PortalEnvironmentId = "$($cfg.InvardiaEnvironmentId)" }
-    $r = Send-EpsMail -Config $cfg -Subject $subject -Html $html -Importance $(if ($high) { 'high' } else { 'normal' })
-    if ($r.Sent) {
+    # 2.1.142 MAIL-2 pts 1 + 2: each recipient's Notifications settings (Tamper Detection on / off, his severity floor); a HIGH value
+    # is the pinned security alert eps.tamper.high - it reaches everyone it is addressed to
+    $r = Send-EpsMail -Config $cfg -Subject $subject -Html $html -Importance $(if ($high) { 'high' } else { 'normal' }) -PrefType 'tamper' -Severity $(if ($high) { 'critical' } else { 'warning' }) -AlertId $(if ($high) { 'eps.tamper.high' } else { '' }) -SecurityAlert
+    $mailed = [bool]$r.Sent -and -not $r.Skipped   # 2.1.145: AlertedAtUtc = mailed (the heartbeat's lastMail reads it)
+    if ($mailed) {
         $ids = (@($open | ForEach-Object { [long]$_.EventId }) -join ',')
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query "UPDATE eps.TamperEvent SET AlertedAtUtc = SYSUTCDATETIME() WHERE EventId IN ($ids)" | Out-Null
     }
-    @{ Events = $open.Count; High = $high; Sent = $r.Sent; Reason = $r.Reason; Subject = $subject }
+    @{ Events = $open.Count; High = $high; Sent = $mailed; Skipped = [bool]$r.Skipped; Reason = $r.Reason; Subject = $subject }
 }
 
 # ==== REPORT-MAIL-1 (2.1.99, owner 2026-12-07) =========================================================================
@@ -910,6 +1007,31 @@ function Test-EpsReportMailNoticeOnly {
     -not @($ks | Where-Object { -not $script:EpsAlertKinds.Contains($_) -or -not $script:EpsAlertKinds[$_].Notice }).Count
 }
 $script:EpsAlertLevels = @('critical', 'standard', 'everything')
+
+# 2.1.142 ALERT-MAIL-1 point 3 (framework: "A card with Critical only / Standard (default) / Everything, per install ... listed on
+# the Settings page (SETTING-PAGE-1) and audited when changed"): the install's ONE alert level is the setting Mail.AlertLevel
+# (engine/settings/catalog.json, Settings > Alert mail > Alert level; a save is audited as every setting is). Once it is SAVED it is the
+# level of every alert subscription and of the heartbeat's Alerts.level; while it was never saved each subscription keeps the level
+# it was saved with (as before - nothing changes for an install until someone picks a level). Critical alerts go at every level.
+function Get-EpsInstallAlertLevel {
+    # The SAVED install alert level ('critical' | 'standard' | 'everything'), '' when it was never saved or cannot be read. Never throws.
+    param([string]$ConnectionString)
+    if (-not $ConnectionString) { return '' }
+    try {
+        $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.Setting WHERE Name = N'Mail.AlertLevel'"
+        $x = if ($null -eq $v -or $v -is [DBNull]) { '' } else { "$v".Trim().ToLowerInvariant() }
+        if ($x -in $script:EpsAlertLevels) { $x } else { '' }
+    } catch { '' }
+}
+
+function Resolve-EpsAlertLevel {
+    # PURE. ALERT-MAIL-1 pt 3: the level one alert subscription mails at - the install's saved level, else the subscription's own,
+    # else 'standard' (the default)
+    param([string]$Install = '', [string]$Subscription = '')
+    $i = "$Install".Trim().ToLowerInvariant(); if ($i -in $script:EpsAlertLevels) { return $i }
+    $s = "$Subscription".Trim().ToLowerInvariant(); if ($s -in $script:EpsAlertLevels) { return $s }
+    'standard'
+}
 $script:EpsReportMailHourUtc = 6   # a daily / weekly report goes at the first hourly check from 06:00 UTC
 
 # 2.1.114 CT-MAIL-5 (Invardia, the shared text of every product; {product} = Entra Policy Suite) - byte for byte: the mail's
@@ -947,6 +1069,16 @@ function Test-EpsAlertLevel {
     switch ("$Level".ToLowerInvariant()) { 'critical' { $false } 'everything' { $true } default { $s -eq 'warning' } }
 }
 
+function Test-EpsMailAlertLevelGate {
+    # PURE. 2.1.145 ALERT-MAIL-1 pt 3 for every warning mail (Send-EpsMail): -Level = the install's SAVED level ('' = never saved:
+    # no gate, as before). A mail with no severity, a critical or a pinned one always goes. -> @{ Send; Reason }
+    param([string]$Severity = '', [string]$Level = '', [switch]$Pinned)
+    $s = "$Severity".Trim().ToLowerInvariant(); $l = "$Level".Trim().ToLowerInvariant()
+    if (-not $s -or $Pinned -or $s -eq 'critical' -or $l -notin $script:EpsAlertLevels) { return @{ Send = $true; Reason = '' } }
+    if (Test-EpsAlertLevel -Severity $s -Level $l) { return @{ Send = $true; Reason = '' } }
+    @{ Send = $false; Reason = "not mailed: a $s mail, and the install's alert level is $l (Settings > Alert mail > Alert level)" }
+}
+
 function Test-EpsReportMailDue {
     # PURE. A report is due: daily = not mailed yet this UTC day and it is 06:00 UTC or later; weekly = a Monday from 06:00
     # UTC and not mailed in the last 6 days; changes = at every check (it is mailed only when its rows changed)
@@ -960,6 +1092,33 @@ function Test-EpsReportMailDue {
     $false
 }
 
+# 2.1.138 ALERTS-READ-1: the sources the open alerts are read from, and the alert ids each one gives. A source that could not be READ is
+# not "nothing open": its alerts are neither resolved nor reminded, and the heartbeat's Alerts block is not complete
+$script:EpsAlertParts = [ordered]@{
+    'job runs'               = @('eps.job.repeat-failure', 'eps.job.throttle-stuck', 'eps.job.failed-daily')
+    'stuck threshold'        = @('eps.job.throttle-stuck')
+    'job schedules'          = @('eps.job.failed-daily')
+    'running jobs'           = @('eps.job.silent-run')
+    'update stops'           = @('eps.update.stopped')
+    'update waits'           = @('eps.update.blocked')
+    'licence'                = @('eps.licence.refused')
+    'signed requests'        = @('eps.security.mode-changed-outside')   # 2.1.139 SIGNED-MODE-VISIBLE-1 (raised only once Invardia lists the id)
+    'root certificates'      = @('eps.trust.*')
+    'support link'           = @('eps.uplink.refused')
+    'tamper events'          = @('eps.tamper.*')
+    'Conditional Access findings' = @('eps.ca.*')
+    'hybrid worker'          = @('eps.worker.*')
+    'targeting requests'     = @('eps.targeting.waiting')
+    'targeting groups'       = @('eps.targeting.out-of-step')
+}
+function Test-EpsAlertPartFailed {
+    # PURE. Does this alert id come from a source that could not be read this time? -Failed: the names of $script:EpsAlertParts
+    param([string]$AlertId, [string[]]$Failed = @())
+    $AlertId = ("$AlertId" -split '\|', 2)[0]   # 2.1.138: a per-job key (<alert id>|<job>) comes from the same source
+    foreach ($p in @($Failed | Where-Object { $_ })) { foreach ($rx in @($script:EpsAlertParts["$p"])) { if ($rx -and "$AlertId" -like $rx) { return $true } } }
+    $false
+}
+
 function Get-EpsReportMailAlertPlan {
     <#
       PURE. ALERT-MAIL-1 pt 2 + ALERT-QUIET-1 for one alert subscription. -Open = the open alerts it wants now (AlertId,
@@ -969,20 +1128,28 @@ function Get-EpsReportMailAlertPlan {
       (Get-EpsUplinkAlerts: 3 runs in a row that did not complete, a worker silent over 60 min) - below them nothing is
       open: still recorded in the app and the heartbeat, never mailed. Returns @{ Mails = @(@{ Kind = new | reminder |
       resolved; Alert; Count; Since }); State = the new state }.
+      -Failed (2.1.138): the sources that could not be read - an alert of one of them that was mailed before gets no "resolved" and no
+      reminder, and its state stays as it was; everything from the sources that were read goes on as always.
+      2.1.138 (Invardia's audit): a problem is the alert id AND its object - an alert with a Key (<alert id>|<job>) is its own problem, so a second
+      failing job is mailed while the first is still open. What was mailed before this release (kept under the id alone) goes on as the
+      job(s) its text names: no second "new" mail and no false "resolved".
     #>
-    param([object[]]$Open = @(), [System.Collections.IDictionary]$State = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([object[]]$Open = @(), [System.Collections.IDictionary]$State = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [string[]]$Failed = @())
     $mails = [System.Collections.Generic.List[object]]::new(); $new = [ordered]@{}
     $now = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     $txt = { param($a) $t = "$($a.ActionText)"; if ($t.Length -gt 600) { $t.Substring(0, 600) } else { $t } }
+    $was = @{}; foreach ($k in @($State.Keys)) { $was["$k"] = $State[$k] }; $moved = @{}
     foreach ($a in $Open) {
         if (-not $a -or -not "$($a.AlertId)") { continue }
-        $id = "$($a.AlertId)"; $s = $State[$id]
+        $id = if ("$($a.Key)") { "$($a.Key)" } else { "$($a.AlertId)" }; $s = $was[$id]
+        if (-not $s -and "$($a.Key)" -and $was.ContainsKey("$($a.AlertId)") -and "$($was["$($a.AlertId)"].text)" -cmatch "(?<![A-Za-z])$([regex]::Escape("$($a.Object)"))(?![A-Za-z])") { $s = $was["$($a.AlertId)"]; $moved["$($a.AlertId)"] = $true }
         if (-not $s) {
             $mails.Add(@{ Kind = 'new'; Alert = $a; Count = 1; Since = $now })
             $new[$id] = [ordered]@{ first = $now; last = $now; n = 1; sev = "$($a.Severity)"; text = (& $txt $a); page = "$($a.Page)" }
             if ("$($a.Stage)") { $new[$id].stage = "$($a.Stage)" }
             continue
         }
+        if (Test-EpsAlertPartFailed -AlertId $id -Failed $Failed) { $new[$id] = $s; continue }
         $n = [int]$s.n + 1
         # 2.1.111 (CUSTOMER-TRUST-LAYER-1, reviewer B): an alert with a Stage (the certificate expiry: 30 / 14 / 7 / expired) is
         # mailed again ONLY when its stage changes - a new mail, never a daily reminder; its state keeps the stage
@@ -999,9 +1166,10 @@ function Get-EpsReportMailAlertPlan {
         $new[$id] = [ordered]@{ first = "$($s.first)"; last = $(if ($remind) { $now } else { "$($s.last)" }); n = $n; sev = "$($a.Severity)"; text = (& $txt $a); page = "$($a.Page)" }
     }
     foreach ($id in @($State.Keys)) {
-        if ($new.Contains("$id")) { continue }
+        if ($new.Contains("$id") -or $moved["$id"]) { continue }
         $s = $State[$id]
-        $mails.Add(@{ Kind = 'resolved'; Alert = @{ AlertId = "$id"; Severity = "$($s.sev)"; ActionText = "$($s.text)"; Page = "$($s.page)" }; Count = [int]$s.n; Since = "$($s.first)" })
+        if (Test-EpsAlertPartFailed -AlertId "$id" -Failed $Failed) { $new["$id"] = $s; continue }   # not read is not resolved
+        $mails.Add(@{ Kind = 'resolved'; Alert = @{ AlertId = ("$id" -split '\|', 2)[0]; Severity = "$($s.sev)"; ActionText = "$($s.text)"; Page = "$($s.page)" }; Count = [int]$s.n; Since = "$($s.first)" })
     }
     @{ Mails = @($mails); State = $new }
 }
@@ -1021,11 +1189,16 @@ function Get-EpsReportMailAlerts {
       The open alerts of every kind, each with AlertId, Severity (critical | warning | info), ActionText (what happened and
       the one next step) and Page: the uplink's alert facts (Get-EpsUplinkAlerts - runs, tamper, worker, Conditional Access;
       the same thresholds as Invardia's alerts) plus two of the targeting packages: prepared changes waiting for a write
-      grant or a second approver, and target groups out of step. Never throws (a part that cannot be read is left out).
+      grant or a second approver, and target groups out of step. Never throws.
+      2.1.138 ALERTS-READ-1: a source that cannot be read is SAID, never taken as "nothing open": -Failed (a dictionary the caller gives)
+      gets <source> = <why> for each one, and the console log names it. An empty -Failed after the call = every source was read.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow, [System.Collections.IDictionary]$Failed = @{}, [switch]$PerJob)   # -PerJob: one alert per failing job (the mails)
     $out = [System.Collections.Generic.List[object]]::new()
-    try { foreach ($a in @(Get-EpsUplinkAlerts -ConnectionString $ConnectionString -NowUtc $NowUtc)) { if ($a) { $out.Add($a) } } } catch { }
+    $miss = { param($part, $err) $Failed["$part"] = (("$($err.Exception.Message)") -split "`n")[0] }
+    # (the uplink's own sources each say their failure in -Failed; a throw = none of them is known)
+    try { foreach ($a in @(Get-EpsUplinkAlerts -ConnectionString $ConnectionString -NowUtc $NowUtc -Failed $Failed -PerJob:$PerJob)) { if ($a) { $out.Add($a) } } }
+    catch { foreach ($p in @($script:EpsAlertParts.Keys | Where-Object { $_ -notlike 'targeting*' })) { & $miss $p $_ } }
     try {
         $w = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Status, COUNT(*) AS N FROM eps.TgtSwitch WHERE Status IN ('AwaitingApproval', 'NeedsDelegation') GROUP BY Status")
         $ng = [int](@($w | Where-Object { "$($_.Status)" -eq 'NeedsDelegation' })[0].N); $aw = [int](@($w | Where-Object { "$($_.Status)" -eq 'AwaitingApproval' })[0].N)
@@ -1033,7 +1206,7 @@ function Get-EpsReportMailAlerts {
             $out.Add(@{ AlertId = 'eps.targeting.waiting'; Severity = 'warning'; Page = 'targeting/waiting'
                 ActionText = "$ng prepared change(s) wait for their Intune write grant and $aw for a second approver. Nothing is written until a person acts - open Waiting requests: a SuperAdmin records the grant, the requester runs the change." })
         }
-    } catch { }
+    } catch { & $miss 'targeting requests' $_ }
     try {
         $red = 0
         foreach ($g in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT ExpectedCount, MemberCount, ProcessingState FROM eps.TgtGroupSnap WHERE Unmanaged = 0 AND ExpectedCount IS NOT NULL AND MemberCount IS NOT NULL')) {
@@ -1043,7 +1216,8 @@ function Get-EpsReportMailAlerts {
             $out.Add(@{ AlertId = 'eps.targeting.out-of-step'; Severity = 'info'; Page = 'targeting/ca'
                 ActionText = "$red target group(s) are out of sync: their members differ from who the dimensions say should be in them by more than 5 %. Open the group to see who is missing or extra; a Dynamic group catches up by itself after Entra processes its rule." })
         }
-    } catch { }
+    } catch { & $miss 'targeting groups' $_ }
+    foreach ($p in @($Failed.Keys)) { Write-Host "  [alerts] WARNING: the $p could not be read ($($Failed[$p])) - their alerts stay as they were" }
     @($out)
 }
 
@@ -1125,16 +1299,17 @@ function Invoke-EpsReportMailAlerts {
       a person with a package role). A NEW problem that reached nobody is tried again at the next check. Returns @{ Sent;
       State; Text }.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Row, [object[]]$Alerts = @(), [string]$Version, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Row, [object[]]$Alerts = @(), [string]$Version, [datetime]$NowUtc = [datetime]::UtcNow, [string[]]$Failed = @(), [string]$InstallLevel = '')
     $kinds = @(@(try { "$($Row.AlertKinds)" | ConvertFrom-Json } catch { @() }) | ForEach-Object { "$_" } | Where-Object { $script:EpsAlertKinds.Contains($_) })
-    $level = if ("$($Row.AlertLevel)" -in $script:EpsAlertLevels) { "$($Row.AlertLevel)" } else { 'standard' }
+    # 2.1.142 ALERT-MAIL-1 pt 3: the install's saved alert level (Mail.AlertLevel, read once per check by the schedule) wins
+    $level = Resolve-EpsAlertLevel -Install $InstallLevel -Subscription "$($Row.AlertLevel)"
     $open = @($Alerts | Where-Object { $_ -and (Get-EpsAlertKindOf "$($_.AlertId)") -in $kinds -and (Test-EpsAlertLevel -Severity "$($_.Severity)" -Level $level) })
     $state = ConvertFrom-EpsReportMailState -Text $(if ($null -eq $Row.State -or $Row.State -is [DBNull]) { '' } else { "$($Row.State)" })
     # 2.1.110 mail rate limit FAIL CLOSED: the state IS the limit (one mail per problem, one reminder a day) - a state that
     # cannot be read would mail every open problem as new at every hourly check; no mail instead, said (the state is kept)
     if ($null -eq $state) { throw 'the mail limit of this subscription (what it mailed before) could not be read - NO mail is sent (fail closed); an Admin removes the subscription and adds it again to start it fresh' }
-    $plan = Get-EpsReportMailAlertPlan -Open $open -State $state -NowUtc $NowUtc
-    if (-not $plan.Mails.Count) { return @{ Sent = 0; State = $plan.State; Text = "$($open.Count) open, nothing new to mail" } }
+    $plan = Get-EpsReportMailAlertPlan -Open $open -State $state -NowUtc $NowUtc -Failed $Failed
+    if (-not $plan.Mails.Count) { return @{ Sent = 0; State = $plan.State; Text = "$($open.Count) open, nothing new to mail$(if (@($Failed).Count) { " (not read this time, nothing of it counts as resolved: $(@($Failed) -join ', '))" })" } }
     # WIZARD-1 v2 option A: a NOTIFICATION-ONLY subscription (only Notice kinds - no tenant or report data in its mails) also goes
     # to an address with no EPS role (a mail-enabled group, an address outside the tenant): $plain. Any other stays role-holders
     # in the tenant's verified domains, each refused one said in the run text (shown as the subscription's Last check).
@@ -1159,13 +1334,13 @@ function Invoke-EpsReportMailAlerts {
     $cfg0 = Get-EpsMailConfig -ConnectionString $ConnectionString
     $sent = 0; $nobody = [System.Collections.Generic.List[string]]::new()
     foreach ($ml in $plan.Mails) {
-        $a = $ml.Alert; $k = Get-EpsAlertKindOf "$($a.AlertId)"; $area = "$($script:EpsAlertKinds[$k].Area)"; $label = "$($script:EpsAlertKinds[$k].Label)"
+        $a = $ml.Alert; $aKey = if ("$($a.Key)") { "$($a.Key)" } else { "$($a.AlertId)" }; $k = Get-EpsAlertKindOf "$($a.AlertId)"; $area = "$($script:EpsAlertKinds[$k].Area)"; $label = "$($script:EpsAlertKinds[$k].Label)"
         $to = @($people | Where-Object { -not $area -or ($area -eq 'CA' -and $_.CA) -or ($area -eq 'any' -and ($_.CA -or $_.Intune)) } | ForEach-Object { $_.Upn })
         # the plain addresses of a notification-only subscription: only a kind that is a Notice kind (never an area-bound one).
         # They get their OWN mail whose footer carries no tenant id (Invardia 2026-12-10 "take the safer side"); role-holders'
         # mail is unchanged. 2.1.117 (review C M1): never a data alert inside a Notice kind (eps.trust.*: the certificate's subject)
         $toPlain = @(if ($plain.Count -and (Test-EpsAlertNoticeOnly -AlertId "$($a.AlertId)")) { $plain })
-        if (-not $to.Count -and -not $toPlain.Count) { if ($ml.Kind -eq 'new') { $nobody.Add("$($a.AlertId)") }; continue }
+        if (-not $to.Count -and -not $toPlain.Count) { if ($ml.Kind -eq 'new') { $nobody.Add($aKey) }; continue }
         $sev = switch ("$($a.Severity)") { 'critical' { 'Action needed' } 'warning' { 'Warning' } default { '' } }
         # ALERT-MAIL-1 pt 1: what happened, what the product does itself, ONE next step with its link
         $first = "$($a.ActionText)" -replace '\s+', ' '
@@ -1199,7 +1374,7 @@ function Invoke-EpsReportMailAlerts {
         }
         if ($offBy -and -not $tried) { $skip.Add("$($a.AlertId): switched off on the Notifications page by every recipient") }
         # a problem every recipient switched off is handled (not tried again each hour); a send that failed is tried again
-        if ($anySent) { $sent++ } elseif ($ml.Kind -eq 'new' -and $tried) { $nobody.Add("$($a.AlertId)") }
+        if ($anySent) { $sent++ } elseif ($ml.Kind -eq 'new' -and $tried) { $nobody.Add($aKey) }
     }
     $st = $plan.State; foreach ($id in $nobody) { if ($st.Contains($id)) { $st.Remove($id) } }   # a new problem nobody got: tried again next check
     @{ Sent = $sent; State = $st; Text = "$($open.Count) open; $sent mail(s)$(if ($skip.Count) { "; not mailed: $($skip -join '; ')" })" }
@@ -1215,13 +1390,17 @@ function Invoke-EpsReportMailSchedule {
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version, [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$Log = { param($l, $m) })
     $rows = @(try { Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Id, Name, Kind, Source, Filter, Frequency, Recipients, AlertKinds, AlertLevel, LastSentUtc, LastHash, State FROM eps.ReportMail WHERE Enabled = 1 ORDER BY Id' } catch { & $Log 'Warning' "alerts & reports: the subscriptions could not be read: $($_.Exception.Message)"; @() })
     if (-not $rows.Count) { return @() }
-    $alerts = $null
+    $alerts = $null; $notRead = [ordered]@{}
+    $instLevel = Get-EpsInstallAlertLevel -ConnectionString $ConnectionString   # 2.1.142 ALERT-MAIL-1 pt 3 ('' = never saved)
     foreach ($r in $rows) {
         $id = [int]$r.Id
         try {
             if ("$($r.Kind)" -eq 'alerts') {
-                if ($null -eq $alerts) { $alerts = @(Get-EpsReportMailAlerts -ConnectionString $ConnectionString -NowUtc $NowUtc) }
-                $x = Invoke-EpsReportMailAlerts -ConnectionString $ConnectionString -Row $r -Alerts $alerts -Version $Version -NowUtc $NowUtc
+                if ($null -eq $alerts) {
+                    $alerts = @(Get-EpsReportMailAlerts -ConnectionString $ConnectionString -NowUtc $NowUtc -Failed $notRead -PerJob)
+                    foreach ($p in @($notRead.Keys)) { & $Log 'Warning' "alerts & reports: the $p could not be read ($($notRead[$p])) - no resolved and no reminder mail for their alerts in this check" }   # 2.1.138
+                }
+                $x = Invoke-EpsReportMailAlerts -ConnectionString $ConnectionString -Row $r -Alerts $alerts -Version $Version -NowUtc $NowUtc -Failed @($notRead.Keys) -InstallLevel $instLevel
                 Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = $id; s = (ConvertTo-Json -InputObject $x.State -Compress -Depth 4); t = "$($x.Text)".Substring(0, [math]::Min(1000, "$($x.Text)".Length)); n = [int]$x.Sent } `
                     -Query 'UPDATE eps.ReportMail SET State = @s, LastCheckUtc = SYSUTCDATETIME(), LastResult = @t, LastSentUtc = CASE WHEN @n > 0 THEN SYSUTCDATETIME() ELSE LastSentUtc END WHERE Id = @i' | Out-Null
             } else {

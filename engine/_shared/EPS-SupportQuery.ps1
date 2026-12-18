@@ -32,7 +32,7 @@ $script:EpsSupportQueryBaseUrl = 'https://invardia.com'
 # the query pack shipped in the image and its SHA-256 - a BUILD-TIME LITERAL (framework point 10): written by
 # internal/build/Update-EpsSupportQueryPack.ps1, recomputed from the file by tests/Test-EpsSupportQuery.ps1; never computed at run time
 $script:EpsSupportQueryPackRel = 'engine/support-query/eps-support-query-pack.json'
-$script:EpsSupportQueryPackSha256 = '4711daa9ef2115e5b9af5130f8de6642fb6125414a0f8a81a599c38d1a99ee3b'
+$script:EpsSupportQueryPackSha256 = '018f4f154c58c145b00727dda1cf1a3cbd19e6acd45ee2c7699e4d61169ca310'
 $script:EpsSupportQueryViewsRel = 'sql/eps-supportread.sql'
 # the old SUP-02 read path (owner decision 15f4b90b): KEPT until the support query proved itself - a TRUSTED completed journal row
 # (Invardia's plan for 2.1.119: both exist until then), then its job, queue, database role and user are removed
@@ -336,6 +336,18 @@ function Read-EpsSupportQueryInstall {
        ConsentLevel = (& $g 'ConsentLevel'); Audience = (& $g 'SupportAppId').ToLowerInvariant(); ClientId = (& $g 'ReaderClientId').ToLowerInvariant() }
 }
 
+function Test-EpsQueueNotFoundAnswer {
+    # PURE (2.1.140 review B4). A storage queue answer (@{ Status; Headers; Body }) -> $true only when the storage service
+    # said the queue does not exist: HTTP 404 with the error code QueueNotFound (header x-ms-error-code or <Code> in the body)
+    param($Response)
+    if (-not $Response -or [int]"0$($Response.Status)" -ne 404) { return $false }
+    $code = ''
+    $hd = $Response.Headers
+    if ($hd) { foreach ($k in @($hd.Keys)) { if ("$k" -ieq 'x-ms-error-code') { $code = "$(@($hd[$k])[0])" } } }
+    if (-not $code -and "$($Response.Body)" -match '<Code>\s*([A-Za-z]+)\s*</Code>') { $code = $Matches[1] }
+    $code -ceq 'QueueNotFound'
+}
+
 function Receive-EpsSupportQueryMessage {
     # ONE message from the job's own queue, deleted at once (another execution never sees it again). Returns the message text
     # (the signed request as JSON, never base64 - PRIVATE-SUPPORT-READ-1 v4), or $null when there is none. The storage account comes from the job's
@@ -345,7 +357,14 @@ function Receive-EpsSupportQueryMessage {
     $q = Get-EpsJobQueueName $script:EpsSupportQueryJobName
     $base = "https://$StorageAccount.queue.core.windows.net/$q/messages"
     $h = @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://storage.azure.com/')"; 'x-ms-version' = '2021-08-06' }
+    $script:EpsSupportQueryNoQueue = $false
     $r = & $script:EpsHttp 'GET' "$base`?numofmessages=1&visibilitytimeout=300" $h $null
+    # 2.1.140 SUPPORT-NONE-QUEUE-1: at support level none the update job deletes this queue - a run that starts anyway (by hand,
+    # or one the platform started just before the delete) finds no queue: nothing to do, never an error
+    # 2.1.140 review B4: "no queue" ONLY when the storage account itself answered that this queue does not exist (its error
+    # code QueueNotFound, in the x-ms-error-code header or the error body). A wrong account name never gets here (its name
+    # does not resolve - the call throws), and any other 404 / error code still fails the run loudly.
+    if ($r.Status -eq 404 -and (Test-EpsQueueNotFoundAnswer -Response $r)) { $script:EpsSupportQueryNoQueue = $true; return $null }
     if ($r.Status -ge 300) { throw "queue $q`: HTTP $($r.Status)" }
     $x = "$($r.Body)"
     if ($x -notmatch '<MessageId>([^<]+)</MessageId>') { return $null }
@@ -376,8 +395,13 @@ function Invoke-EpsSupportQueryJob {
     param([string]$StorageAccount = $env:EPS_STORAGE_ACCOUNT, [string]$ConnectionString = $env:EPS_SQL_CONNECTION, [AllowNull()][string]$Message,
           [switch]$HasMessage, $Seam, [scriptblock]$Post, [scriptblock]$Token, [scriptblock]$Say = { param($m) Write-Host $m }, [DateTimeOffset]$Now = [DateTimeOffset]::UtcNow,
           [string]$SolutionRoot = $script:EpsSupportQuerySolRoot)
-    if (-not $HasMessage) { $Message = Receive-EpsSupportQueryMessage -StorageAccount $StorageAccount }
-    if ($null -eq $Message) { & $Say 'no message (another execution took it) - nothing to do'; return @{ Outcome = 'none' } }
+    # 2.1.140: $Message is a [string] - the reader's $null (no message / no queue) arrives as '' here, so an empty read is
+    # tested by its text (before, an empty queue went on as an empty request and was refused without a request id)
+    if (-not $HasMessage) { $Message = Receive-EpsSupportQueryMessage -StorageAccount $StorageAccount; if (-not "$Message".Trim()) { $Message = $null } }
+    if ($null -eq $Message -or (-not $HasMessage -and -not "$Message")) {
+        if ($script:EpsSupportQueryNoQueue) { $script:EpsSupportQueryNoQueue = $false; & $Say 'no support query queue (the support level is none) - nothing to do'; return @{ Outcome = 'none'; NoQueue = $true } }
+        & $Say 'no message (another execution took it) - nothing to do'; return @{ Outcome = 'none' }
+    }
     $own = $false
     if (-not $Seam) {
         $tok = Get-EpsManagedIdentityToken -Resource 'https://database.windows.net/'

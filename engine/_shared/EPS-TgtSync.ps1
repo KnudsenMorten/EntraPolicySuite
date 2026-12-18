@@ -15,6 +15,7 @@
 # Dot-source EPS-SqlStore.ps1, EPS-Graph.ps1 and EPS-TgtModel.ps1 first.
 
 Set-StrictMode -Off
+if (-not (Get-Command Get-EpsBreakGlassGroupSql -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'EPS-DeployReady.ps1') }   # 2.1.146: the break-glass groups under every name, the CA number in a name
 
 $script:EpsTgtMemberListMax = 5000          # contract: full member lists in the job only for groups up to this size
 $script:EpsTgtSnapshotHours = 4             # item 39: a "no change" verdict is trusted at most 4 h before a live read
@@ -144,7 +145,7 @@ INSERT INTO eps.TgtRingSet (RingSetId, PackageId, Purpose, Cumulative, Members, 
 '@)
         }
         Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ k = "content $hash"; j = (@{ packages = $c.Packages.Count; definitions = $c.Definitions.Count; ringSets = @($c.RingSets).Count; rows = $n } | ConvertTo-Json -Compress) } -Query @'
-INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (N'engine', N'TargetingContent', @k, N'Import', NULL, @j, N'updater');
+INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source, CommitId) VALUES (N'engine', N'TargetingContent', @k, N'Import', NULL, @j, N'updater', CONVERT(NVARCHAR(64), NEWID()));
 UPDATE eps.TgtSyncState SET LastRunUtc = SYSUTCDATETIME(), Result = 'ok', Reason = @k WHERE Part = 'content';
 IF @@ROWCOUNT = 0 INSERT INTO eps.TgtSyncState (Part, LastRunUtc, Result, Reason) VALUES ('content', SYSUTCDATETIME(), 'ok', @k);
 '@ | Out-Null
@@ -226,13 +227,15 @@ function Invoke-EpsTgtGroupSnapshot {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Content, $RunId, [string[]]$MembersOf, [scriptblock]$Log = { param($l, $m) })
     $groups = @(Read-EpsTgtGroups -ConnectionString $ConnectionString -Content $Content -Log $Log)
     $rows = [System.Collections.Generic.List[object]]::new(); $members = [System.Collections.Generic.List[object]]::new(); $readMembers = [System.Collections.Generic.List[string]]::new()
-    $countFail = 0
+    $countFail = 0; $dropLists = [System.Collections.Generic.List[string]]::new()
+    if ($MembersOf) { $groups = @($groups | Where-Object { $MembersOf -contains "$($_.id)" }) }   # 2.1.146: the other groups keep their row, their counts and their compare
     foreach ($g in $groups) {
         $cnt = $null
         try { $cnt = [int](Invoke-EpsGraph -Path "v1.0/groups/$($g.id)/transitiveMembers/`$count" -Eventual) } catch { $countFail++ }
         $row = ConvertTo-EpsTgtGroupSnapRow -Group $g -Content $Content -MemberCount $cnt
         $rows.Add($row)
         $want = if ($MembersOf) { $MembersOf -contains "$($g.id)" } else { $null -ne $cnt -and $cnt -gt 0 -and $cnt -le $script:EpsTgtMemberListMax }
+        if (-not $MembersOf -and $null -ne $cnt -and $cnt -gt $script:EpsTgtMemberListMax) { $dropLists.Add("$($g.id)") }   # over the limit: no list is read, so an older one goes
         if ($want) {
             try {
                 foreach ($m in @(Invoke-EpsGraph -Path "v1.0/groups/$($g.id)/members?`$select=id,displayName&`$top=999" -All)) {
@@ -260,7 +263,7 @@ WHERE TRY_CONVERT(UNIQUEIDENTIFIER, x.id) IS NOT NULL;
 '@ | Out-Null
         }
         # members: the groups whose list was read are replaced; a group that is gone takes its members with it
-        Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject @($readMembers) -Compress) } -Query 'DELETE m FROM eps.TgtMemberSnap m WHERE m.GroupObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j)) OR NOT EXISTS (SELECT 1 FROM eps.TgtGroupSnap g WHERE g.ObjectId = m.GroupObjectId)' | Out-Null
+        Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject @(@($readMembers) + @($dropLists)) -Compress) } -Query 'DELETE m FROM eps.TgtMemberSnap m WHERE m.GroupObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j)) OR NOT EXISTS (SELECT 1 FROM eps.TgtGroupSnap g WHERE g.ObjectId = m.GroupObjectId)' | Out-Null
         for ($i = 0; $i -lt $members.Count; $i += 2000) {
             $chunk = @($members[$i..([math]::Min($members.Count, $i + 2000) - 1)])
             Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject $chunk -Depth 3 -Compress) } -Query @'
@@ -317,9 +320,9 @@ SELECT @a AS Adopted, @r AS Released;
 }
 
 function Get-EpsTgtBreakGlassIds {
-    # the break-glass group(s) (Entra-CA-BreakGlassAccounts-*, from the snapshot) and accounts (eps.BreakGlassAccount, by UPN)
+    # the break-glass group(s) (by definition and every name, Get-EpsBreakGlassGroupSql, from the snapshot) and accounts (eps.BreakGlassAccount, by UPN)
     param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) })
-    $groups = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT CONVERT(NVARCHAR(40), ObjectId) AS Id FROM eps.TgtGroupSnap WHERE DisplayName LIKE 'Entra-CA-BreakGlassAccounts-%'" | ForEach-Object { "$($_.Id)" })
+    $groups = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT CONVERT(NVARCHAR(40), ObjectId) AS Id FROM eps.TgtGroupSnap WHERE $(Get-EpsBreakGlassGroupSql -ConnectionString $ConnectionString)" | ForEach-Object { "$($_.Id)" })
     $users = [System.Collections.Generic.List[string]]::new()
     # 2.1.128 BG-ID-STORE-1 v2: each id read LIVE (Resolve-EpsBreakGlassAccountLive): an empty id is stored, a 404 clears the
     # stored one, an error leaves it - and no id is used for an account that is not read (never the account read before it).
@@ -346,7 +349,7 @@ function Invoke-EpsTgtCaSnapshot {
     $bg = Get-EpsTgtBreakGlassIds -ConnectionString $ConnectionString -Log $Log
     $rows = [System.Collections.Generic.List[object]]::new(); $links = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $pol) {
-        $rows.Add([ordered]@{ id = "$($p.id)"; nu = [regex]::Match("$($p.displayName)", '\bCA\d{3}\b').Value; n = "$($p.displayName)"; s = "$($p.state)"; gc = ($p.grantControls | ConvertTo-Json -Depth 8 -Compress)
+        $rows.Add([ordered]@{ id = "$($p.id)"; nu = (Get-EpsCaPolicyNumber "$($p.displayName)"); n = "$($p.displayName)"; s = "$($p.state)"; gc = ($p.grantControls | ConvertTo-Json -Depth 8 -Compress)
             as = "$($p.grantControls.authenticationStrength.displayName)"; gd = (Get-EpsTgtCaGuidance -Policy $p); bg = (Test-EpsTgtCaBreakGlass -Policy $p -BreakGlassGroupIds $bg.Groups -BreakGlassUserIds $bg.Users) })
         foreach ($x in @($p.conditions.users.includeGroups)) { if ("$x") { $links.Add([ordered]@{ o = "$x"; t = "$($p.id)"; n = "$($p.displayName)"; r = 'Include' }) } }
         foreach ($x in @($p.conditions.users.excludeGroups)) { if ("$x") { $links.Add([ordered]@{ o = "$x"; t = "$($p.id)"; n = "$($p.displayName)"; r = 'Exclude' }) } }
@@ -820,8 +823,8 @@ WHERE (l.Message LIKE N'users full read (first read)%' OR l.Message LIKE N'users
 SET XACT_ABORT ON; BEGIN TRAN;
 DECLARE @n INT;
 DELETE FROM eps.TgtObjectChange WHERE RunId = @r AND ObjectType = @t; SET @n = @@ROWCOUNT;
-IF @n > 0 INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source)
-VALUES (N'engine', N'TgtObjectChange', CONVERT(NVARCHAR(40), @r), N'Delete', CONCAT(N'{"removed":', @n, N',"objectType":"', @t, N'"}'), N'{"reason":"a first-read baseline counted as changes by 2.1.95 (removed by 2.1.96)"}', N'updater');
+IF @n > 0 INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source, CommitId)
+VALUES (N'engine', N'TgtObjectChange', CONVERT(NVARCHAR(40), @r), N'Delete', CONCAT(N'{"removed":', @n, N',"objectType":"', @t, N'"}'), N'{"reason":"a first-read baseline counted as changes by 2.1.95 (removed by 2.1.96)"}', N'updater', CONVERT(NVARCHAR(64), NEWID()));
 COMMIT;
 SELECT @n;
 '@)
@@ -832,7 +835,7 @@ SELECT @n;
             [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = [long]$s.StopId; w = $note; b = (@{ reason = "$($s.Reason)"; status = 'Open' } | ConvertTo-Json -Compress); a = (@{ status = 'Open'; baselineNote = $note } | ConvertTo-Json -Compress) } -Query @'
 SET XACT_ABORT ON; BEGIN TRAN;
 UPDATE eps.TgtStop SET DetailJson = JSON_MODIFY(CASE WHEN ISJSON(DetailJson) = 1 THEN DetailJson ELSE N'{}' END, '$.baselineNote', @w) WHERE StopId = @i AND ReleasedAtUtc IS NULL;
-INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (N'engine', N'TgtStop', CONVERT(NVARCHAR(40), @i), N'Update', @b, @a, N'updater');
+INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source, CommitId) VALUES (N'engine', N'TgtStop', CONVERT(NVARCHAR(40), @i), N'Update', @b, @a, N'updater', CONVERT(NVARCHAR(64), NEWID()));
 COMMIT;
 '@)
             $stops++
@@ -845,41 +848,66 @@ COMMIT;
 }
 
 # ================================================================================================ expected =====
-function Update-EpsTgtExpectedCounts {
+function Update-EpsTgtExpectedCounts {   # -Only: these group ids
     <# Part 'expected' (item 12 / 39 parity): eps.TgtGroupSnap.ExpectedCount of every managed group = how many synced users /
        devices its definition's EPS filter puts in scope (at the group's pilot stage), one UPDATE per 500 groups. FAIL
        CLOSED: no definition, no filter, a stage that cannot be told, no synced object of the target type or ANY Unavailable
-       answer = NULL (never 0). -> @{ Groups; Counted; Unknown } #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Content, [scriptblock]$Log = { param($l, $m) })
-    $groups = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT CONVERT(NVARCHAR(40), ObjectId) AS Id, DefinitionId, GroupType, MembershipRule FROM eps.TgtGroupSnap WHERE Unmanaged = 0')
+       answer = NULL (never 0). -> @{ Groups; Counted; Unknown }
+       2.1.146 (owner 2026-12-17: "then i can see with green lights when the new goup have the expected members"): also MissingCount (expected,
+       not a member) and ExtraCount (a member, not expected), compared person by person against the member list of the same read. NULL = not
+       known: no expected list, a list not read or too large, another length than the count, or a group inside the group. The groups of one
+       filter are done together, so only one expected list is held at a time. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Content, [string[]]$Only = @(), [scriptblock]$Log = { param($l, $m) })
+    $groups = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT CONVERT(NVARCHAR(40), ObjectId) AS Id, DisplayName, DefinitionId, GroupType, MembershipRule, MemberCount FROM eps.TgtGroupSnap WHERE Unmanaged = 0')
+    $ownR = Get-EpsTgtOwnRules -ConnectionString $ConnectionString   # 2.1.146: a rule a person set here decides who is expected
     $dynRule = @{}; foreach ($g in $groups) { if ("$($g.GroupType)" -eq 'Dynamic' -and $g.DefinitionId) { $dynRule["$($g.DefinitionId)"] = "$($g.MembershipRule)" } }
+    if ($Only.Count) { $groups = @($groups | Where-Object { $Only -contains "$($_.Id)" }) }
     $objs = @{}; $fc = @{}; $memo = @{}; $rows = [System.Collections.Generic.List[object]]::new(); $why = @{}; $na = 0
-    foreach ($g in $groups) {
-        $e = $null
+    $todo = foreach ($g in $groups) {
         $def = if ($g.DefinitionId) { $Content.Definitions["$($g.DefinitionId)"] }
+        # 2.1.96: a widened Pilot group whose live rule is legacy drift is evaluated by that rule as written
+        $basis = if ($def) { Get-EpsTgtGroupScopeBasis -Definition $def -Content $Content -Rule "$($g.MembershipRule)" -TwinRule "$($dynRule["$($g.DefinitionId)"])" }
+        if ($basis) { $basis = Use-EpsTgtOwnRule -Basis $basis -Own $ownR -Name "$($g.DisplayName)" -GroupType "$($g.GroupType)" -LiveRule "$($g.MembershipRule)" -Lifecycle "$($def.lifecycle)" }
+        [pscustomobject]@{ G = $g; Def = $def; Basis = $basis; K = $(if (-not $def) { '' } elseif ($basis.Rule) { "$($def.id)|rule|$($basis.Rule)" } else { "$($def.id)|$($basis.Stage)" }) }
+    }
+    $scopeK = $null; $scopeIds = $null
+    foreach ($td in @($todo | Sort-Object K)) {
+        $g = $td.G; $def = $td.Def; $basis = $td.Basis; $k = $td.K; $e = $null; $mi = $null; $xt = $null
         if ($def) {
-            # 2.1.96: a widened Pilot group whose live rule is legacy drift is evaluated by that rule as written
-            $basis = Get-EpsTgtGroupScopeBasis -Definition $def -Content $Content -Rule "$($g.MembershipRule)" -TwinRule "$($dynRule["$($g.DefinitionId)"])"
             $stage = $basis.Stage
-            $k = if ($basis.Rule) { "$($def.id)|rule|$($basis.Rule)" } else { "$($def.id)|$stage" }
             if (-not $memo.ContainsKey($k)) {
                 foreach ($t in $(switch ("$($def.target)") { 'Device' { @('device') } 'Both' { @('user', 'device') } default { @('user') } })) { if (-not $objs.ContainsKey($t)) { $objs[$t] = @(Get-EpsTgtScopeObjects -ConnectionString $ConnectionString -Type $t) } }
                 $s = Get-EpsTgtInScope -Definition $def -Stage $stage -Objects $objs -Content $Content -FilterCache $fc -Rule "$($basis.Rule)"
                 $memo[$k] = if ($s.Ok) { $s.Ids.Count } else { @{ Why = "$($s.Reason)" } }
+                $scopeK = $k; $scopeIds = $null; if ($s.Ok) { $scopeIds = $s.Ids }   # assigned directly: "= if (...) { set }" unrolls the set (one id = a string, none = $null)
             }
             $e = $memo[$k]
+            if ($e -is [int] -and $scopeK -ceq $k -and $null -ne $scopeIds -and $g.MemberCount -is [int]) {
+                # the list must come from the same read as the count: an older one (its read failed this time) gives no numbers. No member = nothing to read
+                $ml = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = "$($g.Id)" } -Query "DECLARE @t DATETIME2 = (SELECT SeenAtUtc FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)); SELECT COUNT(*) AS N, SUM(CASE WHEN MemberType = N'group' THEN 1 ELSE 0 END) AS Nested, STRING_AGG(LOWER(CONVERT(NVARCHAR(MAX), MemberId)), N',') AS Ids, SUM(CASE WHEN SeenAtUtc < @t THEN 1 ELSE 0 END) AS Older FROM eps.TgtMemberSnap WHERE GroupObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)")[0]
+                if ([int]$g.MemberCount -eq 0) { $ml = @{ N = 0; Nested = 0; Ids = ''; Older = 0 } }
+                if ($ml -and [int]$ml.N -eq [int]$g.MemberCount -and -not [int]$ml.Nested -and -not [int]$ml.Older) {
+                    $both = 0; foreach ($x1 in @("$($ml.Ids)" -split ',' | Where-Object { $_ })) { if ($scopeIds.Contains($x1.ToLowerInvariant())) { $both++ } }
+                    $mi = $scopeIds.Count - $both; $xt = [int]$ml.N - $both
+                }
+            }
             if ($e -is [hashtable]) {
                 # a hand-picked group with no filter expects nobody by attributes: not applicable, not "unknown"
                 if ($e.Why -like 'the definition has no filter*') { $na++ } else { $why[$e.Why] = 1 + [int]$why[$e.Why] }
                 $e = $null
             }
         } else { $why['no definition'] = 1 + [int]$why['no definition'] }
-        $rows.Add([ordered]@{ id = "$($g.Id)"; e = $e })
+        $rows.Add([ordered]@{ id = "$($g.Id)"; e = $e; m = $mi; x = $xt })
     }
+    $hasGap = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT CASE WHEN COL_LENGTH('eps.TgtGroupSnap', 'ExtraCount') IS NULL THEN 0 ELSE 1 END") -eq 1 } catch { $false }
     for ($i = 0; $i -lt $rows.Count; $i += 500) {
         $chunk = @($rows[$i..([math]::Min($rows.Count, $i + 500) - 1)])
+        if (-not $hasGap) {   # the database of the version before (during an update): the counts as before
+            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject $chunk -Depth 3 -Compress) } -Query 'UPDATE g SET ExpectedCount = x.e FROM eps.TgtGroupSnap g JOIN OPENJSON(@j) WITH (id NVARCHAR(40) ''$.id'', e INT ''$.e'') AS x ON g.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, x.id)' | Out-Null
+            continue
+        }
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject $chunk -Depth 3 -Compress) } -Query @'
-UPDATE g SET ExpectedCount = x.e FROM eps.TgtGroupSnap g JOIN OPENJSON(@j) WITH (id NVARCHAR(40) '$.id', e INT '$.e') AS x ON g.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, x.id);
+UPDATE g SET ExpectedCount = x.e, MissingCount = x.m, ExtraCount = x.x FROM eps.TgtGroupSnap g JOIN OPENJSON(@j) WITH (id NVARCHAR(40) '$.id', e INT '$.e', m INT '$.m', x INT '$.x') AS x ON g.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, x.id);
 '@ | Out-Null
     }
     $known = @($rows | Where-Object { $null -ne $_.e }).Count
@@ -1099,6 +1127,7 @@ function Invoke-EpsTgtSyncJob {
         $x = & $part 'members' { $g = Invoke-EpsTgtGroupSnapshot -ConnectionString $ConnectionString -Content $c -RunId $RunId -MembersOf $MembersOf -Log $Log; @{ Reason = "$($g.Members) member(s) of $($g.MembersRead) group(s) refreshed"; Items = $g.Members } }
         # 2.1.110 TGT-USED-IS-MANAGED-1: the rows read again are taken in by their use again
         if ($x) { try { [void](Update-EpsTgtAdoptByUse -ConnectionString $ConnectionString -Log $Log) } catch { & $Log 'Warning' "groups used by a policy: not taken in this run ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
+        if ($x) { try { [void](Update-EpsTgtExpectedCounts -ConnectionString $ConnectionString -Content $c -Only $MembersOf -Log $Log) } catch { & $Log 'Warning' "the expected members were not worked out in this run ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
         $r.Ok = [bool]$x; return $r
     }
     # 2.1.96 (item 2): once, before the delta - a 2.1.95 first read counted as a mass change is cleared by its record
@@ -1144,8 +1173,15 @@ function Invoke-EpsTgtSyncJob {
     # 2.1.128 BG-ID-STORE-1 v2: every run - every enabled Entra break-glass account is read live (one GET each): an empty id is set, a
     # different one corrected, a 404 clears it, an error leaves it; the result per account is recorded for the web app's plan text.
     # Existing installs fill the column with no one acting. Never fails the run
-    if (Get-Command Update-EpsBreakGlassAccountIds -ErrorAction SilentlyContinue) { try { $bgf = Update-EpsBreakGlassAccountIds -ConnectionString $ConnectionString -Log $Log; if ($bgf.Filled -or $bgf.Cleared -or @($bgf.Failed).Count -or @($bgf.Errors).Count -or @($bgf.Reused).Count) { & $Log 'Info' "break-glass account ids: $($bgf.Filled) stored$(if ($bgf.Cleared) { ", $($bgf.Cleared) cleared" })$(if (@($bgf.Reused).Count) { ", $(@($bgf.Reused).Count) whose sign-in name now belongs to another user (the stored account stays; see Tamper Detection)" })$(if (@($bgf.Failed).Count) { ", $(@($bgf.Failed).Count) not found in Entra (check the break-glass accounts in Get Started > Break-glass accounts)" })$(if (@($bgf.Errors).Count) { ", $(@($bgf.Errors).Count) not readable this run (tried again next run)" })" } }
+    if (Get-Command Update-EpsBreakGlassAccountIds -ErrorAction SilentlyContinue) { try { $bgf = Update-EpsBreakGlassAccountIds -ConnectionString $ConnectionString -Log $Log; if ($bgf.Filled -or $bgf.Cleared -or @($bgf.Failed).Count -or @($bgf.Errors).Count -or @($bgf.Reused).Count) { & $Log 'Info' "break-glass account ids: $($bgf.Filled) stored$(if ($bgf.Cleared) { ", $($bgf.Cleared) cleared" })$(if (@($bgf.Reused).Count) { ", $(@($bgf.Reused).Count) whose sign-in name now belongs to another user (the stored account stays; see Tamper Detection)" })$(if (@($bgf.Failed).Count) { ", $(@($bgf.Failed).Count) not found in Entra (check the break-glass accounts in Conditional Access > Set up > Break-glass accounts)" })$(if (@($bgf.Errors).Count) { ", $(@($bgf.Errors).Count) not readable this run (tried again next run)" })" } }
     catch { & $Log 'Warning' "break-glass account ids: not stored this run ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again next run" } }
+    # 2.1.135 D8 (DESIGN §15.1, a security fix): EVERY run (hourly) the Conditional Access policies are read and checked - the
+    # break-glass exclusion on every policy, the changes on the adopted ones (the existing findings and alert mail). Read only; a
+    # failed check is a named finding (Invoke-EpsCaScheduledCheck records and mails it) and this run says PartlyFailed
+    if (Get-Command Invoke-EpsCaScheduledCheck -ErrorAction SilentlyContinue) {
+        $cc = Invoke-EpsCaScheduledCheck -ConnectionString $ConnectionString -By 'TargetingSync' -Version $(if ("$version") { "$version" } else { '2.0.0' }) -Log $Log   # $version: job-entry's
+        if ($cc.Ran -and -not $cc.Ok) { $r.Partial = $true; $r.PartialWhy.Add('Conditional Access check failed') }
+    }
     if ($Snapshot -or $Full -or (& $age 'ca')) {
         $ca = & $part 'ca' { $x = Invoke-EpsTgtCaSnapshot -ConnectionString $ConnectionString -Log $Log; @{ Reason = "$($x.Policies) policies, $($x.Links) group link(s), break-glass missing on $($x.BreakGlassMissing)"; Items = $x.Policies; X = $x } }
         if ($ca) { $r.Policies = $ca.X.Policies }

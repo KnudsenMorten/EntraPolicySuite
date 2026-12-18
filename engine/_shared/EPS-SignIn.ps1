@@ -397,8 +397,13 @@ function Request-EpsSupportSubscriptionGrant {
     $isa = $global:InvardiaSupportState
     if (-not ($isa -is [hashtable]) -or "$($isa.TenantId)".Trim().ToLowerInvariant() -ne "$TenantId".Trim().ToLowerInvariant()) { throw 'Refused: -SupportGrantsSubscription works only inside an Invardia Support session for this tenant (Connect-InvardiaSupport.ps1) - nothing was granted' }
     if (-not (Get-Command Grant-InvardiaSupportInstallSubscription -ErrorAction SilentlyContinue) -or -not (Get-Command Remove-InvardiaSupportInstallSubscription -ErrorAction SilentlyContinue)) { throw 'Refused: this Invardia Support session has no Grant-InvardiaSupportInstallSubscription (Connect-InvardiaSupport.ps1 2026.12.05 or later) - nothing was granted' }
+    # 2.1.138: what this session had BEFORE this run is not this run's to remove; marked before the call, so a grant that was written and
+    # then could not be read back (the helper throws) or a Ctrl+C in it is still removed at the end
+    $before = @($global:InvardiaSupportJitGrants | Where-Object { $_ -and -not $_.removedUtc } | ForEach-Object { "$($_.assignmentId)" })
+    $script:EpsSubGrant = @{ Record = $null; GrantedUtc = [datetime]::UtcNow; Existing = $false; Before = $before }
     $g = Grant-InvardiaSupportInstallSubscription -SubscriptionId "$SubscriptionId" -Reason $Reason
-    $script:EpsSubGrant = @{ Record = $g; GrantedUtc = [datetime]::UtcNow; Existing = [bool]$g.existing }
+    $script:EpsSubGrant.Record = $g; $script:EpsSubGrant.Existing = [bool]$g.existing
+    if ($g.existing -and $before -contains "$($g.assignmentId)") { $script:EpsSubGrant = $null }   # made earlier in this session by someone else: who made it removes it
     $g
 }
 
@@ -407,10 +412,17 @@ function Remove-EpsSupportSubscriptionGrant {
     # helper (read back there; safe twice). Never throws: a removal that failed is said loudly (Invardia's daily Support-app
     # check finds a grant that outlives its run). Returns the line(s) for the console; $script:EpsSubGrantLines keeps the
     # deploy report's part-3 lines.
+    # 2.1.138: only what THIS run made (or adopted) is removed - a grant this session had before it is kept off the helper's list meanwhile;
+    # the customer's own grant is never on that list. Nothing removed = nothing said.
     if (-not $script:EpsSubGrant) { return '' }
-    $out = ''
-    try { [void](Remove-InvardiaSupportInstallSubscription); $out = 'The Support app''s own subscription grant for this run is removed (read back).' }
+    $out = ''; $mine = $script:EpsSubGrant; $hid = @(); $list = $global:InvardiaSupportJitGrants
+    try {
+        if ($list -is [System.Collections.IList] -and -not $list.IsFixedSize -and @($mine.Before).Count) { $hid = @($list | Where-Object { $_ -and -not $_.removedUtc -and @($mine.Before) -contains "$($_.assignmentId)" }); foreach ($h in $hid) { [void]$list.Remove($h) } }
+        $gone = @(Remove-InvardiaSupportInstallSubscription)
+        if ($gone.Count -or ($mine.Record -and -not $mine.Existing)) { $out = 'The Support app''s own subscription grant for this run is removed (read back).' }
+    }
     catch { $out = "WARNING: the Support app's own subscription grant could NOT be removed ($($_.Exception.Message)) - run Remove-InvardiaSupportInstallSubscription in this session now" }
+    finally { foreach ($h in $hid) { [void]$list.Add($h) } }
     $script:EpsSubGrantLines = @(if (Get-Command Get-InvardiaSupportSelfGrantReport -ErrorAction SilentlyContinue) { try { @(Get-InvardiaSupportSelfGrantReport) } catch { } })
     $script:EpsSubGrant = $null
     $out

@@ -40,11 +40,15 @@ function Test-EpsSettingsCatalog {
         if ($k.Split('.')[0] -ne $s.group) { "${k}: the group is not the key's feature ($($s.group))" }
         if ($script:EpsSettingTypes -notcontains $s.type) { "${k}: type '$($s.type)' is unknown" }
         if ($s.role -notin 'Admin', 'SuperAdmin') { "${k}: role must be Admin or SuperAdmin" }
-        foreach ($f in $script:EpsSettingInfoFields) { if (-not "$($s.info.$f)".Trim()) { "${k}: info.$f is missing" } }
+        # 2.1.145: docUrl is the in-app "Read more on invardia.com" link - present only for a key the public catalog publishes
+        # (tools/docs/Export-EpsPublicPack.ps1 refuses a left-out key with one, and a published key without one)
+        foreach ($f in $script:EpsSettingInfoFields) { if ($f -ne 'docUrl' -and -not "$($s.info.$f)".Trim()) { "${k}: info.$f is missing" } }
         if ($s.info.docUrl -and $s.info.docUrl -ne "$($Catalog.docBase)$k/") { "${k}: info.docUrl must be $($Catalog.docBase)$k/" }
         if ($null -eq $s.default) { "${k}: no default" }
         elseif ($s.editable -ne $false) { $d = ConvertTo-EpsSettingValue -Entry $s -Value $s.default; if (-not $d.Ok) { "${k}: the default is not valid ($($d.Error))" } }
         if ($s.type -eq 'enum' -and @($s.values).Count -lt 2) { "${k}: an enum needs at least two values" }
+        # 2.1.141 SETTING-OFF-BAR-1: "offBar": true marks a switch the "Switched off" bar names when it is off - a boolean that is on by default
+        if ($null -ne $s.offBar -and ($s.offBar -isnot [bool] -or ($s.offBar -and ($s.type -ne 'boolean' -or "$($s.default)" -ne 'true')))) { "${k}: offBar is only for a boolean switch that is on by default (true)" }
         if ($s.editable -eq $false -and -not $s.setBy) { "${k}: not editable, but no setBy says where it is set" }
         foreach ($c in @($s.confirm)) {
             if (-not $c) { continue }
@@ -130,7 +134,6 @@ function Get-EpsSettingsView {
         $dflt = $s.default; if (-not $r -and (Get-Command Get-EpsInstallAwareDefault -ErrorAction SilentlyContinue)) { $ia = Get-EpsInstallAwareDefault -ConnectionString $ConnectionString -Name $s.key -Stored $stored; if ($null -ne $ia) { $dflt = $ia } }
         [ordered]@{ key = $s.key; group = $s.group; label = $s.label; type = $s.type; values = $s.values; valueLabels = $s.valueLabels; min = $s.min; max = $s.max; maxLength = $s.maxLength
             maxItems = $s.maxItems; itemHint = $s.itemHint; default = $dflt; role = $s.role; editable = ($s.editable -ne $false); setBy = $s.setBy; pick = $s.pick
-            secretWrite = [bool]$s.secretWrite   # 2.1.104 SECRETS-WRITE: the page offers "Set the value" from this flag (never a key list of its own)
             active = ($s.active -ne $false); confirm = @($s.confirm | Where-Object { $_ }); info = $s.info
             # WRITE-RIGHT-BEFORE-SAVE-1 (2.1.104): the value that writes in the tenant and the permission it needs - the page asks
             # GET /api/settings/<key>/write-right before it saves that value
@@ -147,7 +150,11 @@ function Save-EpsSetting {
     # Returns @{ Saved; Conflict; Before; BeforeSet; After }.
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Entry, [Parameter(Mandatory)][AllowEmptyString()][string]$Value,
           [Parameter(Mandatory)][string]$Actor, [switch]$CheckExpected, $Expected, [string]$Source = 'gui')
-    $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ n = $Entry.key; f = $Entry.group; v = $Value; a = $Actor; chk = [bool]$CheckExpected; exp = $(if ($null -ne $Expected) { "$Expected" }); src = $Source } -Query @'
+    # 2.1.138 CONFIG-1.1 (Invardia's audit): a setting's journal row carries its commit id, approver and undone commit like every other change (the
+    # request's or the commit's context; a writer without one gets a new id), and its real source
+    $jids = if (Get-Command Get-EpsJournalIds -ErrorAction SilentlyContinue) { Get-EpsJournalIds } else { @{ Cols = ', CommitId'; Vals = ", N'$([guid]::NewGuid())'"; Source = 'gui' } }
+    if ($Source -ceq 'gui') { $Source = $jids.Source }
+    $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ n = $Entry.key; f = $Entry.group; v = $Value; a = $Actor; chk = [bool]$CheckExpected; exp = $(if ($null -ne $Expected) { "$Expected" }); src = $Source } -Query (@'
 SET NOCOUNT ON; SET XACT_ABORT ON;
 BEGIN TRAN;
 DECLARE @had BIT = 0, @before NVARCHAR(MAX) = NULL, @conflict BIT = 0;
@@ -156,10 +163,10 @@ IF @chk = 1 AND NOT ((@had = 0 AND @exp IS NULL) OR (@had = 1 AND @exp IS NOT NU
 IF @conflict = 0 AND (@had = 0 OR ISNULL(@before, N'') <> @v COLLATE Latin1_General_BIN2)
 BEGIN
     MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = @a WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, @f, @v, @a);
-    INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source)
+    INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source/*ids: CommitId, ApprovedBy, UndoOf*/)
     VALUES (@a, 'Setting', @n, CASE WHEN @had = 1 THEN 'Update' ELSE 'Create' END,
             CASE WHEN @had = 1 THEN (SELECT @before AS value FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES) END,
-            (SELECT @v AS value FOR JSON PATH, WITHOUT_ARRAY_WRAPPER), @src);
+            (SELECT @v AS value FOR JSON PATH, WITHOUT_ARRAY_WRAPPER), @src/*idv*/);
     COMMIT;
     SELECT CAST(1 AS BIT) AS Saved, @conflict AS Conflict, @had AS BeforeSet, @before AS Before;
 END
@@ -168,7 +175,7 @@ BEGIN
     COMMIT;   -- nothing was written; 2.1.121: COMMIT (not ROLLBACK) so a save inside a signed support change's transaction never ends that transaction
     SELECT CAST(0 AS BIT) AS Saved, @conflict AS Conflict, @had AS BeforeSet, @before AS Before;
 END
-'@)[0]
+'@).Replace('/*ids: CommitId, ApprovedBy, UndoOf*/', $jids.Cols).Replace('/*idv*/', $jids.Vals))[0]
     @{ Saved = [bool]$r.Saved; Conflict = [bool]$r.Conflict; Before = $r.Before; BeforeSet = [bool]$r.BeforeSet; After = $Value }
 }
 

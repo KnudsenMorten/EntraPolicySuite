@@ -14,13 +14,13 @@ $script:EpsOnboardingDefaultsCache = $null
 # missing or cmdlets on how t fix" / "where is the shared mailbox setup in the get started"): each step names its task and,
 # where a person outside the app must act, who does it and with what
 $script:EpsOnboardingSteps = @(
-    [ordered]@{ key = 'rights';    title = 'Tenant and rights';                    what = 'The engine''s Microsoft Graph rights and the Exchange role - a Global Administrator (or Privileged Role Administrator) grants a missing one with Grant-EpsEnginePermissions.ps1 - and the licences the templates need.' }
-    [ordered]@{ key = 'breakglass'; title = 'Break-glass';                        what = 'The emergency accounts every Conditional Access policy excludes, their group, and the principles they must meet. A SuperAdmin adds them to the list and creates a missing account here; a Global Administrator registers their FIDO2 keys in the Microsoft Entra admin center.' }
+    [ordered]@{ key = 'rights';    title = 'Tenant and rights';                    what = 'The engine''s Microsoft Graph rights and the Exchange role - a Global Administrator (or Privileged Role Administrator) grants a missing one with Grant-EpsEnginePermissions.ps1.' }
+    [ordered]@{ key = 'breakglass'; title = 'Break-glass';                        what = 'The emergency accounts every Conditional Access policy excludes, and the principles they must meet. A SuperAdmin adds them to the list and creates a missing account here; a Global Administrator registers their FIDO2 keys in the Microsoft Entra admin center.' }
     [ordered]@{ key = 'auth';      title = 'Authentication methods and strengths'; what = 'The FIDO2 and Windows Hello strengths the templates name (a SuperAdmin creates a missing one here), and the methods the tenant allows (an Authentication Policy Administrator switches one on in the Microsoft Entra admin center).' }
-    [ordered]@{ key = 'method';    title = 'Group targeting method and names';     what = 'How the policies target groups (v1''s three methods), and the group names that follow from it - an Admin chooses it here.' }
-    [ordered]@{ key = 'targets';   title = 'Target groups';                       what = 'Every group the templates name: in the tenant, with members, its dynamic rule as stored. A SuperAdmin creates a missing group here.' }
-    [ordered]@{ key = 'pilots';    title = 'Pilot and exclude groups';            what = 'For the templates of your adopted policies: the pilot and exclude groups. A SuperAdmin creates a missing group here.' }
-    [ordered]@{ key = 'aus';       title = 'Administrative units';                what = 'The administrative units the Conditional Access groups belong in - a SuperAdmin creates them here.' }
+    # 2.1.146 (DESIGN 15.2b): no step checks a group - a deploy or an assignment checks the groups it needs; the rights a module needs show in
+    # that module's Set up ('rights-<module>': read with the others, split in Get-EpsOnboardingOverview)
+    [ordered]@{ key = 'rights-ca'; title = 'Rights for Conditional Access';        what = 'The rights only Conditional Access needs, and the licences its templates need.' }
+    [ordered]@{ key = 'rights-tagging'; title = 'Rights for tagging';              what = 'The rights only tagging needs - a write right only while a mode is Live.' }
     [ordered]@{ key = 'locations'; title = 'Named locations';                     what = 'Denied countries, your trusted locations (your office / NAT IPs - a SuperAdmin adds them here) and the service tags.' }
     [ordered]@{ key = 'tags';      title = 'Tag attributes and rules';            what = 'Which extension attribute holds which tag, the rules, and the AD Connect sync account left out - an Admin sets them on the Tag types, Tagging rules and Settings pages.' }
     [ordered]@{ key = 'mail';      title = 'Mail and alerts';                     what = 'The mailbox the alerts are sent from - a shared mailbox the install creates (or an Exchange admin with Initialize-EpsMailSender.ps1) - and who receives them.' }
@@ -28,6 +28,9 @@ $script:EpsOnboardingSteps = @(
     [ordered]@{ key = 'reports';   title = 'Reports';                             what = 'The identity report''s AD OU patterns - an Admin sets them in Settings > Identity report.' }
     [ordered]@{ key = 'templates'; title = 'Templates that need an input';        what = 'Templates that ship without a value only you can give - you give it when you adopt a policy of the template.' }
 )
+# which module a right belongs to; a right not listed is needed always (Get Started > Tenant and rights). 'intune' and
+# 'reports' have no Set up: shown on Tenant and rights while they are on
+# (the map is data: rightModule in engine/onboarding/defaults.json)
 $script:EpsOnboardingStates = @('ok', 'missing', 'check', 'info', 'unknown')
 
 function Get-EpsOnboardingDefaults {
@@ -191,8 +194,14 @@ function Get-EpsEngineRightsState {
 # 2.1.104 (review leftover (a) of 2.1.103): a tagging switch never set follows the engine's READ-TIME default
 # (Get-EpsInstallAwareDefault, EPS-Scheduler.ps1): a stored <Kind>Tagging.Mode = 'Apply' without an Enabled row = OFF; only
 # where nobody chose Apply is the never-set switch ON (its catalog default). A stored row always means its value; '' = not set.
+# 2.1.143 (security release; framework RIGHTS-1.7 points 1 + 3, the conformance row of 2026-12-15): user tagging WRITES through
+# Exchange only in Mode 'Apply' - in Preview (report-only; a Mode never set = Preview, the catalog default) it writes nothing and
+# reads Exchange only for a mailbox condition (counted below on its own). So tagging is an Exchange reason only when it is on AND in
+# Apply - the same test as the Graph write need (EpsGraphWriteNeedSql). The identity report and a mailbox condition stay reasons:
+# they READ mailbox types through Exchange (Get-Recipient), and the rights list names no narrower read right for that.
 $script:EpsExchangeNeedSql = @'
 SELECT ISNULL(NULLIF((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'UserTagging.Enabled'), N''), CASE WHEN EXISTS (SELECT 1 FROM eps.Setting WHERE Name = 'UserTagging.Mode' AND Value = N'Apply') THEN N'false' ELSE N'true' END) AS UserTagging,
+       ISNULL(NULLIF((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'UserTagging.Mode'), N''), N'Preview') AS UserTaggingMode,
        ISNULL((SELECT MAX(Value) FROM eps.Setting WHERE Name = 'IdentityReport.Enabled'), N'true') AS IdentityReport,
        (SELECT COUNT(*) FROM eps.UserTagRuleCondition WHERE ConditionType LIKE 'Mailbox[_]%') AS MailboxConditions
 '@
@@ -204,10 +213,15 @@ function Get-EpsExchangeNeed {
     if ($null -eq $Row) { return @{ Known = $false; Needed = $false; Why = 'the settings could not be read' } }
     $g = { param($n) if ($Row -is [System.Collections.IDictionary]) { $Row[$n] } else { $p = $Row.PSObject.Properties[$n]; if ($p) { $p.Value } } }
     $why = @()
-    if ("$(& $g 'UserTagging')".Trim() -eq 'true') { $why += 'user tagging is on' }
-    if ("$(& $g 'IdentityReport')".Trim() -eq 'true') { $why += 'the identity report is on' }
+    # 2.1.143 (RIGHTS-1.7 points 1 + 3): tagging counts only when it is on AND in Apply (it writes); a Mode not given = Preview
+    $tagOn = "$(& $g 'UserTagging')".Trim() -eq 'true'
+    $tagApply = "$(& $g 'UserTaggingMode')".Trim() -eq 'Apply'
+    # Invardia ruling 2026-12-16 (RIGHTS-1.7 (c)): the identity report is core and on by default - its Exchange read is an allowed
+    # reason, named as ITS reason first (the words match eps-rights.json's condition), so nobody reads it as a Preview tagging reason
+    if ("$(& $g 'IdentityReport')".Trim() -eq 'true') { $why += 'the identity report reads mailbox types' }
+    if ($tagOn -and $tagApply) { $why += 'user tagging is on in Apply mode (it writes tags through Exchange)' }
     $mc = 0; [void][int]::TryParse("$(& $g 'MailboxConditions')", [ref]$mc)
-    if ($mc -gt 0) { $why += "$mc rule condition(s) read mailbox types" }
+    if ($mc -gt 0) { $why += "$mc mailbox rule condition(s) read mailbox types" }
     @{ Known = $true; Needed = [bool]$why.Count; Why = $(if ($why.Count) { $why -join ', ' } else { 'no feature that uses Exchange is on' }) }
 }
 
@@ -300,7 +314,7 @@ function Get-EpsWriteRightRefusalText {
     # PURE. The one reason the GUI, the click and the engine all give for a refused save
     param([Parameter(Mandatory)][string]$Label, [Parameter(Mandatory)][string]$Value, [Parameter(Mandatory)][string]$Right, [string]$What, [string]$Source)
     $from = if ($Source -eq 'live') { 'read now' } else { 'as the last check on Get Started found' }
-    "Not saved: $Label = $Value needs the Microsoft Graph permission $Right$(if ($What) { " ($What)" }), and Entra Policy Suite does not hold it ($from). Grant it first - a Global Administrator runs Grant-EpsEnginePermissions -GraphPermission $Right (Get Started > Tenant and rights) - then check the rights again on Get Started and save."
+    "Not saved: $Label = $Value needs the Microsoft Graph permission $Right$(if ($What) { " ($What)" }), and Entra Policy Suite does not hold it ($from). Grant it first - a Global Administrator runs Grant-EpsEnginePermissions -GraphPermission $Right (Tagging > Set up) - then check the rights again there and save."
 }
 
 function Get-EpsSettingWriteRightCheck {
@@ -313,7 +327,7 @@ function Get-EpsSettingWriteRightCheck {
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Key, [AllowNull()][AllowEmptyString()][string]$Value, [switch]$Live, [string]$TenantId = '')
     $w = Get-EpsSettingWriteRight -Key $Key -Value $Value
-    $o = [ordered]@{ needed = [bool]$w; key = $Key; value = "$Value"; right = ''; what = ''; state = 'n/a'; source = 'none'; checkedAtUtc = $null; refused = $false; reason = ''; grant = $null; link = '#start/rights' }
+    $o = [ordered]@{ needed = [bool]$w; key = $Key; value = "$Value"; right = ''; what = ''; state = 'n/a'; source = 'none'; checkedAtUtc = $null; refused = $false; reason = ''; grant = $null; link = '#setup/tagging/rights-tagging' }
     if (-not $w) { return $o }
     $o.right = $w.Right; $o.what = $w.What
     $lv = $null
@@ -470,7 +484,7 @@ function Get-EpsSetupSteps {
     $kvAt = if ($KeyVault -and $KeyVault.checkedUtc -is [datetime]) { ([datetime]$KeyVault.checkedUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } elseif ($KeyVault -and "$($KeyVault.checkedUtc)" -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') { "$($KeyVault.checkedUtc)" } else { $at }
     $kvP = if ($KeyVault -and "$($KeyVault.purge)" -in 'ok', 'missing') { "$($KeyVault.purge)" } else { 'unknown' }
     $out.Add([ordered]@{ key = 'keyvault-purge-protection'; title = 'The installation''s Key Vault has purge protection on'; state = $kvP; since = '2.1.2'; how = 'updater'; checkedAt = $kvAt
-        detail = $(switch ($kvP) { 'ok' { 'read back by the update job' } 'missing' { 'purge protection is off: one install run sets it (it cannot be turned off again once on)' } default { 'not read yet: the next update run reads it' } }) })
+        detail = $(if ($KeyVault -and "$($KeyVault.note)") { "$($KeyVault.note); " }) + $(switch ($kvP) { 'ok' { 'read back by the update job' } 'missing' { 'purge protection is off: one install run sets it (it cannot be turned off again once on)' } default { 'not read yet: the next update run reads it' } }) })
     $kvS = if ($KeyVault -and "$($KeyVault.secrets)" -in 'ok', 'missing') { "$($KeyVault.secrets)" } else { 'unknown' }
     $out.Add([ordered]@{ key = 'keyvault-secrets-only'; title = 'Every secret the product uses is in Key Vault (none in app settings or job definitions)'; state = $kvS; since = '2.1.2'; how = 'updater'; checkedAt = $kvAt
         detail = $(switch ($kvS) { 'ok' { "0 secrets outside Key Vault in $([int]$KeyVault.resources) job(s) / app(s)" } 'missing' { "$([int]$KeyVault.plain) secret(s) outside Key Vault in the job / app definitions - move them to Key Vault references" } default { 'not read yet: the next update run reads it' } }) })
@@ -567,30 +581,6 @@ function Invoke-EpsOnboardingCheck {
     $set = { param($n, $def = '') try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $n -Default $def)".Trim() } catch { $def } }
     $sql = { param($q, $p = @{}) @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters $p -Query $q) }
     $ctx = Get-EpsCaStoredContext -ConnectionString $ConnectionString
-    $method = $ctx.Method
-    $groupInfo = @{}   # name -> @{ Found; Id; Rule; Members; Error }
-    $lookupGroups = {
-        param([string[]]$Names)
-        $want = @($Names | Where-Object { $_ -and -not $groupInfo.ContainsKey($_) } | Select-Object -Unique)
-        # 2.1.114: the name reads (15 names each) and the member counts go in $batch calls of 20 (Invoke-EpsOnboardingGraphBatch)
-        $chunks = @(for ($i = 0; $i -lt $want.Count; $i += 15) { , @($want[$i..([Math]::Min($i + 14, $want.Count - 1))]) })
-        $rs = @(Invoke-EpsOnboardingGraphBatch -All -Paths @(foreach ($chunk in $chunks) { "v1.0/groups?`$filter=displayName in ($((@($chunk) | ForEach-Object { "'$($_.Replace("'", "''"))'" }) -join ','))&`$select=id,displayName,membershipRule,membershipRuleProcessingState,groupTypes" }))
-        for ($c0 = 0; $c0 -lt $chunks.Count; $c0++) {
-            $r = $rs[$c0]
-            foreach ($n in $chunks[$c0]) {
-                if (-not $r.Ok) { $groupInfo[$n] = @{ Found = $null; Error = $r.Error }; continue }
-                $hit = @($r.Value | Where-Object { "$($_.displayName)" -ceq $n })
-                $groupInfo[$n] = if ($hit.Count -eq 1) { @{ Found = $true; Id = "$($hit[0].id)"; Rule = "$($hit[0].membershipRule)"; Dynamic = (@($hit[0].groupTypes) -contains 'DynamicMembership'); Paused = ("$($hit[0].membershipRuleProcessingState)" -eq 'Paused') } } elseif ($hit.Count -gt 1) { @{ Found = $false; Error = "$($hit.Count) groups have this name" } } else { @{ Found = $false } }
-            }
-        }
-        # the member count as JSON (@odata.count; a $batch answers JSON) - no count in the answer = not read, never 0
-        $found = @($want | Where-Object { $groupInfo[$_].Found })
-        $cs0 = @(Invoke-EpsOnboardingGraphBatch -Eventual -Paths @(foreach ($n in $found) { "v1.0/groups/$($groupInfo[$n].Id)/members?`$count=true&`$top=1&`$select=id" }))
-        for ($c0 = 0; $c0 -lt $found.Count; $c0++) {
-            $c = $cs0[$c0]; $cv = if ($c.Ok -and $c.Value) { $c.Value.'@odata.count' }
-            $groupInfo[$found[$c0]].Members = if ($null -ne $cv -and "$cv" -match '^\d+$') { [int]"$cv" } else { $null }
-        }
-    }
 
     # 1 rights
     $rights = Get-EpsEngineRightsState
@@ -622,9 +612,23 @@ function Invoke-EpsOnboardingCheck {
         # lower-case UPN (the Create / preview flows key on it); the TITLE shows the account as Entra spells it, so the heading
         # names the same account the break-glass list shows - never what looks like a second user
         $u = Invoke-EpsOnboardingGraph -Path "v1.0/users/$([uri]::EscapeDataString($a.Upn))?`$select=id,userPrincipalName,accountEnabled,onPremisesSyncEnabled,passwordPolicies"
+        if (-not $u.Ok -and $u.Error -match '404|not ?found|Request_ResourceNotFound' -and (Get-Command Get-EpsBreakGlassAliveNow -ErrorAction SilentlyContinue)) {
+            # 2.1.147 BG-GONE-1: an account Entra Policy Suite knew (its stored or last known id) was deleted or renamed - restored or taken off
+            # the list, never created again
+            $bid = "$($a.Id)"; if (-not $bid) { try { $le = (Get-EpsBreakGlassReuseState -ConnectionString $ConnectionString)[(Get-EpsBreakGlassUpnKey "$($a.Upn)")]; if ($le) { $bid = "$($le.last)" } } catch { } }
+            if ($bid) {
+                $al = Get-EpsBreakGlassAliveNow -UserPrincipalName "$($a.Upn)" -ObjectId $bid
+                $dt = switch ($al.State) {
+                    'deleted' { if (-not $al.Confirmed) { 'not found in Entra, with no record among its deleted users - look in Entra; if it is gone, take it off the list and add a new one' } else { 'deleted in Entra - restore it (Users > Deleted users, within 30 days of the deletion) or take it off the list' } }
+                    'unknown' { 'not found under this name just now, and Entra did not say why - check the tenant again' }
+                    default   { 'it has another sign-in name in Entra now - take it off the list and add it under its new name' }
+                }
+                & $add 'breakglass' "account:$($a.Upn)" $a.Upn $(if ($al.State -eq 'unknown') { 'unknown' } else { 'check' }) $dt; continue
+            }
+        }
         if (-not $u.Ok) { & $add 'breakglass' "account:$($a.Upn)" $a.Upn $(if ($u.Error -match '404|not ?found|Request_ResourceNotFound') { 'missing' } else { 'unknown' }) $(if ($u.Error -match '404|not ?found|Request_ResourceNotFound') { 'not in the tenant' } else { $u.Error }); continue }
         $v = $u.Value; $why = [System.Collections.Generic.List[string]]::new()
-        if (-not $v.accountEnabled) { $why.Add('disabled') }
+        if (-not $v.accountEnabled) { $why.Add('disabled - enable it, or take it off the list') }
         if ($v.onPremisesSyncEnabled -eq $true) { $why.Add('synced from AD (must be cloud-only)') }
         $pwNote = $null
         if ("$($v.passwordPolicies)" -notmatch 'DisablePasswordExpiration') {
@@ -662,10 +666,6 @@ function Invoke-EpsOnboardingCheck {
         $shown = if ("$($v.userPrincipalName)" -and "$($v.userPrincipalName)" -ieq "$($a.Upn)") { "$($v.userPrincipalName)" } else { "$($a.Upn)" }
         & $add 'breakglass' "account:$("$($a.Upn)".ToLowerInvariant())" "$shown ($($a.Method))" $(if ($why.Count) { 'check' } else { 'ok' }) $(if ($why.Count) { $why -join '; ' } elseif ($pwNote) { "enabled, cloud-only, Global Administrator; $pwNote" } else { 'enabled, cloud-only, password never expires, Global Administrator' })
     }
-    $bgRole = $cat.breakGlassGroupRole
-    $bgNames = @(Get-EpsCaRoleGroupNames -Role $bgRole -Ctx @{ Method = 'Dynamic_Using_Tags'; TargetGroups = $ctx.TargetGroups } -Catalog $cat)
-    & $lookupGroups $bgNames
-    foreach ($n in $bgNames) { $gi = $groupInfo[$n]; & $add 'breakglass' "group:$n" "Break-glass group $n" $(if ($gi.Found) { if ($gi.Members -ge 1) { 'ok' } else { 'check' } } elseif ($null -eq $gi.Found) { 'unknown' } else { 'missing' }) $(if ($gi.Found) { "in the tenant, $($gi.Members) member(s); every template excludes it" } elseif ($gi.Error) { $gi.Error } else { 'not in the tenant - every template excludes it' }) }
     # BREAKGLASS-FIX-1 (owner 2026-12-07: "ca096-099 should not have bga exclusions - othe must"): CA095-CA099 are aimed at
     # the break-glass accounts. A correctly built one is exempt (its review ok), so it is never missing; one whose review says LOCK-OUT stays listed (2.1.102 review A: never a false green - GUARD-1.6). One that DOES leave them out is
     # its own finding (notexcluded), fixed by the same plan / confirm flow
@@ -685,19 +685,19 @@ function Invoke-EpsOnboardingCheck {
         if (-not $name) { $name = "$($cat.authStrengthDefaults[$k])" }
         if (-not $sp.Ok) { & $add 'auth' "strength:$k" "Authentication strength $name" 'unknown' $sp.Error; continue }
         $hit = @($sp.Value | Where-Object { "$($_.displayName)" -eq $name })[0]
-        if (-not $hit) { & $add 'auth' "strength:$k" "Authentication strength $name" 'missing' "not in the tenant - the templates that require it ($k) cannot be met. v1 created it: $(@($def.allowedCombinations) -join ' + ')"; continue }
+        if (-not $hit) { & $add 'auth' "strength:$k" "Authentication strength $name" 'missing' "not in the tenant - the templates that require it ($k) cannot be met. It will allow $(@($def.allowedCombinations) -join ' + ')"; continue }
         $why = [System.Collections.Generic.List[string]]::new()
         $have = @($hit.allowedCombinations | ForEach-Object { "$_" } | Sort-Object); $want = @($def.allowedCombinations | Sort-Object)
-        if (($have -join ',') -ne ($want -join ',')) { $why.Add("allows $($have -join ' + '), v1 set $($want -join ' + ')") }
+        if (($have -join ',') -ne ($want -join ',')) { $why.Add("allows $($have -join ' + '), the templates expect $($want -join ' + ')") }
         if ($def.fido2AllowedAAGUIDs) {
             $cc = Invoke-EpsOnboardingGraph -Path "v1.0/policies/authenticationStrengthPolicies/$($hit.id)/combinationConfigurations" -All
             if ($cc.Ok) {
                 $ag = @($cc.Value | ForEach-Object { @($_.allowedAAGUIDs) } | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object -Unique)
                 $miss = @($def.fido2AllowedAAGUIDs | Where-Object { $ag -notcontains $_ })
-                if (-not $ag.Count) { $why.Add('allows every FIDO2 key model (v1 allowed 11 named models)') } elseif ($miss.Count) { $why.Add("$($miss.Count) of v1's 11 key models are not allowed") }
+                if (-not $ag.Count) { $why.Add('allows every FIDO2 key model (the recommended strength allows 11 named models)') } elseif ($miss.Count) { $why.Add("$($miss.Count) of the 11 recommended key models are not allowed") }
             }
         }
-        & $add 'auth' "strength:$k" "Authentication strength $name" $(if ($why.Count) { 'check' } else { 'ok' }) $(if ($why.Count) { $why -join '; ' } else { "in the tenant, as v1 set it ($(@($def.allowedCombinations) -join ' + '))" })
+        & $add 'auth' "strength:$k" "Authentication strength $name" $(if ($why.Count) { 'check' } else { 'ok' }) $(if ($why.Count) { $why -join '; ' } else { "in the tenant ($(@($def.allowedCombinations) -join ' + '))" })
     }
     $mp = Invoke-EpsOnboardingGraph -Path 'v1.0/policies/authenticationMethodsPolicy'
     if ($mp.Ok) {
@@ -706,69 +706,6 @@ function Invoke-EpsOnboardingCheck {
             & $add 'auth' "method:$m" "Authentication method $m" $(if ("$($c.state)" -eq 'enabled') { 'ok' } else { 'missing' }) $(if ("$($c.state)" -eq 'enabled') { 'switched on in the tenant' } else { 'switched off in the tenant''s authentication methods policy - the identities tagged for it cannot use it' })
         }
     } else { & $add 'auth' 'methods' 'Authentication methods policy' 'unknown' $mp.Error }
-    $ssprNames = @(Get-EpsCaRoleGroupNames -Role 'SSPR_All' -Ctx @{ Method = 'Dynamic_Using_Tags'; TargetGroups = $ctx.TargetGroups } -Catalog $cat)
-    & $lookupGroups $ssprNames
-    foreach ($n in $ssprNames) { $gi = $groupInfo[$n]; & $add 'auth' "group:$n" "Registration group $n" $(if ($gi.Found) { 'ok' } elseif ($null -eq $gi.Found) { 'unknown' } else { 'missing' }) $(if ($gi.Found) { "in the tenant, $($gi.Members) member(s)" } elseif ($gi.Error) { $gi.Error } else { 'not in the tenant (v1 created it for the MFA / SSPR registration)' }) }
-
-    # 4 targeting method and names
-    $raw = & $set 'CA.GroupTargetingMethod'
-    & $add 'method' 'method' 'Group targeting method' $(if ($method) { 'ok' } else { 'missing' }) $(if ($method) { "$method$(if ($raw -ne $method) { " (set as '$raw')" })" } else { 'not set - choose one of v1''s three methods; the pilot and target group names follow from it' })
-    $t200 = $cat.ById['CA200']
-    if ($t200) {
-        $ex = @(foreach ($m in @($cat.groupTargetingMethods)) { "$m -> pilot $(@($t200.groups.pilot[$m])[0])" }) -join '; '
-        & $add 'method' 'names' 'The group names (v1''s convention, fixed)' 'info' "for example CA200: $ex; exclude $($t200.groups.exclude)"
-    }
-
-    # 5 target groups
-    $roles = @($cat.groupRoles.Keys | Where-Object { $_ -notlike 'BreakGlassAccounts*' -and $_ -ne 'SSPR_All' } | Sort-Object)
-    if (-not $method) { & $add 'targets' 'method' 'Target groups' 'unknown' 'set the group targeting method first: it decides which names are checked' }
-    else {
-        $names = @(foreach ($r in $roles) { @(Get-EpsCaRoleGroupNames -Role $r -Ctx @{ Method = $method; TargetGroups = $ctx.TargetGroups } -Catalog $cat) })
-        & $lookupGroups $names
-        $stored = @{}; foreach ($t in @(& $sql 'SELECT DisplayName, GroupQuery FROM eps.TargetGroup')) { $stored["$($t.DisplayName)"] = "$($t.GroupQuery)" }
-        $miss = 0; $empty = 0
-        foreach ($n in ($names | Select-Object -Unique)) {
-            $gi = $groupInfo[$n]
-            # 2.1.114 (owner 2026-12-09 "what is the problem"): an EXISTING group with no members is fine - EPS does not stop on
-            # an empty group (v1 did), and many template groups (test users, service accounts) are empty in a tenant. 'check'
-            # only for what an admin must act on: a paused dynamic rule, a rule that differs from the stored one
-            $st = if ($null -eq $gi.Found) { 'unknown' } elseif (-not $gi.Found) { 'missing' } else { 'ok' }
-            $why = if ($null -eq $gi.Found) { $gi.Error } elseif (-not $gi.Found) { $(if ($gi.Error) { $gi.Error } else { 'not in the tenant (v1 created it)' }) } elseif ($gi.Members -eq 0 -and $null -ne $gi.Members) { $script:EpsOnboardingEmptyText } else { "$($gi.Members) member(s)" }
-            if ($gi.Found -and $gi.Dynamic -and $gi.Paused) { $st = 'check'; $why += '; its dynamic rule is paused - nobody is added or removed: resume its processing in the Microsoft Entra admin center' }
-            if ($gi.Found -and $gi.Dynamic -and $stored[$n] -and (($stored[$n] -replace '\s+', ' ').Trim() -ne ($gi.Rule -replace '\s+', ' ').Trim())) { $st = 'check'; $why += '; its rule differs from the one stored (v1''s)' }
-            if ($st -eq 'missing') { $miss++ } elseif ($st -eq 'check') { $empty++ }
-            & $add 'targets' "group:$n" $n $st $why
-        }
-    }
-
-    # 6 pilot and exclude groups of the adopted policies' templates
-    $tids = @(& $sql "SELECT DISTINCT TemplateId FROM eps.CaAdoption WHERE Status = 'Adopted' AND TemplateId IS NOT NULL" | ForEach-Object { "$($_.TemplateId)" })
-    if (-not $tids.Count) { & $add 'pilots' 'none' 'Pilot and exclude groups' 'info' 'no adopted policy yet: adopt your policies on the Conditional Access page, then their groups are checked here' }
-    elseif (-not $method) { & $add 'pilots' 'method' 'Pilot and exclude groups' 'unknown' 'set the group targeting method first' }
-    else {
-        $want = [ordered]@{}; $pilotOf = @{}
-        foreach ($id in $tids) { $t = $cat.ById[$id]; if (-not $t) { continue }; foreach ($n in @($t.groups.pilot[$method])) { $want[$n] = "pilot ($id)"; if (-not $pilotOf[$n]) { $pilotOf[$n] = @() }; $pilotOf[$n] += $id }; if ($t.groups.exclude) { $want["$($t.groups.exclude)"] = "exclude ($id)" } }
-        # 2.1.114: an empty pilot group is 'check' only while an adopted policy of its template is On (it then applies to
-        # nobody); otherwise empty is fine (owner 2026-12-09 "what is the problem")
-        $onTids = @(& $sql "SELECT DISTINCT a.TemplateId FROM eps.CaAdoption a JOIN eps.CaPolicy p ON p.PolicyId = a.PolicyId WHERE a.Status = 'Adopted' AND a.TemplateId IS NOT NULL AND p.State = 'enabled'" | ForEach-Object { "$($_.TemplateId)" })
-        & $lookupGroups @($want.Keys)
-        foreach ($n in $want.Keys) {
-            $gi = $groupInfo[$n]
-            $empty = $gi.Found -and $null -ne $gi.Members -and $gi.Members -eq 0
-            $onP = @(@($pilotOf[$n]) | Where-Object { $_ -and $onTids -contains $_ })
-            & $add 'pilots' "group:$n" $n $(if ($null -eq $gi.Found) { 'unknown' } elseif (-not $gi.Found) { 'missing' } elseif ($empty -and $onP.Count) { 'check' } else { 'ok' }) $(if ($null -eq $gi.Found) { $gi.Error } elseif (-not $gi.Found) { "$($want[$n]) - not in the tenant (v1 created it)" } elseif ($empty -and $onP.Count) { "$($want[$n]) - empty while the policy of $($onP -join ', ') is On: it applies to nobody yet - add the pilot users; $($d.pilotGroupSizes)" } else { "$($want[$n]) - $(if ($empty) { $script:EpsOnboardingEmptyText } else { "$($gi.Members) member(s)" })$(if ($want[$n] -like 'pilot*') { "; $($d.pilotGroupSizes)" })" })
-        }
-    }
-
-    # 7 administrative units
-    $aus = @(& $sql 'SELECT DisplayName, Purpose FROM eps.AdminUnit')
-    $au = Invoke-EpsOnboardingGraph -Path 'v1.0/directory/administrativeUnits?$select=id,displayName' -All
-    if (-not $aus.Count) { & $add 'aus' 'none' 'Administrative units' 'info' 'none configured (v1 used three: target, pilot and exclude groups)' }
-    foreach ($x in $aus) {
-        $n = "$($x.DisplayName)"
-        & $add 'aus' "au:$n" "$n ($($x.Purpose))" $(if (-not $au.Ok) { 'unknown' } elseif (@($au.Value | Where-Object { "$($_.displayName)" -eq $n }).Count) { 'ok' } else { 'missing' }) $(if (-not $au.Ok) { "cannot be read yet ($(if ($au.Denied) { 'the engine needs AdministrativeUnit.ReadWrite.All - grant it with Grant-EpsEnginePermissions -GraphPermission AdministrativeUnit.ReadWrite.All' } else { $au.Error }))" } elseif (@($au.Value | Where-Object { "$($_.displayName)" -eq $n }).Count) { 'in the tenant' } else { 'not in the tenant (v1 created it)' })
-    }
-
     # 8 named locations
     # inline GET (Test-EpsNoCaWrite: a Conditional Access URL stands only as the -Path of an Invoke-EpsGraph read)
     $nl = try { @{ Ok = $true; Value = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All) } } catch { @{ Ok = $false; Error = (("$($_.Exception.Message)" -split '->')[-1]).Trim() } }
@@ -776,26 +713,26 @@ function Invoke-EpsOnboardingCheck {
     if (-not $nl.Ok) { & $add 'locations' 'read' 'Named locations' 'unknown' $nl.Error }
     else {
         $den = @($nl.Value | Where-Object { "$($_.displayName)" -eq $dn })[0]
-        if (-not $den) { & $add 'locations' 'denied' "Denied countries ($dn)" 'missing' "not in the tenant - CA001 blocks sign-ins from it. v1 created it with $(@($d.deniedCountries.countries) -join ', ') and unknown countries" }
+        if (-not $den) { & $add 'locations' 'denied' "Denied countries ($dn)" 'missing' "not in the tenant - CA001 blocks sign-ins from it. It starts with $(@($d.deniedCountries.countries) -join ', ') and unknown countries" }
         else {
             $have = @($den.countriesAndRegions | ForEach-Object { "$_" } | Sort-Object)
             $extra = @($d.deniedCountries.countries | Where-Object { $have -notcontains $_ })
-            & $add 'locations' 'denied' "Denied countries ($dn)" $(if ($extra.Count) { 'check' } else { 'ok' }) "$($have.Count) countries$(if ($extra.Count) { "; not in it from v1's list: $($extra -join ', ')" })$(if ($den.includeUnknownCountriesAndRegions) { '; unknown countries included' })"
+            & $add 'locations' 'denied' "Denied countries ($dn)" $(if ($extra.Count) { 'check' } else { 'ok' }) "$($have.Count) countries$(if ($extra.Count) { "; not in it from the standard list: $($extra -join ', ')" })$(if ($den.includeUnknownCountriesAndRegions) { '; unknown countries included' })"
         }
         $trusted = @($nl.Value | Where-Object { "$($_.'@odata.type')" -match 'ipNamedLocation' -and $_.isTrusted })
-        & $add 'locations' 'trusted' 'Trusted locations (office IPs)' $(if ($trusted.Count) { 'ok' } else { 'missing' }) $(if ($trusted.Count) { "$($trusted.Count): $(@($trusted | ForEach-Object displayName) -join ', ')" } else { 'none - about 90 template conditions use "all trusted locations"; v1 never made one, you add your office / NAT IPs' })
+        & $add 'locations' 'trusted' 'Trusted locations (office IPs)' $(if ($trusted.Count) { 'ok' } else { 'missing' }) $(if ($trusted.Count) { "$($trusted.Count): $(@($trusted | ForEach-Object displayName) -join ', ')" } else { 'none - about 90 template conditions use "all trusted locations": add your office / NAT IPs' })
     }
     $tags = @(& $sql 'SELECT Tag FROM eps.ServiceTagLocation WHERE Enabled = 1')
-    & $add 'locations' 'servicetags' 'Azure service tags as named locations' 'info' $(if ($tags.Count) { "$($tags.Count) tag(s): $(@($tags | ForEach-Object Tag) -join ', ') - $(if ((& $set 'NamedLocations.Enabled' 'false') -eq 'true') { 'the named-locations job keeps them daily (switched on)' } else { 'the named-locations job keeps them once NamedLocations.Enabled is on (it is off) - then switch v1''s job off' })" } else { 'none' })
+    & $add 'locations' 'servicetags' 'Azure service tags as named locations' 'info' $(if ($tags.Count) { "$($tags.Count) tag(s): $(@($tags | ForEach-Object Tag) -join ', ') - $(if ((& $set 'NamedLocations.Enabled' 'false') -eq 'true') { 'the named-locations job keeps them daily (switched on)' } else { 'the named-locations job keeps them once NamedLocations.Enabled is on (it is off)' })" } else { 'none' })
 
     # 9 tag attributes and rules
     foreach ($t in @(& $sql "SELECT Name, ObjectType, Attribute, Enabled FROM eps.TagType ORDER BY ObjectType, Name")) {
         & $add 'tags' "tagtype:$($t.ObjectType):$($t.Name)" "$($t.ObjectType) tag $($t.Name)" $(if ($t.Attribute -and $t.Attribute -isnot [DBNull]) { 'ok' } else { 'missing' }) $(if ($t.Attribute -and $t.Attribute -isnot [DBNull]) { "in $($t.Attribute)$(if (-not $t.Enabled) { ' (switched off)' })" } else { 'no attribute set' })
     }
     $ur = @(& $sql 'SELECT COUNT(*) AS n FROM eps.UserTagRule WHERE Enabled = 1')[0].n; $dr = @(& $sql 'SELECT COUNT(*) AS n FROM eps.DeviceTagRule WHERE Enabled = 1')[0].n
-    & $add 'tags' 'rules' 'Tag rules' $(if ([int]$ur -gt 0) { 'ok' } else { 'missing' }) "$ur user rule(s), $dr device rule(s) switched on$(if ([int]$ur -eq 0) { ' - import your v1 rule files or add rules on the Tagging Rules page' })"
+    & $add 'tags' 'rules' 'Tag rules' $(if ([int]$ur -gt 0) { 'ok' } else { 'missing' }) "$ur user rule(s), $dr device rule(s) switched on$(if ([int]$ur -eq 0) { ' - add rules on the Tagging Rules page' })"
     $exo = & $set 'UserTagging.ExcludeObjects' '[]'
-    & $add 'tags' 'syncaccount' 'The AD Connect sync account is left out of tagging' $(if ($exo -match [regex]::Escape($d.syncAccountName) -or $exo -match '(?i)Sync_') { 'ok' } else { 'check' }) $(if ($exo -match [regex]::Escape($d.syncAccountName) -or $exo -match '(?i)Sync_') { 'left out (UserTagging.ExcludeObjects)' } else { "v1 skipped '$($d.syncAccountName)' - add it to UserTagging.ExcludeObjects" })
+    & $add 'tags' 'syncaccount' 'The AD Connect sync account is left out of tagging' $(if ($exo -match [regex]::Escape($d.syncAccountName) -or $exo -match '(?i)Sync_') { 'ok' } else { 'check' }) $(if ($exo -match [regex]::Escape($d.syncAccountName) -or $exo -match '(?i)Sync_') { 'left out (UserTagging.ExcludeObjects)' } else { "'$($d.syncAccountName)' is not left out - add it to UserTagging.ExcludeObjects" })
 
     # 10 mail
     # ONE-SENDER-1 A (2.1.72): Mail.Sender is the sender in both modes; an SMTP relay also needs its server
@@ -807,11 +744,18 @@ function Invoke-EpsOnboardingCheck {
     # 11 hybrid
     $w = @(& $sql 'SELECT WorkerName, LastSeenUtc FROM eps.WorkerHeartbeat ORDER BY LastSeenUtc DESC')
     $adRules = @(& $sql "SELECT COUNT(*) AS n FROM eps.UserTagRule WHERE Enabled = 1 AND TagValueAD IS NOT NULL AND TagValueAD <> ''")[0].n
-    if (-not $w.Count) { & $add 'hybrid' 'worker' 'Hybrid worker' $(if ([int]$adRules -gt 0) { 'missing' } else { 'info' }) $(if ([int]$adRules -gt 0) { "no worker reports, but $adRules rule(s) tag AD-synced users - install the hybrid worker" } else { 'not needed while no rule tags AD-synced users' }) }
+    # 2.1.135 (owner 2026-12-14: "hybid is optional, as many dont have ad"): missing only when the tenant HAS AD-synced users; none = not
+    # needed, said so; not read yet = as before (the rules that tag AD-synced users decide)
+    $adSynced = try { Get-EpsAdSyncedUsersState -ConnectionString $ConnectionString } catch { $null }
+    if (-not $w.Count) {
+        if ($adSynced -eq $true) { & $add 'hybrid' 'worker' 'Hybrid worker' 'missing' 'your tenant has AD-synced users, but no hybrid worker reports - install the hybrid worker (their tags are not written in AD until one runs)' }
+        elseif ($adSynced -eq $false) { & $add 'hybrid' 'worker' 'Hybrid worker' 'info' 'Not needed - no AD-synced users in this tenant' }
+        else { & $add 'hybrid' 'worker' 'Hybrid worker' $(if ([int]$adRules -gt 0) { 'missing' } else { 'info' }) $(if ([int]$adRules -gt 0) { "no worker reports, but $adRules rule(s) tag AD-synced users - install the hybrid worker" } else { 'not needed while no rule tags AD-synced users' }) }
+    }
     foreach ($x in $w) { $age = ([datetime]::UtcNow - [datetime]$x.LastSeenUtc).TotalMinutes; & $add 'hybrid' "worker:$($x.WorkerName)" "Hybrid worker $($x.WorkerName)" $(if ($age -le 60) { 'ok' } else { 'check' }) "last seen $([int]$age) minute(s) ago" }
 
     # 12 reports
-    foreach ($k in 'User', 'ServiceAccount', 'SharedUser', 'SharedMailbox') { $v = & $set "IdentityReport.AdOu.$k"; & $add 'reports' "adou:$k" "Identity report AD OU for $k" $(if ($v) { 'ok' } else { 'info' }) $(if ($v) { $v } else { 'not set - the report''s AD validation view for these accounts stays empty (v1 kept it in Automation-DefaultVariables.psm1)' }) }
+    foreach ($k in 'User', 'ServiceAccount', 'SharedUser', 'SharedMailbox') { $v = & $set "IdentityReport.AdOu.$k"; & $add 'reports' "adou:$k" "Identity report AD OU for $k" $(if ($v) { 'ok' } else { 'info' }) $(if ($v) { $v } else { 'not set - the report''s AD validation view for these accounts stays empty' }) }
 
     # 13 templates that need an input
     foreach ($id in @($d.templatesNeedingInput.Keys | Sort-Object)) {
@@ -839,6 +783,17 @@ function Get-EpsOnboardingOverview {
     # the Get started page: every step with its stored items and a state per step (the worst of its items)
     param([Parameter(Mandatory)][string]$ConnectionString)
     $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Step, Item, Title, State, Detail, CheckedAtUtc, CheckedBy FROM eps.OnboardingCheck ORDER BY CheckId')
+    # GROUP-SAME-NAME-1: a row an older version stored as "missing" with several groups of the name is "check" - no Create until the next check
+    foreach ($r in $rows) { if ("$($r.State)" -eq 'missing' -and "$($r.Detail)" -match '^\d+ (groups|administrative units) have this name') { $r.State = 'check' } }
+    # 2.1.146: a group is never a Get Started finding - the rows an older version stored are left out at once, not after the next check; each
+    # right goes to the module that needs it
+    $modOn = @{ intune = ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'TargetingSwitch.Enabled' -Default 'false')" -eq 'true'); reports = ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'IdentityReport.Enabled' -Default 'true')" -eq 'true') }
+    $rightOf = (Get-EpsOnboardingDefaults).rightModule
+    $rows = @(foreach ($r in $rows) {
+        if ("$($r.Item)" -like 'group:*' -or "$($r.Item)" -like 'au:*') { continue }
+        $m = if ("$($r.Step)" -eq 'rights') { "$($rightOf["$($r.Item)"])" } else { '' }
+        if ($modOn.ContainsKey($m)) { if (-not $modOn[$m]) { continue } } elseif ($m) { $r.Step = "rights-$m" }
+        $r })
     $rank = @{ missing = 4; check = 3; unknown = 2; ok = 1; info = 0 }
     $steps = @(foreach ($s in $script:EpsOnboardingSteps) {
         $it = @($rows | Where-Object { "$($_.Step)" -eq $s.key })
@@ -974,7 +929,65 @@ COMMIT;
     @{ Result = 'ok'; Before = $before; After = $after }
 }
 
+function Get-EpsAdSyncedUsersState {
+    <# SQL READ (web and engine, 2.1.135): does the tenant have AD-synced users? From the targeting read's users (eps.TgtObject, the
+       stored onPremisesSyncEnabled; the JSON is written compressed by the engine). $true = at least one; $false = users read, none
+       synced; $null = no user read yet (not known - never a guess). #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    # 2.1.134 review B MEDIUM (performance): the AttrJson LIKE reads every stored user - so it runs only when the users changed. The
+    # stamp is the newest user ChangedAtUtc (a seek on IX_TgtObject_Type); the answer is kept per process until the stamp moves
+    $stamp = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT CONVERT(NVARCHAR(40), MAX(ChangedAtUtc), 126) + N'|' + CONVERT(NVARCHAR(20), COUNT_BIG(*)) FROM eps.TgtObject WHERE ObjectType = N'user'")"
+    if (-not $script:EpsAdSyncedMemo) { $script:EpsAdSyncedMemo = @{} }
+    $memo = $script:EpsAdSyncedMemo[$ConnectionString]
+    if ($memo -and $memo.Stamp -eq $stamp) { return $memo.Value }
+    $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query @"
+SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM eps.TgtObject WHERE ObjectType = N'user') THEN -1
+            WHEN EXISTS (SELECT 1 FROM eps.TgtObject WHERE ObjectType = N'user' AND Deleted = 0 AND AttrJson LIKE N'%"onPremisesSyncEnabled":true%') THEN 1
+            ELSE 0 END
+"@
+    $r = if ($null -eq $v -or $v -is [DBNull] -or [int]$v -lt 0) { $null } else { [int]$v -eq 1 }
+    $script:EpsAdSyncedMemo[$ConnectionString] = @{ Stamp = $stamp; Value = $r }
+    $r
+}
+
+function Remove-EpsBreakGlassAccount {
+    <#
+      2.1.135 (owner 2026-12-14 on a customer install: "i need the ability to adjust the bga accounts, as these were created by mistake in the dev
+      tenant"): REMOVE one entry from EPS's break-glass list - a SuperAdmin's request the engine applies. Only an entry that is switched
+      off (In use unticked): one in use is refused with that reason (switch it off first - the checks stop using it - then remove it).
+      EPS's own data: nothing in the tenant changes (the account itself stays in Entra). Journaled (Delete, with the row as it was).
+      Returns @{ Result = ok | missing | refused; Reason; Before }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$UserPrincipalName, [Parameter(Mandatory)][string]$Actor)
+    $upn = $UserPrincipalName.Trim().ToLowerInvariant()
+    $cur = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ u = $upn } -Query "SELECT UserPrincipalName, DisplayName, AuthenticationMethod, Placement, Enabled, Directory FROM eps.BreakGlassAccount WHERE UserPrincipalName = @u")[0]
+    if (-not $cur) { return @{ Result = 'missing'; Reason = "$upn is not in the break-glass list (removed already? reload the page)" } }
+    if ([bool]$cur.Enabled) { return @{ Result = 'refused'; Reason = "$upn is in use - the checks still use it. Edit it, untick In use and Save first; then Remove it" } }
+    $before = [ordered]@{ upn = [string]$cur.UserPrincipalName; displayName = $(if ($cur.DisplayName -isnot [DBNull]) { [string]$cur.DisplayName }); method = $(if ($cur.AuthenticationMethod -isnot [DBNull]) { [string]$cur.AuthenticationMethod }); placement = $(if ($cur.Placement -isnot [DBNull]) { [string]$cur.Placement }); enabled = $false; directory = [string]$cur.Directory }
+    $p = @{ u = $upn } + (New-EpsJournalParameters -Actor $Actor -Entity 'BreakGlassAccount' -Key $upn -Action 'Delete' -Before ($before | ConvertTo-Json -Compress) -After $null)
+    # the row goes only while it is still switched off (a switch-on in between wins: nothing is removed)
+    $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters $p -Query @"
+SET XACT_ABORT ON; BEGIN TRAN;
+DELETE FROM eps.BreakGlassAccount WHERE UserPrincipalName = @u AND Enabled = 0;
+DECLARE @n INT = @@ROWCOUNT;
+IF @n = 1 BEGIN
+$(Get-EpsJournalSql)
+END
+COMMIT;
+SELECT @n;
+"@)
+    if ($n -ne 1) { return @{ Result = 'refused'; Reason = "$upn was switched on meanwhile - nothing was removed" } }
+    # 2.1.147: ... and its last known id and answer go too, so the name added again by hand is a new entry, never a "reused" name
+    try { Set-EpsBreakGlassReuseEntry -ConnectionString $ConnectionString -Key (Get-EpsBreakGlassUpnKey $upn) -Remove } catch { }
+    @{ Result = 'ok'; Before = $before }
+}
+
 function Get-EpsBreakGlassAccounts {
     param([Parameter(Mandatory)][string]$ConnectionString)
-    @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT UserPrincipalName, DisplayName, AuthenticationMethod, ClassificationTagValue, AuthenticationTagValue, Placement, Enabled, UpdatedAtUtc FROM eps.BreakGlassAccount WHERE Directory = 'Entra' ORDER BY UserPrincipalName")
+    # 2.1.147 BG-GONE-1: InEntra / InEntraLevel (good | bad | unknown) / InEntraAtUtc / InEntraSinceUtc = what the engine's last check found
+    # ('' for an account not in use); Gone = its open finding (deleted | disabled | missing)
+    $alive = Get-EpsBreakGlassAliveState -ConnectionString $ConnectionString; $gone = Get-EpsBreakGlassGone -ConnectionString $ConnectionString
+    @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT UserPrincipalName, DisplayName, AuthenticationMethod, ClassificationTagValue, AuthenticationTagValue, Placement, Enabled, UpdatedAtUtc FROM eps.BreakGlassAccount WHERE Directory = 'Entra' ORDER BY UserPrincipalName" | Where-Object { $_ } | ForEach-Object {
+        $v = if ([bool]$_.Enabled) { ConvertTo-EpsBreakGlassAliveView -Entry $alive[(Get-EpsBreakGlassUpnKey "$($_.UserPrincipalName)")] } else { @{ Level = ''; Text = '' } }
+        $_ | Add-Member -Force -PassThru -NotePropertyMembers @{ InEntra = $v.Text; InEntraLevel = $v.Level; InEntraAtUtc = $v.AtUtc; InEntraSinceUtc = $v.SinceUtc; Gone = "$($gone["$($_.UserPrincipalName)".Trim().ToLowerInvariant()])" } })
 }

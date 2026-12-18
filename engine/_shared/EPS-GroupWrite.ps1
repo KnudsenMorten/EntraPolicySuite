@@ -14,23 +14,137 @@
 
 Set-StrictMode -Off
 
+# ---- GROUP-SAME-NAME-1 (owner 2026-12-17: "Create makes a duplicate group each time"): THE LAST GUARD before any create of a group or
+# an administrative unit. Every create in this file asks Get-EpsCreateVerdicts right before its POST ------------------------------
+$script:EpsCreateMarkWaits = @(1, 2, 3, 5, 5, 5)   # groups made minutes ago that Entra does not show by their id yet are read again, all together (21 s in all)
+$script:EpsCreateMarkFresh = 900                   # seconds: an id this young that answers 404 may be a new group not shown yet - never made again
+function Get-EpsCreateVerdicts {
+    <# ENGINE. May each name be created NOW? -> one @{ Name; Do (create | exists | refused); Id; Reason } per name, in order.
+         1. the tenant read live by name: one = exists (its id), several = refused, the read failed = refused (never created)
+         2. none found, but the last create of this name left an object id (eps.UplinkState 'made:...'): read BY ID - there with this
+            name = exists. Entra's search by name can miss an object for a while after it is made (two creates 9 s apart, 2026-12-14).
+            All the ids in one batch, with ONE shared wait. Not there (404) and the create is under 15 minutes old = refused, not
+            confirmed (it may be a new group Entra does not show yet); older = deleted in Entra, it may be made again
+         3. then, after every read, the names are claimed in SQL (one compare-and-set each): another request that is making one now
+            = refused. A claim nobody finished is taken over after 10 minutes. No -ConnectionString = only point 1 #>
+    param([string]$Kind = 'group', [string[]]$Names = @(), [string]$ConnectionString)
+    $N = @($Names); $out = @(foreach ($one in $N) { @{ Name = "$one"; Do = 'create'; Id = $null; Reason = $null } })
+    $coll = if ($Kind -eq 'au') { 'v1.0/directory/administrativeUnits' } else { 'v1.0/groups' }
+    $msgOf = { param($e) ("$($e.Exception.Message)" -split '->')[-1].Trim() }
+    $refuse = { param($v, $why) $v.Do = 'refused'; $v.Reason = $why }
+    $batch = $null; if ($Kind -ne 'au' -and $N.Count -gt 1) { $batch = Find-EpsGroupsByName -Names $N }
+    for ($i = 0; $i -lt $N.Count; $i++) {
+        $v = $out[$i]; $hits = @(); $err = $null
+        if ($batch) { $hits = @($batch[$i].Hits); $err = $batch[$i].Error }
+        else { try { $hits = @(Invoke-EpsGraph -Path "$coll`?`$filter=$([uri]::EscapeDataString((Get-EpsGraphNameFilter -Name $v.Name)))&`$select=id,displayName" -All | Where-Object { "$($_.displayName)" -ceq $v.Name }) } catch { $err = ConvertTo-EpsPlainReadError -Text (& $msgOf $_) -What $v.Name } }
+        if ($err) { & $refuse $v "the tenant could not be read for $($v.Name), so nothing was created$(if ($err -ne 'could not be read') { ": $err" })" }
+        elseif ($hits.Count -gt 1) { & $refuse $v "$(Get-EpsSameNameText -Count $hits.Count -Kind $Kind): $($script:EpsSameNameFix)" }
+        elseif ($hits.Count -eq 1) { $v.Do = 'exists'; $v.Id = "$($hits[0].id)" }
+    }
+    $open = @($out | Where-Object { $_.Do -eq 'create' })
+    if (-not $ConnectionString -or -not $open.Count) { return , $out }
+    $marks = $null
+    try { $marks = Get-EpsCreateMarks -ConnectionString $ConnectionString -Kind $Kind -Names @($open | ForEach-Object { $_.Name }) }
+    catch { $why = & $msgOf $_; foreach ($v in $open) { & $refuse $v "the last create of $($v.Name) could not be read, so nothing was created: $why" }; return , $out }
+    $ask = @($open | Where-Object { $marks[$_.Name].Id }); $w = 0
+    while ($ask.Count) {
+        $an = Invoke-EpsGroupBatchRequests -Requests @(foreach ($v in $ask) { @{ Method = 'GET'; Url = "$($coll -replace '^v1\.0', '')/$($marks[$v.Name].Id)?`$select=id,displayName" } })
+        $later = [System.Collections.Generic.List[object]]::new()
+        for ($i = 0; $i -lt $ask.Count; $i++) {
+            $v = $ask[$i]; $a = $an[$i]; $m = $marks[$v.Name]
+            if ($a -and [int]$a.Status -eq 200) { if ("$($a.Body.displayName)" -ceq $v.Name) { $v.Do = 'exists'; $v.Id = "$($m.Id)" } }   # another name: renamed in Entra, this name is free
+            elseif ($a -and [int]$a.Status -eq 404) { if ($m.AgeSeconds -le $script:EpsCreateMarkFresh) { $later.Add($v) } }
+            else { & $refuse $v "the tenant could not be read for $($v.Name), so nothing was created: $(if ($a) { $a.Error } else { 'no answer' })" }
+        }
+        $ask = $later.ToArray()
+        if (-not $ask.Count) { break }
+        if ($w -ge $script:EpsCreateMarkWaits.Count) { foreach ($v in $ask) { & $refuse $v "not confirmed: $($v.Name) was created a few minutes ago and Microsoft Entra does not show it yet - check again in a few minutes" }; break }
+        Invoke-EpsReadBackPause -Seconds $script:EpsCreateMarkWaits[$w]; $w++
+    }
+    foreach ($v in @($open | Where-Object { $_.Do -eq 'create' })) {
+        $m = $marks[$v.Name]; $old = if ($m) { $m.Value } else { '' }
+        $won = 0
+        try { $won = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = (Get-EpsCreateMarkName -Kind $Kind -Name $v.Name); old = $old } -Query @'
+SET XACT_ABORT ON; BEGIN TRAN;
+UPDATE eps.UplinkState WITH (UPDLOCK, HOLDLOCK) SET Value = N'making', UpdatedAtUtc = SYSUTCDATETIME()
+WHERE Name = @n AND ISNULL(Value, N'') = @old AND (ISNULL(Value, N'') <> N'making' OR UpdatedAtUtc < DATEADD(MINUTE, -10, SYSUTCDATETIME()));
+IF @@ROWCOUNT = 0
+INSERT INTO eps.UplinkState (Name, Value) SELECT @n, N'making' WHERE @old = N'' AND NOT EXISTS (SELECT 1 FROM eps.UplinkState WITH (UPDLOCK, HOLDLOCK) WHERE Name = @n);
+COMMIT;
+'@) } catch { & $refuse $v "the create of $($v.Name) could not be noted, so nothing was created: $(& $msgOf $_)"; continue }
+        if ($won -lt 1) { & $refuse $v "$($v.Name) is being created, or the last try got no answer - check again in 10 minutes" }
+    }
+    , $out
+}
+
+function Set-EpsCreateMark {
+    # ENGINE. Ends the claim of one create: -Id = the object made (the next request reads it by that id); none = not made, the claim
+    # is let go. A create Entra gave no answer to never comes here: it may have made it, so its claim stays for its 10 minutes
+    param([string]$ConnectionString, [string]$Kind = 'group', [Parameter(Mandatory)][string]$Name, [string]$Id)
+    if (-not $ConnectionString) { return }
+    try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = (Get-EpsCreateMarkName -Kind $Kind -Name $Name); v = "$Id" } -Query 'UPDATE eps.UplinkState SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHERE Name = @n') } catch { }
+}
+
+function Update-EpsCreateClaims {
+    # ENGINE. The claims of creates not sent yet start again from now, so none runs out before its own create is sent
+    param([string]$ConnectionString, [string]$Kind = 'group', [string[]]$Names = @())
+    if (-not $ConnectionString -or -not @($Names).Count) { return }
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject @($Names | ForEach-Object { Get-EpsCreateMarkName -Kind $Kind -Name $_ }) -Compress) } -Query "UPDATE eps.UplinkState SET UpdatedAtUtc = SYSUTCDATETIME() WHERE Value = N'making' AND Name IN (SELECT value FROM OPENJSON(@j))")
+}
+
+function Get-EpsNotConfirmedText { param([string]$Name) "not confirmed: Microsoft Entra did not answer the create of $Name - check again in a few minutes" }   # PURE
+
+function Test-EpsCreateUnconfirmed {
+    # PURE. $true = this failed create may have made the object all the same: a 5xx, a 408, or no answer at all. Any other status is a refusal
+    param($ErrorRecord)
+    $ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } else { $ErrorRecord }
+    if ($ex.Data -and $ex.Data.Contains('GraphStatus')) { $st = [int]$ex.Data['GraphStatus']; return ($st -ge 500 -or $st -in 0, 408) }
+    "$($ex.Message)" -match '(?i)no answer|time[d ]*out|-> (5\d\d|408)\b'
+}
+
+function Resolve-EpsCreateFailure {
+    <# ENGINE. A single create (group or administrative unit) that threw. A refusal: the claim let go, the error thrown on. No answer
+       (Test-EpsCreateUnconfirmed): NEVER sent again in this run - looked for by name once (-Find) and taken when it is there; else
+       "not confirmed", the claim kept. -> the object #>
+    param([Parameter(Mandatory)]$ErrorRecord, [string]$ConnectionString, [string]$Kind = 'group', [Parameter(Mandatory)][string]$Name, [scriptblock]$Find)
+    if (-not (Test-EpsCreateUnconfirmed -ErrorRecord $ErrorRecord)) { Set-EpsCreateMark -ConnectionString $ConnectionString -Kind $Kind -Name $Name; throw $ErrorRecord }
+    Invoke-EpsReadBackPause -Seconds 2
+    $hit = $null; try { $hit = & $Find } catch { $hit = $null }
+    if (-not $hit -or -not "$($hit.id)") { throw (Get-EpsNotConfirmedText -Name $Name) }
+    Write-Warning "the create of $Name had no answer, but it is there - taken, not sent again"
+    $hit
+}
+
+function Get-EpsAdoptedGroupNote {
+    # PURE. A group that was there already is used as it is, never changed: '' or what differs from the one that would be made
+    # (-Members: an assigned group's member count; $null = not read)
+    param($Group, $Body, $Members)
+    $dynIs = @($Group.groupTypes) -contains 'DynamicMembership'; $dynWant = @($Body.groupTypes) -contains 'DynamicMembership'
+    if ($dynIs -ne $dynWant) { return "it is $(if ($dynIs) { 'a dynamic' } else { 'an assigned' }) group, not $(if ($dynWant) { 'a dynamic' } else { 'an assigned' }) one" }
+    if ($dynWant -and (ConvertTo-EpsGroupRuleText "$($Group.membershipRule)") -ne (ConvertTo-EpsGroupRuleText "$($Body.membershipRule)")) { return 'its rule is another one - use Set rule' }
+    if (-not $dynWant) { if ($null -eq $Members) { return 'its members could not be counted' }; if ([int]$Members -gt 0) { return "it has $Members member$(if ([int]$Members -ne 1) { 's' }) already" } }
+    ''
+}
+
 function Invoke-EpsGroupChangeItems {
     # the writes of ONE plan, each read back; returns the items with result / readback
-    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)]$Managed, [hashtable]$Live = @{}, [scriptblock]$Log = { param($l, $m) })
+    param([Parameter(Mandatory)]$Plan, [Parameter(Mandatory)]$Managed, [hashtable]$Live = @{}, [scriptblock]$Log = { param($l, $m) }, [string]$ConnectionString, [string]$Actor, [switch]$StopOnExisting)
     $auId = { param($n) $x = $Live["au:$n"]; if ($x -and $x.Found) { "$($x.ObjectId)" } }
     $done = [System.Collections.Generic.List[object]]::new()
     $members = @{}   # group id -> current member ids (lower case)
     # 2.1.116 GROUP-CREATE-BATCH-1: two or more groups to create = their creates and read-backs through Graph $batch (20 per call,
     # New-EpsGroupObjectBatch: retry per group, a 503 / 504 looked up by name first, read back by id) - each group's checks, its
     # administrative unit and its result line below stay one by one
-    $pre = @{}
+    $pre = @{}; $preDone = $false
     $mk = @(@($Plan.items) | Where-Object { $_.do -eq 'create' -and "$($_.name)" -notlike 'au:*' })
-    if ($mk.Count -ge 2) {
-        $bm = New-EpsGroupObjectBatch -Bodies @($mk | ForEach-Object { $_.body })
+    # 2.1.146: called at the first group of the plan, so the administrative units the plan makes are there before the groups
+    $batch = {
+        $bm = New-EpsGroupObjectBatch -Bodies @($mk | ForEach-Object { $_.body }) -ConnectionString $ConnectionString -StopOnExisting:$StopOnExisting
         for ($i = 0; $i -lt $mk.Count; $i++) { $pre["$($mk[$i].name)"] = $bm[$i] }
-        & $Log 'Info' "  groups: $($mk.Count) created in Graph `$batch calls of $($script:EpsGroupBatchSize) ($(@($bm | Where-Object { -not $_.Error }).Count) made and read back)"
+        & $Log 'Info' "  groups: $($mk.Count) created in Graph `$batch calls of $($script:EpsGroupBatchSize) ($(@($bm | Where-Object { -not $_.Error -and -not $_.Existing }).Count) made and read back)"
     }
     foreach ($it in @($Plan.items)) {
+        if ($mk.Count -ge 2 -and -not $preDone -and $it.do -eq 'create' -and "$($it.name)" -notlike 'au:*') { $preDone = $true; . $batch }
         $r = @{ name = $it.name; do = $it.do; detail = $it.detail; result = 'skipped' }
         # 2.1.133: 'leftout' = a name Entra Policy Suite does not manage - never written (no Graph call), only reported
         if ($it.do -in 'skip', 'refused', 'leftout') { $done.Add($r); continue }
@@ -38,25 +152,63 @@ function Invoke-EpsGroupChangeItems {
             switch ($it.do) {
                 'create' {
                     if ("$($it.name)" -like 'au:*') {
-                        [void](Invoke-EpsGraph -Method POST -Path 'v1.0/directory/administrativeUnits' -Body $it.body)
-                        $back = @(Invoke-EpsGraph -Path "v1.0/directory/administrativeUnits?`$filter=displayName eq '$("$($it.body.displayName)".Replace("'", "''"))'&`$select=id,displayName" -All)
-                        if ($back.Count -ne 1) { throw "read back: $($back.Count) administrative units with this name" }
-                        $Live[$it.name] = @{ Name = $it.name; ObjectId = "$($back[0].id)"; Found = $true }
-                        $r.result = 'done'; $r.after = @{ id = "$($back[0].id)" }; break
+                        $an = "$($it.body.displayName)"
+                        $vd = (Get-EpsCreateVerdicts -Kind 'au' -Names @($an) -ConnectionString $ConnectionString)[0]   # GROUP-SAME-NAME-1: the last guard
+                        if ($vd.Do -eq 'refused') { if ($it.unitKind -and "$($vd.Reason)" -match '^\d+ administrative units have this name') { $r.unitTaken = 'several' }; throw "$($vd.Reason)" }
+                        # 2.1.146: a unit of the new-name groups is taken only when Entra Policy Suite made it (its create left this id) - never by its name
+                        if ($vd.Do -eq 'exists' -and $it.unitKind) { $mk0 = (Get-EpsCreateMarks -ConnectionString $ConnectionString -Kind 'au' -Names @($an))[$an]; if ("$($mk0.Id)" -ine "$($vd.Id)" -or -not $mk0.Id) { $r.unitTaken = "$($vd.Id)"; throw "Check it: a unit with this name exists, and Entra Policy Suite did not make it - no second one is made; the groups are made without a unit" } }
+                        if ($vd.Do -eq 'exists') { $Live[$it.name] = @{ Name = $it.name; ObjectId = "$($vd.Id)"; Found = $true }; $r.do = 'skip'; $r.adopted = $true; $r.detail = 'already in the tenant - not changed'; break }
+                        $ma = $null
+                        try { $ma = Invoke-EpsGraph -Method POST -Path 'v1.0/directory/administrativeUnits' -Body $it.body }   # no -Lookup: a 503 / 504 is never sent again
+                        catch { $ma = Resolve-EpsCreateFailure -ErrorRecord $_ -ConnectionString $ConnectionString -Kind 'au' -Name $an -Find { $lv = (Get-EpsCreateVerdicts -Kind 'au' -Names @($an))[0]; if ($lv.Do -eq 'exists') { [pscustomobject]@{ id = $lv.Id; displayName = $an } } } }
+                        Set-EpsCreateMark -ConnectionString $ConnectionString -Kind 'au' -Name $an -Id "$($ma.id)"
+                        # read back BY ITS ID (a search by name right after a create may not find it yet)
+                        $back = Get-EpsGroupReadBackById -Id "$($ma.id)" -Collection 'directory/administrativeUnits'
+                        if ("$($back.displayName)" -cne $an) { throw "read back: the administrative unit is named $($back.displayName)" }
+                        $Live[$it.name] = @{ Name = $it.name; ObjectId = "$($back.id)"; Found = $true }
+                        $r.result = 'done'; $r.after = @{ id = "$($back.id)" }; break
                     }
                     if ($pre.ContainsKey("$($it.name)")) {
                         $pb = $pre["$($it.name)"]; if ($pb.Error) { throw "$($pb.Error)" }; if (-not $pb.Group) { throw 'read back: the group was not read back' }
-                        $g = $pb.Group
+                        $g = $pb.Group; $was = [bool]$pb.Existing
                     } else {
-                    $made = Invoke-EpsGraph -Method POST -Path 'v1.0/groups' -Body $it.body -Lookup { Get-EpsGroupByName -DisplayName "$($it.body.displayName)" -MailNickname "$($it.body.mailNickname)" }   # 2.1.96 A-M2: a 503 / 504 looks it up first
+                    $made = New-EpsTargetingGroupObject -Body $it.body -ConnectionString $ConnectionString   # looked up live first; a create with no answer is never sent again
+                    $was = [bool]$made.epsExisting
+                    # 2.1.135 D10: the create's answer first - a wrong name / rule fails now, never after the read-back polls
+                    $cw = Test-EpsGroupCreateReply -Reply $made -Body $it.body; if ($cw) { throw "read back: $cw" }
                     # 2.1.99 (engine review 2): read back BY THE ID the POST (or its look-up) gave - a name search right after a create is eventually consistent
                     $g = Get-EpsGroupReadBackById -Id "$($made.id)"
                     }
                     if ("$($g.displayName)" -cne "$($it.name)") { throw "read back: the group is named $($g.displayName)" }
+                    # GROUP-SAME-NAME-1: it was there already (made since the plan's read) = used as it is, as the plan's own "already in the tenant"
+                    if ($was) {
+                        $gm = $null; if (@($it.body.groupTypes) -notcontains 'DynamicMembership') { try { $gm = [int]"$(Invoke-EpsGraph -Path "v1.0/groups/$($g.id)/members/`$count" -Eventual)" } catch { $gm = $null } }
+                        $note = Get-EpsAdoptedGroupNote -Group $g -Body $it.body -Members $gm
+                        $r.do = 'skip'; $r.adopted = $true; $r.note = $note; $r.detail = "already in the tenant - not changed$(if ($note) { "; $note" })"; break
+                    }
                     if ($it.body.membershipRule -and (ConvertTo-EpsGroupRuleText "$($g.membershipRule)") -ne (ConvertTo-EpsGroupRuleText $it.body.membershipRule)) { throw "read back: its rule is $($g.membershipRule)" }
                     $r.result = 'done'; $r.after = @{ id = "$($g.id)"; groupTypes = @($g.groupTypes); membershipRule = "$($g.membershipRule)" }
+                    $def = $Managed.Groups[$it.name]
+                    # 2.1.135 D9: a group made for a DEFINITION (the EPS_ name, the EPS: tag - an EPS-filled group under EPS-assigned) is in the
+                    # targeting read at once (eps.TgtGroupSnap + its mode, Save-EpsTgtCreatedGroup - the EPS-assigned create's own writer), so the
+                    # templates find it by its definition and the membership engine fills it without waiting for the next sync
+                    if ($def.definitionId -and $ConnectionString -and (Get-Command Save-EpsTgtCreatedGroup -ErrorAction SilentlyContinue)) {
+                        try {
+                            $tc = Get-EpsTgtContent -ConnectionString $ConnectionString -NoCache
+                            $td = $tc.Definitions["$($def.definitionId)"]
+                            # the definition gets the type first when it has not got it (an EPS-filled pilot group of a Dynamic-only pilot
+                            # definition) - the EPS-assigned create's own step (Set-EpsTgtGroupCreateTypes, journaled)
+                            $have = @($td.groupTypes | Where-Object { $_ } | ForEach-Object { "$_" })
+                            if ($td -and $have -notcontains "$($def.assignment)" -and (Get-Command Set-EpsTgtGroupCreateTypes -ErrorAction SilentlyContinue)) {
+                                $rd = @{ D = $td; C = $tc; Pl = @{ AddTypes = @("$($def.assignment)"); Definition = (ConvertTo-EpsTgtDefinitionObject -InputObject ([pscustomobject]@{ groupTypes = @($have + @("$($def.assignment)")) }) -PackageId "$($td.package)" -Base $td) } }
+                                $ty = Set-EpsTgtGroupCreateTypes -ConnectionString $ConnectionString -Ready $rd -DefinitionId "$($def.definitionId)" -Actor "$Actor" -Reason 'its group made by Get Started / Conditional Access > Groups'
+                                if (-not $ty) { $tc = $rd.C; $td = $tc.Definitions["$($def.definitionId)"] }
+                            }
+                            if ($td) { Save-EpsTgtCreatedGroup -ConnectionString $ConnectionString -Ready @{ C = $tc } -Item @{ Name = "$($it.name)"; Type = "$($def.assignment)"; Rule = "$($def.rule)" } -Group $g -DefinitionId "$($def.definitionId)" -Mode (Get-EpsTgtGroupCreateMode -Definition $td) -Actor "$Actor" -Reason 'made by Get Started / Conditional Access > Groups' }
+                        } catch { $r.detail += "; not in the targeting read yet ($((("$($_.Exception.Message)") -split '->')[-1].Trim())) - the next read adopts it" }
+                    }
                     # E-CM L1005-1158: a CA group goes into its administrative unit (when the unit is there)
-                    $def = $Managed.Groups[$it.name]; $an = "$($Managed.AdminUnits[$def.au].name)"; $aid = & $auId $an
+                    $an = if ($def.wanted) { "$(@($Managed.WantedUnits | Where-Object { $_.Kind -eq $def.au })[0].Name)" } else { "$($Managed.AdminUnits[$def.au].name)" }; $aid = & $auId $an
                     if ($aid) {
                         try { [void](Invoke-EpsGraph -Method POST -Path "v1.0/directory/administrativeUnits/$aid/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/groups/$($g.id)" }); $r.detail += "; placed in $an" }
                         catch { $r.detail += "; NOT placed in $an ($((("$($_.Exception.Message)") -split '->')[-1].Trim()))" }
@@ -115,15 +267,35 @@ function Invoke-EpsGroupChange {
       Returns @{ Result = ok | partial | refused | failed; Reason; Items; Text }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Action, [string[]]$Names = @(), [string[]]$Add = @(), [string[]]$Remove = @(),
-          [string]$Template, [string[]]$Templates = @(), [string]$Rule, [switch]$Back, [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
-    $m = Get-EpsManagedGroups -ConnectionString $ConnectionString -Templates $Templates
+          [string]$Template, [string[]]$Templates = @(), [string]$Rule, [switch]$Back, [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" },
+          # a template deploy: a group that is there now although the deploy's own read did not find it stops everything - no group is made
+          [switch]$StopOnExisting,
+          # 2.1.146: the administrative units (Target | Pilot | Exclude) a person did not want made for the new groups
+          [string[]]$NoUnits = @())
+    $m = Get-EpsManagedGroups -ConnectionString $ConnectionString -Templates $Templates -Names $Names
     # 2.1.133 (review A LOW): each name as the catalog spells it, once - read and planned by that name (never a second group)
     if ($Action -ne 'au') { $Names = @(Resolve-EpsManagedGroupNames -Managed $m -Names $Names) }
     $read = switch ($Action) { 'forceupdate' { @($m.Groups.Values | Where-Object { @($_.templates) -contains $Template } | ForEach-Object name) } 'au' { @($m.Groups.Keys) } default { @($Names | Where-Object { $m.Groups.Contains($_) }) } }
-    $live = @{}; foreach ($x in @(Read-EpsManagedGroupState -Names @($read) -AdminUnits $m.AdminUnits)) { $live["$($x.Name)"] = $x }
+    $live = @{}; foreach ($x in @(Read-EpsManagedGroupState -Names @($read) -AdminUnits $(if ($Action -eq 'au') { Get-EpsManagedUnits -Managed $m } else { $m.AdminUnits }) -ConnectionString $ConnectionString)) { $live["$($x.Name)"] = $x }
+    if ($Action -eq 'au') {
+        # 2.1.146: a new unit is the one with the stored id, never one that only has its name
+        foreach ($u in @($m.WantedUnits | Where-Object { $_ -and $_.ObjectId })) {
+            $live["au:$($u.Name)"] = try { $a1 = Invoke-EpsGraph -Path "v1.0/directory/administrativeUnits/$($u.ObjectId)?`$select=id,displayName"; @{ Name = "au:$($u.Name)"; ObjectId = "$($a1.id)"; Found = $true } } catch { if (Test-EpsGraphNotFound -ErrorRecord $_) { @{ Name = "au:$($u.Name)"; Found = $false } } else { @{ Name = "au:$($u.Name)"; Found = $null; Error = 'the administrative unit could not be read' } } }
+        }
+    }
     $bg = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT UserPrincipalName FROM eps.BreakGlassAccount' | ForEach-Object { "$($_.UserPrincipalName)" })
-    $plan = Get-EpsGroupPlan -Managed $m -State $live -Action $Action -Names $Names -Add $Add -Remove $Remove -Template $Template -BreakGlassUpns $bg -Rule $Rule -Back:$Back
-    if (-not $plan.ok) { return @{ Result = 'refused'; Reason = $plan.reason; Items = @($plan.items) } }
+    $plan = Get-EpsGroupPlan -Managed $m -State $live -Action $Action -Names $Names -Add $Add -Remove $Remove -Template $Template -BreakGlassUpns $bg -Rule $Rule -Back:$Back -Units:(-not @($NoUnits | Where-Object { $_ }).Count)
+    if ($StopOnExisting -and @($plan.items | Where-Object { $_.do -eq 'skip' }).Count) {
+        $there = @(foreach ($pi in @($plan.items | Where-Object { $_.do -eq 'skip' })) { $gd = $m.Groups[$pi.name]; $lv = $live[$pi.name]
+            $note = Get-EpsAdoptedGroupNote -Group @{ groupTypes = @(if ($lv.Dynamic) { 'DynamicMembership' }); membershipRule = "$($lv.RuleInTenant)" } -Body @{ groupTypes = @(if ($gd.assignment -eq 'Dynamic') { 'DynamicMembership' }); membershipRule = "$($gd.rule)" } -Members $lv.Members
+            @{ name = $pi.name; do = 'skip'; detail = 'already in the tenant - not changed'; result = 'skipped'; adopted = $true; note = $note } })
+        return @{ Result = 'refused'; Reason = 'a group of this request is in the tenant now'; Text = ''; Items = $there }
+    }
+    if (-not $plan.ok) {
+        # GROUP-SAME-NAME-1: nothing to create - what was read now is stored, so the page stops offering it
+        if ($Action -in 'create', 'au' -and $live.Count) { Save-EpsManagedGroupState -ConnectionString $ConnectionString -Rows @($live.Values) }
+        return @{ Result = 'refused'; Reason = $plan.reason; Items = @($plan.items) }
+    }
     # 2.1.128 (build (3) review A MEDIUM): a removal from an EXCLUDE group (as from the break-glass group) is checked against the
     # break-glass accounts read LIVE - by user principal name AND by id - never on the stored names alone
     if ($Action -eq 'members' -and @($Remove).Count -and "$($m.Groups["$(@($Names)[0])"].kind)" -in 'exclude', 'breakglass') {
@@ -140,8 +312,23 @@ function Invoke-EpsGroupChange {
         $ruleWhy = Test-EpsGroupBreakGlassRuleKeep -ConnectionString $ConnectionString -Rule "$($pi.body.membershipRule)" -Kind $gk -GroupId "$($live["$($pi.name)"].ObjectId)" -Log $Log
         if ($ruleWhy) { return @{ Result = 'refused'; Reason = "$($pi.name): $ruleWhy"; Items = @($plan.items) } }
     }
+    # 2.1.146 (owner 2026-12-17: units before groups): each new-name group goes into its own unit - found by its stored id, else made first. A unit
+    # that cannot be read or made never stops the groups
+    if ($Action -eq 'create' -and @($m.WantedUnits).Count) {
+        $kinds = @($plan.items | Where-Object { $_.do -eq 'create' -and $m.Groups["$($_.name)"].wanted } | ForEach-Object { "$($m.Groups["$($_.name)"].au)" } | Select-Object -Unique)
+        $front = [System.Collections.Generic.List[object]]::new()
+        foreach ($u in @($m.WantedUnits | Where-Object { $kinds -contains $_.Kind })) {
+            $st = 'missing'
+            if ($u.ObjectId) { $st = try { $a0 = Invoke-EpsGraph -Path "v1.0/directory/administrativeUnits/$($u.ObjectId)?`$select=id,displayName"; if ("$($a0.id)" -ieq $u.ObjectId) { 'there' } else { 'unread' } } catch { if (Test-EpsGraphNotFound -ErrorRecord $_) { 'missing' } else { 'unread' } } }
+            # the stored unit is gone from Entra: its id is let go (made again now, or "Check it" when another unit has the name)
+            if ($st -eq 'missing' -and $u.ObjectId) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = "groups.unit.$($u.Kind)"; v = $u.ObjectId } -Query "UPDATE eps.UplinkState SET Value = N'', UpdatedAtUtc = SYSUTCDATETIME() WHERE Name = @n AND Value = @v") }
+            if ($st -eq 'there') { $live["au:$($u.Name)"] = @{ Name = "au:$($u.Name)"; ObjectId = $u.ObjectId; Found = $true } }
+            elseif ($st -eq 'missing' -and @($NoUnits) -notcontains $u.Kind -and -not @($plan.items | Where-Object { $_.name -ceq "au:$($u.Name)" }).Count) { $front.Add(@{ name = "au:$($u.Name)"; do = 'create'; detail = 'administrative unit'; unitKind = $u.Kind; body = [ordered]@{ displayName = $u.Name; description = $u.Description } }) }
+        }
+        if ($front.Count) { $plan.items = @(@($front) + @($plan.items)) }
+    }
     & $Log 'Info' "Groups: $Action ($($plan.summary)), requested by $Actor"
-    $items = Invoke-EpsGroupChangeItems -Plan $plan -Managed $m -Live $live -Log $Log
+    $items = Invoke-EpsGroupChangeItems -Plan $plan -Managed $m -Live $live -Log $Log -ConnectionString $ConnectionString -Actor $Actor -StopOnExisting:$StopOnExisting
     # GROUPS-ACTIONS: the operator's own rule is kept as this install's rule for the group (only once it is written and
     # read back); "back to v1's rule" drops it
     foreach ($it in @($items | Where-Object { $_.do -eq 'editrule' -and $_.result -eq 'done' })) {
@@ -154,10 +341,34 @@ COMMIT;
 "@)
         if ($pi.back) { $it.detail += ' (your rule dropped)' } else { $it.customRule = $pi.customRule }
     }
+    # a unit with the name that is not ours: stored, so the page says "Check it" (never made twice, never taken)
+    $takenU = @($items | Where-Object { $_.unitTaken })
+    if ($takenU.Count) { Save-EpsManagedGroupState -ConnectionString $ConnectionString -Rows @($takenU | ForEach-Object { if ($_.unitTaken -eq 'several') { @{ Name = $_.name; Found = $null; Error = "$($_.error)" } } else { @{ Name = $_.name; ObjectId = $_.unitTaken; Found = $true } } }) }
+    # its own unit is gone and the name is taken: the old id is forgotten, so the page says "Check it" and not "Ready"
+    foreach ($pi in @($plan.items | Where-Object { $_.unitKind })) { if (@($takenU | Where-Object { $_.name -eq $pi.name }).Count) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = "groups.unit.$($pi.unitKind)" } -Query "UPDATE eps.UplinkState SET Value = N'', UpdatedAtUtc = SYSUTCDATETIME() WHERE Name = @n") } }
+    # 2.1.146: the unit Entra Policy Suite made, kept by its id (Get-EpsWantedUnits)
+    foreach ($pi in @($plan.items | Where-Object { $_.unitKind })) {
+        $ur = @($items | Where-Object { $_.name -eq $pi.name })[0]
+        if (-not $ur -or ($ur.result -ne 'done' -and -not $ur.adopted) -or -not "$($live["$($pi.name)"].ObjectId)") { continue }
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = "groups.unit.$($pi.unitKind)"; v = "$($live["$($pi.name)"].ObjectId)" } -Query 'MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT @n AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);')
+    }
+    # 2.1.146: a new EPS-filled pilot group starts at Pilot1 (or its policy's stage): without a stored stage nobody would be put in it
+    foreach ($it in @($items | Where-Object { $_.do -eq 'create' -and $_.result -eq 'done' })) {
+        $pdf = $m.Groups["$($it.name)"]
+        if ($pdf.wanted -and $pdf.eps -and $pdf.kind -eq 'pilot' -and "$($pdf.definitionId)" -match '^(CA\d{3})_Pilot$') { [void](Set-EpsGroupPilotStage -ConnectionString $ConnectionString -TemplateId $Matches[1] -Stage "$($pdf.stage)" -Actor $Actor) }
+    }
     # read back what was touched, store it, journal it
-    $touched = @($items | Where-Object { $_.result -eq 'done' -and "$($_.name)" -notlike 'au:*' } | ForEach-Object name | Select-Object -Unique)
-    if ($touched.Count -or @($items | Where-Object { "$($_.name)" -like 'au:*' -and $_.result -eq 'done' }).Count) {
-        $now = @(Read-EpsManagedGroupState -Names @($touched) -AdminUnits $m.AdminUnits)
+    # (a group that was there already, and one whose create was refused, too: the page then shows how it is now)
+    $inUnit = 0; $unitLag = 0
+    $seen = @($items | Where-Object { $_.result -eq 'done' -or $_.adopted -or ($_.do -eq 'create' -and $_.result -eq 'failed') })
+    $touched = @($seen | Where-Object { "$($_.name)" -notlike 'au:*' } | ForEach-Object { $_.name } | Select-Object -Unique)
+    if ($seen.Count) {
+        $now = @(Read-EpsManagedGroupState -Names @($touched) -AdminUnits (Get-EpsManagedUnits -Managed $m) -ConnectionString $ConnectionString)
+        # 2.1.146: the unit of each new group, read back (a group the unit does not list yet is said; the next read shows it)
+        foreach ($it in @($items | Where-Object { $_.do -in 'create', 'place' -and $_.result -eq 'done' -and "$($_.name)" -notlike 'au:*' })) {
+            $nr = @($now | Where-Object { "$($_.Name)" -ceq "$($it.name)" })[0]; $gd1 = $m.Groups["$($it.name)"]; $an = if ($gd1.wanted) { "$(@($m.WantedUnits | Where-Object { $_.Kind -eq $gd1.au })[0].Name)" } else { "$($m.AdminUnits[$gd1.au].name)" }
+            if ($nr -and "$($nr.AdminUnit)" -ceq $an) { $inUnit++ } elseif ($it.do -eq 'place' -or "$($it.detail)" -match '; placed in ') { $unitLag++ }
+        }
         Save-EpsManagedGroupState -ConnectionString $ConnectionString -Rows $now
     }
     foreach ($it in @($items | Where-Object { $_.result -eq 'done' })) {
@@ -169,7 +380,7 @@ COMMIT;
     $failed = @($items | Where-Object { $_.result -eq 'failed' }); $ok = @($items | Where-Object { $_.result -eq 'done' })
     $res = if (-not $failed.Count) { 'ok' } elseif ($ok.Count) { 'partial' } else { 'failed' }
     @{ Result = $res; Reason = (@($failed | ForEach-Object { "$($_.name): $($_.error)" }) -join '; '); Items = @($items)
-       Text = "$($ok.Count) done$(if ($failed.Count) { ", $($failed.Count) failed: $(@($failed | ForEach-Object { "$($_.name) ($($_.error))" }) -join '; ')" })$(if (@($items | Where-Object { $_.do -eq 'skip' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'skip' }).Count) already as they should be" })$(if (@($items | Where-Object { $_.do -eq 'leftout' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'leftout' }).Count) left out (not in Entra Policy Suite's group list: $(@($items | Where-Object { $_.do -eq 'leftout' } | ForEach-Object name) -join ', '))" })." }
+       Text = "$($ok.Count) done$(if ($inUnit) { ", $inUnit in $(if ($inUnit -eq 1) { 'its' } else { 'their' }) administrative unit" })$(if ($unitLag) { ", $unitLag placed but not listed in the unit yet (press Read the groups in a few minutes)" })$(if ($failed.Count) { ", $($failed.Count) failed: $(@($failed | ForEach-Object { "$($_.name) ($($_.error))" }) -join '; ')" })$(if (@($items | Where-Object { $_.do -eq 'skip' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'skip' }).Count) already as they should be" })$(foreach ($ai in @($items | Where-Object { $_.note })) { "; $($ai.name) was there already: $($ai.note)" })$(if (@($items | Where-Object { $_.do -eq 'leftout' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'leftout' }).Count) left out (not in Entra Policy Suite's group list: $(@($items | Where-Object { $_.do -eq 'leftout' } | ForEach-Object name) -join ', '))" })." }
 }
 
 function Set-EpsPilotGroupForStage {
@@ -178,41 +389,85 @@ function Set-EpsPilotGroupForStage {
       policy, the policy's dynamic pilot group takes the stage's rule (Pilot1 _pilot1; Pilot2 + _pilot2; Pilot3 + _pilot3;
       Prod: the rule paused). Called ONLY by Invoke-EpsCaStageMove. Returns @{ Result = ok | unchanged | n/a | refused |
       failed; Reason; Before; After }.
+      2.1.146 (v1 and v2 side by side): -PilotName = the dynamic pilot group THIS policy uses (else found by the template, as before);
+      -StoreOnly = its pilot group is EPS-filled: only the stage is stored; -NoStore = the stored stage belongs to another policy
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [string]$TemplateId, [Parameter(Mandatory)][string]$To, [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) })
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$TemplateId, [Parameter(Mandatory)][string]$To, [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) },
+          [string]$PilotName, [switch]$StoreOnly, [switch]$NoStore)
     if ($To -notin 'Pilot1', 'Pilot2', 'Pilot3', 'Prod') { return @{ Result = 'n/a'; Reason = 'no pilot group change for this move' } }
-    $method = ConvertTo-EpsCaTargetingMethod "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.GroupTargetingMethod' -Default '')"
+    $gt = Get-EpsGroupType -ConnectionString $ConnectionString
+    $method = Get-EpsGroupMethodFor -Method "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.GroupTargetingMethod' -Default '')" -GroupType $gt
+    if ($PilotName -or $StoreOnly) { $method = 'Dynamic_Using_Tags' }
     if ($method -ne 'Dynamic_Using_Tags') { return @{ Result = 'n/a'; Reason = 'assigned pilot groups: the policy names the stage''s group' } }
+    # 2.1.135 D9: the stage is STORED with the move (an EPS-filled pilot group reads it - never a name or an Entra dynamic group's rule)
+    $stored = if ($NoStore) { $false } else { Set-EpsGroupPilotStage -ConnectionString $ConnectionString -TemplateId $TemplateId -Stage $To -Actor $Actor }
+    if ($StoreOnly) { if ($stored) { return @{ Result = 'ok'; Reason = "the stage $To is stored for the EPS-filled pilot group"; Before = $null; After = @{ stage = $To } } }; return @{ Result = 'failed'; Reason = "the stage $To could not be stored for the EPS-filled pilot group" } }
     $pd = (Get-EpsGroupDefaults).templates[$TemplateId].pilotDynamic
-    if (-not $pd) { return @{ Result = 'n/a'; Reason = "v1 has no dynamic pilot group for $TemplateId" } }
+    if (-not $pd) { return @{ Result = 'n/a'; Reason = "there is no dynamic pilot group for $TemplateId" } }
+    # D9: the policy's Entra dynamic pilot group by its definition (a new one has the EPS_ name), else v1's name
+    $pname = if ($PilotName) { $PilotName } else { "$(@((Get-EpsManagedGroups -ConnectionString $ConnectionString -Templates @($TemplateId)).Groups.Values | Where-Object { $_.kind -eq 'pilot' -and $_.assignment -eq 'Dynamic' -and @($_.templates) -contains $TemplateId } | ForEach-Object { $_.name })[0])" }
+    if (-not $pname) { $pname = "$($pd.name)" }
     # GROUPS-ACTIONS: a rule the operator set for this pilot group is its Pilot1 base, widened for the stage (as v1 widens
     # its own); without a "_pilot1" clause it is kept as it is, and Prod still pauses it when v1 pauses
-    $ov = (Get-EpsGroupRuleOverrides -ConnectionString $ConnectionString)[$pd.name]
+    $ov = (Get-EpsGroupRuleOverrides -ConnectionString $ConnectionString)[$pname]
     $want = if ($ov) { Get-EpsCustomPilotRule -Rule $ov.rule -Stage $To -ProdProcessing "$($pd.prod)" } else { Get-EpsPilotStageRule -Pilot $pd -Stage $To }
-    $live = @(Read-EpsManagedGroupState -Names @($pd.name))[0]
-    if ($null -eq $live.Found) { return @{ Result = 'failed'; Reason = "the pilot group $($pd.name) could not be read: $($live.Error)" } }
-    if (-not $live.Found) { return @{ Result = 'refused'; Reason = "the pilot group $($pd.name) is not in the tenant - create it on Conditional Access > Groups > Create groups first" } }
+    $live = @(Read-EpsManagedGroupState -Names @($pname) -ConnectionString $ConnectionString)[0]
+    $mw = Get-EpsSameNameWhy $live; if ($mw) { return @{ Result = 'refused'; Reason = "the pilot group ${pname}: $mw" } }
+    if ($null -eq $live.Found) { return @{ Result = 'failed'; Reason = "the pilot group $pname could not be read: $($live.Error)" } }
+    # under EPS-assigned the policy's pilot group is EPS-filled: no Entra dynamic pilot group is needed - the stored stage is the change
+    if (-not $live.Found -and $gt -eq 'EpsAssigned' -and $stored) { return @{ Result = 'ok'; Reason = "the stage $To is stored for the EPS-filled pilot group"; Before = $null; After = @{ stage = $To } } }
+    if (-not $live.Found) { return @{ Result = 'refused'; Reason = "the pilot group $pname is not in the tenant - create it on Conditional Access > Groups first" } }
     $before = [ordered]@{ membershipRule = "$($live.RuleInTenant)"; membershipRuleProcessingState = "$($live.Processing)" }
     if ((ConvertTo-EpsGroupRuleText $live.RuleInTenant) -eq (ConvertTo-EpsGroupRuleText $want.Rule) -and "$($live.Processing)" -eq $want.Processing) { return @{ Result = 'unchanged'; Before = $before; After = $before } }
-    & $Log 'Info' "  the pilot group $($pd.name) for $To`: $($want.Rule) ($($want.Processing))"
+    & $Log 'Info' "  the pilot group $pname for $To`: $($want.Rule) ($($want.Processing))"
     try {
         [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/groups/$($live.ObjectId)" -Body ([ordered]@{ membershipRule = $want.Rule; membershipRuleProcessingState = $want.Processing }))
         $g = Invoke-EpsGraph -Path "v1.0/groups/$($live.ObjectId)`?`$select=id,membershipRule,membershipRuleProcessingState"
     } catch { return @{ Result = 'failed'; Reason = "the tenant refused the pilot group's rule: $((("$($_.Exception.Message)") -split '->')[-1].Trim())$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Group.ReadWrite.All - run the install again to grant it)' })" } }
     $after = [ordered]@{ membershipRule = "$($g.membershipRule)"; membershipRuleProcessingState = "$($g.membershipRuleProcessingState)" }
     if ((ConvertTo-EpsGroupRuleText $after.membershipRule) -ne (ConvertTo-EpsGroupRuleText $want.Rule) -or $after.membershipRuleProcessingState -ne $want.Processing) { return @{ Result = 'failed'; Reason = "read back, the pilot group's rule is $($after.membershipRule) ($($after.membershipRuleProcessingState))"; Before = $before; After = $after } }
-    $p = New-EpsJournalParameters -Actor $Actor -Entity 'Group' -Key $pd.name -Action 'Update' -Before ($before | ConvertTo-Json -Compress) -After ([ordered]@{ do = "stage $To"; after = $after; reason = $Reason } | ConvertTo-Json -Compress -Depth 4)
+    $p = New-EpsJournalParameters -Actor $Actor -Entity 'Group' -Key $pname -Action 'Update' -Before ($before | ConvertTo-Json -Compress) -After ([ordered]@{ do = "stage $To"; after = $after; reason = $Reason } | ConvertTo-Json -Compress -Depth 4)
     [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query (Get-EpsJournalSql))
-    Save-EpsManagedGroupState -ConnectionString $ConnectionString -Rows @(@{ Name = $pd.name; ObjectId = $live.ObjectId; Found = $true; Dynamic = $true; RuleInTenant = $after.membershipRule; Processing = $after.membershipRuleProcessingState; Members = $live.Members; AdminUnit = $live.AdminUnit })
+    Save-EpsManagedGroupState -ConnectionString $ConnectionString -Rows @(@{ Name = $pname; ObjectId = $live.ObjectId; Found = $true; Dynamic = $true; RuleInTenant = $after.membershipRule; Processing = $after.membershipRuleProcessingState; Members = $live.Members; AdminUnit = $live.AdminUnit })
     @{ Result = 'ok'; Before = $before; After = $after }
+}
+
+function Set-EpsGroupPilotStage {
+    # ENGINE (the stage move, Set-EpsPilotGroupForStage). 2.1.135 D9: the policy's pilot stage STORED for its EPS-filled pilot group
+    # (eps.UplinkState 'groups.pilotstage.<CAnnn>' = Pilot1 | Pilot2 | Pilot3 | Prod), journaled. -> $true when stored
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$TemplateId, [Parameter(Mandatory)][string]$Stage, [string]$Actor)
+    if ("$TemplateId" -notmatch '^CA\d{3}$' -or $Stage -notin 'Pilot1', 'Pilot2', 'Pilot3', 'Prod') { return $false }
+    $n = "groups.pilotstage.$TemplateId"
+    try {
+        $before = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $n } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n'
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $n; v = $Stage } -Query 'MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT @n AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);')
+        if ("$before" -ne $Stage) {
+            $p = New-EpsJournalParameters -Actor $(if ($Actor) { $Actor } else { 'engine' }) -Entity 'PilotStage' -Key $TemplateId -Action 'Update' -Before $(if ($before -and $before -isnot [DBNull]) { ([ordered]@{ stage = "$before" } | ConvertTo-Json -Compress) } else { $null }) -After ([ordered]@{ stage = $Stage } | ConvertTo-Json -Compress)
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query (Get-EpsJournalSql))
+        }
+        $true
+    } catch { $false }
 }
 
 function New-EpsTargetingGroupObject {
     # 2.1.99 TGT-GROUP-CREATE-1: the ONE Graph write that creates a targeting group (Invoke-EpsTgtGroupCreate, engine only,
     # from an operator's signed request after its preview). THE PIN: every Graph write to a group lives in this file. A
-    # creating POST is never sent again blindly on 503/504 - it is looked up by name first (A-M2, Invoke-EpsGraph -Lookup).
-    param([Parameter(Mandatory)][System.Collections.IDictionary]$Body)
-    Invoke-EpsGraph -Method POST -Path 'v1.0/groups' -Body $Body -Lookup { Get-EpsGroupByName -DisplayName "$($Body.displayName)" -MailNickname "$($Body.mailNickname)" }.GetNewClosure()
+    # creating POST with no answer (503 / 504 / nothing) is NEVER sent again in the same run (Resolve-EpsCreateFailure).
+    # GROUP-SAME-NAME-1: the last guard first (Get-EpsCreateVerdicts): a group with the name = that one is the answer (epsExisting;
+    # the caller checks it), several or not readable = an error, nothing sent. -NoAdopt: one that is there is an error too (a restore).
+    param([Parameter(Mandatory)][System.Collections.IDictionary]$Body, [string]$ConnectionString, [switch]$NoAdopt)
+    $n = "$($Body.displayName)"
+    $vd = (Get-EpsCreateVerdicts -Names @($n) -ConnectionString $ConnectionString)[0]
+    if ($vd.Do -eq 'refused') { throw "$($vd.Reason)" }
+    if ($vd.Do -eq 'exists') {
+        if ($NoAdopt) { throw "a group named $n is in the tenant now - nothing was created" }
+        return [pscustomobject]@{ id = "$($vd.Id)"; displayName = $n; epsExisting = $true }
+    }
+    $made = $null
+    try { $made = Invoke-EpsGraph -Method POST -Path 'v1.0/groups' -Body $Body }   # no -Lookup: a 503 / 504 is never sent again
+    catch { $made = Resolve-EpsCreateFailure -ErrorRecord $_ -ConnectionString $ConnectionString -Name $n -Find { Get-EpsGroupByName -DisplayName "$($Body.displayName)" -MailNickname "$($Body.mailNickname)" } }
+    Set-EpsCreateMark -ConnectionString $ConnectionString -Name $n -Id "$($made.id)"
+    $made
 }
 
 # ---- 2.1.116 GROUP-CREATE-BATCH-1 (owner 2026-12-09, internal's 199 twin groups took 37 min one by one: "you need to chg ...
@@ -220,8 +475,33 @@ function New-EpsTargetingGroupObject {
 $script:EpsGroupBatchSize = 20                 # Graph's $batch limit
 $script:EpsGroupBatchWave = 4                  # $batch calls sent at once
 $script:EpsGroupBatchTries = 5                 # a throttled request is asked again at most this often
-$script:EpsGroupReadBackWaits = @(2, 5, 10, 20, 30)   # a fresh group not visible yet (404) is read again after these waits
+# 2.1.135 D10 (DESIGN §15.3, owner 2026-12-14 "creating a few groups in delta mode should take max 1 min"): a fresh group not
+# visible yet (404) is read again after SHORT polls - the same total cap as the old fixed waits 2, 5, 10, 20, 30 (67 s), but a
+# group that shows after ~1 s is read after ~1.5 s, not after 2 + 5 + 10 s (a customer install 2026-12-14: 17 s of fixed sleeps per save)
+$script:EpsGroupReadBackWaits = @(0.5, 1, 1, 2, 2, 3, 5, 5, 5, 8, 8, 8, 8, 10.5)   # sum 67 s = the old cap
 $script:EpsGroupReadBackSelect = 'id,displayName,description,mailNickname,groupTypes,membershipRule,membershipRuleProcessingState,isAssignableToRole'
+
+function Invoke-EpsReadBackPause {
+    # 2.1.135 D10: one read-back poll's pause, in fractions of a second ($script:EpsReadBackSleep = a test's own clock; the
+    # targeting jobs' whole-second $script:EpsTgtSleep is never used here - it would round 0.5 s down to nothing)
+    param([double]$Seconds)
+    if ($script:EpsReadBackSleep) { & $script:EpsReadBackSleep $Seconds; return }
+    Start-Sleep -Milliseconds ([int][math]::Round([math]::Max(0, $Seconds) * 1000))
+}
+
+function Test-EpsGroupCreateReply {
+    # PURE. 2.1.135 D10 "check the create reply first": the create's own answer already names the group and its rule - a reply
+    # that shows a wrong name or rule fails at once (no read-back polls for a group that is wrong anyway). The read back BY ID
+    # still follows for a reply that passes: the group must be visible before it is placed in its unit or used in a policy.
+    # -> $null (the reply passes, or carries no such field) or the reason
+    param($Reply, $Body)   # $Body: a dictionary or an object (a plan's body)
+    if (-not $Reply -or -not $Body) { return $null }
+    $rn = "$($Reply.displayName)"
+    if ($rn -and "$($Body.displayName)" -and $rn -cne "$($Body.displayName)") { return "the create answered with the name $rn" }
+    $rr = "$($Reply.membershipRule)"
+    if ($rr -and $Body.membershipRule -and (ConvertTo-EpsGroupRuleText $rr) -ne (ConvertTo-EpsGroupRuleText "$($Body.membershipRule)")) { return "the create answered with the rule $rr" }
+    $null
+}
 
 function Send-EpsGroupBatchBodies {
     # the $batch bodies -> one outcome each @{ Status; RetryAfter; Body (the parsed answer); Error }, in order: the shared seam
@@ -232,7 +512,7 @@ function Send-EpsGroupBatchBodies {
     param([string[]]$Bodies = @())
     if ($script:EpsTgtBatchSend) { return @(& $script:EpsTgtBatchSend $Bodies) }
     $stock = $script:EpsHttpStock -and [object]::ReferenceEquals($script:EpsHttp, $script:EpsHttpStock)
-    if ($stock -and (Get-Command Send-EpsGraphBatches -ErrorAction SilentlyContinue)) { return @(Send-EpsGraphBatches -Bodies $Bodies) }
+    if ($stock -and (Get-Command Send-EpsGraphBatches -ErrorAction SilentlyContinue)) { $sent = Send-EpsGraphBatches -Bodies $Bodies; return @($sent) }   # its answer is ONE array: @(call) nested it, and more than 20 groups at once failed (seen live 2026-12-17)
     @(foreach ($b in $Bodies) {
         $j = $b | ConvertFrom-Json -Depth 20
         $resp = @(foreach ($q in @($j.requests)) {
@@ -302,60 +582,72 @@ function Find-EpsGroupsByName {
     # GROUP-CREATE-BATCH-1 (reads only): the groups with each exact name (and mail nickname when given), batched - the -Lookup of
     # Get-EpsGroupByName for many names at once. -> one @{ Name; Hits = @(groups); Error } per name, in order
     param([string[]]$Names = @(), [string[]]$MailNicknames = @())
-    $N = @($Names); $rq = @(foreach ($oneName in $N) { @{ Method = 'GET'; Url = "/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$oneName".Replace("'", "''"))'"))&`$select=id,displayName,mailNickname" } })
+    $N = @($Names); $rq = @(foreach ($oneName in $N) { @{ Method = 'GET'; Url = "/groups?`$filter=$([uri]::EscapeDataString((Get-EpsGraphNameFilter -Name "$oneName")))&`$select=id,displayName,mailNickname" } })
     $an = Invoke-EpsGroupBatchRequests -Requests $rq
     , @(for ($i = 0; $i -lt $N.Count; $i++) {
         $a = $an[$i]; $mn = if ($i -lt @($MailNicknames).Count) { "$(@($MailNicknames)[$i])" } else { '' }
-        if (-not $a -or [int]$a.Status -ne 200) { @{ Name = "$($N[$i])"; Hits = @(); Error = "$(if ($a) { $a.Error } else { 'no answer' })" }; continue }
+        if (-not $a -or [int]$a.Status -ne 200) { @{ Name = "$($N[$i])"; Hits = @(); Error = "$(if ($a) { ConvertTo-EpsPlainReadError -Text "$($a.Error)" -What "$($N[$i])" } else { 'no answer' })" }; continue }
         @{ Name = "$($N[$i])"; Hits = @(@($a.Body.value) | Where-Object { $_ -and "$($_.displayName)" -ceq "$($N[$i])" -and (-not $mn -or "$($_.mailNickname)" -ieq $mn) }); Error = $null }
     })
 }
 
 function New-EpsGroupObjectBatch {
     <# GROUP-CREATE-BATCH-1: THE PIN's batched group create (engine only: the engine's twins, the twin build step, the CA groups'
-       create). -Bodies: the group bodies (displayName, mailNickname, ...). -LookupFirst: every name is looked up first (batched)
-       and a group already there is NOT created again (Existing). Then the creates, POST /groups 20 per $batch: a 429 is asked
-       again after its Retry-After; a 503 / 504 / no answer may have created the group, so it is looked up by name and sent once
-       more only when it is not there (2.1.96 A-M2, never blindly); any other refusal is that group's Error and the others go
+       create). -Bodies: the group bodies (displayName, mailNickname, ...). GROUP-SAME-NAME-1: every name is looked up first, always
+       (Get-EpsCreateVerdicts, batched): a group already there is NOT created again (Existing; read back by id, the caller checks
+       it), several with the name or a failed read = that group's Error. Then the creates, POST /groups 20 per $batch: a 429 is asked
+       again after its Retry-After; a 503 / 504 / no answer may have created the group, so it is NEVER sent again in this run: looked
+       up by name once and taken when it is there, else "not confirmed" with its claim kept (a search can miss a group just made).
+       80 groups at a time, the claims of the ones still waiting renewed before each part. -StopOnExisting: one name that may not be
+       created (there already, several, not readable) = none is created. Any other refusal is that group's Error and the others go
        on. Then the read back BY ID of every group made (batched; a fresh group not visible yet (404) is read again after
        bounded waits). -> one @{ Name; Id; Group (read back); Existing; Error } per body, in order. #>
-    param([object[]]$Bodies = @(), [switch]$LookupFirst)
+    param([object[]]$Bodies = @(), [string]$ConnectionString, [switch]$StopOnExisting)
     $B = @($Bodies); $out = @(foreach ($oneBody in $B) { @{ Name = "$($oneBody.displayName)"; Id = $null; Group = $null; Existing = $false; Error = $null } })
     if (-not $B.Count) { return , $out }
     $find = { param([int[]]$Idx) Find-EpsGroupsByName -Names @($Idx | ForEach-Object { "$($B[$_].displayName)" }) -MailNicknames @($Idx | ForEach-Object { "$($B[$_].mailNickname)" }) }
-    $todo = [int[]]@(0..($B.Count - 1))
-    if ($LookupFirst) {
-        $f = & $find $todo
-        $todo = [int[]]@(for ($i = 0; $i -lt $todo.Count; $i++) {
-            $k = $todo[$i]
-            if ($f[$i].Error) { $out[$k].Error = "the tenant could not be read for $($out[$k].Name): $($f[$i].Error)"; continue }
-            if (@($f[$i].Hits).Count) { $out[$k].Existing = $true; $out[$k].Id = "$(@($f[$i].Hits)[0].id)"; continue }
-            $k })
+    $vds = Get-EpsCreateVerdicts -Names @($B | ForEach-Object { "$($_.displayName)" }) -ConnectionString $ConnectionString
+    $todo = [int[]]@(for ($k = 0; $k -lt $B.Count; $k++) {
+        if ($vds[$k].Do -eq 'refused') { $out[$k].Error = "$($vds[$k].Reason)"; continue }
+        if ($vds[$k].Do -eq 'exists') { $out[$k].Existing = $true; $out[$k].Id = "$($vds[$k].Id)"; continue }
+        $k })
+    if ($StopOnExisting -and $todo.Count -lt $B.Count) {
+        $why = "not created, because $(@($out | Where-Object { $_.Existing -or $_.Error } | ForEach-Object { $_.Name }) -join ', ') of the same request may not be created now"
+        foreach ($k in $todo) { $out[$k].Error = $why; Set-EpsCreateMark -ConnectionString $ConnectionString -Name $out[$k].Name }
+        $todo = [int[]]@()
     }
-    for ($round = 1; $todo.Count -and $round -le 2; $round++) {
+    $rest = [int[]]@($todo); $slice = [math]::Max(1, [int]$script:EpsGroupBatchSize) * [math]::Max(1, [int]$script:EpsGroupBatchWave)
+    while ($rest.Count) {
+        $todo = [int[]]@($rest | Select-Object -First $slice)
+        if ($rest.Count -lt $B.Count -or $rest.Count -gt $slice) { Update-EpsCreateClaims -ConnectionString $ConnectionString -Names @($rest | ForEach-Object { $out[$_].Name }) }
+        $rest = [int[]]@($rest | Select-Object -Skip $slice)
         $an = Invoke-EpsGroupBatchRequests -Requests @(foreach ($k in $todo) { @{ Method = 'POST'; Url = '/groups'; Body = $B[$k] } }) -RetryOn @(429)
         $unknown = [System.Collections.Generic.List[int]]::new()
         for ($i = 0; $i -lt $todo.Count; $i++) {
             $k = $todo[$i]; $a = $an[$i]
-            if ($a -and [int]$a.Status -in 200, 201 -and "$($a.Body.id)") { $out[$k].Id = "$($a.Body.id)"; continue }
-            if (-not $a -or [int]$a.Status -in 0, 503, 504) { $unknown.Add($k); continue }
+            if ($a -and [int]$a.Status -in 200, 201 -and "$($a.Body.id)") {
+                $out[$k].Id = "$($a.Body.id)"
+                # 2.1.135 D10: the create's answer is checked first - a wrong name / rule is said now, never polled for
+                $cw = Test-EpsGroupCreateReply -Reply $a.Body -Body $B[$k]; if ($cw) { $out[$k].Error = "read back: $cw" }
+                continue
+            }
+            if (-not $a -or [int]$a.Status -in 0, 408 -or [int]$a.Status -ge 500) { $unknown.Add($k); continue }
             $out[$k].Error = "$(if ([int]$a.Status -eq 429) { 'Microsoft Entra is throttling (429) - not created, the next run tries again' } else { $a.Error })"
         }
-        $todo = [int[]]@()
+        $open = @{}   # no answer, not found: not confirmed, the claim is kept
         if ($unknown.Count) {
             if ($script:EpsTgtSleep) { & $script:EpsTgtSleep 2 } else { Start-Sleep -Seconds 2 }
             $u = $unknown.ToArray(); $f = & $find $u
-            $todo = [int[]]@(for ($i = 0; $i -lt $u.Count; $i++) {
+            for ($i = 0; $i -lt $u.Count; $i++) {
                 $k = $u[$i]; $hits = @($f[$i].Hits)
-                if ($f[$i].Error) { $out[$k].Error = "no answer to the create, and the tenant could not be read for $($out[$k].Name): $($f[$i].Error)"; continue }
                 if ($hits.Count -eq 1) { Write-Warning "Graph POST /groups for $($out[$k].Name) had no answer, but the group is there - taken, not sent again"; $out[$k].Id = "$($hits[0].id)"; continue }
-                if ($hits.Count -gt 1) { $out[$k].Error = "no answer to the create, and $($hits.Count) groups now have this name - check them in Microsoft Entra"; continue }
-                if ($round -ge 2) { $out[$k].Error = 'Microsoft Entra gave no answer to the create (twice) - not created, the next run tries again'; continue }
-                $k })
+                $out[$k].Error = Get-EpsNotConfirmedText -Name $out[$k].Name; $open[$k] = $true
+            }
         }
+        foreach ($k in $todo) { if (-not $open[$k]) { Set-EpsCreateMark -ConnectionString $ConnectionString -Name $out[$k].Name -Id "$($out[$k].Id)" } }
     }
     # the read back BY ID (never a name search right after a create: eventually consistent)
-    $rb = [int[]]@(for ($k = 0; $k -lt $B.Count; $k++) { if ($out[$k].Id -and -not $out[$k].Existing -and -not $out[$k].Error) { if ("$($out[$k].Id)" -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { $out[$k].Error = "read back: the create gave no group id ('$($out[$k].Id)')"; continue }; $k } })
+    $rb = [int[]]@(for ($k = 0; $k -lt $B.Count; $k++) { if ($out[$k].Id -and -not $out[$k].Error) { if ("$($out[$k].Id)" -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { $out[$k].Error = "read back: the create gave no group id ('$($out[$k].Id)')"; continue }; $k } })
     $wi = 0
     while ($rb.Count) {
         $an = Invoke-EpsGroupBatchRequests -Requests @(foreach ($k in $rb) { @{ Method = 'GET'; Url = "/groups/$($out[$k].Id)?`$select=$script:EpsGroupReadBackSelect" } })
@@ -367,7 +659,7 @@ function New-EpsGroupObjectBatch {
             $out[$k].Error = "read back: $(if ($a) { $a.Error } else { 'no answer' })"
         }
         $rb = $later.ToArray()
-        if ($rb.Count) { $s = @($script:EpsGroupReadBackWaits)[$wi]; $wi++; if ($script:EpsTgtSleep) { & $script:EpsTgtSleep $s } else { Start-Sleep -Seconds $s } }
+        if ($rb.Count) { $s = @($script:EpsGroupReadBackWaits)[$wi]; $wi++; Invoke-EpsReadBackPause -Seconds $s }   # 2.1.135 D10: short polls
     }
     , $out
 }
@@ -459,15 +751,17 @@ function Get-EpsGroupReadBackById {
     # 2.1.99 (engine review 2): the read back of a group just created - BY ITS ID (the POST's answer, or the -Lookup's group),
     # never by a display-name search (eventually consistent: right after a create it may find 0). A fresh group not visible
     # yet (404 / ResourceNotFound) is read again after bounded waits (the Invoke-EpsWithRetry pattern of EPS-DbInit.ps1).
-    param([Parameter(Mandatory)][AllowEmptyString()][AllowNull()][string]$Id, [int[]]$Waits = @(2, 5, 10, 20, 30))   # an empty id reaches the check below (said plainly)
+    # 2.1.135 D10: -Waits default = the short polls ($script:EpsGroupReadBackWaits, the same 67 s cap as the old 2, 5, 10, 20, 30)
+    param([Parameter(Mandatory)][AllowEmptyString()][AllowNull()][string]$Id, [double[]]$Waits = @($script:EpsGroupReadBackWaits), [string]$Collection = 'groups')   # an empty id reaches the check below (said plainly); -Collection: an administrative unit, the same way
     if ("$Id" -notmatch '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { throw "read back: the create gave no group id ('$Id')" }
     $path = "v1.0/groups/$Id`?`$select=id,displayName,description,mailNickname,groupTypes,membershipRule,membershipRuleProcessingState,isAssignableToRole"
+    if ($Collection -ne 'groups') { $path = "v1.0/$Collection/$Id`?`$select=id,displayName" }
     $i = 0
     while ($true) {
         try { return (Invoke-EpsGraph -Path $path) }
         catch {
             if ($i -ge $Waits.Count -or "$_" -notmatch '(?i)404|ResourceNotFound|does not exist|not found') { throw }
-            if ($script:EpsTgtSleep) { & $script:EpsTgtSleep $Waits[$i] } else { Start-Sleep -Seconds $Waits[$i] }; $i++
+            Invoke-EpsReadBackPause -Seconds $Waits[$i]; $i++   # 2.1.135 D10: short polls
         }
     }
 }
@@ -534,7 +828,7 @@ function Test-EpsGroupBreakGlassRemoval {
         $adOnly = -not @($unres | Where-Object { "$_" -notlike '*unresolved:ad:*' }).Count
         & $Log 'Warning' "Groups: removal refused - $(if ($adOnly) { 'the synced user of an AD break-glass account could not be read' } else { 'a break-glass account was not found in Entra' }) (key $("$($unres[0])".Substring(12)))"
         if ($adOnly) { return "the synced user of an AD break-glass account could not be read - removals from exclusion groups and the break-glass group are refused; try again shortly" }
-        return "a break-glass account could not be found in Entra - removals from exclusion groups and the break-glass group are refused until it is fixed: press Check the tenant in Get Started > Break-glass accounts and fix the account shown as not in the tenant"
+        return "a break-glass account could not be found in Entra - removals from exclusion groups and the break-glass group are refused until it is fixed: press Check the tenant in Conditional Access > Set up > Break-glass accounts and fix the account shown as not in the tenant"
     }
     foreach ($u in $Remove) {
         $id = $null
@@ -565,7 +859,7 @@ function Test-EpsGroupBreakGlassRuleKeep {
         $adOnly = -not @($unres | Where-Object { "$_" -notlike '*unresolved:ad:*' }).Count
         & $Log 'Warning' "Groups: rule change refused - $(if ($adOnly) { 'the synced user of an AD break-glass account could not be read' } else { 'a break-glass account was not found in Entra' }) (key $("$($unres[0])".Substring(12)))"
         if ($adOnly) { return "the synced user of an AD break-glass account could not be read - the rule of the break-glass group and of exclusion groups is not changed; try again shortly" }
-        return "a break-glass account could not be found in Entra - the rule of the break-glass group and of exclusion groups is not changed: press Check the tenant in Get Started > Break-glass accounts and fix the account shown as not in the tenant"
+        return "a break-glass account could not be found in Entra - the rule of the break-glass group and of exclusion groups is not changed: press Check the tenant in Conditional Access > Set up > Break-glass accounts and fix the account shown as not in the tenant"
     }
     # 2.1.131 BG-REUSE-1 (build (1) review A LOW): the new user of a reused break-glass sign-in name ('*reused:<id>') is checked too - it
     # may be the recreated account, so a rule that would drop it is refused like one that drops a break-glass account
@@ -591,4 +885,176 @@ function Test-EpsGroupBreakGlassRuleKeep {
         }
     }
     ''
+}
+
+# ---- 2.1.135 CA-EXCEPTION-1 (owner 2026-12-14, decision cfce25ca A: "both in 2.1.135"; DESIGN §15.7 b): "Exclude a user from all
+# policies until a date" - the user is ADDED to the per-policy exclude groups the policies already exclude (no policy body changes),
+# and TAKEN OUT again at the end date. The writes: ONE member add / remove at a time (Set-EpsCaExceptionMember), each read back.
+# Callers: the add and the end-now routes (a SuperAdmin's signed request, applied by the engine) and the end date, which the
+# engine reaches by itself (Invoke-EpsCaExceptionExpiry, from the engine's runs - job-entry.ps1): the owner's "it ends by itself".
+# The end only ever takes out what the exception put in (AddedByEps = 1), never a break-glass account (Test-EpsGroupBreakGlassRemoval).
+function Set-EpsCaExceptionMember {
+    # ONE user added to / taken out of ONE exclude group (the only Graph writes of an exception)
+    param([Parameter(Mandatory)][string]$GroupId, [Parameter(Mandatory)][string]$UserId, [switch]$Remove)
+    if ($Remove) { [void](Invoke-EpsGraph -Method DELETE -Path "v1.0/groups/$GroupId/members/$UserId/`$ref") }
+    else { [void](Invoke-EpsGraph -Method POST -Path "v1.0/groups/$GroupId/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$UserId" }) }
+}
+
+function Get-EpsCaExceptionUserGroups {
+    # the groups ONE user is in, read live: -Transitive = also through a nested group (the break-glass check), else direct only.
+    # (a user in no group gives no output: every caller wraps the call in , @(...) so that is an empty list, never $null = 'not read')
+    param([Parameter(Mandatory)][string]$UserId, [switch]$Transitive)
+    $rel = if ($Transitive) { 'transitiveMemberOf' } else { 'memberOf' }
+    @(Invoke-EpsGraph -Path "v1.0/users/$UserId/$rel/microsoft.graph.group?`$select=id" -All | ForEach-Object { "$($_.id)".ToLowerInvariant() })
+}
+
+function Invoke-EpsCaExceptionAdd {
+    <# The ENGINE (POST /api/caexceptions, a SuperAdmin's signed request). ONE exception:
+         1. the plan made again from the last read (Get-EpsCaExceptionPlan, the break-glass context read LIVE); -Expected = the plan
+            hash the person saw - another set of groups (the policies changed since) is refused
+         2. the user read LIVE: a user (never a group), not a break-glass account by id, not in a break-glass group (also nested)
+         3. each exclude group read LIVE: assigned (never dynamic), the name the plan has
+         4. the exception and its groups recorded FIRST (AddedByEps = 1 for each group the user is not in yet) - so its end can
+            always find what to take out; then ONE member add per group; read back (the user's groups)
+         5. a group that could not be set: every add made here is taken out again and the exception ends - all or nothing
+       Journaled per group (CaException); audited by the route.
+       -> @{ Result = ok | refused | failed; Reason; ExceptionId; Groups; Text } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$User, [string]$Until, [string]$Reason, [string]$Expected, [Parameter(Mandatory)][string]$Actor, [scriptblock]$Log = { param($l, $m) })
+    $rs = "$Reason".Trim(); if (-not $rs) { return @{ Result = 'refused'; Reason = 'give the reason of the exception (it is shown with it and kept in the audit trail)' } }
+    if ($rs.Length -gt 400) { $rs = $rs.Substring(0, 400) }
+    $x = Get-EpsCaExceptionInputs -ConnectionString $ConnectionString -Engine
+    $u0 = Test-EpsCaExceptionUser -User $User
+    if (-not $u0.Ok) { return @{ Result = 'refused'; Reason = $u0.Reason } }
+    $u = try { Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString($u0.Value))?`$select=id,userPrincipalName" } catch { $null }
+    if (-not $u -or "$($u.id)" -notmatch '^[0-9a-fA-F-]{36}$') { return @{ Result = 'refused'; Reason = "$($u0.Value) is not a user in the tenant (an exception is for one user - never a group)" } }
+    $uid = "$($u.id)".ToLowerInvariant(); $upn = "$($u.userPrincipalName)"
+    $plan = Get-EpsCaExceptionPlan -User $upn -UserId $uid -Until $Until -Policies $x.Policies -Groups $x.Groups -BreakGlass $x.BreakGlass -Active $x.Active -ActiveCount $x.ActiveCount
+    if (-not $plan.ok) { return @{ Result = 'refused'; Reason = $plan.reason } }
+    # the plan the person saw was made for the name he typed: the same user, the same end date and the same groups
+    $seen = Get-EpsCaExceptionPlan -User $u0.Value -Until $Until -Policies $x.Policies -Groups $x.Groups -BreakGlass $x.BreakGlass -Active $x.Active -ActiveCount $x.ActiveCount
+    if (-not "$Expected".Trim() -or "$Expected".Trim() -ne "$($seen.planHash)") { return @{ Result = 'refused'; Reason = 'the policies or their exclude groups changed since you looked (a newer read) - look at the plan again and send it again' } }
+    $bgIds = @(@($x.BreakGlass.Accounts | Where-Object { $_.Id }) | ForEach-Object { "$($_.Id)".ToLowerInvariant() })
+    if ($bgIds -contains $uid) { return @{ Result = 'refused'; Reason = "$upn is a break-glass account - never given an exception" } }
+    $all = try { , @(Get-EpsCaExceptionUserGroups -UserId $uid -Transitive) } catch { return @{ Result = 'refused'; Reason = "the groups of $upn could not be read ($((("$($_.Exception.Message)") -split '->')[-1].Trim())) - nothing was changed; try again shortly" } }
+    $bgGroups = @(@($x.BreakGlass.GroupIds) + @($x.BreakGlass.RelatedGroupIds) | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() })
+    if (@($all | Where-Object { $bgGroups -contains $_ }).Count) { return @{ Result = 'refused'; Reason = "$upn is in a break-glass group - an exception is never given to a break-glass identity" } }
+    $direct = try { , @(Get-EpsCaExceptionUserGroups -UserId $uid) } catch { return @{ Result = 'refused'; Reason = "the groups of $upn could not be read - nothing was changed; try again shortly" } }
+    foreach ($g in @($plan.groups)) {
+        $lg = try { Invoke-EpsGraph -Path "v1.0/groups/$($g.id)?`$select=id,displayName,groupTypes,membershipRule" } catch { $null }
+        if (-not $lg) { return @{ Result = 'refused'; Reason = "the exclude group $($g.name) could not be read - read the policy list again; nothing was changed" } }
+        if (@($lg.groupTypes) -contains 'DynamicMembership' -or "$($lg.membershipRule)".Trim()) { return @{ Result = 'refused'; Reason = "$($lg.displayName) has a membership rule - only an assigned exclude group takes a person; nothing was changed" } }
+        if ("$($lg.displayName)" -ne "$($g.name)") { return @{ Result = 'refused'; Reason = "the exclude group $($g.id) is named $($lg.displayName) now - read the policy list again; nothing was changed" } }
+        $g.toAdd = -not ($direct -contains "$($g.id)" -or $all -contains "$($g.id)")
+    }
+    $gj = ConvertTo-Json -InputObject @($plan.groups | ForEach-Object { [ordered]@{ id = $_.id; name = $_.name; policies = (ConvertTo-Json -InputObject @($_.policies) -Compress); toAdd = [bool]$_.toAdd } }) -Compress -Depth 5
+    $after = [ordered]@{ user = $upn; userId = $uid; untilUtc = $plan.untilUtc.ToString('o'); reason = $rs; groups = @($plan.groups | ForEach-Object { $_.name }); covered = @($plan.covered) }
+    $p = @{ u = [guid]$uid; n = $upn; rs = $rs; t = $plan.untilUtc; by = $Actor; gj = $gj } + (New-EpsJournalParameters -Actor $Actor -Entity 'CaException' -Key $upn -Action 'Create' -Before $null -After ($after | ConvertTo-Json -Compress -Depth 4))
+    $exId = [long](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters $p -Query @"
+SET XACT_ABORT ON; BEGIN TRAN;
+IF EXISTS (SELECT 1 FROM eps.CaException WITH (UPDLOCK, HOLDLOCK) WHERE UserId = @u AND Status = N'Active') BEGIN ROLLBACK; SELECT CAST(0 AS BIGINT); RETURN; END
+INSERT INTO eps.CaException (UserId, UserPrincipalName, Reason, UntilUtc, CreatedBy) VALUES (@u, @n, @rs, @t, @by);
+DECLARE @id BIGINT = SCOPE_IDENTITY();
+INSERT INTO eps.CaExceptionGroup (ExceptionId, GroupId, GroupName, Policies, AddedByEps) SELECT @id, x.id, LEFT(x.name, 400), x.policies, x.toAdd FROM OPENJSON(@gj) WITH (id UNIQUEIDENTIFIER '`$.id', name NVARCHAR(400) '`$.name', policies NVARCHAR(MAX) '`$.policies', toAdd BIT '`$.toAdd') AS x;
+$(Get-EpsJournalSql)
+COMMIT;
+SELECT @id;
+"@)
+    if ($exId -le 0) { return @{ Result = 'refused'; Reason = "$upn has an active exception already - end it first, then make the new one" } }
+    & $Log 'Info' "CA exception $exId`: $upn excluded until $($plan.untilUtc.ToString('yyyy-MM-dd HH:mm')) UTC through $(@($plan.groups).Count) exclude group(s), requested by $Actor"
+    $done = [System.Collections.Generic.List[object]]::new(); $failed = $null
+    foreach ($g in @($plan.groups | Where-Object { $_.toAdd })) {
+        try { Set-EpsCaExceptionMember -GroupId $g.id -UserId $uid; $done.Add($g) }
+        catch { $failed = "$($g.name): $((("$($_.Exception.Message)") -split '->')[-1].Trim())$(if ("$_" -match '(?i)403|Authorization_RequestDenied|privilege') { ' (the engine needs Group.ReadWrite.All - run the install again to grant it)' })"; break }
+    }
+    if (-not $failed) {
+        $now = try { , @(Get-EpsCaExceptionUserGroups -UserId $uid) } catch { $null }
+        $miss = @($plan.groups | Where-Object { $_.toAdd -and ($null -eq $now -or $now -notcontains "$($_.id)") } | ForEach-Object { $_.name })
+        if ($miss.Count) { $failed = "read back: $upn is not in $($miss -join ', ')" }
+    }
+    if ($failed) {
+        # all or nothing: what was added here is taken out again, and the exception ends with why
+        $back = Invoke-EpsCaExceptionEnd -ConnectionString $ConnectionString -ExceptionId $exId -Actor 'engine' -Why "not made: $failed" -Log $Log
+        return @{ Result = 'failed'; ExceptionId = $exId; Reason = "$failed - $(if ($back.Result -eq 'ok') { 'what was added is taken out again; nothing is left' } else { "what was added could not all be taken out ($($back.Reason)) - the exception stays on the list; End now takes it out" })" }
+    }
+    $nAdd = $done.Count; $nIn = @($plan.groups).Count - $nAdd
+    @{ Result = 'ok'; ExceptionId = $exId; Groups = @($plan.groups | ForEach-Object { $_.name }); Covered = @($plan.covered); NotCovered = @($plan.notCovered)
+       Text = "$upn is left out of $(@($plan.covered).Count) policy(ies) until $($plan.untilUtc.ToString('yyyy-MM-dd HH:mm')) UTC: added to $nAdd exclude group(s)$(if ($nIn) { ", in $nIn already (left as it is)" }); taken out again at the end date" }
+}
+
+function Invoke-EpsCaExceptionEnd {
+    <# The ENGINE: ends ONE active exception - the user taken out of every group the exception added it to (AddedByEps = 1, not
+       removed yet), one at a time, read back; a group it was in before is left as it is. Never a break-glass account
+       (Test-EpsGroupBreakGlassRemoval: refused - the exception stays, the reason recorded). All out = Ended (who, why); else it
+       stays Active with the error, and the next engine run tries again. Journaled per group. Callers: the end-now route (-Actor =
+       the SuperAdmin), Invoke-EpsCaExceptionExpiry (the end date) and a failed add (all or nothing).
+       -> @{ Result = ok | missing | failed; Reason; Removed } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][long]$ExceptionId, [Parameter(Mandatory)][string]$Actor, [string]$Why, [scriptblock]$Log = { param($l, $m) })
+    $e = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = $ExceptionId } -Query "SELECT ExceptionId, UserId, UserPrincipalName, Status FROM eps.CaException WHERE ExceptionId = @i")[0]
+    if (-not $e -or "$($e.Status)" -ne 'Active') { return @{ Result = 'missing'; Reason = 'no such active exception (it may have ended already - reload the page)' } }
+    $uid = "$($e.UserId)".ToLowerInvariant(); $upn = "$($e.UserPrincipalName)"
+    $todo = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ i = $ExceptionId } -Query 'SELECT GroupId, GroupName FROM eps.CaExceptionGroup WHERE ExceptionId = @i AND AddedByEps = 1 AND RemovedAtUtc IS NULL')
+    $err = $null; $removed = 0
+    if ($todo.Count) {
+        $bg = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT UserPrincipalName FROM eps.BreakGlassAccount' | ForEach-Object { "$($_.UserPrincipalName)" })
+        $bgWhy = Test-EpsGroupBreakGlassRemoval -ConnectionString $ConnectionString -Remove @($upn) -BreakGlassUpns $bg -Log $Log
+        if ($bgWhy) { $err = "$bgWhy - the user stays in the exclude groups; check the break-glass accounts (Conditional Access > Set up > Break-glass accounts), then End now" }
+        else {
+            $direct = try { , @(Get-EpsCaExceptionUserGroups -UserId $uid) } catch { if ("$_" -match '(?i)404|ResourceNotFound|does not exist') { , @() } else { $err = "the groups of $upn could not be read: $((("$($_.Exception.Message)") -split '->')[-1].Trim())"; $null } }   # a user deleted since = in no group any more
+            foreach ($g in $(if ($null -ne $direct) { $todo } else { @() })) {
+                $gid = "$($g.GroupId)".ToLowerInvariant()
+                if ($direct -contains $gid) {
+                    try { Set-EpsCaExceptionMember -GroupId $gid -UserId $uid -Remove }
+                    catch { if ("$_" -notmatch '(?i)404|ResourceNotFound|does not exist') { $err = "$($g.GroupName): $((("$($_.Exception.Message)") -split '->')[-1].Trim())"; break } }
+                }
+                $p = @{ i = $ExceptionId; g = [guid]$gid } + (New-EpsJournalParameters -Actor $Actor -Entity 'CaException' -Key $upn -Action 'Update' -Before (@{ group = "$($g.GroupName)"; member = $true } | ConvertTo-Json -Compress) -After (@{ group = "$($g.GroupName)"; member = $false; why = "$Why" } | ConvertTo-Json -Compress))
+                [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query "SET XACT_ABORT ON; BEGIN TRAN; UPDATE eps.CaExceptionGroup SET RemovedAtUtc = SYSUTCDATETIME() WHERE ExceptionId = @i AND GroupId = @g AND RemovedAtUtc IS NULL; $(Get-EpsJournalSql) COMMIT;")
+                $removed++
+            }
+            if (-not $err) {
+                $now = try { , @(Get-EpsCaExceptionUserGroups -UserId $uid) } catch { if ("$_" -match '(?i)404|ResourceNotFound|does not exist') { , @() } else { $null } }
+                $still = @($todo | Where-Object { $null -eq $now -or $now -contains "$($_.GroupId)".ToLowerInvariant() } | ForEach-Object { "$($_.GroupName)" })
+                if ($null -eq $now) { $err = "read back: the groups of $upn could not be read" } elseif ($still.Count) { $err = "read back: $upn is still in $($still -join ', ')" }
+            }
+        }
+    }
+    if ($err) {
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = $ExceptionId; e = $err.Substring(0, [Math]::Min(1000, $err.Length)) } -Query "UPDATE eps.CaException SET LastTryUtc = SYSUTCDATETIME(), LastError = @e WHERE ExceptionId = @i AND Status = N'Active'")
+        & $Log 'Warning' "CA exception $ExceptionId ($upn): not ended - $err; tried again at the next engine run"
+        return @{ Result = 'failed'; Reason = $err; Removed = $removed }
+    }
+    $w = "$Why".Trim(); if (-not $w) { $w = 'ended' }; if ($w.Length -gt 400) { $w = $w.Substring(0, 400) }
+    $p = @{ i = $ExceptionId; by = $Actor; w = $w } + (New-EpsJournalParameters -Actor $Actor -Entity 'CaException' -Key $upn -Action 'Delete' -Before (@{ status = 'Active' } | ConvertTo-Json -Compress) -After (@{ status = 'Ended'; why = $w; removed = $removed } | ConvertTo-Json -Compress))
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query "SET XACT_ABORT ON; BEGIN TRAN; UPDATE eps.CaException SET Status = N'Ended', EndedAtUtc = SYSUTCDATETIME(), EndedBy = @by, EndedWhy = @w, LastError = NULL WHERE ExceptionId = @i AND Status = N'Active'; $(Get-EpsJournalSql) COMMIT;")
+    & $Log 'Info' "CA exception $ExceptionId ($upn): ended ($w) - taken out of $removed exclude group(s)"
+    @{ Result = 'ok'; Removed = $removed }
+}
+
+function Test-EpsCaExceptionCarrierJob {
+    # PURE. The engine runs that end the exceptions past their end date (job-entry.ps1, at the end of the run): every engine WORK job
+    # (the hourly targeting read, the support link, a person's save, the tagging jobs, ...) - never the scheduler's checks, the web
+    # app or the set-up / support / probe / update jobs that run as another identity
+    param([string]$Job)
+    [bool]($Job -and $Job -notin 'Tick', 'Wake', 'Web', 'DbInit', 'SupportAccess', 'SupportRead', 'MailProbe', 'Update')
+}
+
+function Invoke-EpsCaExceptionExpiry {
+    <# The ENGINE, by itself (owner 2026-12-14: an exception "ends by itself"): every active exception whose end date has passed is
+       ended (Invoke-EpsCaExceptionEnd, -Actor 'engine'). One cheap read when none is due. Never throws.
+       -> @{ Due; Ended; Failed; Lines } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) })
+    $out = @{ Due = 0; Ended = 0; Failed = 0; Lines = @() }
+    try {
+        $due = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (50) ExceptionId FROM eps.CaException WHERE Status = N'Active' AND UntilUtc <= SYSUTCDATETIME() ORDER BY UntilUtc")
+        $out.Due = $due.Count
+        foreach ($d in $due) {
+            $r = try { Invoke-EpsCaExceptionEnd -ConnectionString $ConnectionString -ExceptionId ([long]$d.ExceptionId) -Actor 'engine' -Why 'the end date passed' -Log $Log } catch { @{ Result = 'failed'; Reason = (("$($_.Exception.Message)") -split "`n")[0] } }
+            if ($r.Result -eq 'ok') { $out.Ended++ } elseif ($r.Result -eq 'failed') { $out.Failed++; $why0 = "$($r.Reason)" }
+            # every end by the end date is audited as the engine's own action (the add and End now are audited by their routes)
+            if ($r.Result -in 'ok', 'failed' -and (Get-Command Write-EpsAuditEvent -ErrorAction SilentlyContinue)) {
+                try { [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'ca.exception.expire' -Actor 'Entra Policy Suite engine (exception end date)' -ActorSource 'job' -Target "CaException|$($d.ExceptionId)" -Outcome $(if ($r.Result -eq 'ok') { 'ok' } else { 'error' }) -OutcomeText $(if ($r.Result -eq 'ok') { "ended: taken out of $([int]$r.Removed) exclude group(s)" } else { "not ended yet: $($r.Reason)" }) -After @{ removed = [int]$r.Removed }) } catch { }
+            }
+        }
+        if ($out.Due) { $out.Lines = @("Conditional Access exceptions: $($out.Due) past the end date, $($out.Ended) ended$(if ($out.Failed) { ", $($out.Failed) not yet (tried again at the next run): $why0" })") }
+    } catch { $out.Lines = @("Conditional Access exceptions: the end dates could not be checked ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again at the next run") }
+    $out
 }

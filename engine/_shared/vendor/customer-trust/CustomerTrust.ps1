@@ -50,13 +50,19 @@
 #   Get-CustomerTrustUpdaterDecision   'disabled' is stripped like 'absent': + marker = deliberate (readable off), no marker =
 #                                  "disabled outside setup" (Heartbeat 'unreadable'). Before 1.0.5 a disabled secret read as 'ok'
 #                                  over ARM = 'carry' = a Key Vault reference to a disabled secret = the app / job does not start.
+#   1.0.6 (2026-12-16, framework v7 point 4, owner 2026-12-09: "it is customercresponsibikity so we cannot req things if we can
+#                                  make it work"):
+#   Test-CustomerTrustPem          a SELF-SIGNED ROOT CA with an RSA key of 1024..2047 bits is ACCEPTED WITH A WARNING (the
+#                                  customer's responsibility): the certificate's Warning / AcceptedWeak and the result's Warnings
+#                                  say so - the cmdlet shows it to the customer and staff and audits it as accepted-weak. An
+#                                  intermediate / any non-root under 2048 bits and any RSA / DSA key under 1024 bits stay REFUSED.
 # Note: the template copy round-trips through JSON; on PowerShell before 7.5 ConvertFrom-Json turns ISO-date-looking strings into
 # dates - pass the properties exactly as your own ConvertFrom-Json -AsHashtable returned them (the same conversion both ways).
 
 # Strict mode is set INSIDE each public function (never at file level: dot-sourcing would switch it on in the product's script).
 
 $script:CustomerTrustConst = [ordered]@{
-  Version           = '1.0.5'
+  Version           = '1.0.6'
   SecretName        = 'customer-trust-ca'                      # the Key Vault secret AND the Container Apps secret name
   VolumeName        = 'customer-trust'
   MountPath         = '/mnt/customer-trust'
@@ -73,6 +79,7 @@ $script:CustomerTrustConst = [ordered]@{
   MaxSubject        = 256
   MinRsaBits        = 2048                                     # OpenSSL security level 2 (the Ubuntu / Debian default)
   MinEcBits         = 256                                      #   refuses anything weaker AT RUNTIME - refused here first
+  MinRootRsaBits    = 1024                                     # 1.0.6: a customer's self-signed root CA only - accepted with a warning
   RemovalTagSuffix  = '-customer-trust-removed'                # 1.0.4: the deliberate-removal marker on the install's own vault
   RemovalTagPrefix  = 'removed-'                               #   its value: removed-<UTC ISO>
 }
@@ -167,9 +174,12 @@ function Get-CustomerTrustStrengthError {
   # REFUSES the certificate at runtime otherwise - a real customer's RSA-1024 inspection CA); else the plain reason with what to do.
   # Key: RSA (incl. RSA-PSS) and DSA >= 2048 bits, EC >= 256 bits, Ed25519 / Ed448; any other key type is refused.
   # Signature: never MD2 / MD4 / MD5; never SHA-1 - except on a self-signed root, whose own signature is not used for trust.
-  [CmdletBinding()] param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+  # 1.0.6 (framework v7 point 4): a SELF-SIGNED ROOT with an RSA key of MinRootRsaBits (1024) .. MinRsaBits - 1 is no error: the
+  # warning text is put in $Out.Warning (the customer's responsibility; shown and audited as accepted-weak by the cmdlet).
+  [CmdletBinding()] param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate, [hashtable]$Out)
   $K = $script:CustomerTrustConst
   $c = $Certificate
+  if ($null -ne $Out) { $Out.Warning = $null }
   $keyOid = [string]$c.PublicKey.Oid.Value
   try {
     switch ($keyOid) {
@@ -183,7 +193,16 @@ function Get-CustomerTrustStrengthError {
         }
         if ($null -eq $pub) { return 'the RSA key cannot be read: reissue with an RSA key of at least 2048 bits' }
         $bits = Get-CustomerTrustKeySize $pub; $pub.Dispose()
-        if ($bits -lt $K.MinRsaBits) { return "RSA $bits-bit key: reissue with at least $($K.MinRsaBits) bits" }
+        if ($bits -lt $K.MinRsaBits) {
+          if ($bits -ge $K.MinRootRsaBits -and (Test-CustomerTrustSelfSigned -Certificate $c)) {
+            # 1.0.6: the customer's own root CA - accepted with a warning, never silently (owner 2026-12-09)
+            if ($null -ne $Out) { $Out.Warning = "RSA $bits-bit key on a self-signed root CA: accepted with a warning as the customer's responsibility - $($K.MinRsaBits) bits or more is recommended (reissue when you can); a runtime at OpenSSL security level 2 may still refuse it" }
+          } elseif ($bits -ge $K.MinRootRsaBits) {
+            return "RSA $bits-bit key: reissue with at least $($K.MinRsaBits) bits (a $bits-bit key is accepted only on a self-signed root CA)"
+          } else {
+            return "RSA $bits-bit key: reissue with at least $($K.MinRsaBits) bits"
+          }
+        }
       }
       '1.2.840.10045.2.1' {
         $pub = [System.Security.Cryptography.X509Certificates.ECDsaCertificateExtensions]::GetECDsaPublicKey($c); if ($null -eq $pub) { return 'the EC key cannot be read: reissue with an EC key of at least 256 bits (P-256 or stronger)' }
@@ -213,28 +232,33 @@ function Get-CustomerTrustStrengthError {
   if ($hash -eq 'unreadable') { return 'the RSA-PSS signature parameters cannot be read: reissue it signed with SHA-256 or stronger' }
   if ($hash -eq 'SHA-1') {
     # a self-signed root: its own signature is never checked for trust (it IS the anchor), so SHA-1 there is harmless
-    # = subject and issuer the same name AND (like OpenSSL) no authority key id other than its own subject key id - a key-rollover
-    # link certificate (same name, signed by the OLD key) sits in the chain and its SHA-1 signature IS checked
-    $selfSigned = [Convert]::ToBase64String([byte[]]$c.SubjectName.RawData) -ceq [Convert]::ToBase64String([byte[]]$c.IssuerName.RawData)
-    if ($selfSigned) {
-      $ski = $null; $aki = $null
-      foreach ($e in $c.Extensions) {
-        if ($e.Oid.Value -eq '2.5.29.14') { $ski = [System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension]::new([System.Security.Cryptography.AsnEncodedData]$e, $e.Critical).SubjectKeyIdentifier }
-        if ($e.Oid.Value -eq '2.5.29.35') {
-          # AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING OPTIONAL, ... } (AsnReader: .NET 6 / pwsh 7.2)
-          try {
-            Add-Type -AssemblyName System.Formats.Asn1
-            $seq = [System.Formats.Asn1.AsnReader]::new([byte[]]$e.RawData, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadSequence($null)
-            $t0 = [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0)
-            if ($seq.HasData -and $seq.PeekTag().HasSameClassAndValue($t0)) { $aki = [Convert]::ToHexString($seq.ReadOctetString($t0)) }
-          } catch { $aki = 'unreadable' }
-        }
-      }
-      if ($null -ne $aki -and $aki -ne $ski) { $selfSigned = $false }
-    }
-    if (-not $selfSigned) { return 'signed with SHA-1: reissue it signed with SHA-256 or stronger (SHA-1 is accepted only on a self-signed root)' }
+    if (-not (Test-CustomerTrustSelfSigned -Certificate $c)) { return 'signed with SHA-1: reissue it signed with SHA-256 or stronger (SHA-1 is accepted only on a self-signed root)' }
   }
   return $null
+}
+function Test-CustomerTrustSelfSigned {
+  # a self-signed root = subject and issuer the same name AND (like OpenSSL) no authority key id other than its own subject key id -
+  # a key-rollover link certificate (same name, signed by the OLD key) sits in the chain and is no root (1.0.1; shared since 1.0.6)
+  param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Certificate)
+  $c = $Certificate
+  $selfSigned = [Convert]::ToBase64String([byte[]]$c.SubjectName.RawData) -ceq [Convert]::ToBase64String([byte[]]$c.IssuerName.RawData)
+  if ($selfSigned) {
+    $ski = $null; $aki = $null
+    foreach ($e in $c.Extensions) {
+      if ($e.Oid.Value -eq '2.5.29.14') { $ski = [System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension]::new([System.Security.Cryptography.AsnEncodedData]$e, $e.Critical).SubjectKeyIdentifier }
+      if ($e.Oid.Value -eq '2.5.29.35') {
+        # AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING OPTIONAL, ... } (AsnReader: .NET 6 / pwsh 7.2)
+        try {
+          Add-Type -AssemblyName System.Formats.Asn1
+          $seq = [System.Formats.Asn1.AsnReader]::new([byte[]]$e.RawData, [System.Formats.Asn1.AsnEncodingRules]::DER).ReadSequence($null)
+          $t0 = [System.Formats.Asn1.Asn1Tag]::new([System.Formats.Asn1.TagClass]::ContextSpecific, 0)
+          if ($seq.HasData -and $seq.PeekTag().HasSameClassAndValue($t0)) { $aki = [Convert]::ToHexString($seq.ReadOctetString($t0)) }
+        } catch { $aki = 'unreadable' }
+      }
+    }
+    if ($null -ne $aki -and $aki -ne $ski) { $selfSigned = $false }
+  }
+  return $selfSigned
 }
 function Get-CustomerTrustKeySize {
   # AsymmetricAlgorithm.KeySize through the base property: PowerShell binds RSAOpenSsl's setter-only override and reads nothing
@@ -294,7 +318,10 @@ function Test-CustomerTrustPem {
   .OUTPUTS
     [pscustomobject] Ok, Errors[], Certs[] { Subject, Thumbprint (SHA-256), NotAfter (ISO UTC), NotBefore }, NormalizedPem
     (LF, one clean block per certificate - the ONLY text a cmdlet writes to the secret; $null when not Ok), Expired[] (the
-    subjects + expiry of certificates past -Now; only filled with -AllowExpired).
+    subjects + expiry of certificates past -Now; only filled with -AllowExpired). 1.0.6 (framework v7 point 4): each cert's
+    AcceptedWeak / Warning, the result's Warnings[] and AcceptedWeak - a self-signed root CA with an RSA key of 1024..2047 bits
+    is accepted (Ok stays $true) WITH a warning: the cmdlet shows each warning to the customer and staff and audits the write
+    as accepted-weak. Any other certificate under 2048 bits, and any RSA / DSA key under 1024 bits, is still refused.
   .PARAMETER AllowExpired
     1.0.4, the carry-as-is path ONLY (Update-CustomerTrustTemplate on a stored value byte-identical to the vault bundle): an
     expired certificate is no error - it is kept and listed in Expired. Every other check still applies. A setup cmdlet NEVER
@@ -314,6 +341,8 @@ function Test-CustomerTrustPem {
   foreach ($e in $parsed.TextErrors) { $errors.Add($e) }
   $good = [System.Collections.Generic.List[System.Security.Cryptography.X509Certificates.X509Certificate2]]::new()
   $seen = @{}
+  $warn = @{}                                                       # 1.0.6: thumbprint -> the accepted-weak warning
+  $warnings = [System.Collections.Generic.List[string]]::new()
   foreach ($b in $parsed.Blocks) {
     if ($b.Error) { $errors.Add($b.Error); continue }
     $c = $b.Cert; $tp = Get-CustomerTrustThumbprint -Certificate $c
@@ -322,10 +351,12 @@ function Test-CustomerTrustPem {
       if (-not $AllowExpired) { $errors.Add("block $($b.Index): $($c.Subject) expired $(Format-CustomerTrustTime $c.NotAfter)"); continue }
       $expired.Add([pscustomobject]@{ Subject = $c.Subject; NotAfter = (Format-CustomerTrustTime $c.NotAfter) })
     }
-    $weak = Get-CustomerTrustStrengthError -Certificate $c
+    $note = @{}
+    $weak = Get-CustomerTrustStrengthError -Certificate $c -Out $note
     if ($weak) { $errors.Add("block $($b.Index): $($c.Subject): $weak"); continue }
     if ($seen.ContainsKey($tp)) { $errors.Add("block $($b.Index): $($c.Subject) repeats block $($seen[$tp])"); continue }
     $seen[$tp] = $b.Index
+    if ($note.Warning) { $warn[$tp] = [string]$note.Warning; $warnings.Add("block $($b.Index): $($c.Subject): $($note.Warning)") }
     $good.Add($c)
   }
   if ($parsed.Blocks.Count -eq 0 -and $parsed.TextErrors.Count -eq 0) { $errors.Add('no CERTIFICATE block found') }
@@ -333,10 +364,13 @@ function Test-CustomerTrustPem {
   $normalized = ConvertTo-CustomerTrustPem -Certificate $good.ToArray()
   if ([System.Text.Encoding]::UTF8.GetByteCount($normalized) -gt $K.MaxPemBytes) { $errors.Add("the bundle is over $($K.MaxPemBytes) bytes (a Key Vault secret holds at most 25 KB)") }
   $certs = @($good | Sort-Object NotAfter | ForEach-Object {
-    [pscustomobject]@{ Subject = $_.Subject; Thumbprint = (Get-CustomerTrustThumbprint -Certificate $_)
-      NotAfter = (Format-CustomerTrustTime $_.NotAfter); NotBefore = (Format-CustomerTrustTime $_.NotBefore) } })
+    $t = Get-CustomerTrustThumbprint -Certificate $_
+    [pscustomobject]@{ Subject = $_.Subject; Thumbprint = $t
+      NotAfter = (Format-CustomerTrustTime $_.NotAfter); NotBefore = (Format-CustomerTrustTime $_.NotBefore)
+      AcceptedWeak = $warn.ContainsKey($t); Warning = $(if ($warn.ContainsKey($t)) { $warn[$t] } else { $null }) } })
   $ok = $errors.Count -eq 0
-  return [pscustomobject]@{ Ok = $ok; Errors = $errors.ToArray(); Certs = $certs; NormalizedPem = $(if ($ok) { $normalized } else { $null }); Expired = $expired.ToArray() }
+  return [pscustomobject]@{ Ok = $ok; Errors = $errors.ToArray(); Certs = $certs; NormalizedPem = $(if ($ok) { $normalized } else { $null }); Expired = $expired.ToArray()
+    Warnings = $warnings.ToArray(); AcceptedWeak = ($warnings.Count -gt 0) }
 }
 
 # ---------------------------------------------------------------------------------------------------------------- the template

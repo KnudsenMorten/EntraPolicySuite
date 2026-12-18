@@ -2334,7 +2334,8 @@ IF COL_LENGTH('eps.ConfigChange', 'UndoOf') IS NULL ALTER TABLE eps.ConfigChange
 IF COL_LENGTH('eps.ConfigBackup', 'Pinned') IS NULL ALTER TABLE eps.ConfigBackup ADD Pinned BIT NOT NULL CONSTRAINT DF_ConfigBackup_Pinned DEFAULT 0;
 IF COL_LENGTH('eps.CaBackup', 'Pinned') IS NULL ALTER TABLE eps.CaBackup ADD Pinned BIT NOT NULL CONSTRAINT DF_CaBackup_Pinned DEFAULT 0;
 GO
--- ==== 2.1.104 part C, SECRETS-WRITE (framework 12.25; BEHIND Security.SecretWrite.Enabled, default off): a secret value a
+-- ==== 2.1.139 SEC-DEVIATION-1: NOT USED ANY MORE - the feature is taken out (decision 343e8e43); the table stays, empty, because the schema only adds.
+-- No role has a right on it. Was: 2.1.104 part C, SECRETS-WRITE (framework 12.25; BEHIND Security.SecretWrite.Enabled, default off): a secret value a
 -- SuperAdmin set in the web app, SEALED for the update job's hand-over key (AES-256-GCM, the data key RSA-OAEP-256-wrapped
 -- by the Key Vault key whose private half never leaves the vault) - never the value. The web app inserts (never deletes,
 -- one row per setting) and reads the state; the update job opens it inside the vault, writes the secret, then DELETES the row (EPS-SecretHandover.ps1).
@@ -2400,6 +2401,10 @@ GO
 -- (taken in by its use, not by its name - the page says so). Set by the engine's targeting sync (Update-EpsTgtAdoptByUse).
 -- ADD ONLY, NULL = taken in by its name (or unmanaged).
 IF COL_LENGTH('eps.TgtGroupSnap', 'AdoptedBy') IS NULL ALTER TABLE eps.TgtGroupSnap ADD AdoptedBy NVARCHAR(10) NULL;
+-- 2.1.146: the members compared with the expected people, person by person (Update-EpsTgtExpectedCounts): expected but not in the group,
+-- and in the group but not expected; NULL = not known (never 0)
+IF COL_LENGTH('eps.TgtGroupSnap', 'MissingCount') IS NULL ALTER TABLE eps.TgtGroupSnap ADD MissingCount INT NULL;
+IF COL_LENGTH('eps.TgtGroupSnap', 'ExtraCount') IS NULL ALTER TABLE eps.TgtGroupSnap ADD ExtraCount INT NULL;
 GO
 -- ==== 2.1.110 part C, TGT-UNUSED-DELETE-1 (owner 2026-12-09: "multiselect delete group option if it is not used anymore"): each
 -- group the engine deletes from "Not linked - can be deleted" is saved here FIRST (name, description, type, rule, member ids) -
@@ -2683,7 +2688,7 @@ BEGIN
     SET NOCOUNT ON; SET XACT_ABORT ON;
     DECLARE @now DATETIME2 = SYSUTCDATETIME(), @actor NVARCHAR(320) = N'worker:' + ISNULL(@WorkerName, N''), @n INT = 0,
             @req DATETIME2, @dl DATETIME2, @hold DATETIME2, @src NVARCHAR(20), @result NVARCHAR(20), @before NVARCHAR(400), @after NVARCHAR(400),
-            @me NVARCHAR(128) = USER_NAME(), @bound NVARCHAR(128), @why NVARCHAR(400);
+            @me NVARCHAR(128) = USER_NAME(), @bound NVARCHAR(128), @why NVARCHAR(400), @cid UNIQUEIDENTIFIER = NEWID();
     IF @Action IS NULL OR @Source IS NULL OR @Action NOT IN (N'drain', N'clear') OR @Source NOT IN (N'patch-flow', N'restart', N'hold')
        OR (@Action = N'drain' AND (@Source <> N'patch-flow' OR @WaitMinutes IS NULL OR @HoldMinutes IS NULL OR @WaitMinutes NOT BETWEEN 1 AND 240 OR @HoldMinutes NOT BETWEEN 0 AND 480))
     BEGIN
@@ -2735,10 +2740,10 @@ BEGIN
     IF @n = 1
     BEGIN
         SET @after = CONCAT(N'{"drain":', CASE WHEN @Action = N'drain' THEN N'true' ELSE N'false' END, N',"source":"', @Source, N'","by":"worker","deadlineUtc":"', ISNULL(CONVERT(NVARCHAR(30), @dl, 126), N''), N'"}');
-        INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (@actor, N'HybridWorker', @WorkerName, N'Update', @before, @after, @Source);
-        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Reason, Outcome, OutcomeText, BeforeJson, AfterJson)
+        INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source, CommitId) VALUES (@actor, N'HybridWorker', @WorkerName, N'Update', @before, @after, @Source, CONVERT(NVARCHAR(64), @cid));
+        INSERT INTO eps.AuditEvent (Action, Actor, ActorSource, Target, Reason, Outcome, OutcomeText, BeforeJson, AfterJson, CorrelationId)
         VALUES (N'worker.drain', @actor, N'job', N'HybridWorker|' + @WorkerName, LEFT(@Reason, 1000), N'ok',
-                CASE WHEN @Action = N'drain' THEN N'drained by the patch flow on the worker server' ELSE CONCAT(N'drain cleared by itself (', @Source, N')') END, @before, @after);
+                CASE WHEN @Action = N'drain' THEN N'drained by the patch flow on the worker server' ELSE CONCAT(N'drain cleared by itself (', @Source, N')') END, @before, @after, @cid);
     END
     ELSE
     BEGIN
@@ -2981,4 +2986,74 @@ BEGIN
     ELSE
         EXEC sys.sp_executesql N'SELECT TOP (@n) AuditId, AtUtc, RequestId, Phase, QueryName, Ticket, Reason, ConsentLevel, RowsRead, Bytes, ResultHash, Outcome, StartedBy FROM [epssupportread].[SupportQueryAuditVisible] ORDER BY AuditId DESC;', N'@n INT', @n = @Top;
 END
+GO
+-- ==== v56 (2.1.135) CA-EXCEPTION-1 (owner 2026-12-14, decision cfce25ca A: "both in 2.1.135"; DESIGN §15.7 b): "Exclude a user
+-- from all policies until a date" - ONE user at a time, an end date and a reason. EPS adds the user to the per-policy exclude
+-- groups (the assigned Entra-CA-...-Excluded groups the policies already exclude) - no policy body is changed - and takes the
+-- user out again at the end date (the engine) or when a person ends it early. eps.CaException = one exception;
+-- eps.CaExceptionGroup = each exclude group it touched: AddedByEps = 1 when EPS added the user (taken out at the end), 0 when
+-- the user was a member already (left as it is). The engine writes both (from the signed request, and at the end date); the
+-- web app only reads them. ADD ONLY: two new tables.
+IF OBJECT_ID('eps.CaException') IS NULL
+CREATE TABLE eps.CaException (
+    ExceptionId       BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CaException PRIMARY KEY,
+    UserId            UNIQUEIDENTIFIER NOT NULL,
+    UserPrincipalName NVARCHAR(320)  NOT NULL,
+    Reason            NVARCHAR(400)  NOT NULL,
+    UntilUtc          DATETIME2      NOT NULL,                -- the end date: the engine takes the user out at its first run after it
+    Status            NVARCHAR(20)   NOT NULL CONSTRAINT DF_CaException_Status DEFAULT N'Active',   -- Active | Ended
+    CreatedBy         NVARCHAR(320)  NOT NULL,
+    CreatedAtUtc      DATETIME2      NOT NULL CONSTRAINT DF_CaException_At DEFAULT SYSUTCDATETIME(),
+    EndedAtUtc        DATETIME2      NULL,
+    EndedBy           NVARCHAR(320)  NULL,
+    EndedWhy          NVARCHAR(400)  NULL,
+    LastTryUtc        DATETIME2      NULL,                    -- the last removal try that did not complete
+    LastError         NVARCHAR(1000) NULL,
+    CONSTRAINT CK_CaException_Status CHECK (Status IN (N'Active', N'Ended'))
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CaException_Status' AND object_id = OBJECT_ID('eps.CaException'))
+CREATE INDEX IX_CaException_Status ON eps.CaException (Status, UntilUtc) INCLUDE (UserId);
+IF OBJECT_ID('eps.CaExceptionGroup') IS NULL
+CREATE TABLE eps.CaExceptionGroup (
+    ExceptionId       BIGINT         NOT NULL,
+    GroupId           UNIQUEIDENTIFIER NOT NULL,
+    GroupName         NVARCHAR(400)  NULL,
+    Policies          NVARCHAR(MAX)  NULL,                    -- the policies that exclude this group when the exception was made (JSON names)
+    AddedByEps        BIT            NOT NULL,
+    RemovedAtUtc      DATETIME2      NULL,
+    CONSTRAINT PK_CaExceptionGroup PRIMARY KEY (ExceptionId, GroupId)
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 56)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (56, '2.1.135');
+GO
+-- ==== v57 (2.1.142) JOB-PROGRESS point 1 (framework 12.20; Invardia's ruling 2026-12-16: "a separate service run row kind"): the three
+-- service jobs that keep no running run row - the configuration job (Config), the database setup (DbInit) and the support access
+-- job (SupportAccess) - write their progress here while they run: one row per execution, its step (phase, done of total) and its end.
+-- A table of its own, never eps.Run: every reader that treats a Running eps.Run row as work (the update hold, the hung-run stopper,
+-- the urgent-update cancel, the image prune, the run-limit closer, the stall watchdog) cannot see it - also the readers of an older
+-- release during the update that brings this one. Their ONE finished eps.Run row at the end stays as before. Rows older than 7 days
+-- go (the engine). ADD ONLY: one new table.
+IF OBJECT_ID('eps.ServiceRun') IS NULL
+CREATE TABLE eps.ServiceRun (
+    RunId         UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_ServiceRun PRIMARY KEY,
+    Job           NVARCHAR(60)   NOT NULL,                -- Config | DbInit | SupportAccess
+    StartedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_ServiceRun_Started DEFAULT SYSUTCDATETIME(),
+    EndedAtUtc    DATETIME2      NULL,                    -- NULL while it runs
+    Status        NVARCHAR(20)   NULL,                    -- NULL while it runs; Succeeded | PartlyFailed | Failed at its end
+    Phase         NVARCHAR(120)  NULL,
+    PhaseDone     INT            NULL,
+    PhaseTotal    INT            NULL,
+    PhaseSinceUtc DATETIME2      NULL,
+    PhaseAtUtc    DATETIME2      NULL
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ServiceRun_Job' AND object_id = OBJECT_ID('eps.ServiceRun'))
+CREATE INDEX IX_ServiceRun_Job ON eps.ServiceRun (Job, StartedAtUtc DESC);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 57)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (57, '2.1.142');
+GO
+-- ==== v58 (2.1.146): eps.TgtGroupSnap.MissingCount / ExtraCount (above, idempotent)
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 58)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (58, '2.1.146');
 GO

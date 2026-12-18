@@ -1,0 +1,46 @@
+{
+  "version": "2.1.142",
+  "date": "2026-12-17",
+  "type": "feature",
+  "summary": "One alert level for the installation, a local log for every setup script, one hub network script, the full documentation in the GitHub release, and safer setup and updates.",
+  "new": [
+    {
+      "title": "One alert level for the installation",
+      "text": "Under Settings > Alert mail, Alert level sets Critical only, Standard or Everything for every alert mail at once. Until you save it, each alert mail keeps its own level. Changes are audited."
+    },
+    {
+      "title": "Every setup script keeps a local log",
+      "text": "Each script you run to install or set up Entra Policy Suite now writes a log of what it did on your own machine and prints where it is. Key values are hidden in it."
+    },
+    {
+      "title": "One hub network script for the hub owner",
+      "text": "A private install with a hub network names one published script for the hub owner, with your values filled in, instead of writing its own. It shows its plan first and changes nothing until you apply it."
+    },
+    {
+      "title": "Full documentation in the GitHub release",
+      "text": "The Community release on GitHub now carries the documentation pages with their screenshots, and the README links each page."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Setup and updates never run together",
+      "text": "When you run setup again while your installation installs an update, setup stops and asks you to run it again when the update has ended. While setup runs, the update waits."
+    },
+    {
+      "title": "Choose whether the licence is requested automatically",
+      "text": "Settings > Updates has a new switch, Request the license from Invardia automatically, on by default. Turned off, the update job only says what it would request and sends nothing."
+    },
+    {
+      "title": "Every mail follows the Notifications page",
+      "text": "Each person's Notifications settings now apply to every mail, also tamper, Conditional Access, guard holds, data quality and reports. The button opens the page they chose. Three security mails still reach everyone."
+    },
+    {
+      "title": "An Admin sees only their own commits",
+      "text": "On Backups / Undo, the list of commits now shows an Admin only the commits they made. A SuperAdmin still sees every commit. A Reader sees none."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Service jobs show on the Runs page. System Documentation names every identity and feature. Every package setting has More info. License and Get Started link the security review pack. Script pages name parts by role."
+    }
+  ]
+}

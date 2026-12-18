@@ -1,10 +1,10 @@
 <#
 .SYNOPSIS
-    Sets up Entra Policy Suite's Log Analytics integration (v1: EPSIntegration): the identity report's users go to the
+    Sets up Entra Policy Suite's Log Analytics integration: the identity report's users go to the
     custom table EntraUsersMetadata_CL, and the exposure lists are read back from it with the Entra sign-in logs.
 .DESCRIPTION
-    In the workspace you name, it makes (or completes) what v1 used:
-      - the table EntraUsersMetadata_CL with v1's columns. A table v1 already made is kept: its columns keep their
+    In the workspace you name, it makes (or completes):
+      - the table EntraUsersMetadata_CL with the report's columns. A table that is already there is kept: its columns keep their
         types, only missing columns are added, nothing is removed;
       - a data collection endpoint (or the one you name) and the data collection rule dcr-entra-EntraUsersMetadata_CL;
       - for the engine's managed identity, exactly two rights: 'Monitoring Metrics Publisher' on that one rule (to send
@@ -38,6 +38,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Initialize-EpsLogAnalytics'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Initialize-EpsLogAnalytics' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-InstallWeb', 'EPS-IdentityReport', 'EPS-LogAnalytics') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false

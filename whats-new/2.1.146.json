@@ -1,0 +1,46 @@
+{
+  "version": "2.1.146",
+  "date": "2026-12-17",
+  "type": "feature",
+  "summary": "A shorter Get Started, your own name prefix, and nothing is deployed before its groups are there.",
+  "new": [
+    {
+      "title": "Get Started in seven steps",
+      "text": "Get Started asks only what every installation needs. Groups are no longer part of it. What one module needs is set up in that module, when you want to use it."
+    },
+    {
+      "title": "One prefix, side by side",
+      "text": "Choose one prefix for new groups and Conditional Access policies, EPS_ by default. Those in use keep their names. What belongs to the older Entra Policy Suite scripts is never taken over, renamed or deleted."
+    },
+    {
+      "title": "One Groups page with lights",
+      "text": "See every group of the type you chose, also before it exists. Green means it has exactly the expected people. Older groups are compared with numbers."
+    },
+    {
+      "title": "Groups come before a deployment",
+      "text": "Conditional Access and Intune deploy only when the prefix, the group type and every needed group are in place. Missing groups can be created in the same window."
+    },
+    {
+      "title": "Undo exactly one change",
+      "text": "Undo takes back the change you choose and marks what others have changed since."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "No more duplicate groups",
+      "text": "When several groups had the same name, Create made one more. They are now shown with what to do, and Create does not make another one."
+    },
+    {
+      "title": "Safer updates and setup",
+      "text": "The image-update job moves before the update job, setup proves the key vault is yours, and every changed job is checked to start."
+    },
+    {
+      "title": "Alert level for warning mails",
+      "text": "Warning mails follow the alert level in Settings. Critical mails, and mails about changed tags and Conditional Access policies, are always sent."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "Shared audit names for guards, backup details only for people who may see them, and setup logs that hide every secret."
+    }
+  ]
+}

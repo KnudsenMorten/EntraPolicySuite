@@ -47,17 +47,21 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Export-EpsConfig'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Export-EpsConfig' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-foreach ($f in 'EPS-SignIn', 'EPS-Backup', 'EPS-ConfigIoClient') { . (Join-Path $sol "engine\_shared\$f.ps1") }
+foreach ($f in 'EPS-SignIn', 'EPS-Backup', 'EPS-ConfigIoClient', 'EPS-ScriptVersion') { . (Join-Path $sol "engine\_shared\$f.ps1") }
+$own = Get-EpsScriptOwnVersion -Root $sol; Write-Host "Export-EpsConfig - Entra Policy Suite $own (works with installations from $($script:EpsScriptMinInstall) on)"
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false
 
 # CONFIG-IO-1: the person signs in; the web app decides by their role (the export is SuperAdmin only, as on the page)
 $me = Connect-EpsWebApi -EpsUrl $EpsUrl -TenantId "$TenantId" -WebClientId $WebClientId
 Write-Host "Signed in as $($me.identity) - $($me.role) in Entra Policy Suite $($me.installVersion)$(if ("$($me.environment)") { " ($($me.environment))" })" -ForegroundColor Cyan
+$iv = Test-EpsScriptInstallVersion -Script 'Export-EpsConfig' -ScriptVersion $own -InstallVersion "$($me.installVersion)"; if (-not $iv.Ok) { throw "$($iv.Reason) - nothing was written" }; if ($iv.Note) { Write-Host "  $($iv.Note)" -ForegroundColor DarkGray }
 if ("$($me.role)" -ne 'SuperAdmin') { throw "the export needs the SuperAdmin role in the web app (you are $($me.role)) - nothing was written" }
 
 $r = Invoke-EpsWebApi -Method GET -Path '/api/config/export'
 $a = ConvertFrom-EpsWebAnswer -Status $r.Status -Body $r.Body
+if ($a.Ok -and "$($r.Body.format)" -eq $script:EpsConfigFormat -and "$($r.Body.formatVersion)" -ne '1') { throw "this installation ($($me.installVersion)) writes configuration format $($r.Body.formatVersion), which Export-EpsConfig $own does not know - get the newest script from https://invardia.com/support/eps/Export-EpsConfig.ps1; nothing was written" }
 if (-not $a.Ok -or "$($r.Body.format)" -ne $script:EpsConfigFormat) { throw "the export failed: $(if ($a.Error) { $a.Error } else { 'the answer is not a configuration file' }) - nothing was written" }
 $s = Select-EpsConfigItems -File $r.Body -Section $Section -Item $Item
 if (-not $s.Ok) { throw $s.Error }

@@ -1,0 +1,17 @@
+{
+  "version": "2.1.149",
+  "date": "2026-12-18",
+  "type": "security",
+  "summary": "Requests are checked more strictly. The image an install runs is reported within the hour.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Requests checked more strictly",
+      "text": "Requests are checked more strictly."
+    },
+    {
+      "title": "The running image reported within the hour",
+      "text": "The image an install runs is reported within the hour."
+    }
+  ]
+}

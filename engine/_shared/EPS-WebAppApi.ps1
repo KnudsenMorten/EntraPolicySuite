@@ -196,6 +196,9 @@ function Invoke-EpsAppApiRequest {
             '^POST /api/app/support/session$' {
                 if ($r = & $need @('Support')) { return $r }
                 $res = Invoke-EpsAppSupportSession -Context $c -Correlation $correlation -Deny $deny; break }
+            '^POST /api/app/support/access$' {
+                if ($r = & $need @('Support')) { return $r }
+                $res = Invoke-EpsAppSupportAccess -Context $c -Correlation $correlation -Deny $deny; break }
             '^POST /api/app/proposals$' {
                 if ($r = & $need @('Admin')) { return $r }
                 $res = Invoke-EpsAppProposal -Context $c -Correlation $correlation -Deny $deny; break }
@@ -311,17 +314,17 @@ function Confirm-EpsAppSupportChange {
     # 2.1.122 SUPPORT-CHANGE-SIGNED-1 point 5: the door binds the environment AND the install id (the licence pull's GUID)
     $ins = Get-EpsAppSupportChangeInstall -ConnectionString $cs
     $v = Test-EpsSupportChangeRequest -Signed $Context.Signed -Install $ins -Call $call -BodyBytes $Context.BodyBytes -ConsentLevel "$($con.ConsentLevel)" -ConsentAppId "$($con.ConsentAppId)" -CallerAppId "$($Context.AppId)" -Stage door
-    if (-not $v.Ok) { return @{ Ok = $false; Status = $(if ($status.ContainsKey("$($v.Refused)")) { $status["$($v.Refused)"] } else { 400 }); Code = "$($v.Refused)"; Reason = $v.Reason; RequestId = $v.RequestId; RequestedBy = $v.RequestedBy } }
+    if (-not $v.Ok) { return @{ Ok = $false; Status = $(if ($status.ContainsKey("$($v.Refused)")) { $status["$($v.Refused)"] } else { 400 }); Code = "$($v.Refused)"; Reason = $v.Reason; RequestId = $v.RequestId; RequestedBy = $v.RequestedBy; Ticket = $v.Ticket } }
     # ... and, last (the rule's order), the one use: a requestId or nonce already in eps.SupportChangeUse is a replay - refused
     # HERE, nothing queued. READ-ONLY: the one use itself is recorded by the engine with the apply (point 6 d), which checks again.
     $used = Test-EpsAppSupportChangeUsed -ConnectionString $cs -RequestId ([guid]$v.RequestId) -Nonce "$($v.Nonce)"
     if ($used -ne 'free') {
         $code = if ($used -eq 'replay') { 'replay' } else { 'unread' }
         $why = if ($used -eq 'replay') { "request $($v.RequestId) (or its nonce) was used already" } else { 'the one-use journal could not be read - nothing is queued' }
-        return @{ Ok = $false; Status = $status[$code]; Code = $code; Reason = $why; RequestId = $v.RequestId; RequestedBy = $v.RequestedBy }
+        return @{ Ok = $false; Status = $status[$code]; Code = $code; Reason = $why; RequestId = $v.RequestId; RequestedBy = $v.RequestedBy; Ticket = $v.Ticket }
     }
     $inner = Get-EpsSupportChangeInner -Call $call
-    if (-not $inner.Ok) { return @{ Ok = $false; Status = 400; Code = 'target'; Reason = $inner.Reason; RequestId = $v.RequestId; RequestedBy = $v.RequestedBy } }
+    if (-not $inner.Ok) { return @{ Ok = $false; Status = 400; Code = 'target'; Reason = $inner.Reason; RequestId = $v.RequestId; RequestedBy = $v.RequestedBy; Ticket = $v.Ticket } }
     @{ Ok = $true; Call = $call; Inner = $inner; RequestId = $v.RequestId; Ticket = $v.Ticket; RequestedBy = $v.RequestedBy
        Evidence = (New-EpsSupportChangeEvidence -Path "$($Context.Path)" -BodyBytes $Context.BodyBytes -Signed $Context.Signed) }
 }
@@ -390,6 +393,45 @@ function Invoke-EpsAppSupportSession {
     }
     $res = Submit-EpsAppSupportChange -Context $Context -Check $sx -Text 'Queued: the support session is closed by the engine.'
     [void](Write-EpsAuditEvent -ConnectionString $cs -Action 'support.session.close' -Actor $actor -Target 'SupportEvent' -Reason "$($call.Text)" -Outcome 'ok' -OutcomeText "queued, request $($res.Body.requestId)" -After @{ signed = [bool]$Context.Signed; requestId = "$($sx.RequestId)"; requestedBy = "$($sx.RequestedBy)" } -CorrelationId $Correlation)
+    $res
+}
+
+# 2.1.140 review A (round 2): the door's SUPPORT-CHANGE line (stage=intake) also goes to the web app's console - the sentence on the
+# line before it, as the Config loop writes the apply line - so Invardia's tool finds the intake in the install's console log
+# (Select-InvardiaSupportChangeLines). A test replaces the writer.
+# review A round 3: a refused request's raw body values reach this sentence before their shape is checked - every control
+# character becomes a space, so no value can start a second (forged SUPPORT-CHANGE) line in the console log
+$script:EpsAppSupportConsole = { param([string]$Message) Write-Host ($Message -replace '\p{Cc}', ' ') }
+
+function Invoke-EpsAppSupportAccess {
+    <# POST /api/app/support/access { principal, principalType, role, scope [, reason] } (2.1.140 SUPPORT-ADD-PERSON-1, owner decision
+       5fc9dae0): Invardia support ADDS an existing person of this tenant with a role (or raises it). Only with Invardia's signed
+       change request (action access-add, target = the body's four fields) - checked as every signed change (Confirm-EpsAppSupportChange:
+       key, install, ticket, 15 minutes, once; the recorded level must be 'setup') - and only inside an open support session for the
+       SAME ticket. Then ONE Config request; the ENGINE checks it all again, reads the person in Entra and writes with the Access
+       page's own statement. The caller gets the fixed code and a SUPPORT-CHANGE line; the audit (support.access.add) the reason. #>
+    param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)][guid]$Correlation, [Parameter(Mandatory)][scriptblock]$Deny)
+    $b = $Context.Body; $actor = $Context.Caller.identity; $cs = $Context.Ctx.ConnectionString
+    $who = "$(if ($b) { $b.principal })"; $role = "$(if ($b) { $b.role })"
+    $refuse = { param([int]$status, [string]$code, [string]$text, [string]$rid)
+        [void](Write-EpsAuditEvent -ConnectionString $cs -Action 'support.access.add' -Actor $actor -Target "WebAccess|$who" -Reason "$(if ($b) { $b.reason })" -Outcome 'refused' -OutcomeText "$code - $text" -After @{ role = $role; requestId = $rid } -CorrelationId $Correlation)
+        $res = & $Deny $status 'refused' "support access add: $code - $text" $actor
+        $res.Body.code = $code; $res.Body.line = Get-EpsSupportAccessAddLine -Stage door -RequestId $rid -Result refused -Code $code -Principal $who -Role $role
+        & $script:EpsAppSupportConsole "Invardia support asked to add $who as $role, ticket $(if ($sx -and "$($sx.Ticket)") { $sx.Ticket } else { 'none' }): refused at the door ($code)."
+        & $script:EpsAppSupportConsole "$($res.Body.line)"
+        $res }
+    if ($why = Test-EpsAppApiSchema -Body $b -Allowed 'principal', 'principalType', 'role', 'scope', 'reason' -Required 'principal', 'principalType', 'role', 'scope') { return (& $refuse 400 'target' $why '') }
+    $sx = Confirm-EpsAppSupportChange -Context $Context
+    if ($sx.None) { return (& $refuse 409 'proof' $script:EpsAppNoProofText '') }
+    if (-not $sx.Ok) { return (& $refuse $sx.Status "$($sx.Code)" "$($sx.Reason)" "$($sx.RequestId)") }
+    # SUPPORT-ADD-PERSON-1 point 3: the level 'setup' (checked above too), an open session, the SAME ticket as the signed request
+    $st = Get-EpsSupportSettableState -ConnectionString $cs
+    if ($sw = Test-EpsSupportAccessAddSession -ConsentLevel "$($st.ConsentLevel)" -Session $st.Session -Ticket "$($sx.Ticket)") { return (& $refuse 403 $(if ($sw -match 'support level') { 'consent' } else { 'session' }) $sw "$($sx.RequestId)") }
+    $res = Submit-EpsAppSupportChange -Context $Context -Check $sx -Text "Queued: Invardia support adds $who as $role (ticket $($sx.Ticket)) - the engine checks it again and writes it."
+    $res.Body.line = Get-EpsSupportAccessAddLine -Stage door -RequestId "$($sx.RequestId)" -Result queued -Principal $who -Role $role
+    & $script:EpsAppSupportConsole "Invardia support asks to add $who as $role, ticket $($sx.Ticket): queued - the engine checks it again and writes it."
+    & $script:EpsAppSupportConsole "$($res.Body.line)"
+    [void](Write-EpsAuditEvent -ConnectionString $cs -Action 'support.access.add' -Actor $actor -Target "WebAccess|$who" -Reason "$(if ($b) { $b.reason })" -Outcome 'ok' -OutcomeText "queued, request $($sx.RequestId)" -After @{ role = $role; principalType = "$($b.principalType)"; requestId = "$($sx.RequestId)"; requestedBy = "$($sx.RequestedBy)"; ticket = "$($sx.Ticket)"; jobRequest = "$($res.Body.requestId)" } -CorrelationId $Correlation)
     $res
 }
 

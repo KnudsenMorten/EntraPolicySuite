@@ -53,6 +53,13 @@ $script:EpsCustomerTrustHashEnv = 'EPS_CUSTOMER_TRUST_SHA256'
 $script:EpsCustomerTrustProductCode = 'eps'                # v5 point 16: the removal marker is eps-customer-trust-removed
 $script:EpsCustomerTrustKvDataApi = '7.4'                  # the Key Vault data plane (the updater's read of the bundle)
 
+# 2.1.143 (security release; framework v6 point 10, Invardia 2026-12-15, asked by EPS): the shared IMAGE-UPDATE job takes the bundle
+# by VALUE too, like the web app and the update job - its identity (id-eps-updater) gets NO new right. The value is the checked bundle,
+# read back by SHA-256 against the vault's copy (listSecrets) after each change, and refreshed by the update job in the same pass as
+# the web app. Its install key stays a Key Vault reference (only the one customer-trust-ca item is a value). EPS only wires the job
+# (Invardia's shared job, EPS-ImageUpdate.ps1); the name is the job's fixed name there ($script:EpsIu.Job).
+$script:EpsCustomerTrustValueJobs = @('caj-eps-image-patch')
+
 function Get-EpsCustomerTrustUpdateJobName {
     # PURE. The install's update job (named per install, Names.UpdateJob) - it carries the layer by the VALUE route (v4 point 13)
     param([Parameter(Mandatory)]$Names)
@@ -60,7 +67,8 @@ function Get-EpsCustomerTrustUpdateJobName {
 }
 
 function Test-EpsCustomerTrustValueTarget {
-    # PURE. The web app and the update job hold the bundle as their OWN value (no Key Vault reference); every other job reads it by reference
+    # PURE. The web app, the update job and (2.1.143, v6 point 10) the image-update job hold the bundle as their OWN value (no Key
+    # Vault reference for it); every other job reads it by reference
     param([Parameter(Mandatory)][hashtable]$Target)
     $Target.Kind -eq 'app' -or "$($Target.Route)" -eq 'Value'
 }
@@ -143,7 +151,8 @@ function Get-EpsCustomerTrustTargets {
     foreach ($j in @(Get-EpsCtArmAll -Path "$rg/providers/Microsoft.App/jobs" -ApiVersion $script:EpsApi.acajob)) {
         if (-not $j -or "$($j.name)" -cnotmatch '^[a-z0-9][a-z0-9-]{0,62}$' -or -not (& $ours $j)) { continue }
         if ($script:EpsCustomerTrustExempt.Contains("$($j.name)")) { continue }   # 2.1.119: exempt (no Key Vault right; the platform CA only)
-        $out.Add(@{ Kind = 'job'; Name = "$($j.name)"; Path = "$rg/providers/Microsoft.App/jobs/$($j.name)"; Api = $script:EpsApi.acajob; Resource = (ConvertTo-EpsCtHashtable $j); Route = $(if ("$($j.name)" -ceq $updName) { 'Value' } else { 'Env' }) })
+        # 2.1.143 (v6 point 10): the image-update job takes the VALUE route too
+        $out.Add(@{ Kind = 'job'; Name = "$($j.name)"; Path = "$rg/providers/Microsoft.App/jobs/$($j.name)"; Api = $script:EpsApi.acajob; Resource = (ConvertTo-EpsCtHashtable $j); Route = $(if ("$($j.name)" -ceq $updName -or $script:EpsCustomerTrustValueJobs -ccontains "$($j.name)") { 'Value' } else { 'Env' }) })
     }
     if ("$($Names.WebApp)") {
         $w = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/containerApps/$($Names.WebApp)" -ApiVersion $script:EpsApi.aca -AllowNotFound
@@ -605,8 +614,68 @@ function Invoke-EpsCustomerTrustCheck {
                 else { Get-EpsCustomerTrustFact -On $On -Resources @($c.Resources) -PemPath $PemPath -Pem "$($c.Bundle)" }
         # Read = the apps / jobs were read this run (the not-mounted list is today's) - the updater keeps its time apart
         # (trust.layer.converge), so the hourly refresh never hides a stopped update job behind a fresh time
-        @{ State = $c.State; Lines = @($c.Lines); Fact = $fact; Read = (-not $c.ArmFailed); Decision = $dec; Strip = $c.Strip }
+        # (2.1.143, v7 point 4: + the bundle as read from the vault - the update job audits an accepted-weak certificate from it)
+        @{ State = $c.State; Lines = @($c.Lines); Fact = $fact; Read = (-not $c.ArmFailed); Decision = $dec; Strip = $c.Strip; Bundle = "$($c.Bundle)" }
     } catch { @{ State = 'error'; Fact = $null; Lines = @("WARNING customer trust layer: $((("$($_.Exception.Message)") -split "`n")[0]) - the next run tries again") } }
+}
+
+# ---- 2.1.143: CUSTOMER-TRUST-LAYER-1 v7 point 4 (owner 2026-12-09: "it is customercresponsibikity so we cannot req things if we can
+# make it work") - a customer-provided self-signed ROOT CA with an RSA key of 1024..2047 bits is accepted WITH A WARNING (the shared
+# helper 1.0.6 decides; under 1024 bits and any non-root under 2048 bits stay refused). The setup script shows the warning
+# (CT-SCRIPT-WEAK / CT-SCRIPT-WEAK-END), the card shows CT-GUI-WEAK, and the write is recorded in the audit trail as accepted-weak
+# (the certificate's subject, SHA-256 thumbprint and key size) - by the UPDATE job, the first time it reads the bundle from the vault
+# (the setup script runs outside the install's network and holds no database right). The runtime's TLS level is never lowered here.
+$script:EpsCustomerTrustWeakName = 'trust.layer.weak'                     # eps.UplinkState: [{ subject; thumbprint; bits }] as last read
+$script:EpsCustomerTrustWeakAction = 'customertrust.accepted-weak'       # the audit action (EPS-Audit.ps1's closed list)
+
+function Get-EpsCustomerTrustAcceptedWeak {
+    <# PURE. The bundle (PEM text) -> the certificates the shared helper ACCEPTED WITH A WARNING (AcceptedWeak):
+       @(@{ Subject; Thumbprint (SHA-256, lower case); Bits; Warning }). A bundle that is refused or empty = @(). #>
+    param([AllowEmptyString()][string]$Pem)
+    if (-not "$Pem".Trim()) { return @() }
+    $chk = Test-CustomerTrustPem -Pem $Pem -AllowExpired
+    if (-not $chk.Ok -or -not $chk.AcceptedWeak) { return @() }
+    $bitsOf = @{}
+    foreach ($b in @((ConvertFrom-CustomerTrustPemBlock -Pem $Pem).Blocks | Where-Object { $_ -and -not $_.Error -and $_.Cert })) {
+        $rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($b.Cert); if ($rsa) { $bitsOf["$(Get-CustomerTrustThumbprint -Certificate $b.Cert)"] = Get-CustomerTrustKeySize $rsa; $rsa.Dispose() }
+    }
+    @(foreach ($c in @($chk.Certs | Where-Object { $_.AcceptedWeak })) { @{ Subject = "$($c.Subject)"; Thumbprint = "$($c.Thumbprint)"; Bits = $(if ($bitsOf.ContainsKey("$($c.Thumbprint)")) { [int]$bitsOf["$($c.Thumbprint)"] } else { $null }); Warning = "$($c.Warning)" } })
+}
+
+function Write-EpsCustomerTrustAcceptedWeak {
+    <# The update job, after it read the bundle from the vault: keeps the accepted-weak list for the card (eps.UplinkState
+       'trust.layer.weak', [] when none) and writes ONE audit row customertrust.accepted-weak per certificate (Target
+       CustomerTrustCa|<SHA-256 thumbprint>) that has none yet - subject, thumbprint, key size. Never throws; -> the rows written.
+       2.1.145 (as PIM): a row is written again when a certificate BECOMES weak again - it is weak now and was not in the last stored
+       list (it was replaced, or the layer was off, and came back). The stored list follows what is MOUNTED, so CT-GUI-WEAK never
+       drops while a weak root is still mounted: a bundle that fails the check (the updater never changes the layer on it) or an
+       empty read keeps the stored list as it is; -Off (the layer switched off AND proven off this run) clears it to []. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [AllowEmptyString()][string]$Pem, [scriptblock]$Log = { param($l, $m) }, [switch]$Off)
+    $n = 0
+    $save = { param($j) [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsCustomerTrustWeakName; v = $j } -Query 'MERGE eps.UplinkState AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);') }
+    try {
+        if ($Off) { & $save '[]'; return 0 }
+        if (-not "$Pem".Trim()) { return 0 }   # nothing read this run: the stored list stays
+        if (-not (Test-CustomerTrustPem -Pem $Pem -AllowExpired).Ok) { & $Log 'Warning' 'customer trust layer: the bundle in the vault fails the check - the accepted-weak list is kept as it is (what is mounted did not change)'; return 0 }
+        $weak = @(Get-EpsCustomerTrustAcceptedWeak -Pem $Pem)
+        # the last stored list (as last read): a thumbprint not in it is weak AGAIN (or for the first time) - audited again
+        $prevTxt = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsCustomerTrustWeakName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')" } catch { $null }
+        # (no stored list - never written, or a read / parse that fails = $null: then only "no row yet" counts, never a duplicate)
+        $prev = if (-not "$prevTxt".Trim().StartsWith('[')) { $null } else { try { , @(@("$prevTxt" | ConvertFrom-Json) | Where-Object { $_ } | ForEach-Object { "$($_.thumbprint)".ToLowerInvariant() }) } catch { $null } }
+        $j = ConvertTo-Json -InputObject @($weak | ForEach-Object { [ordered]@{ subject = $_.Subject; thumbprint = $_.Thumbprint; bits = $_.Bits } }) -Depth 4 -Compress
+        foreach ($w in $weak) {
+            $tg = "CustomerTrustCa|$($w.Thumbprint)"
+            $again = $null -ne $prev -and @($prev) -notcontains "$($w.Thumbprint)".ToLowerInvariant()
+            if (-not $again -and [int]"0$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ a = $script:EpsCustomerTrustWeakAction; t = $tg } -Query 'SELECT COUNT(*) FROM eps.AuditEvent WHERE Action = @a AND Target = @t')" -gt 0) { continue }
+            [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action $script:EpsCustomerTrustWeakAction -Actor 'caj-eps-updater (customer trust layer)' -ActorSource 'job' -Target $tg `
+                -Reason "CUSTOMER-TRUST-LAYER-1 v7: a self-signed root CA with a $($w.Bits)-bit RSA key, accepted with a warning on the customer's responsibility" -Outcome 'ok' `
+                -After ([ordered]@{ subject = $w.Subject; thumbprint = $w.Thumbprint; bits = $w.Bits; warning = $w.Warning }))
+            $n++
+            & $Log 'Warning' "customer trust layer: accepted-weak - '$($w.Subject)' has a $($w.Bits)-bit RSA key (2048 bits or more is recommended); recorded in the audit trail"
+        }
+        & $save $j   # after the rows: a row that could not be written is tried again at the next run
+    } catch { & $Log 'Warning' "customer trust layer: the accepted-weak record could not be written: $((("$($_.Exception.Message)") -split "`n")[0]) - tried again at the next run" }
+    $n
 }
 
 function Add-EpsCustomerTrustToBody {

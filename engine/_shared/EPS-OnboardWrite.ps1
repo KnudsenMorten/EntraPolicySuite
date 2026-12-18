@@ -62,6 +62,50 @@ function Read-EpsOnboardWriteState {
     $s
 }
 
+# 2.1.135 (support fix 47cd165a, SUP-2026-01071): a named location just created or changed is not readable at once - the engine
+# read the list back too early, found nothing, and reported a failure for a location it HAD made. Now the create's reply (its id)
+# is kept and namedLocations/<id> is read every 5 s for up to 60 s, a 404 meaning "not there yet" (as Wait-EpsCaLivePolicy does
+# for a policy). A write Graph accepted is never reported as "not changed": on the timeout it is "created / changed, could not be
+# confirmed yet (id ...)" and it is journaled all the same.
+$script:EpsNamedLocationWaitSeconds = 60
+$script:EpsNamedLocationStepSeconds = 5
+function Wait-EpsNamedLocationLive {
+    <# ENGINE (GET only). namedLocations/<-Id> read until it is there and -Until passes (a lagging read may still show the old body),
+       at most $script:EpsNamedLocationWaitSeconds. -> @{ Location (the last read, or $null); Confirmed } #>
+    param([Parameter(Mandatory)][string]$Id, [scriptblock]$Until)
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $last = $null
+    while ($true) {
+        $l = try { Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/namedLocations/$Id" } catch { if ("$($_.Exception.Message)" -match '(?i)-> 404|ResourceNotFound|Request_ResourceNotFound') { $null } else { throw } }
+        if ($l -and "$($l.id)") { $last = $l; if (-not $Until -or (& $Until $l)) { return @{ Location = $l; Confirmed = $true } } }
+        if ($sw.Elapsed.TotalSeconds -ge $script:EpsNamedLocationWaitSeconds) { return @{ Location = $last; Confirmed = $false } }
+        Start-Sleep -Seconds $script:EpsNamedLocationStepSeconds
+    }
+}
+function Get-EpsNamedLocationCreatedId {
+    # PURE. The id in a create's reply; $null when the reply carries none (then the caller finds it by its name, read back)
+    param($Reply)
+    $id = if ($Reply -is [System.Collections.IDictionary]) { "$($Reply['id'])" } elseif ($Reply) { "$($Reply.id)" } else { '' }
+    if ($id -match '^[0-9a-fA-F-]{36}$') { $id } else { $null }
+}
+function Resolve-EpsNamedLocationCreated {
+    # ENGINE. After a create Graph accepted: the id from its reply (else the list by name, waited for like the id), then the wait.
+    # -> @{ Id; Location; Confirmed }
+    param($Reply, [Parameter(Mandatory)][string]$Name, [scriptblock]$Until, [switch]$CaseSensitive)
+    $id = Get-EpsNamedLocationCreatedId $Reply
+    if (-not $id) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        while (-not $id) {
+            $hit = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All | Where-Object { if ($CaseSensitive) { "$($_.displayName)" -ceq $Name } else { "$($_.displayName)" -eq $Name } })
+            if ($hit.Count -eq 1) { $id = "$($hit[0].id)"; break }
+            if ($hit.Count -gt 1) { throw "read back: $($hit.Count) named locations with this name" }
+            if ($sw.Elapsed.TotalSeconds -ge $script:EpsNamedLocationWaitSeconds) { return @{ Id = $null; Location = $null; Confirmed = $false } }
+            Start-Sleep -Seconds $script:EpsNamedLocationStepSeconds
+        }
+    }
+    $w = Wait-EpsNamedLocationLive -Id $id -Until $Until
+    @{ Id = $id; Location = $w.Location; Confirmed = $w.Confirmed }
+}
+
 function Invoke-EpsOnboardChangeItems {
     # the writes of ONE plan, each read back; returns the items with result / readback. The four kinds of write here and
     # nowhere else (Test-EpsOnboardWrite pins them): a strength (+ its FIDO2 key models), a named location made or set, a
@@ -87,29 +131,42 @@ function Invoke-EpsOnboardChangeItems {
                         $cc = @(Invoke-EpsGraph -Path "v1.0/policies/authenticationStrengthPolicies/$sid/combinationConfigurations" -All)
                         $ag = @($cc | ForEach-Object { @($_.allowedAAGUIDs) } | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object -Unique)
                         $miss = @($it.extra.allowedAAGUIDs | Where-Object { $ag -notcontains "$_".ToLowerInvariant() })
-                        if ($miss.Count) { throw "read back: $($miss.Count) of v1's key models are not allowed" }
+                        if ($miss.Count) { throw "read back: $($miss.Count) of the recommended key models are not allowed" }
                         $r.after.fido2KeyModels = $ag.Count
                     }
                     $r.result = 'done'
                 }
                 { $_ -in 'deniedcountries', 'trusted' } {
+                    # 2.1.135 (support fix 47cd165a): the read back waits for the location (404 = not there yet), up to 60 s
+                    $want = $it.body
+                    $as = { param($l) if ($want.countriesAndRegions) { -not @($want.countriesAndRegions | Where-Object { @($l.countriesAndRegions) -notcontains $_ }).Count } else { @($l.ipRanges).Count -eq @($want.ipRanges).Count -and [bool]$l.isTrusted -eq [bool]$want.isTrusted } }   # (no GetNewClosure: it would not see the engine's functions; $want reaches it by scope)
                     if ($it.do -eq 'create') {
-                        [void](Invoke-EpsGraph -Method POST -Path 'v1.0/identity/conditionalAccess/namedLocations' -Body $it.body)
-                        $back = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All | Where-Object { "$($_.displayName)" -eq "$($it.body.displayName)" })
-                        if ($back.Count -ne 1) { throw "read back: $($back.Count) named locations with this name" }
-                        $l = $back[0]
+                        $cr = Invoke-EpsGraph -Method POST -Path 'v1.0/identity/conditionalAccess/namedLocations' -Body $it.body
+                        # a read that fails AFTER the accepted write is "not confirmed yet", never a failure of the write
+                        $w = try { Resolve-EpsNamedLocationCreated -Reply $cr -Name "$($it.body.displayName)" -Until $as } catch { @{ Id = (Get-EpsNamedLocationCreatedId $cr); Confirmed = $false } }
+                        $wid = $w.Id
                     } else {
                         [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.id)" -Body $it.body)
-                        $l = Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.id)"
+                        $w = try { Wait-EpsNamedLocationLive -Id "$($it.id)" -Until $as } catch { @{ Confirmed = $false } }
+                        $wid = "$($it.id)"
                     }
-                    if ($it.body.countriesAndRegions) {
-                        $miss = @($it.body.countriesAndRegions | Where-Object { @($l.countriesAndRegions) -notcontains $_ })
-                        if ($miss.Count) { throw "read back: $($miss -join ', ') not in it" }
-                        $r.after = @{ id = "$($l.id)"; countries = @($l.countriesAndRegions).Count; includeUnknown = [bool]$l.includeUnknownCountriesAndRegions }
+                    if (-not $w.Confirmed) {
+                        # the write was accepted: never "not changed" - done, not confirmed yet, and journaled (no `continue` here: inside a
+                        # switch it would end only the switch)
+                        $r.unconfirmed = $true
+                        $r.note = "$(if ($it.do -eq 'create') { 'created' } else { 'changed' }), could not be confirmed yet$(if ($wid) { " (id $wid)" }) - Entra shows it within minutes; Check the tenant again then"
+                        $r.after = @{ id = $wid; confirmed = $false }
                     } else {
-                        $n = @($l.ipRanges).Count
-                        if ($n -ne @($it.body.ipRanges).Count -or [bool]$l.isTrusted -ne [bool]$it.body.isTrusted) { throw "read back: $n range(s), $(if ($l.isTrusted) { 'trusted' } else { 'not trusted' })" }
-                        $r.after = @{ id = "$($l.id)"; ranges = $n; isTrusted = [bool]$l.isTrusted }
+                        $l = $w.Location
+                        if ($it.body.countriesAndRegions) {
+                            $miss = @($it.body.countriesAndRegions | Where-Object { @($l.countriesAndRegions) -notcontains $_ })
+                            if ($miss.Count) { throw "read back: $($miss -join ', ') not in it" }
+                            $r.after = @{ id = "$($l.id)"; countries = @($l.countriesAndRegions).Count; includeUnknown = [bool]$l.includeUnknownCountriesAndRegions }
+                        } else {
+                            $n = @($l.ipRanges).Count
+                            if ($n -ne @($it.body.ipRanges).Count -or [bool]$l.isTrusted -ne [bool]$it.body.isTrusted) { throw "read back: $n range(s), $(if ($l.isTrusted) { 'trusted' } else { 'not trusted' })" }
+                            $r.after = @{ id = "$($l.id)"; ranges = $n; isTrusted = [bool]$l.isTrusted }
+                        }
                     }
                     $r.result = 'done'
                 }
@@ -132,7 +189,7 @@ function Invoke-EpsOnboardChangeItems {
             $r.result = 'failed'; $r.error = $(if ("$($_.Exception.Message)" -match '^the engine may not create users now') { "$($_.Exception.Message)" } else { (("$($_.Exception.Message)" -split '->')[-1]).Trim() })
             if ($r.error -match '(?i)403|Authorization_RequestDenied|privilege') { $r.error += " (the engine needs $(switch ($Plan.action) { 'strengths' { 'Policy.ReadWrite.AuthenticationMethod' } 'breakglass' { 'User.ReadWrite.All' } default { 'Policy.ReadWrite.ConditionalAccess' } }) - run the install again to grant it)" }
         }
-        & $Log $(if ($r.result -eq 'failed') { 'Warning' } else { 'Info' }) "  $($Plan.action) $($it.do) $($it.name): $($r.result)$(if ($r.error) { " - $($r.error)" })"
+        & $Log $(if ($r.result -eq 'failed' -or $r.unconfirmed) { 'Warning' } else { 'Info' }) "  $($Plan.action) $($it.do) $($it.name): $($r.result)$(if ($r.error) { " - $($r.error)" })$(if ($r.note) { " - $($r.note)" })"
         $done.Add($r)
     }
     , @($done)
@@ -178,7 +235,7 @@ function Invoke-EpsOnboardChange {
     $failed = @($items | Where-Object { $_.result -eq 'failed' }); $ok = @($items | Where-Object { $_.result -eq 'done' })
     $res = if (-not $failed.Count) { 'ok' } elseif ($ok.Count) { 'partial' } else { 'failed' }
     @{ Result = $res; Reason = (@($failed | ForEach-Object { "$($_.name): $($_.error)" }) -join '; '); Items = @($items)
-       Text = "$($ok.Count) done$(if ($failed.Count) { ", $($failed.Count) failed: $(@($failed | ForEach-Object { "$($_.name) ($($_.error))" }) -join '; ')" })$(if (@($items | Where-Object { $_.do -eq 'skip' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'skip' }).Count) already there" })$(if ($Action -eq 'breakglass' -and $ok.Count) { '. Set each new account''s password or Temporary Access Pass in Entra, register its FIDO2 key and make it Global Administrator - Entra Policy Suite never shows its password' })." }
+       Text = "$($ok.Count) done$(if (@($ok | Where-Object { $_.unconfirmed }).Count) { " ($(@($ok | Where-Object { $_.unconfirmed } | ForEach-Object { "$($_.name) $($_.note)" }) -join '; '))" })$(if ($failed.Count) { ", $($failed.Count) failed: $(@($failed | ForEach-Object { "$($_.name) ($($_.error))" }) -join '; ')" })$(if (@($items | Where-Object { $_.do -eq 'skip' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'skip' }).Count) already there" })$(if ($Action -eq 'breakglass' -and $ok.Count) { '. Set each new account''s password or Temporary Access Pass in Entra, register its FIDO2 key and make it Global Administrator - Entra Policy Suite never shows its password' })." }
 }
 
 # ---- UNDO-BACKUP left-over: named locations and authentication strengths put back from a backup ---------------------
@@ -195,11 +252,19 @@ function Restore-EpsCaObjectItems {
         $r = [ordered]@{ kind = $it.kind; displayName = $it.displayName; action = $it.action; result = 'failed'; text = $null }
         try {
             if ($it.kind -eq 'namedLocation') {
-                if ($it.action -eq 'create') { [void](Invoke-EpsGraph -Method POST -Path 'v1.0/identity/conditionalAccess/namedLocations' -Body $it.body) }
-                else { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.currentId)" -Body $it.body) }
-                $back = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All | Where-Object { "$($_.displayName)" -ceq "$($it.body.displayName)" })
-                if ($back.Count -ne 1) { throw "read back: $($back.Count) named locations with this name" }
-                if ((ConvertTo-EpsNamedLocationShape -Location $back[0]).key -ne (ConvertTo-EpsNamedLocationShape -Location $it.body).key) { throw 'read back: it is not as in the backup' }
+                # 2.1.135 (support fix 47cd165a): the create's reply is kept and the location read by its id until it is as in the backup
+                # (404 = not there yet), up to 60 s; a write Graph accepted is never "failed" - on the timeout it is done, not confirmed yet
+                $key = (ConvertTo-EpsNamedLocationShape -Location $it.body).key
+                $as = { param($l) (ConvertTo-EpsNamedLocationShape -Location $l).key -eq $key }   # (no GetNewClosure: it would not see ConvertTo-EpsNamedLocationShape; $key reaches it by scope)
+                if ($it.action -eq 'create') {
+                    $cr = Invoke-EpsGraph -Method POST -Path 'v1.0/identity/conditionalAccess/namedLocations' -Body $it.body
+                    $w = try { Resolve-EpsNamedLocationCreated -Reply $cr -Name "$($it.body.displayName)" -Until $as -CaseSensitive } catch { @{ Id = (Get-EpsNamedLocationCreatedId $cr); Confirmed = $false } }
+                } else {
+                    [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.currentId)" -Body $it.body)
+                    $w = try { Wait-EpsNamedLocationLive -Id "$($it.currentId)" -Until $as } catch { @{ Id = "$($it.currentId)"; Confirmed = $false } }
+                    if (-not $w.Id) { $w.Id = "$($it.currentId)" }
+                }
+                if (-not $w.Confirmed) { $r.unconfirmed = $true; $r.note = "could not be confirmed yet$(if ($w.Id) { " (id $($w.Id))" }) - Entra shows it within minutes" }
             } else {
                 if ($it.action -eq 'create') { [void](Invoke-EpsGraph -Method POST -Path 'v1.0/policies/authenticationStrengthPolicies' -Body $it.body) }
                 else {
@@ -211,7 +276,7 @@ function Restore-EpsCaObjectItems {
                 $want = @(if ($it.action -eq 'create') { $it.body.allowedCombinations } elseif ($it.combinations) { $it.combinations } else { $back[0].allowedCombinations })
                 if ((@($back[0].allowedCombinations | ForEach-Object { "$_" } | Sort-Object -Unique) -join ',') -ne (@($want | ForEach-Object { "$_" } | Sort-Object -Unique) -join ',')) { throw 'read back: its allowed combinations are not as in the backup' }
             }
-            $r.result = 'done'; $r.text = $(if ($it.action -eq 'create') { 'made again' } else { 'put back: ' + (@($it.changes) -join '; ') })
+            $r.result = 'done'; $r.text = $(if ($it.action -eq 'create') { 'made again' } else { 'put back: ' + (@($it.changes) -join '; ') }) + $(if ($r.note) { " - $($r.note)" })
         } catch {
             $r.text = (("$($_.Exception.Message)" -split '->')[-1]).Trim()
             if ($r.text -match '(?i)403|Authorization_RequestDenied|privilege') { $r.text += " (the engine needs $(if ($it.kind -eq 'namedLocation') { 'Policy.ReadWrite.ConditionalAccess' } else { 'Policy.ReadWrite.AuthenticationMethod' }) - run the install again to grant it)" }
@@ -351,12 +416,12 @@ function Get-EpsServiceTagSource {
             $r = Invoke-EpsHttpRead 'GET' "https://management.azure.com/subscriptions/$SubscriptionId/providers/Microsoft.Network/locations/$Region/serviceTags?api-version=$script:EpsServiceTagApi" @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://management.azure.com/')" } $null
             if ($r.Status -lt 300) {
                 $api = & $toMap (ConvertFrom-EpsServiceTagJson -Body $r.Body)
-                if ($api) { & $Log 'Info' "service-tag API (region $Region): $($api.Count) service tag(s)" } else { $notes.Add("the service-tag API (region $Region) answered $($r.Status) with no service tags - v1's fallback (the published file) is used") }
+                if ($api) { & $Log 'Info' "service-tag API (region $Region): $($api.Count) service tag(s)" } else { $notes.Add("the service-tag API (region $Region) answered $($r.Status) with no service tags - Microsoft's published file is used instead") }
             } elseif ([int]$r.Status -eq 403) {
-                $notes.Add("the service-tag API answered 403$(& $errCode $r.Body): the engine identity may not read the subscription's service tags (Microsoft.Network/locations/serviceTags/read) - v1's fallback (the published file) is used")
-            } else { $notes.Add("the service-tag API answered $($r.Status)$(& $errCode $r.Body) - v1's fallback (the published file) is used") }
-        } catch { $notes.Add("the service-tag API could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - v1's fallback (the published file) is used") }
-    } else { $notes.Add('no subscription for the service-tag API - v1''s fallback (the published file) is used') }
+                $notes.Add("the service-tag API answered 403$(& $errCode $r.Body): the engine identity may not read the subscription's service tags (Microsoft.Network/locations/serviceTags/read) - Microsoft's published file is used instead")
+            } else { $notes.Add("the service-tag API answered $($r.Status)$(& $errCode $r.Body) - Microsoft's published file is used instead") }
+        } catch { $notes.Add("the service-tag API could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - Microsoft's published file is used instead") }
+    } else { $notes.Add('no subscription for the service-tag API - Microsoft''s published file is used instead') }
     # the published file is read as before (v1): a tag the API does not name is taken from it
     foreach ($page in $script:EpsServiceTagPages) {
         try {
@@ -391,7 +456,7 @@ function Invoke-EpsServiceTagJob {
     $fails = [System.Collections.Generic.List[object]]::new()
     $tags = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Tag FROM eps.ServiceTagLocation WHERE Enabled = 1 ORDER BY Tag' | ForEach-Object { "$($_.Tag)" })
     $out.Tags = $tags.Count
-    if (-not $tags.Count) { & $Log 'Info' 'no service tag to keep (import v1''s EntraNamedLocations_AzureNetworkServiceTags.csv on the Import v1 page)'; return $out }
+    if (-not $tags.Count) { & $Log 'Info' 'no service tag to keep (the service-tag list is empty)'; return $out }
     $region = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'NamedLocations.Region' -Default 'westeurope')".Trim()
     & $Log 'Info' "service tags: $($tags.Count) ($($tags -join ', ')), region $region"
     $src = Get-EpsServiceTagSource -Region $region -SubscriptionId $SubscriptionId -Log $Log
@@ -431,19 +496,27 @@ function Invoke-EpsServiceTagJob {
         # 2.1.109: Entra's limits for one named location are checked BEFORE the write (a tag over them is never sent)
         $lim = Test-EpsNamedLocationLimit -Prefixes @($ch.Prefixes)
         if (-not $lim.Ok) {
-            & $Log 'Warning' "  $name`: NOT written ($($script:EpsNamedLocationWriteCode)) - $($lim.Reason). It keeps what it had; use a smaller service tag instead (for example a regional one) in the service-tag list on the Import v1 page."
+            & $Log 'Warning' "  $name`: NOT written ($($script:EpsNamedLocationWriteCode)) - $($lim.Reason). It keeps what it had; use a smaller service tag instead (for example a regional one) in the service-tag list."
             $out.Failed++; $fails.Add(@{ Tag = $tag; Kind = $lim.Kind; Text = $lim.Reason }); continue
         }
         $body = [ordered]@{ '@odata.type' = '#microsoft.graph.ipNamedLocation'; displayName = $name; isTrusted = $false; ipRanges = @($ch.Prefixes | ForEach-Object { ConvertTo-EpsIpRange $_ }) }
+        $nlUnconfirmed = $null
         try {
+            # 2.1.135 (support fix 47cd165a): the create's reply is kept (an empty read stored an EMPTY LocationId); the location is read
+            # by its id until it has the ranges sent (404 = not there yet), up to 60 s. A write Graph accepted is never "NOT written": on
+            # the timeout it is journaled as written, not confirmed yet, and the next run reads it again
+            $nRanges = $ch.Prefixes.Count
+            $as = { param($l) @($l.ipRanges).Count -eq $nRanges }
             if ($cur.Count) {
                 [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/identity/conditionalAccess/namedLocations/$($cur[0].id)" -Body $body)
-                $l = Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/namedLocations/$($cur[0].id)"
+                $w = try { Wait-EpsNamedLocationLive -Id "$($cur[0].id)" -Until $as } catch { @{ Location = $null; Confirmed = $false } }
+                $l = if ($w.Location) { $w.Location } else { [pscustomobject]@{ id = "$($cur[0].id)" } }
             } else {
-                [void](Invoke-EpsGraph -Method POST -Path 'v1.0/identity/conditionalAccess/namedLocations' -Body $body)
-                $l = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All | Where-Object { "$($_.displayName)" -eq $name })[0]
+                $cr = Invoke-EpsGraph -Method POST -Path 'v1.0/identity/conditionalAccess/namedLocations' -Body $body
+                $w = try { Resolve-EpsNamedLocationCreated -Reply $cr -Name $name -Until $as } catch { @{ Id = (Get-EpsNamedLocationCreatedId $cr); Location = $null; Confirmed = $false } }
+                $l = if ($w.Location) { $w.Location } elseif ($w.Id) { [pscustomobject]@{ id = "$($w.Id)" } } else { $null }
             }
-            if (-not $l -or @($l.ipRanges).Count -ne $ch.Prefixes.Count) { throw "read back: $(if ($l) { "$(@($l.ipRanges).Count) range(s), $($ch.Prefixes.Count) sent" } else { 'not there' })" }
+            if (-not $w.Confirmed) { $nlUnconfirmed = "$(if ($cur.Count) { 'changed' } else { 'created' }), could not be confirmed yet$(if ($l -and "$($l.id)") { " (id $($l.id))" }) - read again at the next run" }
         } catch {
             $em = "$((("$($_.Exception.Message)") -split "`n")[0])"
             $kind = Get-EpsNamedLocationFailKind -Message $em
@@ -451,18 +524,22 @@ function Invoke-EpsServiceTagJob {
             & $Log 'Warning' "  $name`: NOT written ($($script:EpsNamedLocationWriteCode), $kind) - $short"
             $out.Failed++; $fails.Add(@{ Tag = $tag; Kind = $kind; Text = $short }); continue
         }
-        $p = @{ t = $tag; j = (ConvertTo-Json -InputObject @($ch.Prefixes) -Compress) } + (New-EpsJournalParameters -Actor 'NamedLocations job' -Entity 'NamedLocation' -Key $name -Action $(if ($cur.Count) { 'Update' } else { 'Create' }) -Before $(if ($cached.Count) { ConvertTo-Json -InputObject @{ prefixes = $cached.Count } -Compress }) -After (ConvertTo-Json -InputObject ([ordered]@{ id = "$($l.id)"; prefixes = $ch.Prefixes.Count; why = $ch.Reason }) -Compress))
-        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
+        $p = @{ t = $tag; j = (ConvertTo-Json -InputObject @($ch.Prefixes) -Compress) } + (New-EpsJournalParameters -Actor 'NamedLocations job' -Entity 'NamedLocation' -Key $name -Action $(if ($cur.Count) { 'Update' } else { 'Create' }) -Before $(if ($cached.Count) { ConvertTo-Json -InputObject @{ prefixes = $cached.Count } -Compress }) -After (ConvertTo-Json -InputObject ([ordered]@{ id = "$($l.id)"; prefixes = $ch.Prefixes.Count; why = $ch.Reason; confirmed = (-not $nlUnconfirmed) }) -Compress))
+        # 2.1.135: not confirmed yet = journaled, but the prefix cache is NOT replaced - the next run compares and writes it again
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters ($p + @{ keep = [bool]$nlUnconfirmed }) -Query @"
 SET XACT_ABORT ON; BEGIN TRAN;
+IF @keep = 0 BEGIN
 DELETE FROM eps.ServiceTagPrefix WHERE Tag = @t;
 INSERT INTO eps.ServiceTagPrefix (Tag, Prefix) SELECT @t, LEFT(x.value, 64) FROM OPENJSON(@j) AS x;
+END
 $(Get-EpsJournalSql)
 COMMIT;
 "@)
-        & $Log 'Info' "  $name`: $(if ($cur.Count) { 'updated' } else { 'created' }) - $($ch.Reason)"
+        & $Log $(if ($nlUnconfirmed) { 'Warning' } else { 'Info' }) "  $name`: $(if ($nlUnconfirmed) { $nlUnconfirmed } elseif ($cur.Count) { 'updated' } else { 'created' }) - $($ch.Reason)"
         $out.Written++
-        Save-EpsNamedLocationId -ConnectionString $ConnectionString -Tag $tag -Name $name -LocationId "$($l.id)" -How $(if ($cur.Count) { $sel.How } else { 'written' }) -Duplicates @($sel.Duplicates) -Log $Log
-        if (-not $cur.Count) { $locs = @($locs) + @($l) }
+        # 2.1.135: never an EMPTY id stored (a read that came back empty stored one before)
+        if ($l -and "$($l.id)") { Save-EpsNamedLocationId -ConnectionString $ConnectionString -Tag $tag -Name $name -LocationId "$($l.id)" -How $(if ($cur.Count) { $sel.How } else { 'written' }) -Duplicates @($sel.Duplicates) -Log $Log }
+        if (-not $cur.Count -and $l -and $w.Location) { $locs = @($locs) + @($l) }
     }
     $out.Duplicates = $dupCount   # 2.1.110 NL-ID-1: a warning (the run still succeeds), listed on the Named locations page
     $out.Fails = @($fails)

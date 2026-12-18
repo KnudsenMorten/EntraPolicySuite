@@ -306,12 +306,9 @@ function Test-EpsChangeRightsGate {
       that Invardia's Support-app step grants it; the change runs by itself once the rights read back complete. 'unknown' /
       'n/a' / 'ok' do not stop it (an unread identity is said by its own setup step; a read that failed as a whole = -Fact
       $null = not judged here). -Version = the version the change would install (named in the reason). -> @{ Ok; Reason; Missing }
-      SEC-LANE-1 v2 (Invardia ruling 2026-12-11: the security update is never held): a four-part IMAGE-ONLY version (<base>.N on
-      the code -InstalledVersion runs, newer - Test-EpsImageOnlyVersion, EPS-Updater.ps1, the ONE reading) is NOT held:
-      Ok, ImageOnlyExempt, the fixed line "image-only patch: not held by CHANGE-PREREQ-1, SEC-LANE-1 (<version>)". A three-part
-      (feature) version stays held. 2.1.122 (2.1.121 build 5 review): -ImageOnlyMarker = the TARGET's verified package carries the
-      image-only marker for THIS version from the version this install runs (Test-EpsImageOnlyMarker on the package the signed
-      manifest names); the exemption needs it AND the version shape - the version shape alone is never exempt.
+      ~~SEC-LANE-1 v2: a four-part IMAGE-ONLY version with the package's image-only marker was not held (ImageOnlyExempt,
+      -ImageOnlyMarker)~~ - DROPPED 2.1.141 (SHARED-METHOD-1 v2): EPS has no image-only update path any more; a security image
+      is swapped by the shared image-update job, which this gate never judges. A security RELEASE stays exempt (below).
       NARROWED (Invardia rulings 2026-12-11; 2.1.121):
         (a) -TargetRights = the TARGET version's own rights list (ConvertTo-EpsRightsNeedMap of the eps-rights.json in its
             signed package): only a right that list needs for that identity counts; $null = not known = every right counts;
@@ -328,10 +325,10 @@ function Test-EpsChangeRightsGate {
       $true only on a marker read from that verified package; a package that could not be read is never a security release.
       RightsInPlace = $true ONLY on the pass because every right the new version needs is held - the one result that ends a
       hold (Step-EpsRightsHoldAlert -Judged); an exemption or a "not judged here" pass never ends it.
-      -> @{ Ok; Reason; Missing (roles); Unknown (roles); ImageOnlyExempt?; SecurityExempt?; RightsInPlace? }
+      -> @{ Ok; Reason; Missing (roles); Unknown (roles); SecurityExempt?; RightsInPlace? }
     #>
     # -StoreFailed (2.1.122): this run's hold counters could not be read or stored - -ReadFails then counts those runs too
-    param($Fact, [string]$Version = '', [string]$InstalledVersion = '', $TargetRights = $null, $Counts = $null, [int]$ReadFails = 0, [int]$RunsToHold = 3, [bool]$SecurityRelease = $false, [switch]$StoreFailed, [bool]$ImageOnlyMarker = $false)
+    param($Fact, [string]$Version = '', [string]$InstalledVersion = '', $TargetRights = $null, $Counts = $null, [int]$ReadFails = 0, [int]$RunsToHold = 3, [bool]$SecurityRelease = $false, [switch]$StoreFailed)
     $what = [System.Collections.Generic.List[string]]::new(); $missR = [System.Collections.Generic.List[string]]::new(); $unkR = [System.Collections.Generic.List[string]]::new()
     $unkWhat = [System.Collections.Generic.List[string]]::new(); $readWhy = ''
     if (-not $Fact) {
@@ -359,9 +356,6 @@ function Test-EpsChangeRightsGate {
         elseif ($ReadFails -ge $RunsToHold) { $readWhy = if ($StoreFailed) { "the rights hold counters could not be read or stored $ReadFails runs in a row" } else { "the live rights could not be read for any identity $ReadFails runs in a row" } }
     }
     if (-not $missR.Count -and -not $unkR.Count -and -not $readWhy) { return @{ Ok = $true; RightsInPlace = $true; Reason = 'every right the new version needs is held (read live this run)'; Missing = @(); Unknown = @() } }
-    if ($ImageOnlyMarker -and (Test-EpsImageOnlyVersion -Version $Version -InstalledVersion $InstalledVersion)) {
-        return @{ Ok = $true; ImageOnlyExempt = $true; Reason = "image-only patch: not held by CHANGE-PREREQ-1, SEC-LANE-1 ($Version)"; Missing = @($missR); Unknown = @($unkR) }
-    }
     if ($SecurityRelease) {
         return @{ Ok = $true; SecurityExempt = $true; Reason = "security release: not held by CHANGE-PREREQ-1 (SEC-LANE-1, SECURITY-NO-ASK-1) ($Version)"; Missing = @($missR); Unknown = @($unkR) }
     }
@@ -741,7 +735,7 @@ function Step-EpsRightsHoldAlert {
        -Judged (2.1.121 review MEDIUM): did this run judge the gate at all? A run that never judged it (no 'available' update, an
        Invardia error, the ring held) leaves heldSince / alertSentUtc untouched and is never Due - only a run that judged the
        gate and PASSED ends the hold. 2.1.121 correctness review (LOW): the caller passes -Judged only for a hold or a pass
-       because the rights are in place (Test-EpsChangeRightsGate RightsInPlace) - an image-only / security exemption never
+       because the rights are in place (Test-EpsChangeRightsGate RightsInPlace) - a security exemption never
        clears the hold. -TargetVersion (LOW): the version this run's hold is for, kept in the state (targetVersion); a hold
        for ANOTHER target version is a new hold (heldSince from now, its alert not sent yet). '' = not tied (as before). #>
     param($State, [bool]$Held, [datetime]$NowUtc = [datetime]::UtcNow, [double]$Hours = 24, [bool]$Judged = $true, [string]$TargetVersion = '', [double]$PendingHours = 1)
@@ -803,8 +797,19 @@ function Get-EpsRightsLiveFact {
           # 2.1.120 (Invardia, with owner decision d9d532f5): who reads the update job's queue now (Invoke-EpsUpdateQueueReadConverge:
           # updater | engine | none | ''). Until it is 'updater', a role an identity still holds on a queue its row EXCEPTS (the engine's
           # Processor + Reader on eps-update) is KEPT - info, never counted as an extra right; once it is 'updater' it is plain extra
-          [string]$UpdateQueueReader = '')
+          [string]$UpdateQueueReader = '',
+          # 2.1.140 review B3 (SUPPORT-NONE-QUEUE-1): $true = the update job deleted eps-support-query because the support level
+          # is none (its stored state 'update.supportQuery' reads job 'off'). $null = read that state with -ConnectionString;
+          # not readable = $false (the rows are judged, never hidden on doubt). Review B round 2: the caller passes its own
+          # connection (the update job's) - no environment fallback; no connection given = judged (fail closed)
+          [AllowNull()][object]$SupportQueryOff = $null, [string]$ConnectionString = '')
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    if ($null -eq $SupportQueryOff) {
+        $SupportQueryOff = $false
+        if ("$ConnectionString".Trim() -and (Get-Command Invoke-EpsSql -ErrorAction SilentlyContinue)) {
+            try { $sqRow = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = N'update.supportQuery'")"; if ($sqRow.Trim()) { $SupportQueryOff = ("$(($sqRow | ConvertFrom-Json -AsHashtable)['job'])" -ceq 'off') } } catch { $SupportQueryOff = $false }
+        }
+    }
     try {
         $cat = Get-Content -LiteralPath $CatalogPath -Raw | ConvertFrom-Json -Depth 30
         $n = Resolve-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
@@ -843,6 +848,17 @@ function Get-EpsRightsLiveFact {
             $absNames = @(if ($famRow) { $absentQ }) + @(foreach ($x in $exp) { if (-not $x.Prefix -and $absentQ.Count -and "$($x.Path)" -match '/queueServices/default/queues/([^/]+)$' -and $absentQ -contains $Matches[1].ToLowerInvariant()) { $Matches[1].ToLowerInvariant() } })
             $absNames = @($absNames | Where-Object { $_ } | Sort-Object -Unique)
             if ($absNames.Count) { $exp = @($exp | Where-Object { -not ("$($_.Path)" -match '/queueServices/default/queues/([^/]+)$' -and $absNames -contains $Matches[1].ToLowerInvariant()) }) }
+            # 2.1.140 SUPPORT-NONE-QUEUE-1: at support level none the update job deletes eps-support-query on purpose - a row on
+            # that queue while the queue list was read and it is not there is not judged (nothing to hold a right on; never
+            # MISSING, never a grant step). The update job makes the queue again from the read level up.
+            # review B3: ONLY at level none (the queue deleted by the update job) - at any other level a missing queue is judged
+            if ($SupportQueryOff -eq $true -and $haveQ.Count -and $haveQ -notcontains 'eps-support-query') { $exp = @($exp | Where-Object { "$($_.Path)" -notmatch '/queueServices/default/queues/eps-support-query$' }) }
+            # 2.1.140 review B round 2 (blocking): SUP-02's old queue eps-supportread is deleted at level none and NEVER made again
+            # (and was always absent on an install made after 2.1.119 or retired after the proof). A row on it while the queue list
+            # was read and the queue is not there is not judged - no level condition: a right on a queue that does not exist can
+            # never be granted, so a MISSING here would hold every later feature update (Test-EpsChangeRightsGate) for good.
+            # The list not readable = judged as before.
+            if ($haveQ.Count -and $haveQ -notcontains 'eps-supportread') { $exp = @($exp | Where-Object { "$($_.Path)" -notmatch '/queueServices/default/queues/eps-supportread$' }) }
             if ($GraphCheckedElsewhere -contains "$($idn.role)") { $exp = @($exp | Where-Object { $_.Kind -ne 'graph' }) }
             if (-not "$($idn.identity)".Trim()) { continue }
             # 2.1.79 re-review B M: an identity whose ONLY rows are on job queues the install lacks still reports (unknown,

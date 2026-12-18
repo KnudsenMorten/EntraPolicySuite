@@ -79,6 +79,15 @@ function Test-EpsTransportError {
     $false
 }
 
+function New-EpsNoAnswerError {
+    <# THROTTLE-IS-NORMAL v2 (2.1.138): a call that got NO answer at all says WHOSE it was ("Graph GET https://... got no answer: <the error>") -
+       .NET's own text ("HttpClient.Timeout of 100 seconds elapsing") never names the service, so a run could not say it truthfully. The
+       first error stays in the text and as InnerException (Test-EpsTransportError / Test-EpsHttpTimeout still see it). #>
+    param([Parameter(Mandatory)][string]$What, [Parameter(Mandatory)]$ErrorRecord)
+    $x = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } else { $ErrorRecord }
+    [System.Management.Automation.RuntimeException]::new("$What got no answer: $((("$($x.Message)") -split "`n")[0].Trim())", $x)
+}
+
 $script:EpsReadRetryWaitSeconds = 5
 function Invoke-EpsHttpRead {
     <# One request that only READS. When it got no HTTP answer at all (Test-EpsTransportError), it is sent ONCE more
@@ -119,7 +128,8 @@ function Invoke-EpsGraph {
             $h = @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://graph.microsoft.com')" }
             if ($Eventual) { $h.ConsistencyLevel = 'eventual' }
             # a GET only reads: one with no answer at all is sent once more (Invoke-EpsHttpRead); a write never is
-            $r = if ($Method -eq 'GET') { Invoke-EpsHttpRead $Method $uri $h $json } else { & $script:EpsHttp $Method $uri $h $json }
+            $r = try { if ($Method -eq 'GET') { Invoke-EpsHttpRead $Method $uri $h $json } else { & $script:EpsHttp $Method $uri $h $json } }
+                 catch { if (-not (Test-EpsTransportError $_)) { throw }; throw (New-EpsNoAnswerError -What "Graph $Method $($uri -replace '\?.*$', '')" -ErrorRecord $_) }
             if ($r.Status -in 429, 503, 504 -and $try -lt $MaxRetry) {
                 if ($postOnce -and $r.Status -ne 429 -and -not $Lookup) { break }   # a creating POST: never sent again blindly
                 $try++
@@ -192,12 +202,79 @@ function Get-EpsCaPolicyByName {
     if ($m.Count -eq 1) { $m[0] } else { $null }
 }
 
+# ---- GROUP-LONG-NAME-1 (a customer, 2026-12-17): Microsoft Graph refuses a filter on displayName with a value of more than 120 characters
+# (400 "Unsupported or invalid query filter clause"), while a group's name may have 256. A longer name is asked by its first 120
+# characters and compared whole here. Every group look-up by name builds its filter with this -------------------------------------------
+$script:EpsGraphNameFilterMax = 120
+function Get-EpsGraphNameFilter {
+    # PURE. The $filter (not URL-encoded) that finds the objects with this name; a name over the limit finds more: compare its answer whole
+    param([Parameter(Mandatory)][string]$Name)
+    if ($Name.Length -le $script:EpsGraphNameFilterMax) { return "displayName eq '$($Name.Replace("'", "''"))'" }
+    "startswith(displayName,'$($Name.Substring(0, $script:EpsGraphNameFilterMax).Replace("'", "''"))')"
+}
+function Get-EpsGroupsNamed {
+    # the groups with this name, whatever its length (as Graph's own eq: upper and lower case are the same). -Select must hold displayName
+    param([Parameter(Mandatory)][string]$Name, [string]$Select = 'id,displayName')
+    $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString((Get-EpsGraphNameFilter -Name $Name)))&`$select=$Select" -All)
+    if ($Name.Length -gt $script:EpsGraphNameFilterMax) { $g = @($g | Where-Object { "$($_.displayName)" -ieq $Name }) }
+    $g
+}
+function ConvertTo-EpsPlainReadError {
+    # a question Graph did not understand (400) is ours, not the person's: plain words for the pages, the detail in the log
+    param([string]$Text, [string]$What = 'a group')
+    if ($Text -notmatch '(?i)\b400\b|query filter|BadRequest') { return $Text }
+    Write-Warning "$What could not be read: $Text"
+    'could not be read'
+}
+
 function Get-EpsGroupByName {
-    # 2.1.96 A-M2: the -Lookup of a group create - the ONE group with exactly this name (and mail nickname when given), else $null
+    # 2.1.96 A-M2: the -Lookup of a group create - the ONE group with exactly this name (and mail nickname when given), else $null.
+    # GROUP-SAME-NAME-1: several = an error, never $null (a caller read $null as "not there" and made one more)
     param([Parameter(Mandatory)][string]$DisplayName, [string]$MailNickname)
-    $f = "displayName eq '$($DisplayName.Replace("'", "''"))'"
-    $m = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString($f))&`$select=id,displayName,mailNickname" -All | Where-Object { "$($_.displayName)" -ceq $DisplayName -and (-not $MailNickname -or "$($_.mailNickname)" -ieq $MailNickname) })
+    $m = @(Get-EpsGroupsNamed -Name $DisplayName -Select 'id,displayName,mailNickname' | Where-Object { "$($_.displayName)" -ceq $DisplayName -and (-not $MailNickname -or "$($_.mailNickname)" -ieq $MailNickname) })
+    if ($m.Count -gt 1) { throw "$(Get-EpsSameNameText -Count $m.Count): $($script:EpsSameNameFix)" }
     if ($m.Count -eq 1) { $m[0] } else { $null }
+}
+
+# ---- GROUP-SAME-NAME-1 (owner 2026-12-17: "Create makes a duplicate group each time"): several groups (or administrative units)
+# with one name is its own state, never "missing"; and the object id each create got is kept (eps.UplinkState 'made:...'), because
+# Microsoft Entra's search by name can miss an object for a while after it is made - a read BY ID does not ----------------------
+$script:EpsSameNameFix = 'keep one, delete the others in Microsoft Entra, then press Check the tenant again'
+function Get-EpsSameNameText { param([int]$Count, [string]$Kind = 'group') "$Count $(if ($Kind -eq 'au') { 'administrative units' } else { 'groups' }) have this name" }   # PURE (the page and Get-EpsSameNameWhy read this text)
+
+function ConvertTo-EpsSameNameRow {
+    # PURE. One of the objects that share a name, as the pages show it: the object id, when it was made (UTC), its member count
+    param([Parameter(Mandatory)]$Object, $Members)
+    $c = $Object.createdDateTime
+    $at = if ($c -is [datetime]) { $c.ToUniversalTime().ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture) } elseif ("$c" -match '^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})') { "$($Matches[1]) $($Matches[2])" } else { '' }
+    [ordered]@{ id = "$($Object.id)"; created = $at; members = $Members }
+}
+
+function Get-EpsSameNameList {
+    # PURE. "<n> groups have this name: created 2026-12-14 10:15 UTC, 0 members, id ...; ..." - enough to choose the one to keep
+    param([int]$Count, [string]$Kind = 'group', [object[]]$Rows = @())
+    $l = @(foreach ($x in @($Rows | Where-Object { $_ })) { (@($(if ($x.created) { "created $($x.created) UTC" }), $(if ($null -ne $x.members) { "$($x.members) member$(if ([int]$x.members -ne 1) { 's' })" }), "id $($x.id)") | Where-Object { $_ }) -join ', ' })
+    "$(Get-EpsSameNameText -Count $Count -Kind $Kind)$(if ($l.Count) { ": $($l -join '; ')$(if ($Count -gt $l.Count) { "; and $($Count - $l.Count) more" })" })"
+}
+
+function Get-EpsCreateMarkName {
+    # PURE. The eps.UplinkState name that keeps the last create of one group / administrative unit (the name hashed: at most 150 characters)
+    param([string]$Kind = 'group', [Parameter(Mandatory)][string]$Name)
+    $h = [System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Name.ToLowerInvariant()))
+    "made:${Kind}:$([Convert]::ToHexString($h).Substring(0, 40).ToLowerInvariant())"
+}
+
+function Get-EpsCreateMarks {
+    # ENGINE (SQL read). What the last create of each name left: name -> @{ Value ('making', the object id, or ''); Id; AgeSeconds }
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Kind = 'group', [string[]]$Names = @())
+    $o = @{}; $by = @{}; foreach ($n in @($Names | Where-Object { $_ })) { $by[(Get-EpsCreateMarkName -Kind $Kind -Name $n)] = $n }
+    if (-not $by.Count) { return $o }
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject @($by.Keys) -Compress) } -Query 'SELECT Name, Value, DATEDIFF(SECOND, UpdatedAtUtc, SYSUTCDATETIME()) AS AgeSeconds FROM eps.UplinkState WHERE Name IN (SELECT value FROM OPENJSON(@j))')) {
+        $n = if ("$($r.Name)") { $by["$($r.Name)"] }; if (-not $n) { continue }
+        $v = if ($r.Value -is [DBNull]) { '' } else { "$($r.Value)" }
+        $o[$n] = @{ Value = $v; Id = $(if ($v -match '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$') { $v }); AgeSeconds = [int]$r.AgeSeconds }
+    }
+    $o
 }
 
 function Get-EpsGraphPageSize {
@@ -256,8 +333,7 @@ function Get-EpsEntraGroupMembers {
             if (-not $g) { & $note "group '$name': the pinned group $pin no longer exists - the rule leaves its tags as they are until its pin is cleared"; if ($null -ne $Refused) { [void]$Refused.Add($name) }; if ($null -ne $Gone) { [void]$Gone.Add($name) }; continue }
             $gid = [string]$g.id
         } else {
-            $esc = $name.Replace("'", "''")
-            $groups = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$esc'"))&`$select=id,displayName" -All)
+            $groups = @(Get-EpsGroupsNamed -Name $name)
             if (-not $groups.Count) {
                 if ($null -ne $Missing) { [void]$Missing.Add($name); continue }
                 # 2.1.99 GROUP-MISSING-1 (owner 2026-12-07, internal: 3 old v1 rules on groups that do not exist held 89 tags on

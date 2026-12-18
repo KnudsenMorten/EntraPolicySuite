@@ -187,7 +187,7 @@ function Get-EpsLaSetupPlan {
     $missing = @($Columns.Keys | Where-Object { -not $have.Contains($_) })
     foreach ($k in $missing) { $final[$k] = $Columns[$k] }
     $steps = [System.Collections.Generic.List[object]]::new()
-    if (-not $Table) { $steps.Add(@{ Kind = 'table'; What = "create the table $($script:EpsLaTable) in $($Workspace.name) ($($final.Count) columns, v1's)" }) }
+    if (-not $Table) { $steps.Add(@{ Kind = 'table'; What = "create the table $($script:EpsLaTable) in $($Workspace.name) ($($final.Count) columns)" }) }
     elseif ($missing.Count) { $steps.Add(@{ Kind = 'table'; What = "add $($missing.Count) column(s) to $($script:EpsLaTable): $($missing -join ', ') (the others are kept as they are)" }) }
     if (-not $Dce) { $steps.Add(@{ Kind = 'dce'; What = "create the data collection endpoint $DceName ($($Workspace.location))" }) }
     $streamCols = @($Dcr.properties.streamDeclarations.$($script:EpsLaStream).columns | ForEach-Object { "$($_.name)" })

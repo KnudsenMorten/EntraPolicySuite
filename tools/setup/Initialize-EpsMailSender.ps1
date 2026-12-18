@@ -57,6 +57,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Write-Host 'Documentation: https://invardia.com/docs/eps/scripts/Initialize-EpsMailSender'   # SCRIPT-DOC-1: its documentation page (the docUrl of its .doc.json)
+. (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'engine\_shared\EPS-ScriptLog.ps1'); [void](Start-EpsScriptLog -Name 'Initialize-EpsMailSender' -Parameters $PSBoundParameters)   # SECURITY-PACK-1 (2.1.142): a local log of this run, its path printed
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Exchange', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-MailSender') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $what = [bool]$WhatIfPreference; $WhatIfPreference = $false
@@ -65,6 +66,8 @@ $mailRx = '^[^@\s]+@[^@\s]+\.[^@\s]+$'
 $Sender = Resolve-EpsMailSenderAddress -Sender $Sender -MailboxName $MailboxName -MailboxDomain $MailboxDomain
 if ($Sender -notmatch $mailRx) { throw "-Sender '$Sender' is not a mail address" }
 foreach ($r in $Recipients) { if ($r -notmatch $mailRx) { throw "recipient '$r' is not a mail address" } }
+# 2.1.135 task walk T6 fix 1: the copied command's placeholder (<alerts@contoso.com>) is never taken as an address
+foreach ($r in @($Sender) + @($Recipients)) { if ("$r" -match '[<>]') { throw "'$r' is the example from the copied command - put the real address in its place" } }
 if ($SmtpRelay -and $SmtpRelay -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]{0,251}$') { throw "-SmtpRelay '$SmtpRelay' is not a host name" }
 if ($SmtpUser -and -not $SmtpRelay) { throw '-SmtpUser is for -SmtpRelay only' }
 # a second run in the same window never takes the earlier run's sign-in (its tokens are gone, or another tenant): sign in
@@ -194,9 +197,11 @@ foreach ($k in @($plan.ScopesInUse)) { if ($k) { Write-Host "  the previous send
 # 2.1.76 (2.1.73 two-agent check A#5): the engine checks the sender the settings NOW name once, STORED - the status report
 # shows the new sender within minutes, not only after the next daily check (started only; nothing waits for it)
 # (reviewers U / V M1: -Store - only THIS call asks the job to store; reviewer V L1: an engine before 2.1.76 does not
-# store it, so the message says the daily check then; reviewers U / V L-a: without a probe mailbox the settings keep the
-# stored one, the job would not store - so it is not started and the daily check is named)
-if ($probeImg.StoresCheck -and $ProbeMailbox) {
+# store it, so the message says the daily check then).
+# 2.1.135 UPLINK-SETUP (Invardia task 39d27004: the setup report said mail-sender 'unknown' right after this script
+# verified the sender twice): started ALSO without -ProbeMailbox - the job then checks with the probe mailbox the settings keep
+# (it reads it itself), so the verified sender is stored at once and the next setup report says ok
+if ($probeImg.StoresCheck) {
     $ck = Invoke-EpsEngineMailProbe -Ctx $ctx -Sender $Sender -Probe $ProbeMailbox -NoWait -Store
     if ($ck.Verdict -eq 'started') { Write-Host "  the engine checks $Sender once now ($($ck.Execution)): the status report shows the new sender within minutes" -ForegroundColor DarkGray }
     else { Write-Host "  the engine's check of $Sender could not be started now ($($ck.Reason)) - the next daily check shows it" -ForegroundColor Yellow }

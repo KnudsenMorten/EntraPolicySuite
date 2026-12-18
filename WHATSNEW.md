@@ -1,5 +1,222 @@
 # What's new in Entra Policy Suite
 
+## 2.1.149 · 2026-12-18 · Security
+
+Requests are checked more strictly. The image an install runs is reported within the hour.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Requests checked more strictly** - Requests are checked more strictly.
+- **The running image reported within the hour** - The image an install runs is reported within the hour.
+
+## 2.1.148 · 2026-12-18 · Feature update
+
+Move many Conditional Access policies to a stage at once, and deploy the templates that are ready.
+
+### New features
+
+- **Many policies at once** - Tick your policies on Conditional Access > Policies and choose Move to a stage. Each policy is checked, the ones in the way are named and left out, and the list shows what is done.
+- **Deploy what is ready** - The Deploy window checks the groups by itself. Templates that are ready are deployed, the others are left out with the reason.
+
+### Fixes
+
+- **Long group names** - Groups with names over 120 characters are found and created. One such name no longer hides the others.
+- **Faster deployment** - A new policy is no longer reported as different when Microsoft only added its own defaults, and the next one starts sooner.
+- **Ticks stay on Templates** - Searching or filtering the templates keeps what you ticked.
+
+## 2.1.147 · 2026-12-18 · Feature update
+
+A critical alert when a break-glass account is gone, one roll back for a whole switch, and faster group pages.
+
+### New features
+
+- **Break-glass account gone** - You get a critical mail when a break-glass account on your list is deleted or disabled: which one, how many working ones are left, and what to do.
+- **One roll back for a whole switch** - Roll back on a Conditional Access policy undoes every group of the same switch together, and names them before you confirm.
+- **Filters and saved views on Groups** - Quick filters and saved views are back on the Conditional Access and Intune Groups pages. On EPS-assigned groups you pause, resume or delete several groups at once.
+- **Confirm your names once** - Get Started asks an installation in use to confirm who fills the groups and how new names start.
+
+### Fixes
+
+- **A deleted person no longer stops a run** - Groups are filled for everybody else, and the log says who is no longer in Entra.
+- **SQL admin group protected** - Setup stops before it changes anything when the Support app has access to the SQL admin group.
+- **Smaller fixes** - The pages that show groups open faster, Create says when another change is running, and the worker drain script keeps a local log.
+
+## 2.1.146 · 2026-12-17 · Feature update
+
+A shorter Get Started, your own name prefix, and nothing is deployed before its groups are there.
+
+### New features
+
+- **Get Started in seven steps** - Get Started asks only what every installation needs. Groups are no longer part of it. What one module needs is set up in that module, when you want to use it.
+- **One prefix, side by side** - Choose one prefix for new groups and Conditional Access policies, EPS_ by default. Those in use keep their names. What belongs to the older Entra Policy Suite scripts is never taken over, renamed or deleted.
+- **One Groups page with lights** - See every group of the type you chose, also before it exists. Green means it has exactly the expected people. Older groups are compared with numbers.
+- **Groups come before a deployment** - Conditional Access and Intune deploy only when the prefix, the group type and every needed group are in place. Missing groups can be created in the same window.
+- **Undo exactly one change** - Undo takes back the change you choose and marks what others have changed since.
+
+### Fixes
+
+- **No more duplicate groups** - When several groups had the same name, Create made one more. They are now shown with what to do, and Create does not make another one.
+- **Safer updates and setup** - The image-update job moves before the update job, setup proves the key vault is yours, and every changed job is checked to start.
+- **Alert level for warning mails** - Warning mails follow the alert level in Settings. Critical mails, and mails about changed tags and Conditional Access policies, are always sent.
+- **Smaller fixes** - Shared audit names for guards, backup details only for people who may see them, and setup logs that hide every secret.
+
+## 2.1.144 · 2026-12-17 · Fix-only
+
+The security fixes of 2.1.143, on the Microsoft base image your installation already runs.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Security fixes on your current base image** - The fixes of 2.1.143 now install on the Microsoft base image your installation already runs. The newer Microsoft image follows through the image-update job as soon as it is released to your ring.
+
+## 2.1.143 · 2026-12-17 · Fix-only
+
+The image-update job trusts your root certificates, a weaker root certificate is accepted with a warning, and user tagging in Preview no longer adds a reason for the Exchange role.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Preview tagging no longer needs the Exchange role** - User tagging in Preview writes nothing, so it no longer adds a reason for the Exchange Recipient Administrator role. A default install still holds the role, because the identity report reads mailbox types.
+- **The image-update job trusts your root certificates** - On a private installation that trusts your own root certificates, the job that installs Microsoft's image updates now trusts them too, so its calls work behind your TLS inspection. It gets no new permission.
+- **Weaker root certificates accepted with a warning** - On a private installation, your own self-signed root certificate with a 1024 to 2047-bit RSA key is now accepted with a warning, on your company's responsibility. Some connections may still refuse it; reissue it with 2048 bits or more.
+
+## 2.1.142 · 2026-12-17 · Feature update
+
+One alert level for the installation, a local log for every setup script, one hub network script, the full documentation in the GitHub release, and safer setup and updates.
+
+### New features
+
+- **One alert level for the installation** - Under Settings > Alert mail, Alert level sets Critical only, Standard or Everything for every alert mail at once. Until you save it, each alert mail keeps its own level. Changes are audited.
+- **Every setup script keeps a local log** - Each script you run to install or set up Entra Policy Suite now writes a log of what it did on your own machine and prints where it is. Key values are hidden in it.
+- **One hub network script for the hub owner** - A private install with a hub network names one published script for the hub owner, with your values filled in, instead of writing its own. It shows its plan first and changes nothing until you apply it.
+- **Full documentation in the GitHub release** - The Community release on GitHub now carries the documentation pages with their screenshots, and the README links each page.
+
+### Fixes
+
+- **Setup and updates never run together** - When you run setup again while your installation installs an update, setup stops and asks you to run it again when the update has ended. While setup runs, the update waits.
+- **Choose whether the licence is requested automatically** - Settings > Updates has a new switch, Request the license from Invardia automatically, on by default. Turned off, the update job only says what it would request and sends nothing.
+- **Every mail follows the Notifications page** - Each person's Notifications settings now apply to every mail, also tamper, Conditional Access, guard holds, data quality and reports. The button opens the page they chose. Three security mails still reach everyone.
+- **An Admin sees only their own commits** - On Backups / Undo, the list of commits now shows an Admin only the commits they made. A SuperAdmin still sees every commit. A Reader sees none.
+- **Smaller fixes** - Service jobs show on the Runs page. System Documentation names every identity and feature. Every package setting has More info. License and Get Started link the security review pack. Script pages name parts by role.
+
+## 2.1.141 · 2026-12-17 · Fix-only
+
+Open safety stops are counted in the menu, the switched-off bar is clearer, the v1 culture is picked from a list, and Pro installations show their pre-release wave.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Open safety stops are counted in the menu** - Every open safety stop, for a group, a package or the tenant and for additions, removals or mass changes, now shows as a red count on Operations > Guards. Home links to it. It clears when let through.
+- **The switched-off bar names more switches** - The bar at the top of a page now also says when Restore foreign changes automatically, or tagging a user or device at once when it changes, is switched off.
+- **No Pro lines in the Community bar** - On a Community installation the switched-off bar no longer lists the Pro features. They are named on the License page and in the menu, as before.
+- **Pick the v1 culture from a list** - When you import v1 rules, the v1 server's culture is picked from a list you can search by language or code. The last one you used stays filled in.
+- **Pro installations show their pre-release wave** - A Pro installation that takes part in a pre-release wave now shows Ring and Pre-release with the wave name in its header, and reports the wave to Invardia. Community installations already did.
+
+## 2.1.140 · 2026-12-17 · Fix-only
+
+At support level none, Invardia support can no longer send read requests to your installation.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Support level none closes the request queue** - At support level none, the queue that Invardia support sends read requests to is removed, so nothing can be sent. Raising the level makes it again. Both steps are checked by your installation.
+
+## 2.1.139 · 2026-12-17 · Fix-only
+
+The Jobs page shows the daily analysis of your policies, the audit trail shows when a support access ended, and secrets are set only in your Key Vault.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **The daily analysis on the Jobs page** - On Operations > Jobs, CA Policy Analyzer shows that it analyzes every policy once a day, and when it runs next. Before, it said Only by Run now.
+- **Support access endings in the audit trail** - Operations > Audit has a row when the access of Invardia support ends: which ticket, who opened it and when it ended. Before, only the start was there.
+- **Secrets only in your Key Vault** - The SMTP password and the Git access key of policy as code (Pro) are set in your own Key Vault. The web app only names where they are; typing a secret there is taken out. Settings explains the steps.
+- **If this update cannot finish** - This update narrows what the web app may change. If it cannot finish, it stays held for Invardia support to look at, and does not go back to the version you had. Nothing for you to do.
+- **Setup asks before changing others' resources** - When you run setup again, it changes only resources it made itself. For one it cannot recognise, it asks you to type its name; a setup that runs without a person stops and says why. Doors you closed stay closed.
+
+## 2.1.138 · 2026-12-16 · Feature update
+
+One dialog for the people in a pilot, exceptions that end by themselves, Put back or Keep for a changed policy, a daily analysis of every policy, and people added by hand stay in their groups.
+
+### New features
+
+- **Choose who is in a pilot group** - Pilot members on Conditional Access > Policies shows who the Pilot tag brings in and lets you add people by hand, with an end date if you want, for one or several policies.
+- **Exclude a user until a date** - On Conditional Access > Policies, leave one user out of your policies until a day you choose. Put back or Keep answers a policy that was changed outside Entra Policy Suite.
+- **Every policy analyzed once a day** - Every policy that is on or report-only is analyzed once a day, so the Impacted column on Conditional Access > Policies shows today's number.
+- **Choose how your groups are filled** - Get Started has one choice, Groups: Entra dynamic or EPS-assigned. It decides how new groups are made. Groups and policies you have stay as they are.
+- **Simpler pages** - Many pages show less and say it plainer: what matters comes first, details are one click away. Forms say what is missing when a field is empty. No page has moved and no menu has a new name.
+
+### Fixes
+
+- **People added by hand stay** - From 2.1.99 to 2.1.137 a run could take people you added by hand out of a group again. Look at Membership history on EPS-assigned groups > Groups, and add them again if needed.
+- **Use EPS groups on many policies** - On Conditional Access > Policies, policies whose groups are empty can switch too, each switch is faster, and the policies left out come first, with the reason and what to do.
+- **Identity report without your local AD** - When the hybrid worker cannot read your local AD, the identity report says it is not complete, and its mail is not sent. Before, it looked complete with old values.
+- **Alerts for every failing job** - A second failing job gets its own mail, also while the first one is still failing. Alerts & reports now also opens when there is exactly one alert recipient.
+- **Undo and restore of configuration** - On Commit queue, undo marks what a later change changed again and leaves it alone. The restore on the Backups page is for SuperAdmins.
+
+## 2.1.137 · 2026-12-15 · Security
+
+Security update: the job that keeps Microsoft's base image up to date on each install is more reliable. No feature changes.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **More reliable security updates of the base image** - The job that takes Microsoft's newest base image every 15 minutes now tells a network fault from a faulty image, and starts the build pool of a private install itself when it needs it.
+
+## 2.1.136 · 2026-12-15 · Fix-only
+
+Changes you save in the web app are applied again. Make changes saved while on 2.1.135 again.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Saved changes are applied again** - On Conditional Access > Policies and other pages, a saved change stayed on Applying in 2.1.135 and was not applied. Saving works again. Make changes saved while on 2.1.135 again after this update.
+- **A failed run is shown as failed** - On Operations > Runs, a run that cannot take a waiting change is now shown as Failed, with the reason. Before, it ended as succeeded.
+
+## 2.1.135 · 2026-12-14 · Feature update
+
+An Operations menu, faster saves with a progress tray, an hourly Conditional Access check with Changed by, and simpler tables and dialogs.
+
+### New features
+
+- **Operations menu** - Jobs, Runs, Guards and Audit are now under Operations, and Home is one link again. Bookmarks and links to the old places still work.
+- **Hourly Conditional Access check** - Conditional Access > Policies are checked every hour for break-glass findings, inside the existing hourly run. A changed policy shows Changed by, from the Entra audit log.
+- **Faster saves with a progress tray** - A save now applies at once instead of waiting for the next configuration run. The progress tray at the bottom of every page shows each save until it is done.
+- **Simpler tables and dialogs** - Tables show only the controls they need, and dialogs say in one sentence what will happen. Tagging > Rules shows each condition on its own line, and bulk results are grouped by reason.
+
+### Fixes
+
+- **Templates with several break-glass accounts** - On Conditional Access > Templates, creating policies was refused when more than one break-glass account was switched on. It works again, and every break-glass account is still excluded.
+- **Named locations and device tagging** - A named location is no longer reported as failed after a successful create. Device tagging no longer fails when there are no devices.
+- **Requested runs shown at once** - On Operations > Runs, a run you request is shown at once, with the reason it waits when it cannot start yet.
+- **Break-glass Remove and search** - On Get Started, a switched-off break-glass account can be removed from the list, and the Add a break-glass account search finds your tenant's accounts again.
+- **Hybrid worker optional without AD users** - On Get Started, the hybrid worker is optional when no users are synced from Active Directory.
+
 ## 2.1.134 · 2026-12-14 · Security
 
 Security update: the Microsoft base image is updated, and the image update on each install is more reliable. No feature changes.

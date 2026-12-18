@@ -519,6 +519,17 @@ function Get-EpsUpdateSignal {
        Reason = $(if ($force) { "an URGENT update to $("$($b.version)".Trim()) (from Invardia support, raised $ra)" } elseif ($b.force -is [bool] -and [bool]$b.force) { "force on a '$scope' signal - only an environment signal carries force: ignored" } else { 'no urgent update' }) }
 }
 
+function ConvertTo-EpsUpdateSignalInfo {
+    <# PURE (2.1.135): Get-EpsUpdateSignal's answer -> what the tick records as its UpdateSignal decision, so a read is visible in
+       Runs: @{ Status (the HTTP status; 0 = no answer); Text = "no urgent update" | "urgent update for <v>" | "not read: <why>" } #>
+    param($Signal)
+    if (-not $Signal) { return @{ Status = 0; Text = 'not read' } }
+    $st = 0; try { $st = [int]$Signal.Status } catch { $st = 0 }
+    $txt = if ($Signal.Force) { "urgent update for $("$($Signal.Version)".Trim())" } elseif ($st -eq 200 -and $Signal.UpdateNow -and "$($Signal.Scope)" -eq 'environment') { "update signal for $("$($Signal.Version)".Trim()) (no force: starts between runs)" } elseif ($st -in 200, 204, 304) { 'no urgent update' } else { "not read: $(("$($Signal.Reason)".Trim()) -replace '^the update signal (was not|could not be) read:\s*', '')" }
+    if ($txt.Length -gt 300) { $txt = $txt.Substring(0, 297) + '...' }
+    @{ Status = $st; Text = $txt }
+}
+
 function Get-EpsJobsWaitReport {
     <#
       PURE (2.1.99 JOBS-GRANT-REPORT-1). Invoke-EpsMissingJobsConverge's answer -> what the update run reports about the
@@ -555,6 +566,17 @@ function Get-EpsUpdateRunStatus {
     'Succeeded'
 }
 
+function Get-EpsUpdateRequestOutcome {
+    <#
+      PURE. 2.1.145: what a person's update request ("Update now" in the app) this run took becomes. Pending = it waits again (the
+      engine check dispatches it to the next update run): a run deferred by setup's deploy mark (it installed nothing - UPDATE-1.6 h)
+      or a Force-mode run that did nothing (round 10 AG L2). Else Done when the run status is Succeeded, Failed when not.
+    #>
+    param([AllowNull()][object]$Result, [bool]$ForceMode = $false, [bool]$Ok = $false)
+    if ($Result -and ($Result.Deferred -or ($ForceMode -and $Result.ForceIdle))) { return 'Pending' }
+    if ($Ok) { 'Done' } else { 'Failed' }
+}
+
 function Get-EpsForceDecision {
     <#
       PURE. UPDATE-NOW-FORCE-1, the tick's decision on one signal read: @{ Force; Start; Version; RaisedAt; ForceReason; Reason }.
@@ -575,6 +597,37 @@ function Get-EpsForceDecision {
     if ($UpdateRunning) { $res.Reason = "the urgent update to $($res.Version) waits: an update run runs now (the next 15-minute check starts it)"; return $res }
     $res.Start = $true; $res.Reason = "an urgent update from Invardia support (raised $($res.RaisedAt)): $(if ($res.ForceReason) { $res.ForceReason } else { 'no reason given' })"
     $res
+}
+
+function Get-EpsPlainSignalDecision {
+    <#
+      PURE. 2.1.136 UPDATE-NOW-SIGNAL-1 (framework §8.18 UPDATE-NOW: "the plain signal only waits for the run to end"; live
+      2026-12-14, a customer install's plain signal at 17:47Z waited for the nightly run): a PLAIN (no force) ENVIRONMENT
+      update-now signal for a NEWER version starts the update job between runs - read on the 15-minute check, started as soon as
+      no run is running (the tick checks that), never only at night. Never forced: nothing is cancelled. A RING signal never
+      starts it (as before: the nightly run takes it). @{ Start; Version; RaisedAt; Reason }.
+      -AlreadyStarted: an "update now" start was made for that version before (one start per version, as the head's).
+    #>
+    param([AllowNull()][object]$Signal, [string]$InstalledVersion = '', [bool]$AlreadyStarted = $false)
+    $res = @{ Start = $false; Version = ''; RaisedAt = ''; Reason = '' }
+    if (-not $Signal -or [int]$Signal.Status -ne 200) { $res.Reason = 'no update signal'; return $res }
+    $res.Version = "$($Signal.Version)".Trim(); $res.RaisedAt = "$($Signal.RaisedAt)"
+    if ($Signal.Force) { $res.Reason = 'a forced signal (the force decision acts on it)'; return $res }
+    if (-not $Signal.UpdateNow) { $res.Reason = 'no update now in the signal'; return $res }
+    if ("$($Signal.Scope)" -ne 'environment') { $res.Reason = "a '$($Signal.Scope)' signal: the nightly run takes it (only an environment signal starts the update between runs)"; return $res }
+    $a = $null; $b = $null
+    if ($res.Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$' -or -not [version]::TryParse($res.Version, [ref]$a)) { $res.Reason = "the update signal names a version that cannot be read ('$($res.Version)')"; return $res }
+    if ([version]::TryParse("$InstalledVersion".Trim(), [ref]$b) -and $a -le $b) { $res.Reason = "the update signal for $($res.Version) is done: this install runs $InstalledVersion"; return $res }
+    if ($AlreadyStarted) { $res.Reason = "an update was already started for $($res.Version) by update now"; return $res }
+    $res.Start = $true
+    $res.Reason = "the update signal from Invardia for $($res.Version) (raised $($res.RaisedAt)$(if ("$($Signal.By)") { " by $($Signal.By)" }); no force: it starts between runs)"
+    $res
+}
+
+function Get-EpsPlainSignalBusySql {
+    # PURE. 2.1.136 UPDATE-NOW-SIGNAL-1: the work runs a plain signal waits for (a run that is running now, of a job that is not the
+    # check, the web app, the setup, a support / mail check, the Config apply, the warm engine or the update job itself)
+    "SELECT COUNT(*) FROM eps.Run WHERE Status = N'Running' AND EndedAtUtc IS NULL AND StartedAtUtc > DATEADD(HOUR, -24, SYSUTCDATETIME()) AND Job NOT IN (N'Tick', N'Wake', N'Web', N'DbInit', N'Config', N'Uplink', N'SupportAccess', N'SupportRead', N'MailProbe', N'Engine', N'Update')"
 }
 
 function Test-EpsForceSignalConfirm {
@@ -877,7 +930,8 @@ function Get-EpsPruneProofDecision {
       PURE. SEC-LANE-1 (owner via Invardia 2026-11-14: "when swap works we remove old" = a job has SUCCEEDED on the new image;
       the config read-back is not enough): -Pending = the stored 'update.prune-pending' ({ version; fromVersion; swappedUtc })
       or empty; -ProofRuns = how many runs of any job SUCCEEDED, started after the swap; -UpdateRunning. @{ Start; Reason }:
-      start when a swap waits, at least one run proved the new image and no update runs now.
+      start when a swap waits, at least one run proved the new image and no update runs now. 2.1.141 (owner 2026-12-16: no hour
+      limits for security updates): the 24 h below only clears a stale CLEAN-UP mark - it never limits, holds or ends an update.
     #>
     param([AllowEmptyString()][string]$Pending, [int]$ProofRuns = 0, [bool]$UpdateRunning = $false,
           # review: the version this install RUNS (a newer update since the swap = the mark is stale: cleared, nothing deleted),
@@ -888,7 +942,7 @@ function Get-EpsPruneProofDecision {
     $sw = Get-EpsPruneSwappedUtc -Pending $Pending
     if (-not $p -or -not "$($p.version)" -or -not $sw) { return @{ Start = $false; Stale = $true; Reason = 'the waiting swap cannot be read - cleared' } }
     if ($RunningVersion -and "$($p.version)" -ne $RunningVersion) { return @{ Start = $false; Stale = $true; Reason = "the waiting swap is to $($p.version), this install runs $RunningVersion - cleared, nothing deleted (its update keeps its own previous images)" } }
-    if (($NowUtc.ToUniversalTime() - $sw).TotalHours -ge 24) { return @{ Start = $false; Stale = $true; Reason = "no proof within 24 h of the swap to $($p.version) - cleared; the old images stay until a later update's clean-up after that update's own proof run" } }
+    if (($NowUtc.ToUniversalTime() - $sw).TotalHours -ge 24) { return @{ Start = $false; Stale = $true; Reason = "clean-up only: the mark that keeps the previous images of $($p.version) until a job succeeds on it is older than 24 h - cleared; the previous images stay until a later update's clean-up (no time limit on any update)" } }
     if ($UpdateRunning) { return @{ Start = $false; Reason = 'an update runs now' } }
     if ($OldRunning -gt 0) { return @{ Start = $false; Reason = "$OldRunning run(s) that started before the swap still run on the previous image - it stays until they end" } }
     if ($ProofRuns -lt 1) { return @{ Start = $false; Reason = "the swap to $($p.version) waits for a job to succeed on the new image" } }
@@ -942,54 +996,15 @@ WHERE Name = @n AND ISJSON(Value) = 1 AND ISNULL(JSON_VALUE(Value, '$.version'),
     $true
 }
 
-function Test-EpsImageOnlyVersion {
-    <#
-      PURE. IMAGE-30MIN-1 by its name (as PIM's Get-PimImageOnlyUpdateDecision): -Version is a 4-part version on the SAME
-      code (first three parts) as -InstalledVersion, newer than it. The package's own marker (Test-EpsImageOnlyMarker) is
-      proven on the download - this only says which path to start.
-    #>
-    param([AllowEmptyString()][string]$Version, [AllowEmptyString()][string]$InstalledVersion)
-    $a = $null; $b = $null
-    if (-not ([version]::TryParse("$Version".Trim(), [ref]$a) -and [version]::TryParse("$InstalledVersion".Trim(), [ref]$b))) { return $false }
-    $a.Revision -ge 1 -and $a.Major -eq $b.Major -and $a.Minor -eq $b.Minor -and $a.Build -eq $b.Build -and $a -gt $b
-}
+# ~~the image-only version test (IMAGE-30MIN-1: a 4-part version on the same code = the short image-only path)~~
+# DROPPED 2.1.141 (SHARED-METHOD-1 v2, re-walk 2026-12-14 point 1: every product retires its own image path): the security
+# image swap is the shared image-update job's alone (EPS-ImageUpdate.ps1); a four-part version is never treated apart here
 
-# ---- SEC-PATCH-PIPELINE-1 G3/G5 (owner 2026-11-26: "it should auto update all installs in any solution chk every 15 min" /
-# "all installs upd separately to normal updater"): the SHORT image-only path - a MODE of the existing update job
-# (EPS_UPDATE_MODE=ImageOnly on the tick's queue message), so no new job, identity or right. It never waits on a normal
-# update; two image-only swaps never run at once: the ONE claim below (eps.Run Mode 'ImageOnly' on this run's own row,
-# set only while no other Update run holds it) serialises the short mode AND a normal run that takes the image-only path.
-$script:EpsImageOnlyMode = 'ImageOnly'
-$script:EpsImageOnlyClaimHours = 3   # a crashed short run never blocks the next one longer than this
+# ---- ~~SEC-PATCH-PIPELINE-1 G3/G5: the SHORT image-only mode of the update job (EPS_UPDATE_MODE=ImageOnly), its claim
+# (the claim SQL and its request) and its running-count SQL~~ DROPPED 2.1.141
+# (SHARED-METHOD-1 v2): the shared image-update job swaps images; the update job installs released versions only.
+# Kept: the run-row guard below (a short-mode row from an older version still reads as such until it ends).
 $script:EpsUpdateGuardHours = 6      # a crashed normal run never blocks the job-side guard longer than this (the tick's overlap guard is unchanged)
-
-function Get-EpsImageOnlyRunningSql {
-    <# PURE. How many image-only swaps run now (the tick's read; its role reads eps.Run). #>
-    "SELECT COUNT(*) FROM eps.Run WHERE Job = N'Update' AND Mode = N'$($script:EpsImageOnlyMode)' AND Status = N'Running' AND EndedAtUtc IS NULL AND StartedAtUtc > DATEADD(HOUR, -$([int]$script:EpsImageOnlyClaimHours), SYSUTCDATETIME())"
-}
-
-function Get-EpsImageOnlyClaimSql {
-    <# PURE. The claim: ONE statement - this run's own Running row becomes Mode 'ImageOnly' only while no OTHER Update run
-       holds that mode (range-locked: UPDLOCK + HOLDLOCK, so two claims at the same moment are serialised; the second sees
-       the first and changes nothing). 1 row = claimed. #>
-    $m = $script:EpsImageOnlyMode; $h = [int]$script:EpsImageOnlyClaimHours
-    @"
-UPDATE r SET Mode = N'$m' FROM eps.Run r
-WHERE r.RunId = @id AND r.Job = N'Update' AND r.Status = N'Running'
-  AND NOT EXISTS (SELECT 1 FROM eps.Run o WITH (UPDLOCK, HOLDLOCK) WHERE o.Job = N'Update' AND o.Mode = N'$m' AND o.Status = N'Running' AND o.EndedAtUtc IS NULL AND o.RunId <> @id AND o.StartedAtUtc > DATEADD(HOUR, -$h, SYSUTCDATETIME()))
-"@
-}
-
-function Request-EpsImageOnlyClaim {
-    <# The claim on this update run's row (Get-EpsImageOnlyClaimSql). Never throws: a failed or lost claim = NOT claimed
-       (nothing is swapped by this run). @{ Claimed; Reason }. #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$RunId)
-    try {
-        $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $RunId } -Query (Get-EpsImageOnlyClaimSql))
-        if ($n -eq 1) { return @{ Claimed = $true; Reason = 'claimed: no other image-only swap runs' } }
-        @{ Claimed = $false; Reason = 'another image-only swap runs now (it installs this one)' }
-    } catch { @{ Claimed = $false; Reason = "the image-only claim could not be made ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
-}
 
 $script:EpsShortRunScope = '{"imageOnly":true}'   # 2.1.75 review L1: a short-mode run row is marked AT INSERT (eps.Run Scope)
 function Get-EpsUpdateRunInsertSql {
@@ -1021,6 +1036,8 @@ WHERE @img = 1 OR NOT EXISTS (SELECT 1 FROM eps.Run o WITH (UPDLOCK, HOLDLOCK) W
 # "free" - a normal update that finds the swap mark WAITS until it is gone (the short roll takes minutes), and a short
 # swap that finds the rolling mark (before its first PATCH or before ANY later one) STOPS, said "a normal update is
 # rolling" - the next 15-minute check starts it again. A mark older than its bound is a crashed run's and ignored.
+# 2.1.141 (SHARED-METHOD-1): the short swap side is gone - EPS writes no 'update.swapping' mark any more; the normal side still
+# waits while one an older version left is fresh, so a version change never moves components next to a running old swap.
 $script:EpsRollMarks = @{ normal = 'update.rolling'; short = 'update.swapping'; StaleMinutes = @{ normal = 120; short = 10 }; WaitSeconds = 900; PollSeconds = 5 }
 $script:EpsNormalRollingText = 'a normal update is rolling'   # the stop's words - the tick's retry matches them (EPS-Scheduler)
 
@@ -1037,9 +1054,11 @@ function Test-EpsRollMarkFresh {
 function New-EpsRollGuard {
     <#
       The roll guard Invoke-EpsUpdateApply -RollGuard takes: @{ Role; SetMine { param([bool]$on) }; OtherActive { } -> bool }.
-      -Role normal (a normal update) or short (an image-only swap - the short mode, or a normal run's own image-only path).
-      A failed read: the SHORT side counts the other as active (it stops - safe), the NORMAL side as not (it goes on; its
-      final read-back re-rolls anything not on its version). SetMine throws on a failure (the caller decides).
+      -Role normal (a normal update - since 2.1.141 the ONLY role the update job uses). ~~the short role (an image-only swap)~~:
+      its swap mark is no longer written by EPS (the short mode is gone, SHARED-METHOD-1, 2.1.141); 'short' stays a valid
+      value only so the normal side still reads a fresh swap mark an older version left (and the offline suites can play
+      that side). A failed read: the short side counts the other as active, the NORMAL side as not (it goes on; its final
+      read-back re-rolls anything not on its version). SetMine throws on a failure (the caller decides).
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('normal', 'short')][string]$Role, $RunId)
     $cs = $ConnectionString; $mine = $script:EpsRollMarks[$Role]; $otherRole = if ($Role -eq 'normal') { 'short' } else { 'normal' }
@@ -1048,24 +1067,20 @@ function New-EpsRollGuard {
        SetMine = { param([bool]$on)
             $v = if ($on) { [ordered]@{ runId = $rid; atUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } | ConvertTo-Json -Compress } else { '' }
             [void](Invoke-EpsSql -ConnectionString $cs -NonQuery -Parameters @{ n = $mine; v = $v } -Query "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Update', @v, N'engine (update job)');") }.GetNewClosure()
+       # 2.1.138: hours since an image-update run without a start time was first seen by an update here (kept as eps.Setting
+       # 'update.image-run-seen', as the marks); another name starts again at 0
+       RunSeenHours = { param([string]$name)
+            $old = try { "$(Invoke-EpsSql -ConnectionString $cs -Scalar -Parameters @{ n = 'update.image-run-seen' } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')" | ConvertFrom-Json } catch { $null }
+            if ($old -and "$($old.run)" -ceq $name -and $old.atUtc) { return ([datetime]::UtcNow - ([datetime]$old.atUtc).ToUniversalTime()).TotalHours }
+            $v = [ordered]@{ run = $name; atUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } | ConvertTo-Json -Compress
+            [void](Invoke-EpsSql -ConnectionString $cs -NonQuery -Parameters @{ n = 'update.image-run-seen'; v = $v } -Query "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Update', @v, N'engine (update job)');")
+            0 }.GetNewClosure()
        OtherActive = {
             try { Test-EpsRollMarkFresh -Value "$(Invoke-EpsSql -ConnectionString $cs -Scalar -Parameters @{ n = $other } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')" -StaleMinutes $stale }
             catch { $isShort } }.GetNewClosure() }
 }
 
-function Get-EpsImageOnlyLicence {
-    <# READ ONLY. The stored licence for the short mode's channel (a Pro install asks its Pro channel): no knock, no pull, no
-       store, no claim - the normal update's licence step does those. Never throws: @{ Text; Edition } ('community' on doubt). #>
-    param([Parameter(Mandatory)][string]$ConnectionString)
-    try {
-        if (-not (Get-Command Get-EpsStoredLicence -ErrorAction SilentlyContinue) -or -not (Get-Command Resolve-EpsLicenceStatus -ErrorAction SilentlyContinue)) { return @{ Text = ''; Edition = 'community' } }
-        $row = Get-EpsStoredLicence -ConnectionString $ConnectionString
-        $text = if ($row) { "$($row.Text)" } else { '' }
-        if (-not $text.Trim()) { return @{ Text = ''; Edition = 'community' } }
-        $ed = Get-EpsLicenceEdition -License (Resolve-EpsLicenceStatus -Document $text) -TenantId (Get-EpsLicenceTenantId)
-        @{ Text = $(if ($ed -ne 'community') { $text } else { '' }); Edition = "$ed" }
-    } catch { @{ Text = ''; Edition = 'community' } }
-}
+# ~~the short mode licence read (the short mode's stored-licence read)~~ DROPPED 2.1.141 (SHARED-METHOD-1 v2)
 
 # ---- 2.1.108 WEBAPP-HEALTH-SIGNAL-1 (framework HEARTBEAT-FIELDS WebApp): the web app's restarts in the last hour / 24 h, its
 # failed health probes in the last hour and the last restart's time and reason, from the web app's own system log in the
@@ -1073,16 +1088,47 @@ function Get-EpsImageOnlyLicence {
 # holds; the never-started check reads the same log). No new right. Stored as eps.UplinkState 'webapp.health'; the heartbeat
 # sends it. A read that fails stores nothing (the block ages out after 6 h, never a guess).
 $script:EpsWebAppHealthName = 'webapp.health'
-function ConvertTo-EpsWebAppHealth {
-    <# PURE. -Rows: the system log rows of the web app (TimeGenerated, Reason_s, RevisionName_s, Log_s, Count_d) of the last
+# 2.1.138 (internal 2026-12-15: 4 failed probes and no restart in an hour with two starts - the web app's health was shown red, wrongly): the
+# platform probes the web app about 5 s after its container started, and the app listens 10 to 20 s after it. Such a failure is the start, not
+# a fault. Red is from 3 in an hour, so with an app that starts on demand two visits were enough.
+$script:EpsWebStartGraceSeconds = 60
+function Get-EpsWebProbeFailureCount {
+    <# PURE. The failed probes of the last hour that say something is wrong. -Events: @{ At (UTC); Kind start | probe | end; Key (the
+       replica, else the revision); ByReplica; N; Answered (the app answered the probe, with an error) }. NOT counted: a failure at most
+       EpsWebStartGraceSeconds after the FIRST container start of its replica - unless that replica still fails right after it (the platform asks every 10 s), or its
+       container ended inside that time: then it never got going, and everything counts. A failure the app itself answered always counts:
+       it listens already. A failure with no start in the log counts. #>
+    param([object[]]$Events = @(), [datetime]$NowUtc = [datetime]::UtcNow, [int]$GraceSeconds = $script:EpsWebStartGraceSeconds)
+    $sum = 0
+    foreach ($g in @($Events | Where-Object { $_ } | Group-Object { "$($_.Key)" })) {
+        $ev = @($g.Group | Sort-Object { $_.At }); $starts = @($ev | Where-Object Kind -eq 'start')
+        # one replica starts once (a later start of its container is a restart: no grace); without the replica's name the revision's starts are
+        # the replicas', each with its own grace
+        if ($starts.Count -and $starts[0].ByReplica) { $starts = @($starts[0]) }
+        foreach ($p in @($ev | Where-Object Kind -eq 'probe')) {
+            if (($NowUtc - $p.At).TotalHours -gt 1) { continue }
+            $s = @($starts | Where-Object { $_.At -le $p.At } | Select-Object -Last 1)[0]; $free = $false
+            if ($s -and -not $p.Answered -and ($p.At - $s.At).TotalSeconds -le $GraceSeconds) {
+                $till = $s.At.AddSeconds($GraceSeconds); $next = @($starts | Where-Object { $_.At -gt $s.At } | Select-Object -First 1)[0]
+                $late = @($ev | Where-Object { $_.Kind -eq 'probe' -and $_.At -gt $till -and $_.At -le $till.AddSeconds(25) -and (-not $next -or $_.At -lt $next.At) })
+                $ended = @($ev | Where-Object { $_.Kind -eq 'end' -and $_.At -ge $s.At -and $_.At -le $till })
+                $free = -not $late.Count -and -not $ended.Count
+            }
+            if (-not $free) { $sum += [int]$p.N }
+        }
+    }
+    $sum
+}
+
+function ConvertTo-EpsWebAppHealth {    <# PURE. -Rows: the system log rows of the web app (TimeGenerated, Reason_s, RevisionName_s, Log_s, Count_d) of the last
        24 h; -LatestRevision: the app's latest revision. A restart = a container of the app terminated: its reason from the
        log text (ProbeFailure = probe-failed, OOMKilled = oom), an older revision's container = deploy (the update rolled a new
        revision), another non-zero exit code = crash, no exit code = unknown. A stop with exit code 0 or 143 in the latest
        revision is the app scaling in (on demand) - not a restart. probeFailures1h = the ProbeFailed rows of the last hour
-       (their Count_d). Returns the block in Invardia's shape. #>
+       (their Count_d), without those of a normal start (Get-EpsWebProbeFailureCount). Returns the block in Invardia's shape. #>
     param([object[]]$Rows = @(), [string]$LatestRevision = '', [datetime]$NowUtc = [datetime]::UtcNow)
     $now = $NowUtc.ToUniversalTime()
-    $r1 = 0; $r24 = 0; $p1 = 0; $last = $null; $lastWhy = $null
+    $r1 = 0; $r24 = 0; $last = $null; $lastWhy = $null; $pe = [System.Collections.Generic.List[object]]::new()
     foreach ($x in @($Rows)) {
         if (-not $x) { continue }
         $at = [datetime]::MinValue
@@ -1091,11 +1137,14 @@ function ConvertTo-EpsWebAppHealth {
         $age = ($now - $at).TotalHours
         if ($age -lt 0 -or $age -gt 24) { continue }
         $why = "$($x.Reason_s)"; $txt = "$($x.Log_s)"
+        $key = "$($x.ReplicaName_s)".Trim(); $byRep = [bool]$key; if (-not $key) { $key = "$($x.RevisionName_s)" }
+        if ($why -match '^(?i)ContainerStarted$') { $pe.Add([pscustomobject]@{ At = $at; Kind = 'start'; Key = $key; ByReplica = $byRep; N = 0; Answered = $false }); continue }
         if ($why -match '^(?i)Probe(Failed|Failure)$') {
-            if ($age -le 1) { $n = 1; $cd = 0.0; if ([double]::TryParse("$($x.Count_d)", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$cd) -and $cd -ge 1) { $n = [int][math]::Min($cd, 10000) }; $p1 += $n }
+            if ($age -le 1.1) { $n = 1; $cd = 0.0; if ([double]::TryParse("$($x.Count_d)", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$cd) -and $cd -ge 1) { $n = [int][math]::Min($cd, 10000) }; $pe.Add([pscustomobject]@{ At = $at; Kind = 'probe'; Key = $key; ByReplica = $byRep; N = $n; Answered = [bool]($txt -match '(?i)status ?code') }) }
             continue
         }
         if ($why -notmatch '^(?i)ContainerTerminated$') { continue }
+        $pe.Add([pscustomobject]@{ At = $at; Kind = 'end'; Key = $key; ByReplica = $byRep; N = 0; Answered = $false })
         $code = if ($txt -match "(?i)exit code '?(-?\d+)'?") { [int]$Matches[1] } else { $null }
         $rev = "$($x.RevisionName_s)"
         $kind = if ($txt -match '(?i)ProbeFailure|probe') { 'probe-failed' }
@@ -1108,6 +1157,7 @@ function ConvertTo-EpsWebAppHealth {
         $r24++; if ($age -le 1) { $r1++ }
         if (-not $last -or $at -gt $last) { $last = $at; $lastWhy = $kind }
     }
+    $p1 = Get-EpsWebProbeFailureCount -Events @($pe) -NowUtc $now
     [ordered]@{ restarts1h = [math]::Min($r1, 10000); restarts24h = [math]::Min($r24, 10000); probeFailures1h = [math]::Min($p1, 10000)
                 lastRestartUtc = $(if ($last) { $last.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } else { $null })
                 lastRestartReason = $lastWhy; readUtc = $now.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
@@ -1126,7 +1176,7 @@ function Get-EpsWebAppHealthFact {
         $en = Invoke-EpsArm -Path $envId -ApiVersion $api
         $cid = "$($en.properties.appLogsConfiguration.logAnalyticsConfiguration.customerId)".Trim()
         if (-not $cid) { return @{ Fact = $null; Reason = 'the web app sends its logs to no Log Analytics workspace' } }
-        $q = "ContainerAppSystemLogs_CL | where TimeGenerated > ago(24h) and ContainerAppName_s == '$WebApp' and Reason_s in~ ('ContainerTerminated', 'ProbeFailed', 'ProbeFailure') | project TimeGenerated, Reason_s, RevisionName_s, Log_s, Count_d | take 5000"
+        $q = "ContainerAppSystemLogs_CL | where TimeGenerated > ago(24h) and ContainerAppName_s == '$WebApp' and Reason_s in~ ('ContainerTerminated', 'ProbeFailed', 'ProbeFailure', 'ContainerStarted') | project TimeGenerated, Reason_s, RevisionName_s, ReplicaName_s = column_ifexists('ReplicaName_s', ''), Log_s, Count_d | take 5000"
         $r = Invoke-EpsLaQuery -WorkspaceId $cid -Query $q -Timespan 'P1D'
         if (-not $r.Ok) { return @{ Fact = $null; Reason = "the web app's log could not be read: $((("$($r.Error)") -split "`n")[0])" } }
         $f = ConvertTo-EpsWebAppHealth -Rows @($r.Rows) -LatestRevision "$($app.properties.latestRevisionName)" -NowUtc $NowUtc
@@ -1316,115 +1366,11 @@ function Complete-EpsSwapRevisionsCore {
     $r
 }
 
-function Set-EpsSecImgRefreshMark {
-    <# SECIMG-1 (2.1.75 review M2): after an image-only update the Security image release overview is read once - the mark
-       eps.Setting 'update.secimg-refresh' (the update's UTC time), as the normal cycle writes it. Never throws. #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) })
-    try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = 'update.secimg-refresh'; v = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } -Query "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Update', @v, N'engine (update job)');" | Out-Null; & $Log 'Info' 'security image releases: marked to be read again from Invardia once now' }
-    catch { & $Log 'Warning' "security image releases: the read could not be marked ($($_.Exception.Message)) - the next heartbeat reads them" }
-}
+# ~~the short mode secimg mark (the short mode's SECIMG-1 mark)~~ DROPPED 2.1.141 (SHARED-METHOD-1 v2)
 
-function Invoke-EpsImageOnlyUpdate {
-    <#
-      SEC-PATCH-PIPELINE-1 G3/G5: the update job's SHORT image-only mode (EPS_UPDATE_MODE=ImageOnly, set by the tick's 15-min
-      check). ONLY: the signed release read (the ring's channel, verified) -> its name is image-only on the code this install
-      runs -> the claim (never two at once) -> download + SHA-256 + size + VERSION -> the package's image-only marker
-      (SEC-LANE-1) -> the build with ACR Tasks -> the jobs and the web app swapped (Invoke-EpsUpdateApply -ImageOnly) ->
-      the prune mark (the old images go only after a job SUCCEEDED on the new one - the existing rule) -> runningImages.
-      SKIPS: the run gate, the update hold, every job wait (a running execution keeps its image; Container Apps gives new
-      executions the new template), the licence step, the database (schema / DbInit), every settings / converge step
-      (vault shape, SQL admin group, build pool, web registration, built-in sign-in, update-head-check) and the
-      registry clean-up. Returns the shape of Invoke-EpsUpdateCheck (+ Mode). Seams: -Http, -InstallKey, -TrustedKeys,
-      -UpdaterClientId, -ApplyTokenProvider, -Fetch, -LicenceReader { } -> @{ Text; Edition }, -Claim { } -> @{ Claimed; Reason }.
-    #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Version, [scriptblock]$Log = { param($l, $m) },
-          [scriptblock]$Http, [AllowNull()][object]$InstallKey = $null, [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys,
-          [AllowEmptyString()][AllowNull()][string]$Ring = $env:EPS_RING, [AllowNull()][object]$UpdaterClientId = $null,
-          [scriptblock]$ApplyTokenProvider, [scriptblock]$Fetch, [int]$PollSeconds = 15, [AllowNull()][object]$RunId = $null,
-          [scriptblock]$LicenceReader, [scriptblock]$Claim,
-          # 2.1.75 review M1: the roll guard (New-EpsRollGuard -Role short); a test passes its own
-          [hashtable]$RollGuard)
-    $ringN = Get-EpsUpdateRing -Ring $Ring
-    $gate = @{ Go = $true; Running = @(); Reason = 'image-only: no run gate (running executions keep their image)' }
-    $out = { param($state, $ver, $sum, $applied, $track) & $Log $(if (($applied -and -not $applied.Ok) -or $retState -eq 'waiting') { 'Warning' } else { 'Info' }) $sum
-             @{ State = "$state"; Version = "$ver"; Ring = $ringN; Gate = $gate; Head = $null; Track = $track; Applied = $applied; Summary = "$sum"; Mode = $script:EpsImageOnlyMode } }
-    & $Log 'Info' "update cycle (EPS_UPDATE_MODE=$($script:EpsImageOnlyMode), SEC-PATCH-PIPELINE-1): running $Version, ring $ringN - the short path: no run gate, no job wait, no database or settings step"
-    $updater = if ($null -ne $UpdaterClientId) { "$UpdaterClientId" } else { "$env:EPS_UPDATER_CLIENT_ID" }
-    if (-not $updater) { return (& $out 'current' '' "image-only: this install has no updater identity (id-eps-updater) - nothing swapped; one install run adds it" $null $null) }
-    if (-not $ApplyTokenProvider) { $ApplyTokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
-    if ($null -eq $InstallKey) { $k = Get-EpsUplinkKey; $InstallKey = "$($k.Key)" }
-    # the ring's signed release, as the normal update reads it (a Pro install: its Pro channel with the STORED licence)
-    $lic = if ($LicenceReader) { & $LicenceReader } else { Get-EpsImageOnlyLicence -ConnectionString $ConnectionString }
-    # RING-AUTHORITY-1 (2.1.83): the ring from Invardia's record, as the normal update reads it; a refusal swaps nothing
-    $isPro = "$($lic.Edition)" -and "$($lic.Edition)" -ne 'community'
-    # 2.1.106 IMAGE-PATCH-FOR-RUNNING-CODE-1 pt 4: the applied sequence this install stored (0 = none, as before)
-    $appliedRow = Read-EpsAppliedUpdate -ConnectionString $ConnectionString
-    $rr = Resolve-EpsUpdateRing -InstallKey "$InstallKey" -OwnRing "$ringN" -Http $Http -RunningVersion $Version -LicenceText $(if ($isPro) { "$($lic.Text)" } else { '' }) -AppliedSequence (Get-EpsAppliedSequence -Applied $appliedRow -RunningVersion $Version -Channel $(if ($isPro) { 'pro' } else { 'community' }))
-    $ringN = [int]$rr.Ring
-    & $Log $(if ($rr.Refused) { 'Warning' } else { 'Info' }) "update ring: $($rr.Reason)"
-    if ($rr.Refused) { return (& $out $(if ($rr.GaveUp) { 'waiting' } else { 'refused' }) '' "image-only: nothing swapped - $($rr.Reason)" $null $null) }
-    $t = $null; $tChannel = 'community'
-    if ("$($lic.Edition)" -and "$($lic.Edition)" -ne 'community' -and (Get-Command Get-EpsProUpdateTarget -ErrorAction SilentlyContinue)) {
-        $licHttp = if ($Http) { $Http } else { { param($m, $u, $b, $hd) Invoke-EpsUpdateHttp -Method $m -Url $u -Body $b -Headers $hd } }
-        $pt = Get-EpsProUpdateTarget -RunningVersion $Version -Ring $ringN -Http $licHttp -InstallKey "$InstallKey" -LicenceText "$($lic.Text)" -Edition "$($lic.Edition)" -TrustedKeys $TrustedKeys -AppliedSequence (Get-EpsAppliedSequence -Applied $appliedRow -RunningVersion $Version -Channel 'pro' -Ring $ringN)
-        if ($pt.State -ne 'community') { $t = $pt; $tChannel = 'pro' }
-    }
-    if (-not $t) { $t = Get-EpsUpdateTarget -RunningVersion $Version -Ring $ringN -Http $Http -TrustedKeys $TrustedKeys -AppliedSequence (Get-EpsAppliedSequence -Applied $appliedRow -RunningVersion $Version -Channel 'community' -Ring $ringN); $tChannel = 'community' }
-    & $Log $(if ($t.State -in 'refused', 'unreachable') { 'Warning' } else { 'Info' }) "release for ring $ringN`: $($t.State) - $($t.Reason)"
-    if ($t.State -ne 'available') { return (& $out $t.State $t.Version "image-only: nothing to swap on ring $ringN ($($t.State): $($t.Reason))" $null $null) }
-    if (-not (Test-EpsImageOnlyVersion -Version $t.Version -InstalledVersion $Version)) {
-        return (& $out $t.State $t.Version "image-only: $($t.Version) is not an image-only release on $Version (other code) - nothing swapped; the normal update installs it" $null $null)
-    }
-    $cl = if ($Claim) { & $Claim } elseif ($RunId) { Request-EpsImageOnlyClaim -ConnectionString $ConnectionString -RunId ([guid]"$RunId") } else { @{ Claimed = $false; Reason = 'no run row to claim on' } }
-    & $Log 'Info' "image-only claim: $($cl.Reason)"
-    if (-not $cl.Claimed) { return (& $out $t.State $t.Version "image-only: $($t.Version) not swapped by this run - $($cl.Reason)" $null $null) }
-    $tr = Open-EpsUpdateRunTrack -InstallKey "$InstallKey" -Ring $ringN -FromVersion $Version -ToVersion $t.Version -Http $Http
-    & $Log 'Info' "update run to Invardia: $($tr.Reason)"
-    & $tr.Emit 'check' 'ok' "$($t.Version) is approved for ring $ringN (image-only)"
-    $saved = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $ApplyTokenProvider
-    if (-not $RollGuard) { $RollGuard = New-EpsRollGuard -ConnectionString $ConnectionString -Role short -RunId $RunId }
-    $RollGuard.Hold = $true   # 2.1.76 (re-review A L1): the mark stays set through the revision step, which clears it
-    # the apply proves the marker on the package IT downloads, before anything is built or moved; no -Prune: the previous
-    # images stay until a job succeeded on the new image (the mark below; the tick starts the clean-up then)
-    try { $applied = Invoke-EpsUpdateApply -Target @{ Version = $t.Version; Sha256 = $t.Sha256; Size = $t.Size; DownloadUrl = $t.DownloadUrl } -RunningVersion $Version `
-            -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Emit $tr.Emit -Log $Log -Fetch $Fetch -PollSeconds $PollSeconds -VendorPull @{ InstallKey = "$InstallKey"; Http = $Http; OnResult = (Get-EpsVendorPullOnResult -ConnectionString $ConnectionString -Log $Log) } -Prune $null -ImageOnly -RollGuard $RollGuard }
-    catch { Clear-EpsHeldRollMark -RollGuard $RollGuard -Log $Log; throw }   # reviewer S L3: a throw out of the apply never leaves the mark held
-    finally { $global:EPS_TokenProvider = $saved }
-    # SEC-PATCH-PIPELINE-1 point 6: the LAST step of the swap - nothing old answers from the internet (read back, put right)
-    $applied = Complete-EpsSwapRevisions -ConnectionString $ConnectionString -TokenProvider $ApplyTokenProvider -Applied $applied -Log $Log -RollGuard $RollGuard
-    if ($applied.Ok) {
-        try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsPrunePendingName; v = ([ordered]@{ version = "$($t.Version)"; fromVersion = "$Version"; swappedUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } | ConvertTo-Json -Compress) } -Query "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Update', @v, N'engine (update job)');" | Out-Null; & $Log 'Info' 'image clean-up: the previous images stay until a job succeeds on the new image' }
-        catch { & $Log 'Warning' "image clean-up: the wait for the proof could not be marked ($($_.Exception.Message)) - the old images stay until a later update" }
-        # 2.1.75 review M2 (SECIMG-1): the Security image release overview is read again once after an image-only update -
-        # the same mark the normal cycle writes after its image-only swap (the support link takes it and reads the list)
-        Set-EpsSecImgRefreshMark -ConnectionString $ConnectionString -Log $Log
-        # 2.1.106 IMAGE-PATCH-FOR-RUNNING-CODE-1 pt 4: the applied manifest's sequence, for the next checks
-        [void](Save-EpsAppliedUpdate -ConnectionString $ConnectionString -Version "$($t.Version)" -Sequence ([int]$t.Sequence) -Ring $ringN -Channel $tChannel -Wave "$($t.Wave.name)" -ImageOnly -Log $Log)   # 2.1.119: an image-only update changes no component
-    } elseif ("$($applied.Step)" -in 'download', 'verify', 'build', 'migrate' -and (Get-Command Send-EpsUpdateStopAlertNow -ErrorAction SilentlyContinue)) {
-        $stopRow = [pscustomobject]@{ Status = 'PartlyFailed'; HeldReason = "update to $($t.Version) on ring $ringN stopped at '$($applied.Step)': $($applied.Reason)"; EndedAtUtc = [datetime]::UtcNow }
-        $sa = Send-EpsUpdateStopAlertNow -ConnectionString $ConnectionString -Stop $stopRow -Version $Version -Key "$InstallKey"
-        & $Log $(if ($sa.Sent) { 'Info' } else { 'Warning' }) "alert: $($sa.Reason)"
-    }
-    # AUD-01: the install changed (or stopped part way) - in the audit trail; the job is the actor
-    if (Get-Command Write-EpsAuditEvent -ErrorAction SilentlyContinue) {
-        try {
-            [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'update.apply' -Actor 'caj-eps-updater (image-only)' -ActorSource 'job' `
-                -Target "Release|$Version -> $($t.Version)" -Reason "image-only on ring $ringN (SEC-PATCH-PIPELINE-1)" -Outcome $(if ($applied.Ok) { 'ok' } else { 'error' }) `
-                -OutcomeText $(if ($applied.Ok) { "$(@($applied.Rolled).Count) component(s) swapped" } else { "stopped at '$($applied.Step)': $($applied.Reason)" }) `
-                -Before @{ version = $Version } -After @{ version = $t.Version; ring = $ringN; rolled = @($applied.Rolled); step = "$($applied.Step)"; mixed = [bool]$applied.Mixed; imageOnly = $true })
-        } catch { & $Log 'Warning' "audit: update.apply could not be written: $($_.Exception.Message)" }
-    }
-    # SEC-LANE-1 point 9: what RUNS now, after the swap (the uplink sends it as Update.runningImages)
-    Save-EpsRunningImagesState -ConnectionString $ConnectionString -TokenProvider $ApplyTokenProvider -Log $Log -InstallKey "$InstallKey"
-    $sum = if ($applied.Ok) { "updated $Version -> $($t.Version) on ring $ringN (image-only swap, short path; $(@($applied.Rolled).Count) components rolled)$(if (@($applied.Resent).Count) { "; $(@($applied.Resent).Count) call(s) did not answer and were sent once more" })" }
-           else { "update to $($t.Version) on ring $ringN stopped at '$($applied.Step)': $($applied.Reason)" }
-    # 2.1.75 review M1: a stop because a NORMAL update is rolling is no fault - the normal update installs the install
-    # whole, and the next 15-minute check starts this swap again (EPS-Scheduler: a stop with these words is retried)
-    if (-not $applied.Ok -and "$($applied.Step)" -eq 'wait') {
-        return (& $out 'available' $t.Version "image-only: update to $($t.Version) on ring $ringN stopped: $($script:EpsNormalRollingText) ($($applied.Reason)) - the next 15-minute check starts it again" $null @{ Ok = $tr.Ok; Reason = $tr.Reason })
-    }
-    & $out 'available' $t.Version $sum $applied @{ Ok = $tr.Ok; Reason = $tr.Reason }
-}
+# ~~the short image-only update (SEC-PATCH-PIPELINE-1 G3/G5: the update job's SHORT image-only mode)~~
+# DROPPED 2.1.141 (SHARED-METHOD-1 v2, re-walk 2026-12-14 point 1: "every product adopts the shared image-update job ... and
+# retires its own image path"): the shared image-update job (vendor/image-update, EPS-ImageUpdate.ps1) is the one image path
 
 $script:EpsImageRetry = @{ MaxStarts = 3; LostMinutes = 30 }
 function Get-EpsUpdateNowAlreadyDecision {
@@ -1462,25 +1408,18 @@ function Get-EpsUpdateExpediteDecision {
       PURE (UPD-03, 2.0.97; PIM's 15-minute expedite check). Invardia's head answer (Get-EpsUpdateHead) -> @{ Start;
       Version; Reason }. Start only when: HTTP 200, expedite.apply = 'now', the head's version is NEWER than the installed
       one, 'until' has not passed, and no "update now" start was made for that version before (-AlreadyStarted).
-      'window' = the nightly run takes it. IMAGE-30MIN-1: an image-only head (a 4-part version on the installed code) starts
-      without a mark, once per version.
+      'window' = the nightly run takes it. (~~IMAGE-30MIN-1: an image-only head started without a mark~~ - dropped 2.1.141,
+      SHARED-METHOD-1 v2: the shared image-update job takes images.)
     #>
     param([AllowNull()][object]$Head, [string]$InstalledVersion = '', [bool]$AlreadyStarted = $false, [datetime]$NowUtc = [datetime]::UtcNow)
     $no = { param($why, $v) @{ Start = $false; Version = "$v"; Reason = "$why" } }
     if (-not $Head -or [int]$Head.Status -ne 200) { return (& $no "no answer to read$(if ($Head -and $Head.Reason) { ": $($Head.Reason)" })" '') }
     $v = "$($Head.Version)".Trim()
-    # IMAGE-30MIN-1 (owner 2026-11-24, via Invardia: "goal is to get img upd faster when security cve detected in img"): an
-    # IMAGE-ONLY release on this install's ring starts at once, with or without an "update now" mark. Image-only by its
-    # name (as PIM's Get-PimImageOnlyUpdateDecision): a 4-part version on the SAME code (first three parts) as the one this
-    # install runs, newer than it. The update run then proves the package's image-only marker (SEC-LANE-1) before it swaps.
+    # ~~IMAGE-30MIN-1: an IMAGE-ONLY release (a 4-part version on the same code) started the short image-only path at once,
+    # without an "update now" mark~~ DROPPED 2.1.141 (SHARED-METHOD-1 v2): the shared image-update job takes Microsoft's image
+    # itself (every 15 minutes); a four-part head is read like any other version here
     $a = $null; $b = $null
     $readable = [version]::TryParse($v, [ref]$a) -and [version]::TryParse("$InstalledVersion".Trim(), [ref]$b)
-    $imageOnly = Test-EpsImageOnlyVersion -Version $v -InstalledVersion $InstalledVersion
-    if ($imageOnly) {
-        if ($AlreadyStarted) { return (& $no "an update was already started for $v by update now" $v) }
-        # SEC-PATCH-PIPELINE-1 G3/G5: ImageOnly = the tick starts the SHORT image-only path (EPS_UPDATE_MODE=ImageOnly)
-        return @{ Start = $true; Version = $v; ImageOnly = $true; Reason = "image-only security update on this ring (IMAGE-30MIN-1): $InstalledVersion -> $v" }
-    }
     if (-not $Head.Expedite) { return (& $no 'no "update now" for this install' $v) }
     if ("$($Head.Expedite.Apply)" -eq 'window') { return (& $no '"update now" within the agreed hours: the nightly run takes it' $v) }
     if ("$($Head.Expedite.Apply)" -ne 'now') { return (& $no 'an "update now" mark that cannot be read' $v) }
@@ -1504,8 +1443,8 @@ function Invoke-EpsUpdateExpediteCheck {
       The ring, the channel and the Key Vault come from the setting the update job writes on every run (update-head-check);
       the install key from the Key Vault as the uplink reads it. Read only - never writes; the caller starts the job and
       records it in its run. Off (Checked = $false) when not due, without the setting, the key or a readable version.
-      Never throws. -Http / -GetKey / -AlreadyStarted { param($v) } are seams. @{ Checked; Start; Version; Reason; ImageOnly }
-      (ImageOnly: the tick starts the short image-only mode, SEC-PATCH-PIPELINE-1).
+      Never throws. -Http / -GetKey / -AlreadyStarted { param($v) } are seams. @{ Checked; Start; Version; Reason }
+      (~~ImageOnly: the tick starts the short image-only mode~~ - dropped 2.1.141, SHARED-METHOD-1 v2).
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$InstalledVersion, [datetime]$NowUtc = [datetime]::UtcNow,
           [scriptblock]$Http, [scriptblock]$GetKey, [scriptblock]$AlreadyStarted,
@@ -1518,6 +1457,7 @@ function Invoke-EpsUpdateExpediteCheck {
     # UPDATE-RETRY-AFTER-1: these are the tick's start-of-run wake-up checks - a 503 / 429 is never asked again here (the next
     # check comes in 15 minutes); the mode is put back when the check ends
     $epsWasMode = $script:EpsInvardiaCallMode; $script:EpsInvardiaCallMode = 'wakeup'
+    $sigInfo = $null   # 2.1.135: the signal read of a due check (ConvertTo-EpsUpdateSignalInfo) - the tick records it as its UpdateSignal decision
     try {
         if (($NowUtc.ToUniversalTime().Minute % 15) -ge 5) { return (& $off 'not due (every 15 minutes)') }
         $raw = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsUpdateHeadSetting } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n'
@@ -1529,13 +1469,14 @@ function Invoke-EpsUpdateExpediteCheck {
                 $k0 = if ($GetKey) { & $GetKey '' } else { Get-EpsUplinkKey -VaultName (Get-EpsUplinkVaultName) }
                 if ("$($k0.Key)") {
                     $sg0 = Get-EpsUpdateSignal -InstallKey "$($k0.Key)" -Ring (Get-EpsUpdateRing) -Http $Http
+                    $sigInfo = ConvertTo-EpsUpdateSignalInfo $sg0
                     $fa0 = $false; $fr0 = $false
                     if ($sg0.Force -and $AlreadyForced) { $fa0 = [bool](& $AlreadyForced "$($sg0.Version)" "$($sg0.RaisedAt)") }
                     if ($sg0.Force -and $UpdateRunning) { $fr0 = [bool](& $UpdateRunning) }
                     $fz = Get-EpsForceDecision -Signal $sg0 -InstalledVersion $InstalledVersion -AlreadyStarted $fa0 -UpdateRunning $fr0
                 }
-            } catch { $fz = $null }
-            return @{ Checked = $false; Start = $false; Version = ''; Reason = 'the update job has not run on this release yet (no update-head-check)'; Force = $fz }
+            } catch { $fz = $null; $sigInfo = @{ Status = 0; Text = "not read: $((("$($_.Exception.Message)") -split "`n")[0])" } }
+            return @{ Checked = $false; Start = $false; Version = ''; Reason = 'the update job has not run on this release yet (no update-head-check)'; Force = $fz; Signal = $sigInfo }
         }
         $hc = "$raw" | ConvertFrom-Json
         $ring = "$($hc.ring)"; $kind = "$($hc.kind)"
@@ -1543,16 +1484,17 @@ function Invoke-EpsUpdateExpediteCheck {
         $k = if ($GetKey) { & $GetKey "$($hc.vault)" } else { Get-EpsUplinkKey -VaultName $(if ("$($hc.vault)" -match '^[A-Za-z0-9-]{3,24}$') { "$($hc.vault)" } else { Get-EpsUplinkVaultName }) }
         if (-not "$($k.Key)") { return (& $off "no install key ($($k.Reason))") }
         # UPDATE-NOW-FORCE-1: the environment signal FIRST - a forced update never depends on the head call or the licence
-        $force = $null
+        $force = $null; $sg = $null
         try {
             $sg = Get-EpsUpdateSignal -InstallKey "$($k.Key)" -Ring ([int]$ring) -Http $Http
+            $sigInfo = ConvertTo-EpsUpdateSignalInfo $sg
             $fa = $false; $fr = $false
             if ($sg.Force -and $AlreadyForced) { $fa = [bool](& $AlreadyForced "$($sg.Version)" "$($sg.RaisedAt)") }
             if ($sg.Force -and $UpdateRunning) { $fr = [bool](& $UpdateRunning) }
             $force = Get-EpsForceDecision -Signal $sg -InstalledVersion $InstalledVersion -AlreadyStarted $fa -UpdateRunning $fr
-        } catch { $force = @{ Force = $false; Start = $false; Reason = "the update signal check failed: $((("$($_.Exception.Message)") -split "`n")[0])" } }
+        } catch { $force = @{ Force = $false; Start = $false; Reason = "the update signal check failed: $((("$($_.Exception.Message)") -split "`n")[0])" }; $sigInfo = @{ Status = 0; Text = "not read: $((("$($_.Exception.Message)") -split "`n")[0])" } }
         # (Checked stays as before for the head's part; the tick acts on Force on its own)
-        $off = { param($why) @{ Checked = $false; Start = $false; Version = ''; Reason = "$why"; Force = $force } }.GetNewClosure()
+        $off = { param($why) @{ Checked = $false; Start = $false; Version = ''; Reason = "$why"; Force = $force; Signal = $sigInfo } }.GetNewClosure()
         # a Pro install's head needs its licence (found live 2026-11-07 22:15Z: kind 'code' without it = "Invardia refused the
         # licence (unreadable)"); the tick reads only the licence TEXT (2.0.98 grant: SELECT(Id, LicenceText) on eps.License)
         $lic = ''
@@ -1572,7 +1514,13 @@ function Invoke-EpsUpdateExpediteCheck {
         $done = $false
         if ($h.Status -eq 200 -and "$($h.Version)" -and $AlreadyStarted) { $done = [bool](& $AlreadyStarted "$($h.Version)") }
         $d = Get-EpsUpdateExpediteDecision -Head $h -InstalledVersion $InstalledVersion -AlreadyStarted $done -NowUtc $NowUtc
-        @{ Checked = $true; Start = [bool]$d.Start; Version = "$($d.Version)"; Reason = "$($d.Reason)"; ImageOnly = [bool]$d.ImageOnly; Force = $force }
+        # 2.1.136 UPDATE-NOW-SIGNAL-1: the head starts nothing and no force acts - a PLAIN environment signal for a newer version
+        # starts the update between runs (the tick waits while a run is running); a ring signal never does
+        if (-not $d.Start -and $sg -and -not ($force -and $force.Start)) {
+            $psd = Get-EpsPlainSignalDecision -Signal $sg -InstalledVersion $InstalledVersion -AlreadyStarted $(if ($AlreadyStarted -and "$($sg.Version)".Trim()) { [bool](& $AlreadyStarted "$("$($sg.Version)".Trim())") } else { $false })
+            if ($psd.Start) { return @{ Checked = $true; Start = $true; Version = "$($psd.Version)"; Reason = "$($psd.Reason)"; PlainSignal = $true; Force = $force; Signal = $sigInfo } }
+        }
+        @{ Checked = $true; Start = [bool]$d.Start; Version = "$($d.Version)"; Reason = "$($d.Reason)"; Force = $force; Signal = $sigInfo }
     } catch { return (& $off "the check failed: $((("$($_.Exception.Message)") -split "`n")[0])") }
     finally { $script:EpsInvardiaCallMode = $epsWasMode }
 }
@@ -1839,6 +1787,50 @@ function Send-EpsUpdateRunTrack {
     return @{ Ok = ($bad -eq 0); RunId = "$($o.body.runId)"; Reason = $(if ($bad) { "$bad event(s) not taken" } else { 'reported' }) }
 }
 
+function Send-EpsSetupRunReport {
+    <#
+      2.1.146 UPLINK-FIX (framework 8.5, clarified 2026-12-16): a setup run a person started again, reported by the support link job it
+      started at its end (EPS-Install.ps1 Send-EpsSetupReport: -Json = { result; steps: [{ i id, t title, s state, a time, d seconds,
+      c code }] }). POST /api/install/runs { productId, kind "setup", toVersion = the version that runs } with the install key, then
+      each step to /api/install/events with the run's token, as a guided install, and the end as step "install". Only the fields above
+      are read and each is checked; the text is ours. Best effort, 10 s a call, the first refused event stops it; never throws.
+      @{ Ok; RunId; Events; Reason }.
+    #>
+    param([AllowEmptyString()][string]$InstallKey, [AllowEmptyString()][string]$Json, [Parameter(Mandatory)][string]$Version, [scriptblock]$Http, [string]$BaseUrl = $script:EpsUpdateBase)
+    $no = { param($why) @{ Ok = $false; RunId = ''; Events = 0; Reason = $why } }
+    try {
+        if ("$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') { return (& $no 'no install key: the setup run is not reported') }
+        $r = try { "$Json" | ConvertFrom-Json } catch { $null }
+        if (-not $r -or "$($r.result)" -cnotin 'completed', 'failed', 'waiting') { return (& $no 'the setup report is not readable') }
+        $words = @{ ok = 'done'; warning = 'done, with a warning'; failed = 'failed'; waiting = 'waits for something outside setup'; skipped = 'there already' }
+        $ev = [System.Collections.Generic.List[object]]::new()
+        foreach ($s in @(@($r.steps) | Where-Object { $_ } | Select-Object -First 60)) {
+            if ("$($s.i)" -cnotmatch '^[a-z0-9][a-z0-9-]{0,59}$' -or -not $words.ContainsKey("$($s.s)")) { continue }
+            $code = if ("$($s.c)" -match '^[A-Za-z][A-Za-z0-9._-]{0,39}$') { "$($s.c)" } else { '' }
+            $at = if ($s.a -is [datetime]) { $s.a.ToUniversalTime().ToString('o') } else { [datetime]::UtcNow.ToString('o') }
+            $e = [ordered]@{ seq = 0; step = @{ id = "$($s.i)"; title = "$($s.t)".Substring(0, [Math]::Min(120, "$($s.t)".Length)) }; state = "$($s.s)"; at = $at; message = "$($words["$($s.s)"])$(if ($code) { " ($code)" })" }
+            if ("$($s.d)" -match '^\d{1,6}$') { $e.durationMs = 1000 * [int]"$($s.d)" }
+            if ($code) { $e.errorClass = $code }
+            $ev.Add($e)
+        }
+        $ev.Add([ordered]@{ seq = 0; step = @{ id = 'install'; title = 'Entra Policy Suite setup, run again' }; state = "$($r.result)"; at = [datetime]::UtcNow.ToString('o'); message = @{ completed = 'setup is complete'; failed = 'setup stopped'; waiting = 'setup waits for something outside it' }["$($r.result)"] })
+        $base = "$BaseUrl".Trim().TrimEnd('/')
+        $send = { param($m, $u, $b, $h) if ($Http) { & $Http $m $u $b $h } else { Invoke-EpsUpdateHttp -Method $m -Url $u -Body $b -Headers $h -TimeoutSec 10 } }
+        $o = & $send 'POST' "$base/api/install/runs" ([ordered]@{ productId = $script:EpsUpdateProduct; kind = 'setup'; toVersion = $Version }) @{ 'X-Invardia-Install-Key' = "$InstallKey".Trim() }
+        if ([int]$o.status -ne 201 -or -not "$($o.body.token)") { return (& $no "Invardia did not open the setup run (HTTP $([int]$o.status))") }
+        $hdr = if ("$($o.body.tokenHeader)" -match '^X-Invardia-[A-Za-z-]+$') { "$($o.body.tokenHeader)" } else { 'X-Invardia-Install-Token' }
+        $url = if ("$($o.body.eventsUrl)" -match '^https://') { "$($o.body.eventsUrl)" } else { "$base/api/install/events" }
+        $n = 0
+        foreach ($e in $ev) {
+            $e.seq = $n + 1
+            $a = & $send 'POST' $url $e @{ $hdr = "$($o.body.token)" }
+            if ([int]$a.status -notin 200, 201, 202, 204) { return @{ Ok = $false; RunId = "$($o.body.runId)"; Events = $n; Reason = "step $($e.step.id) was not taken (HTTP $([int]$a.status)) - $n of $($ev.Count) sent" } }
+            $n++
+        }
+        @{ Ok = $true; RunId = "$($o.body.runId)"; Events = $n; Reason = "$n step(s) reported" }
+    } catch { & $no "the setup run could not be reported ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+}
+
 function Open-EpsUpdateRunTrack {
     <#
       Framework §8.8 for an APPLY: opens the update run (POST /api/install/runs kind 'update') and returns an emitter
@@ -1909,7 +1901,7 @@ DECLARE @moved INT = 0;
 IF NOT EXISTS (SELECT 1 FROM eps.Setting WITH (UPDLOCK, HOLDLOCK) WHERE Name = @n) AND EXISTS (SELECT 1 FROM eps.Run WHERE StartedAtUtc < @cut)
 BEGIN
     INSERT INTO eps.Setting (Name, Feature, Value, UpdatedBy) VALUES (@n, N'TamperMonitor', N'false', @a);
-    INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source) VALUES (@a, N'Setting', @n, N'Update', NULL, @j, N'updater');
+    INSERT INTO eps.ConfigChange (Actor, Entity, EntityKey, Action, BeforeJson, AfterJson, Source, CommitId) VALUES (@a, N'Setting', @n, N'Update', NULL, @j, N'updater', CONVERT(NVARCHAR(64), NEWID()));
     SET @moved = 1;
 END
 COMMIT;
@@ -1981,6 +1973,12 @@ function Invoke-EpsUpdaterCustomerTrust {
               if ($ctc.Read) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsCustomerTrustConvergeName; v = [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } -Query $ctMerge | Out-Null } }
         catch { & $Log 'Warning' "customer trust layer: not stored: $((("$($_.Exception.Message)") -split "`n")[0])" }
     }
+    # 2.1.143 (CUSTOMER-TRUST-LAYER-1 v7 point 4): a certificate accepted with a warning (a self-signed root, RSA 1024..2047 bits) is
+    # kept for the card and recorded in the audit trail as accepted-weak, once per certificate - from the bundle THIS run read
+    # 2.1.145: the list follows what is mounted - switched off AND proven off this run (the block says enabled false) = cleared;
+    # an unread bundle or one that fails the check keeps it (CT-GUI-WEAK never drops while a weak root is still mounted)
+    if ($ctOn -and "$($ctc.Bundle)".Trim()) { [void](Write-EpsCustomerTrustAcceptedWeak -ConnectionString $ConnectionString -Pem "$($ctc.Bundle)" -Log $Log) }
+    elseif (-not $ctOn -and $ctc.Fact -and "$($ctc.Fact.enabled)" -eq 'False') { [void](Write-EpsCustomerTrustAcceptedWeak -ConnectionString $ConnectionString -Pem '' -Off -Log $Log) }
 }
 
 function Get-EpsConvergeTarget {
@@ -2044,6 +2042,20 @@ function Invoke-EpsUpdateCheck {
     if ($null -eq $InstallKey) { $k = Get-EpsUplinkKey; $InstallKey = "$($k.Key)"; if (-not $InstallKey) { & $Log 'Info' "no install key ($($k.Reason)): update now and the update run report are skipped" } }
     $updater = if ($null -ne $UpdaterClientId) { "$UpdaterClientId" } else { "$env:EPS_UPDATER_CLIENT_ID" }
     if (-not $ApplyTokenProvider -and $updater) { $ApplyTokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
+    # 2.1.142 UPDATE-1.6 (h) (review 2.1.142, BLOCKING): setup's mark on the update job is read ONCE here, before anything - while
+    # a setup run by a person holds it, this cycle writes NOTHING in Azure (no licence store or claim, no ring, pool, jobs, image
+    # update, web app or size converge, no install): it only says so and ends; the next run (15 min) goes on. A mark that cannot
+    # be read = none (the install step reads it again before anything moves); a left-behind one (older than 6 h) is said
+    if ($updater -and -not $CheckOnly -and "$env:EPS_SUBSCRIPTION_ID" -and "$env:EPS_RESOURCE_GROUP" -and (Get-Command Get-EpsUpdateJobDeployMark -ErrorAction SilentlyContinue)) {
+        $savedDm = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $ApplyTokenProvider
+        try { $dmk = Get-EpsUpdateJobDeployMark -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" } finally { $global:EPS_TokenProvider = $savedDm }
+        if ($dmk.Active) {
+            $dmWhy = "deferred: a setup run by a person is changing this install now (marked $($dmk.Since.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) UTC) - this update run changed nothing in Azure (no licence step, no converge, no install); the next run goes on when setup has ended (UPDATE-1.6 h)"
+            & $Log 'Notice' $dmWhy
+            return @{ State = 'deferred'; Version = ''; Ring = $ownRing; Gate = $null; Head = $null; Track = $null; Applied = $null; Summary = $dmWhy; Force = $null; ForceIdle = $true; Deferred = $true }
+        }
+        if ($dmk.Stale) { & $Log 'Warning' "a setup mark on the update job is left behind ('$($dmk.Value)') - this run goes on (UPDATE-1.6 h)" }
+    }
     # INSTALL-PRO (2.0.86; SI / PIM's licence path): knock -> pull -> verify -> store (the install's Key Vault, as the
     # updater identity, framework §12.25) -> claim the install key (LIC-01) -> the SIGNED Pro channel (kind 'code', the
     # same verifier, the same sequence guard) instead of the Community channel. No licence = Community, exactly as before;
@@ -2055,9 +2067,13 @@ function Invoke-EpsUpdateCheck {
                  else { { param($n, $v) $s0 = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $ApplyTokenProvider; try { Set-EpsInstallSecret -Name $n -Value $v } finally { $global:EPS_TokenProvider = $s0 } } }
         # UPLINK-ENROL (2.1.92): an enrollment key the install handed this job as a job secret is claimed FIRST - the new
         # install key stored before anything uses it - and the job secret is removed (also when the claim failed)
-        $en = Invoke-EpsEnrollmentFromJobSecret -Http $licHttp -WriteSecret $write -TokenProvider $ApplyTokenProvider -CheckOnly:$CheckOnly -Log $Log
+        # 2.1.142 UPDATE-1.6 (g): "Request the licence from Invardia automatically" (on by default; a stored override only), read
+        # FIRST (review 2.1.142): off = no contact with Invardia for the licence at all - also the enrollment key claim is only said
+        $licAuto = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Update.LicenseAutoRequest' -Default 'true')".Trim() -ne 'false' } catch { $true }   # a failed read = the default (on)
+        $en = if ($licAuto) { Invoke-EpsEnrollmentFromJobSecret -Http $licHttp -WriteSecret $write -TokenProvider $ApplyTokenProvider -CheckOnly:$CheckOnly -Log $Log }
+              else { & $Log 'Info' 'install key claim (enrollment): would claim an enrollment key this job was handed, if any; switched off (Request the license from Invardia automatically) - nothing sent, nothing changed'; @{ Key = '' } }
         if ($en.Key) { $InstallKey = "$($en.Key)" }
-        $lc = Invoke-EpsLicenceCycle -ConnectionString $ConnectionString -Version $Version -Http $licHttp -InstallKey "$InstallKey" -WriteSecret $write -Log $Log
+        $lc = Invoke-EpsLicenceCycle -ConnectionString $ConnectionString -Version $Version -Http $licHttp -InstallKey "$InstallKey" -WriteSecret $write -Log $Log -AutoRequest $licAuto
         if ($lc.InstallKey) { $InstallKey = "$($lc.InstallKey)" }
         $proLicence = "$($lc.LicenceText)"; $proEdition = "$($lc.Edition)"
         # LICENCE-REFUSED-ALERT-1 (2.1.104): a licence refused here is said in the run and raised to Invardia at once (eps.licence.refused,
@@ -2266,7 +2282,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
     if ($updater -and -not $CheckOnly -and (Get-Command Invoke-EpsVaultShapeCheck -ErrorAction SilentlyContinue)) {
         $saved0 = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $ApplyTokenProvider
         try { $vault = Invoke-EpsVaultShapeCheck -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" } finally { $global:EPS_TokenProvider = $saved0 }
-        & $Log $(if ($vault.State -eq 'failed') { 'Warning' } else { 'Info' }) "key vault shape (rule 11): $($vault.State) - $($vault.Reason)"
+        & $Log $(if ($vault.State -in 'failed', 'unproven' -or "$($vault.Note)") { 'Warning' } else { 'Info' }) "key vault shape (rule 11): $($vault.State) - $($vault.Reason)"
     }
     # framework §4.5 SQL-ADMIN-GROUP G2/G4/G5 (the owner: "both setup and upd"): EVERY run with the updater identity
     # converges the database setup identity's membership of the SQL admin group and renews a time-limited one ending
@@ -2287,6 +2303,8 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
         try { $kvf = Get-EpsKeyVaultSetupFact -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" } finally { $global:EPS_TokenProvider = $saved3 }
         & $Log 'Info' "Key Vault (SEC-10): $($kvf.Reason)"
         if ($kvf.Fact) {
+            # OWN-RESOURCE-1 (2.1.139): the vault check's one line rides in the detail of the existing step keyvault-purge-protection
+            if ($vault -and "$($vault.Note)") { $kvf.Fact.note = "$($vault.Note)" }
             try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = ($kvf.Fact | ConvertTo-Json -Compress) } -Query "MERGE eps.UplinkState AS d USING (SELECT N'setup.keyvault' AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'setup.keyvault', @v);" | Out-Null }
             catch { & $Log 'Warning' "Key Vault (SEC-10): not stored: $($_.Exception.Message)" }
         }
@@ -2318,7 +2336,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
         $feat = @{}
         if (Get-Command Get-EpsOptionalComponents -ErrorAction SilentlyContinue) { try { foreach ($oc in @((Get-EpsOptionalComponents -ConnectionString $ConnectionString).components)) { if ($oc) { $feat["$($oc.key)"] = $(if ("$($oc.rightsNeed)" -like 'not needed*') { 'off' } else { "$($oc.state)" }) } } } catch { $feat = @{} } }
         $saved9 = $global:EPS_TokenProvider; if ($ApplyTokenProvider) { $global:EPS_TokenProvider = $ApplyTokenProvider } else { $global:EPS_TokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
-        try { $rlf = Get-EpsRightsLiveFact -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Features $feat -UpdateQueueReader "$(if ($uqc) { $uqc.Reader })" } finally { $global:EPS_TokenProvider = $saved9 }
+        try { $rlf = Get-EpsRightsLiveFact -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Features $feat -UpdateQueueReader "$(if ($uqc) { $uqc.Reader })" -ConnectionString $ConnectionString } finally { $global:EPS_TokenProvider = $saved9 }
         & $Log $(if ($rlf.Fact -and @($rlf.Fact.identities | Where-Object { $_.state -eq 'missing' }).Count) { 'Warning' } else { 'Info' }) "rights (RIGHTS-1.8): $($rlf.Reason)"
         if ($rlf.Fact) {
             try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = (ConvertTo-Json -InputObject $rlf.Fact -Depth 6 -Compress) } -Query "MERGE eps.UplinkState AS d USING (SELECT N'setup.rights' AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'setup.rights', @v);" | Out-Null }
@@ -2329,8 +2347,10 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
     # (the heartbeat field is then left out); a failed read leaves the last stored value as it was
     if ($updater -and -not $CheckOnly -and (Get-Command Get-EpsBuildPoolFact -ErrorAction SilentlyContinue)) {
         $saved1 = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $ApplyTokenProvider
-        try { $bp = Get-EpsBuildPoolFact -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" } finally { $global:EPS_TokenProvider = $saved1 }
-        & $Log 'Info' "build pool (rule 11g): $($bp.Reason)"
+        # 2.1.142 (rule 11g.3 + 11d, DELIVERY-CONTRACT-1): -Converge - an S1 pool made again at S2, a recreate finished, a missing
+        # return route REPORTED (a Warning in this run) - never made
+        try { $bp = Get-EpsBuildPoolFact -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -LowerEpsRaise -Converge } finally { $global:EPS_TokenProvider = $saved1 }
+        & $Log $(if ("$($bp.Reason)" -match 'WARNING') { 'Warning' } else { 'Info' }) "build pool (rule 11g): $($bp.Reason)"
         if ($null -ne $bp.None) {
             $bv = if ($bp.None) { '' } else { ($bp.Fact | ConvertTo-Json -Compress) }
             try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $bv } -Query "MERGE eps.UplinkState AS d USING (SELECT N'buildpool' AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'buildpool', @v);" | Out-Null }
@@ -2612,7 +2632,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
             }
         } catch { & $Log 'Warning' "image clean-up after the swap: $((("$($_.Exception.Message)") -split "`n")[0]) - tried again next run" }
     }
-    $forceFinished = $false; $imgBusy = $false
+    $forceFinished = $false
     # UPDATE-NOW-FORCE-1 (d): the outcome, reported AT ONCE - on every path, a throw out of the apply included (review B L3).
     # Updated = the apply read back healthy (or the install already runs the ordered version); then the full run is MARKED (the
     # engine check starts every scheduled work job once on the new version and reports it). Handed = an image-only swap that
@@ -2637,16 +2657,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                 $forceRes.Outcome = if ("$($t.Version)" -ne "$($Force.Version)") { "updated $Version -> $($t.Version) (the order named $($Force.Version); the ring has moved on to $($t.Version))" } else { "updated $Version -> $($t.Version)" }
             }
             elseif ($applied) { $forceNot = "the update stopped at '$($applied.Step)': $($applied.Reason)" }
-            elseif ($imgBusy) {
-                # review round 2 R7: never ok without a read-back - NOT updated, and the order is GIVEN BACK (the next check starts it again)
-                $forceNot = "an image-only swap of $($t.Version) runs now - nothing cancelled or installed by this run; the next engine check starts the urgent update again"
-                if ($forceClaimed) {
-                    # (round 6 V1: the claim is given back on the STATE ROW too - claimed by this run -> open again, so the tick starts it again)
-                    $stR = Get-EpsForceState -ConnectionString $ConnectionString
-                    if ($stR.Read -and $stR.Kind -eq 'claimed' -and "$($stR.ClaimRunId)" -eq "$RunId") { [void](Set-EpsForceState -ConnectionString $ConnectionString -Old $stR.Raw -New "force-open:$($Force.Version)|$($Force.RaisedAt)|1|$(ConvertTo-EpsForceUtcText $stR.FirstSeenUtc)" -Exists $true) }
-                    if (Remove-EpsForceOrderClaim -ConnectionString $ConnectionString -Version "$($Force.Version)" -RaisedAt "$($Force.RaisedAt)") { $forceClaimed = $false }
-                }
-            }
+
             else { $forceNot = "nothing was installed ($("$($g.Reason)"))" }
         }
         if ($forceNot) { $forceRes.Outcome = "NOT updated: $forceNot" }
@@ -2731,15 +2742,14 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                 if (-not $tp.Ok) { return @{ Map = $null; Reason = "the package could not be read ($($tp.Reason))" } }
                 $rn = Read-EpsReleaseRightsNeed -Root $tp.Root
                 $script:EpsTgtSecurity = if (Get-Command Test-EpsSecurityReleaseMarker -ErrorAction SilentlyContinue) { Test-EpsSecurityReleaseMarker -Root $tp.Root -Version "$($t.Version)" } else { $null }
-                # 2.1.122: the package's own image-only marker (this release, from the version this install runs)
-                $script:EpsTgtImageOnly = if (Get-Command Test-EpsImageOnlyMarker -ErrorAction SilentlyContinue) { Test-EpsImageOnlyMarker -Root $tp.Root -Version "$($t.Version)" -RunningVersion "$Version" } else { $null }
+
                 $cp = Join-Path (Join-Path (Join-Path $tp.Root 'engine') 'rights') 'eps-rights.json'
                 $script:EpsTgtCatalogText = if ($rn.Map -and (Test-Path -LiteralPath $cp)) { Get-Content -LiteralPath $cp -Raw } else { $null }
                 $rn
             } catch { @{ Map = $null; Reason = "the package could not be downloaded or read: $((("$($_.Exception.Message)") -split "`n")[0])" } }
             finally { if (Test-Path -LiteralPath $tpDir) { Remove-Item -LiteralPath $tpDir -Recurse -Force -ErrorAction SilentlyContinue } } }
         $tgtRead = $false
-        if ($t.State -eq 'available' -and -not ((Get-Command Test-EpsImageOnlyVersion -ErrorAction SilentlyContinue) -and (Test-EpsImageOnlyVersion -Version "$($t.Version)" -InstalledVersion "$Version"))) {
+        if ($t.State -eq 'available') {   # 2.1.141 (SHARED-METHOD-1): every version is read - no image-only path is told apart
             $tgtRead = $true
             $script:EpsTgtCatalogText = $null; $script:EpsTgtSecurity = $null
             $rnText = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = 'update.rightsNeed' } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')" } catch { '' }
@@ -2773,7 +2783,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                         try {
                             Set-Content -LiteralPath $xPath -Value $tgtPart -Encoding utf8
                             $saved12 = $global:EPS_TokenProvider; if ($ApplyTokenProvider) { $global:EPS_TokenProvider = $ApplyTokenProvider } else { $global:EPS_TokenProvider = { param($r) Get-EpsManagedIdentityToken -Resource $r -ClientId $updater }.GetNewClosure() }
-                            try { $xr = Get-EpsRightsLiveFact -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Features $feat -CatalogPath $xPath -UpdateQueueReader "$(if ($uqc) { $uqc.Reader })" } finally { $global:EPS_TokenProvider = $saved12 }
+                            try { $xr = Get-EpsRightsLiveFact -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Features $feat -CatalogPath $xPath -UpdateQueueReader "$(if ($uqc) { $uqc.Reader })" -ConnectionString $ConnectionString } finally { $global:EPS_TokenProvider = $saved12 }
                             $xFact = $xr.Fact; $xWhy = "$($xr.Reason)"
                         } catch { $xWhy = "$((("$($_.Exception.Message)") -split "`n")[0])" }
                         finally { Remove-Item -LiteralPath $xPath -Force -ErrorAction SilentlyContinue }
@@ -2811,18 +2821,13 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
         $rgJudged = $false
         if ($t.State -eq 'available') {
             $rg0 = Test-EpsChangeRightsGate -Fact $rlFact -Version "$($t.Version)" -InstalledVersion "$Version" -TargetRights $(if ($tgtNeed -and $tgtNeed.Map) { $tgtNeed.Map } else { $null }) -Counts $rhState.counts -ReadFails ([int]$rhState.readFails) -StoreFailed:$rhStoreFailed -SecurityRelease ([bool]($tgtSec -and $tgtSec.Security))
-            # 2.1.122 (2.1.121 build 5 review): the image-only exemption needs the verified package's own image-only marker too
-            # (Test-EpsImageOnlyMarker), never the version shape alone - read only when the gate would hold this four-part version
-            if (-not $rg0.Ok -and (Get-Command Test-EpsImageOnlyVersion -ErrorAction SilentlyContinue) -and (Test-EpsImageOnlyVersion -Version "$($t.Version)" -InstalledVersion "$Version")) {
-                $script:EpsTgtImageOnly = $null; [void](& $readTgtPkg); $tgtImg = $script:EpsTgtImageOnly
-                if ($tgtImg -and $tgtImg.ImageOnly) { $rg0 = Test-EpsChangeRightsGate -Fact $rlFact -Version "$($t.Version)" -InstalledVersion "$Version" -TargetRights $(if ($tgtNeed -and $tgtNeed.Map) { $tgtNeed.Map } else { $null }) -Counts $rhState.counts -ReadFails ([int]$rhState.readFails) -StoreFailed:$rhStoreFailed -SecurityRelease ([bool]($tgtSec -and $tgtSec.Security)) -ImageOnlyMarker $true }
-                else { & $Log 'Warning' "CHANGE-PREREQ-1: $($t.Version) is numbered as an image-only patch, but its package's image-only marker is not confirmed ($(if ($tgtImg) { $tgtImg.Reason } else { 'the package could not be read' })) - it is judged as a feature update" }
-            }
+            # ~~2.1.122: the image-only exemption (the package's image-only marker)~~ - dropped 2.1.141 (SHARED-METHOD-1 v2): EPS has
+            # no image-only path; the shared image-update job swaps images outside this gate
             if ($tgtRead -and -not $tgtSec -and -not $rg0.Ok) { & $Log 'Warning' "CHANGE-PREREQ-1: $($t.Version)'s package could not be read ($($tgtNeed.Reason)) - not treated as a security release this run" }
-            if (-not $rg0.Ok -and -not $rg0.ImageOnlyExempt -and $rlf.Fact -and $tgtNeed -and -not $tgtNeed.Map) { & $Log 'Warning' "CHANGE-PREREQ-1: $($t.Version)'s own rights list was not read ($($tgtNeed.Reason)) - every listed right counts this run" }
+            if (-not $rg0.Ok -and $rlf.Fact -and $tgtNeed -and -not $tgtNeed.Map) { & $Log 'Warning' "CHANGE-PREREQ-1: $($t.Version)'s own rights list was not read ($($tgtNeed.Reason)) - every listed right counts this run" }
             # SEC-LANE-1 v2 (Invardia ruling 2026-12-11): an image-only patch is never held - said with its fixed line, then installed;
             # CHANGE-PREREQ-1 v2 point 6 (2.1.121 correctness review): a security release (SEC-LANE-1 v2, SECURITY-NO-ASK-1) neither
-            if ($rg0.ImageOnlyExempt -or $rg0.SecurityExempt) { & $Log 'Notice' "$($rg0.Reason)" }
+            if ($rg0.SecurityExempt) { & $Log 'Notice' "$($rg0.Reason)" }
             elseif (-not $rg0.Ok) { $rightsGate = $rg0 }
             $rgJudged = [bool]$rightsGate -or [bool]$rg0.RightsInPlace
         }
@@ -2854,32 +2859,21 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
             # 2.1.125 fix round 2: the probe is ONE helper (New-EpsUpdateQuietProbe) - the dbinit-definition converge uses the same
             if (-not $QuietProbe) { $QuietProbe = New-EpsUpdateQuietProbe -ConnectionString $ConnectionString -Log $Log }
             # SEC-LANE-1 (owner 2026-11-14: "no wait for ms approved security patches or updates. just do it"): the signed
-            # package is read FIRST; its image-only marker bound to THIS release and to the version this install runs = the short
-            # path - no job wait (running executions keep their image), the hold only for the roll's minutes, no database step
-            $isImageOnly = $false
-            if (Get-Command Test-EpsImageOnlyMarker -ErrorAction SilentlyContinue) {
-                # 2.1.121 correctness review (LOW): an explicit temp dir, removed on every path (Save-EpsReleaseArchive names its
-                # WorkDir only on success)
-                $preDir = Join-Path ([IO.Path]::GetTempPath()) "eps-update-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
-                $pre = $null
-                try {
-                    $pre = Save-EpsReleaseArchive -Url $t.DownloadUrl -Sha256 $t.Sha256 -Size $t.Size -Version $t.Version -Fetch $Fetch -WorkDir $preDir
-                    # review: one brief download failure must not send a security fix down the slow path - read it once more
-                    if (-not $pre.Ok) { if (Test-Path -LiteralPath $preDir) { Remove-Item -LiteralPath $preDir -Recurse -Force -ErrorAction SilentlyContinue }; Start-Sleep -Seconds $script:EpsUpdateRereadSeconds; $pre = Save-EpsReleaseArchive -Url $t.DownloadUrl -Sha256 $t.Sha256 -Size $t.Size -Version $t.Version -Fetch $Fetch -WorkDir $preDir }
-                    $mk = if ($pre.Ok) { Test-EpsImageOnlyMarker -Root $pre.Root -Version $t.Version -RunningVersion $Version } else { @{ ImageOnly = $false; Reason = "the package could not be read first ($($pre.Reason)) - the full update" } }
-                    $sm = if ($pre.Ok -and (Get-Command Test-EpsSecurityReleaseMarker -ErrorAction SilentlyContinue)) { Test-EpsSecurityReleaseMarker -Root $pre.Root -Version $t.Version } else { @{ Security = $false; Reason = 'not read' } }
-                }
-                finally { if (Test-Path -LiteralPath $preDir) { Remove-Item -LiteralPath $preDir -Recurse -Force -ErrorAction SilentlyContinue } }
-                $isImageOnly = [bool]$mk.ImageOnly
-                & $Log 'Info' "update: $(if ($isImageOnly) { 'IMAGE-ONLY - the short path (no job wait, no database step): ' } else { 'the full update: ' })$($mk.Reason)"
+            # package is read FIRST - its security marker (SECURE-WEB-1 point 6c: a security release goes at once).
+            # ~~Its image-only marker = the short path~~ - dropped 2.1.141 (SHARED-METHOD-1 v2): the shared image-update job
+            # swaps images; this run is always the full update of the released version.
+            # 2.1.121 correctness review (LOW): an explicit temp dir, removed on every path (Save-EpsReleaseArchive names its
+            # WorkDir only on success)
+            $preDir = Join-Path ([IO.Path]::GetTempPath()) "eps-update-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
+            $pre = $null
+            try {
+                $pre = Save-EpsReleaseArchive -Url $t.DownloadUrl -Sha256 $t.Sha256 -Size $t.Size -Version $t.Version -Fetch $Fetch -WorkDir $preDir
+                # review: one brief download failure must not send a security fix down the slow path - read it once more
+                if (-not $pre.Ok) { if (Test-Path -LiteralPath $preDir) { Remove-Item -LiteralPath $preDir -Recurse -Force -ErrorAction SilentlyContinue }; Start-Sleep -Seconds $script:EpsUpdateRereadSeconds; $pre = Save-EpsReleaseArchive -Url $t.DownloadUrl -Sha256 $t.Sha256 -Size $t.Size -Version $t.Version -Fetch $Fetch -WorkDir $preDir }
+                $sm = if ($pre.Ok -and (Get-Command Test-EpsSecurityReleaseMarker -ErrorAction SilentlyContinue)) { Test-EpsSecurityReleaseMarker -Root $pre.Root -Version $t.Version } else { @{ Security = $false; Reason = 'not read' } }
             }
-            # SEC-PATCH-PIPELINE-1: the image-only swap takes the ONE image-only claim on this run's row - a short-mode run
-            # (EPS_UPDATE_MODE=ImageOnly) swapping now holds it, so this run installs nothing (never two swaps at once)
-            $imgBusy = $false
-            if ($isImageOnly -and $RunId) {
-                $ic = Request-EpsImageOnlyClaim -ConnectionString $ConnectionString -RunId ([guid]"$RunId")
-                if (-not $ic.Claimed) { $imgBusy = $true; & $Log 'Info' "update: $($ic.Reason) - nothing installed by this run"; $g = @{ Go = $false; Running = @(); Reason = "image-only: $($ic.Reason)" } }
-            }
+            finally { if (Test-Path -LiteralPath $preDir) { Remove-Item -LiteralPath $preDir -Recurse -Force -ErrorAction SilentlyContinue } }
+            & $Log 'Info' "update: the full update$(if (-not $pre.Ok) { " (the package could not be read first: $($pre.Reason) - not treated as a security release)" })"
             $wq = @{ Probe = $QuietProbe; Log = $Log }; if ($WaitSleep) { $wq.Sleep = $WaitSleep }; if ($WaitNow) { $wq.Now = $WaitNow }
             # 2.1.38 SECURE-WEB-1 point 6c: a SECURITY release stops the running work and goes at once (no wait, no owner click)
             $isSecurity = [bool]$sm.Security
@@ -2896,8 +2890,8 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                 if ($fcr.Ok) { @{ Go = $true; Waited = 0; Running = @(); Reread = $true } } else { @{ Go = $false; Waited = 0; Running = @($fcr.Running); Force = $true } }
             }
             $fq = $null
-            if ($forceOn -and -not $imgBusy) { $fq = & $runCancel }
-            if ($isSecurity -and -not $isImageOnly -and -not $forceOn) {
+            if ($forceOn) { $fq = & $runCancel }
+            if ($isSecurity -and -not $forceOn) {
                 & $Log 'Notice' "update: $($sm.Reason)"
                 $acaApiS = if ($script:EpsApi -and "$($script:EpsApi.acajob)") { "$($script:EpsApi.acajob)" } else { '2025-01-01' }
                 $so = Stop-EpsRunningWorkForSecurity -JobsPath "/subscriptions/$env:EPS_SUBSCRIPTION_ID/resourceGroups/$env:EPS_RESOURCE_GROUP/providers/Microsoft.App/jobs" -ApiVersion $acaApiS
@@ -2907,7 +2901,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
             # check - a live forced order for a newer version that no run has claimed yet ends the wait, and THIS run carries
             # it out (the tick leaves the order to the update run that runs - the force starts within one check, not 45 min)
             $iBox = @{ Sig = $null }
-            if (-not $Force -and -not $forceDup -and "$InstallKey" -and -not $imgBusy -and -not $isImageOnly -and -not $isSecurity) {
+            if (-not $Force -and -not $forceDup -and "$InstallKey" -and -not $isSecurity) {
                 $iKey = "$InstallKey"; $iRing = $ringN; $iHttp = $Http; $iVer = "$Version"; $iCs = $ConnectionString
                 $wq.Interrupt = {
                     # review round 2 C L7: the signal every 4th check (2 min), the first one at once
@@ -2922,7 +2916,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                     $false
                 }.GetNewClosure()
             }
-            $quiet = if ($imgBusy) { $null } elseif ($fq) { $fq } elseif ($isImageOnly -or ($isSecurity -and -not $so.Failed)) { @{ Go = $true; Waited = 0; Running = @() } } else { Wait-EpsUpdateQuiet @wq }
+            $quiet = if ($fq) { $fq } elseif ($isSecurity -and -not $so.Failed) { @{ Go = $true; Waited = 0; Running = @() } } else { Wait-EpsUpdateQuiet @wq }
             if ($quiet -and $quiet.Interrupted -and $iBox.Sig) {
                 $fsg = $iBox.Sig; $Force = @{ Version = "$($fsg.Version)"; RaisedAt = "$($fsg.RaisedAt)" }
                 & $Log 'Notice' "update hold: an urgent update to $($Force.Version) (raised $($Force.RaisedAt)) arrived while this run waited $($quiet.Waited) min - this run carries it out"
@@ -3003,13 +2997,13 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                             ReadRecord = { Invoke-EpsSql -ConnectionString $pruneCs -Scalar -Parameters @{ n = 'update.release-record' } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n' } }
                 if (-not $updPrunes) { $prune = $null }   # 2.1.123 SHARED-IMAGE-JOB-MERGE-1 (e): the shared job prunes here
                 # 2.1.76 (re-review A L1): Hold = the mark stays set through the revision step, which clears it
-                $guard = if ($RollGuard) { $RollGuard } else { New-EpsRollGuard -ConnectionString $ConnectionString -Role $(if ($isImageOnly) { 'short' } else { 'normal' }) -RunId $RunId }
+                $guard = if ($RollGuard) { $RollGuard } else { New-EpsRollGuard -ConnectionString $ConnectionString -Role normal -RunId $RunId }
                 $guard.Hold = $true
                 $rollProofMin = if ($null -ne $script:EpsRollProofMinutes) { [int]$script:EpsRollProofMinutes } else { 10 }   # 2.1.96 (review C M4): the start proof
                 try {
                 $applied = Invoke-EpsUpdateApply -Target @{ Version = $t.Version; Sha256 = $t.Sha256; Size = $t.Size; DownloadUrl = $t.DownloadUrl } -RunningVersion $Version `
                     -TenantId "$env:EPS_TENANT_ID" -SubscriptionId "$env:EPS_SUBSCRIPTION_ID" -ResourceGroup "$env:EPS_RESOURCE_GROUP" -Emit $applyEmit -Log $Log -Fetch $Fetch -PollSeconds $PollSeconds `
-                    -Prune $(if (Get-Command Invoke-EpsImagePruneAfterUpdate -ErrorAction SilentlyContinue) { $prune } else { $null }) -ImageOnly:$isImageOnly `
+                    -Prune $(if (Get-Command Invoke-EpsImagePruneAfterUpdate -ErrorAction SilentlyContinue) { $prune } else { $null }) `
                     -VendorPull @{ InstallKey = "$InstallKey"; Http = $Http; OnResult = (Get-EpsVendorPullOnResult -ConnectionString $ConnectionString -Log $Log) } `
                     -RollGuard $guard -ProofMinutes $rollProofMin
                 } catch { Clear-EpsHeldRollMark -RollGuard $guard -Log $Log; throw }   # reviewer S L3: a throw out of the apply never leaves the mark held
@@ -3077,18 +3071,13 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
             try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsPrunePendingName; v = ([ordered]@{ version = "$($t.Version)"; fromVersion = "$Version"; swappedUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } | ConvertTo-Json -Compress) } -Query "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Update', @v, N'engine (update job)');" | Out-Null; & $Log 'Info' 'image clean-up: the previous images stay until a job succeeds on the new image' }
             catch { & $Log 'Warning' "image clean-up: the wait for the proof could not be marked ($($_.Exception.Message)) - the old images stay until a later update" }
             # 2.1.106 IMAGE-PATCH-FOR-RUNNING-CODE-1 pt 4: the applied manifest's sequence, for the next checks (Pro / Community apart)
-            [void](Save-EpsAppliedUpdate -ConnectionString $ConnectionString -Version "$($t.Version)" -Sequence ([int]$t.Sequence) -Ring $ringN -Channel $(if ($fromPro) { 'pro' } else { 'community' }) -Wave "$($t.Wave.name)" -ChangedScopes $applied.ChangedScopes -ImageOnly:([bool]($applied.ImageOnly -or $t.ImagePatch)) -Log $Log)   # 2.1.119 RELEASE-CONTROL pt 3: the package's changed-components.json ($null = every part)
+            [void](Save-EpsAppliedUpdate -ConnectionString $ConnectionString -Version "$($t.Version)" -Sequence ([int]$t.Sequence) -Ring $ringN -Channel $(if ($fromPro) { 'pro' } else { 'community' }) -Wave "$($t.Wave.name)" -ChangedScopes $applied.ChangedScopes -ImageOnly:([bool]$t.ImagePatch) -Log $Log)   # 2.1.119 RELEASE-CONTROL pt 3: the package's changed-components.json ($null = every part)
         }
-        if ($applied.Ok -and $applied.ImageOnly) {
-            # SECIMG-1 (2.1.74, agreed with Invardia 2026-11-26): the Security image release overview is read again once now.
-            # The read itself is not done here: this job only marks eps.Setting 'update.secimg-refresh' (as the engine
-            # identity, like the mark above); the support link takes the mark and reads the list (the engine's next check
-            # starts the link if the run this update started came before the mark). (2.1.75 review L5: the update job DOES
-            # read the support link's key from the Key Vault, as the engine identity, for its own update reports - the mark
-            # needs no key.) The short mode writes the same mark (Set-EpsSecImgRefreshMark).
-            try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = 'update.secimg-refresh'; v = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } -Query "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Update', @v, N'engine (update job)');" | Out-Null; & $Log 'Info' 'security image releases: marked to be read again from Invardia once now' }
-            catch { & $Log 'Warning' "security image releases: the read could not be marked ($($_.Exception.Message)) - the next heartbeat reads them" }
-        }
+        # ~~SECIMG-1 (2.1.74): after an image-only update the update job marked eps.Setting 'update.secimg-refresh', so the support
+        # link read the Security image release overview once at once~~ - dropped 2026-12-16 (SHARED-METHOD-1, 2.1.141): the update
+        # job swaps no image any more (the branch here could never run), and the shared image-update job writes no mark. The
+        # overview is read with the next heartbeat (hourly since 2.1.89) - after a shared image swap too. The support link still
+        # takes a mark an older version left (Read-EpsSecImgRefreshMark).
         # BUILD-STOP-ALERT "at once" (Invardia 2026-11-14): a stop BEFORE the roll is sent to Invardia by this job now, not
         # at the next 4-hourly uplink run; never fails the cycle
         if (-not $applied.Ok -and "$($applied.Step)" -in 'download', 'verify', 'build', 'migrate' -and (Get-Command Send-EpsUpdateStopAlertNow -ErrorAction SilentlyContinue)) {
@@ -3162,7 +3151,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
     }
     $sum = switch ($t.State) {
         'available' {
-            if ($applied -and $applied.Ok) { "updated $Version -> $($t.Version) on ring $ringN ($(if ($applied.ImageOnly) { 'image-only swap; ' })$(@($applied.Rolled).Count) components rolled$(if ($applied.Resumed) { '; the roll of a stopped update finished - nothing built or migrated again' }))$(if (@($applied.Resent).Count) { "; $(@($applied.Resent).Count) call(s) did not answer and were sent once more" })$(if ($applied.Prune) { "; images: $($applied.Prune.Summary)" })" }
+            if ($applied -and $applied.Ok) { "updated $Version -> $($t.Version) on ring $ringN ($(@($applied.Rolled).Count) components rolled$(if ($applied.Resumed) { '; the roll of a stopped update finished - nothing built or migrated again' }))$(if (@($applied.Resent).Count) { "; $(@($applied.Resent).Count) call(s) did not answer and were sent once more" })$(if ($applied.Prune) { "; images: $($applied.Prune.Summary)" })" }
             elseif ($applied) { "update to $($t.Version) on ring $ringN stopped at '$($applied.Step)': $($applied.Reason)$(if (@($applied.Resent).Count -and "$($applied.Reason)" -notmatch 'sent once more') { " ($(@($applied.Resent).Count) call(s) did not answer and were sent once more)" })" }
             else { "$($t.Version) is available on ring $ringN (running $Version); not installed$(if ($track.Ok) { " - reported $($t.Version) to Invardia" })" + $(if ($h.Expedite) { "; update now asked" }) + "; $($g.Reason)" }
         }

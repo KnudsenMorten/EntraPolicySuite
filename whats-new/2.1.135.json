@@ -1,0 +1,46 @@
+{
+  "version": "2.1.135",
+  "date": "2026-12-14",
+  "type": "feature",
+  "summary": "An Operations menu, faster saves with a progress tray, an hourly Conditional Access check with Changed by, and simpler tables and dialogs.",
+  "new": [
+    {
+      "title": "Operations menu",
+      "text": "Jobs, Runs, Guards and Audit are now under Operations, and Home is one link again. Bookmarks and links to the old places still work."
+    },
+    {
+      "title": "Hourly Conditional Access check",
+      "text": "Conditional Access > Policies are checked every hour for break-glass findings, inside the existing hourly run. A changed policy shows Changed by, from the Entra audit log."
+    },
+    {
+      "title": "Faster saves with a progress tray",
+      "text": "A save now applies at once instead of waiting for the next configuration run. The progress tray at the bottom of every page shows each save until it is done."
+    },
+    {
+      "title": "Simpler tables and dialogs",
+      "text": "Tables show only the controls they need, and dialogs say in one sentence what will happen. Tagging > Rules shows each condition on its own line, and bulk results are grouped by reason."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Templates with several break-glass accounts",
+      "text": "On Conditional Access > Templates, creating policies was refused when more than one break-glass account was switched on. It works again, and every break-glass account is still excluded."
+    },
+    {
+      "title": "Named locations and device tagging",
+      "text": "A named location is no longer reported as failed after a successful create. Device tagging no longer fails when there are no devices."
+    },
+    {
+      "title": "Requested runs shown at once",
+      "text": "On Operations > Runs, a run you request is shown at once, with the reason it waits when it cannot start yet."
+    },
+    {
+      "title": "Break-glass Remove and search",
+      "text": "On Get Started, a switched-off break-glass account can be removed from the list, and the Add a break-glass account search finds your tenant's accounts again."
+    },
+    {
+      "title": "Hybrid worker optional without AD users",
+      "text": "On Get Started, the hybrid worker is optional when no users are synced from Active Directory."
+    }
+  ]
+}

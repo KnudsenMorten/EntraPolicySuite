@@ -131,22 +131,31 @@ UNION SELECT CASE TargetKind WHEN 'CA' THEN 'CA' ELSE 'Intune' END FROM eps.TgtL
     $p
 }
 
+function Get-EpsTgtRoleFacts {
+    # 2.1.147: the package grants and the caller's groups, read once for a list of packages in ONE request (Test-EpsTgtPackageRole -Known).
+    # $null = they could not be read: the check then reads them itself and refuses (fail closed)
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$ObjectId)
+    try { @{ Grants = @(Get-EpsTgtPackageGrants -ConnectionString $ConnectionString); Groups = @(Get-EpsTgtCallerGroups -ConnectionString $ConnectionString -UserId $ObjectId); ObjectId = "$ObjectId" } } catch { $null }
+}
+
 function Test-EpsTgtPackageRole {
     <#
       THE check, used by the routes AND re-run by the engine before it applies a signed request (item 35 c). Either
       -PackageIds or -GroupObjectId (then every package the group belongs to counts, strictest wins). -AppRole: the
       caller's EPS role (the engine passes what the signature check found); without it it is read (Get-EpsWebRole).
+      -Known: Get-EpsTgtRoleFacts of THIS request and caller (a list of packages); without it they are read here.
       -Target: see Test-EpsTgtActionAllowed. Never throws: a store that cannot be read = refused (fail closed).
       Returns @{ Allowed; Role; Reason; Packages }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Identity, [string]$ObjectId, [Parameter(Mandatory)][string]$Action,
-          [string[]]$PackageIds = @(), [string]$GroupObjectId, [hashtable]$Target = @{}, [string]$AppRole)
+          [string[]]$PackageIds = @(), [string]$GroupObjectId, [hashtable]$Target = @{}, [string]$AppRole, [hashtable]$Known)
     try {
+        if ($Known -and "$($Known.ObjectId)" -cne "$ObjectId") { $Known = $null }   # another caller's facts are never used
         if (-not $AppRole) { $AppRole = Get-EpsWebRole -ConnectionString $ConnectionString -Identity $Identity -ObjectId $ObjectId }
         $pk = @($PackageIds | Where-Object { $_ })
         if ($GroupObjectId) { $pk = @($pk + @(Get-EpsTgtGroupPackages -ConnectionString $ConnectionString -GroupObjectId $GroupObjectId) | Select-Object -Unique) }
-        $grants = @(Get-EpsTgtPackageGrants -ConnectionString $ConnectionString -PackageIds $pk)
-        $groups = @(Get-EpsTgtCallerGroups -ConnectionString $ConnectionString -UserId $ObjectId)
+        $grants = if ($Known) { @($Known.Grants) } else { @(Get-EpsTgtPackageGrants -ConnectionString $ConnectionString -PackageIds $pk) }
+        $groups = if ($Known) { @($Known.Groups) } else { @(Get-EpsTgtCallerGroups -ConnectionString $ConnectionString -UserId $ObjectId) }
         $roles = @{}; foreach ($p in $pk) { $roles[$p] = Get-EpsTgtEffectiveRole -AppRole $AppRole -Grants @($grants | Where-Object { "$($_.PackageId)" -eq $p }) -UserId $ObjectId -GroupIds $groups }
         $r = Test-EpsTgtActionAllowed -AppRole $AppRole -PackageRoles $roles -Action $Action -Target $Target -UserId $ObjectId
         $r.Packages = $pk; $r

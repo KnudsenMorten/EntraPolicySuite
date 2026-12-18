@@ -481,7 +481,9 @@ function Get-EpsOnboardFixCommands {
     # -ConnectionString (the hybrid worker's three commands, as the Hybrid worker page builds them); new keys: graph (one
     # Graph permission - the page puts the row's permission in place of <permission>), exchange (Grant-EpsEnginePermissions
     # -Exchange covers the Exchange right: Exchange.ManageAsApp + the role), aus (AdministrativeUnit.ReadWrite.All), hybrid
-    param([string]$TenantId = '', [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [string]$ResourceGroup = $env:EPS_RESOURCE_GROUP, [string]$Recipients = '', [string]$Sender = '', [string]$ConnectionString = '')
+    # 2.1.135 D14a: -InstallPlace (Get-EpsInstallPlace) fills the subscription id and resource group the web app does not hold
+    param([string]$TenantId = '', [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [string]$ResourceGroup = $env:EPS_RESOURCE_GROUP, [string]$Recipients = '', [string]$Sender = '', [string]$ConnectionString = '', $InstallPlace = $null)
+    if ($InstallPlace) { if (-not $SubscriptionId) { $SubscriptionId = "$($InstallPlace.SubscriptionId)" }; if (-not $ResourceGroup) { $ResourceGroup = "$($InstallPlace.ResourceGroup)" } }
     $base = 'https://invardia.com/support/eps'
     $line = { param($script, $args0) "Invoke-WebRequest $base/$script.ps1 -OutFile .\$script.ps1; .\$script.ps1 $args0" }
     $t = if ($TenantId) { $TenantId } else { '<tenant id>' }; $s = if ($SubscriptionId) { $SubscriptionId } else { '<subscription id>' }
@@ -506,11 +508,40 @@ function Get-EpsOnboardFixCommands {
             command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg -Exchange" }
         aus = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = $grantWho
             command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg -GraphPermission AdministrativeUnit.ReadWrite.All" }
+        # 2.1.135 D14a (owner 2026-12-14 "why do i need to apply a azure sub to create a mailbox"): the resource group only when it
+        # is not the default rg-eps (the script finds rg-eps by itself), and one line on what the subscription is for
         mail = [ordered]@{ script = 'Initialize-EpsMailSender'; who = 'an Exchange administrator'
-            command = & $line 'Initialize-EpsMailSender' "-TenantId $t -SubscriptionId $s -Sender $sd -Recipients $rc$rg" }
+            command = & $line 'Initialize-EpsMailSender' "-TenantId $t -SubscriptionId $s -Sender $sd -Recipients $rc$(if ($ResourceGroup -and $ResourceGroup -ne 'rg-eps') { " -ResourceGroup $ResourceGroup" })"
+            note = $script:EpsMailSubscriptionNote }
         hybrid = [ordered]@{ script = 'Install-EpsHybridWorker'; who = 'an AD admin, then a server admin on the worker, then anyone allowed to start a job in the install''s resource group'
             steps = @(Get-EpsWorkerSetup -ConnectionString $ConnectionString -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup) }
     }
+}
+
+$script:EpsMailSubscriptionNote = 'The subscription (and resource group) is where Entra Policy Suite is installed: the script finds its engine identity there and lets it send from the mailbox. The mailbox itself is made in Exchange Online.'
+
+function Get-EpsInstallPlace {
+    <#
+      2.1.135 D14a (owner 2026-12-14: "why do i need to apply a azure sub to create a mailbox"): where this install lives - its
+      subscription id and resource group - for the script commands the pages show. The engine jobs hold them in their
+      environment (EPS_SUBSCRIPTION_ID / EPS_RESOURCE_GROUP); the web app does not, so it reads them from the newest System
+      Documentation the update job stored (eps.SystemDoc, its summary - SELECT only, a table the web role already reads).
+      Never throws: @{ SubscriptionId; ResourceGroup } - '' = not known (the command then keeps its <placeholder>).
+    #>
+    param([string]$ConnectionString = '')
+    $s = "$env:EPS_SUBSCRIPTION_ID"; $g = "$env:EPS_RESOURCE_GROUP"
+    if ((-not $s -or -not $g) -and $ConnectionString) {
+        try {
+            $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TOP (1) JSON_VALUE(DocJson, ''$.parts.summary.subscription'') AS Sub, JSON_VALUE(DocJson, ''$.parts.summary.resourceGroup'') AS Rg FROM eps.SystemDoc WHERE ISJSON(DocJson) = 1 ORDER BY Id DESC')[0]
+            if ($r) {
+                if (-not $s -and "$($r.Sub)" -match '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})') { $s = $Matches[1] }
+                if (-not $g) { $g = "$($r.Rg)" }
+            }
+        } catch { }
+    }
+    # only a plain id and a plain resource group name are ever written into a command a person copies and runs
+    @{ SubscriptionId = $(if ($s -match '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$') { $s.ToLowerInvariant() } else { '' })
+       ResourceGroup = $(if ($g -match '^[A-Za-z0-9._-]{1,90}$' -and $g -notmatch '\.$') { $g } else { '' }) }
 }
 
 function Get-EpsWorkerSetup {

@@ -23,6 +23,7 @@
 # the engine stored: it never calls Graph.
 
 Set-StrictMode -Off
+if (-not (Get-Command Get-EpsDeployReady -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot "EPS-DeployReady.ps1") }   # 2.1.146: the check before a deployment, wherever this file is loaded
 
 $script:EpsCaCatalogCache = $null
 $script:EpsCaGuidRx = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
@@ -92,15 +93,17 @@ function ConvertTo-EpsCaPersonaName {
 
 function Get-EpsCaNameMatch {
     # v1's naming: CAnnn-<stage>-<rest> (stage = Initial | Pilot1-3 | Prod | a version, e.g. CA000-v1.0-...), or CAnnn-<rest>
+    # 2.1.146: a policy Entra Policy Suite deployed has the root before it (EPS_CA001-Prod-...) -> Prefix = that root ('' = v1's naming)
     param([string]$DisplayName, $Catalog = (Get-EpsCaTemplateCatalog))
+    $sp = Split-EpsCaPolicyName $DisplayName; $px = $sp.Prefix; $DisplayName = $sp.Bare
     $m = [regex]::Match("$DisplayName", $Catalog.displayNamePattern)
     if ($m.Success) {
         $id = $m.Groups['id'].Value; $st = $m.Groups['stage'].Value
-        return @{ TemplateId = $id; NameStage = $(if ($st -like 'v*') { $null } else { $st }); VersionCopy = $(if ($st -like 'v*') { $st }); Rest = $m.Groups['rest'].Value; Template = $Catalog.ById[$id] }
+        return @{ TemplateId = $id; NameStage = $(if ($st -like 'v*') { $null } else { $st }); VersionCopy = $(if ($st -like 'v*') { $st }); Rest = $m.Groups['rest'].Value; Template = $Catalog.ById[$id]; Prefix = $px }
     }
     $m = [regex]::Match("$DisplayName", '^(CA\d{3})(?:-(.*))?$')
-    if ($m.Success) { return @{ TemplateId = $m.Groups[1].Value; NameStage = $null; VersionCopy = $null; Rest = $m.Groups[2].Value; Template = $Catalog.ById[$m.Groups[1].Value] } }
-    @{ TemplateId = $null; NameStage = $null; VersionCopy = $null; Rest = "$DisplayName"; Template = $null }
+    if ($m.Success) { return @{ TemplateId = $m.Groups[1].Value; NameStage = $null; VersionCopy = $null; Rest = $m.Groups[2].Value; Template = $Catalog.ById[$m.Groups[1].Value]; Prefix = $px } }
+    @{ TemplateId = $null; NameStage = $null; VersionCopy = $null; Rest = "$DisplayName"; Template = $null; Prefix = '' }
 }
 
 # ---- the stage a policy is really in ----------------------------------------------------------------------------------
@@ -120,7 +123,10 @@ function Get-EpsCaStage {
     $iu = Get-EpsCaList $Policy 'conditions.users.includeUsers'; $ig = Get-EpsCaList $Policy 'conditions.users.includeGroups'; $ir = Get-EpsCaList $Policy 'conditions.users.includeRoles'
     $sp = Get-EpsCaList $Policy 'conditions.clientApplications.includeServicePrincipals'
     $name = { param($id) $Names["group|$("$id".ToLowerInvariant())"] }
-    $pilot = @($ig | Where-Object { $n = & $name $_; $n -and "$($n.Name)" -match $Catalog.pilotGroupPattern })
+    # 2.1.146: a pilot group under the new names (EPS_Entra_CA_CA001_Global_Pilot_Assigned) is one too; an EPS-filled one has no rule that says
+    # its stage: the policy's own name does (Entra Policy Suite writes name and state in one change)
+    $pilot = @($ig | Where-Object { $n = & $name $_; $n -and ("$($n.Name)" -match $Catalog.pilotGroupPattern -or "$($n.Name)" -match '(?i)_Pilot[123]?_(Dynamic|Assigned)$') })
+    $nameStage = (Get-EpsCaNameMatch -DisplayName "$(Get-EpsCaV $Policy 'displayName')" -Catalog $Catalog).NameStage
     $unknown = @($ig | Where-Object { -not (& $name $_) })
     $all = $iu -contains 'All'
     if ($state -eq 'disabled') { return @{ Stage = 'Initial'; Note = 'off' } }
@@ -131,13 +137,14 @@ function Get-EpsCaStage {
         $level = 0
         foreach ($g in $pilot) {
             $n = & $name $g; $l = 0
-            if ("$($n.Name)" -match '(?i)-Pilot([123])-') { $l = [int]$Matches[1] }
+            if ("$($n.Name)" -match '(?i)[-_]Pilot([123])[-_]') { $l = [int]$Matches[1] }
             elseif ("$($n.Detail)" -match [regex]::Escape($Catalog.pilotRule.Pilot3)) { $l = 3 }
             elseif ("$($n.Detail)" -match [regex]::Escape($Catalog.pilotRule.Pilot2)) { $l = 2 }
             elseif ("$($n.Detail)" -match [regex]::Escape($Catalog.pilotRule.Pilot1)) { $l = 1 }
+            elseif (-not "$($n.Detail)" -and "$($n.Name)" -match '(?i)_Pilot_Assigned$') { $l = if ($nameStage -match '^Pilot([123])$') { [int]$Matches[1] } else { 2 } }
             if ($l -gt $level) { $level = $l }
         }
-        if ($level -le 1) { return @{ Stage = 'Pilot1'; Note = 'ON (enforced) for the pilot1 group - v1''s override of report-only' } }
+        if ($level -le 1) { return @{ Stage = 'Pilot1'; Note = 'ON (enforced) for the pilot1 group instead of report-only' } }
         return @{ Stage = "Pilot$level"; Note = 'on for the pilot group' }
     }
     if ($unknown.Count) { return @{ Stage = 'Custom'; Note = "on for $($unknown.Count) group(s) whose name could not be read" } }
@@ -173,10 +180,120 @@ function Get-EpsCaRoleGroupNames {
     # a v1 target group (VariableName) -> its display name(s) for the targeting method (the customer's imported
     # eps.TargetGroup first, the library's v1 names otherwise)
     param([string]$Role, $Ctx, $Catalog = (Get-EpsCaTemplateCatalog))
+    # 2.1.146: a policy under the new names uses only the new groups (Get-EpsCaNewContext) - never an old v1 name
+    if ($Ctx.Strict) {
+        if ($Role -like 'BreakGlassAccounts*' -or $Role -eq 'SSPR_All') { return , @("$($Ctx.Dir[$Role].Dynamic)" | Where-Object { $_ }) }
+        return , @(Get-EpsCaDirectoryNames -Id $Role -Ctx $Ctx)
+    }
     $g = if ($Ctx.TargetGroups -and $Ctx.TargetGroups[$Role]) { $Ctx.TargetGroups[$Role] } else { $Catalog.groupRoles[$Role] }
     if (-not $g) { return , @() }
     $kinds = switch ($Ctx.Method) { 'Dynamic_Using_Tags' { @('Dynamic') } { $_ -like 'Manual_*' } { @('Assigned') } default { @('Dynamic', 'Assigned') } }
-    , @($kinds | ForEach-Object { $g[$_] } | Where-Object { $_ })
+    $names = @($kinds | ForEach-Object { $g[$_] } | Where-Object { $_ })
+    # 2.1.135 D9: found through the DEFINITION (role = definition id; Ctx.Dir from Get-EpsGroupDirectory) - the break-glass and SSPR
+    # groups stay Entra dynamic, by their own names
+    if ($Role -notlike 'BreakGlassAccounts*' -and $Role -ne 'SSPR_All') { $names = @(Get-EpsCaDirectoryNames -Id $Role -Names $names -Ctx $Ctx) }
+    , $names
+}
+
+function Get-EpsCaDirectoryNames {
+    <# PURE. 2.1.135 D9 (DESIGN §15.2 "templates find each group through its definition"): one template place's names -> the names that
+       may stand there, the one a NEW policy gets FIRST: the definition's group of the chosen type, then the other type when it is there.
+       So "matches template" accepts a policy on either type, a stage move keeps the type the policy uses (Select-EpsCaSlotName), and a
+       deploy names the chosen type. -Ctx.Dir = definition id -> @{ Dynamic; Eps; EpsExists }; Ctx.GroupType. No Dir (the setting not
+       chosen, v1's Manual_* method) = the names as they were. #>
+    param([string]$Id, [string[]]$Names = @(), $Ctx = @{})
+    $x = if ($Ctx.Dir) { $Ctx.Dir[$Id] }
+    if (-not $x -or $Ctx.Method -ne 'Dynamic_Using_Tags') { return @($Names) }   # enumerated: callers wrap it in @()
+    # not chosen (an install from before 2.1.135): its own v1 name first, as before - only an EPS group that EXISTS is accepted too
+    $dyn = if ($Ctx.GroupType -and $x.Dynamic) { "$($x.Dynamic)" } else { "$(@($Names)[0])" }
+    $out = [System.Collections.Generic.List[string]]::new()
+    $add = { param($n) if ("$n" -and -not @($out | Where-Object { $_ -ieq "$n" }).Count) { $out.Add("$n") } }
+    if ($Ctx.GroupType -eq 'EpsAssigned' -and $x.Eps) { & $add $x.Eps; & $add $dyn }
+    else { & $add $dyn; if ($x.EpsExists) { & $add $x.Eps } }
+    $out.ToArray()   # enumerated: callers wrap it in @()
+}
+
+function Get-EpsCaNewContext {
+    # PURE. 2.1.146 (DESIGN §15.2b): the context of a policy under the new names - every group place is the definition's group with the
+    # chosen prefix (Ctx.NewDir), the chosen type first; no v1 name and no v1 method. $null NewDir = the context as it is
+    param($Ctx)
+    if (-not $Ctx -or -not $Ctx.NewDir -or $Ctx.Strict) { return $Ctx }
+    $n = @{}; foreach ($k in @($Ctx.Keys)) { $n[$k] = $Ctx[$k] }
+    $n.Method = 'Dynamic_Using_Tags'; $n.Dir = $Ctx.NewDir; $n.Strict = $true; if (-not $n.GroupType) { $n.GroupType = 'EntraDynamic' }
+    $n
+}
+
+function Select-EpsCaContext {
+    # PURE. The context for ONE policy: the new names for a policy named with the root, else the context as it is (an existing policy keeps
+    # the groups it runs on)
+    param($Ctx, [AllowEmptyString()][string]$DisplayName)
+    # a policy under an EARLIER root keeps the groups of that root that are in the tenant (Ctx.HaveNames); one it does not have yet gets the root
+    # chosen now
+    $px = (Split-EpsCaPolicyName $DisplayName).Prefix; if (-not $px) { return $Ctx }
+    $n = Get-EpsCaNewContext $Ctx
+    $root = "$($Ctx.NameRoot)"
+    if (-not $n.Strict -or $Ctx.Strict -or -not $root -or $px -ieq $root -or -not $Ctx.HaveNames) { return $n }
+    $old = { param($nm) if ("$nm".StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { $o = $px + "$nm".Substring($root.Length); if ($Ctx.HaveNames.Contains($o)) { return $o } }; $nm }
+    $dir = @{}; foreach ($k in @($n.NewDir.Keys)) { $x = $n.NewDir[$k]; $dir[$k] = @{ Dynamic = (& $old $x.Dynamic); Eps = (& $old $x.Eps); EpsExists = $x.EpsExists; Exclude = (& $old $x.Exclude) } }
+    $n.Dir = $dir; $n.NewDir = $dir
+    $n
+}
+
+function Get-EpsCaNewGroupDir {
+    # SQL READ. The new group names of every role and every template's own groups -> definition id -> @{ Dynamic; Eps; EpsExists; Exclude }
+    # (the shape of Ctx.Dir). Kept until the targeting content changes
+    param([Parameter(Mandatory)][string]$ConnectionString, $Catalog = (Get-EpsCaTemplateCatalog))
+    if (-not (Get-Command Get-EpsTgtContent -ErrorAction SilentlyContinue)) { return $null }
+    $c = Get-EpsTgtContent -ConnectionString $ConnectionString
+    $mm = $script:EpsCaNewDirMemo
+    if ($mm -and [object]::ReferenceEquals($mm.Content, $c)) { return $mm.Dir }
+    $ids = @(@($Catalog.groupRoles.Keys) + @($Catalog.templates | ForEach-Object { "$($_.id)_Pilot"; "$($_.id)_Excluded" }))
+    $w = Get-EpsWantedGroups -ConnectionString $ConnectionString -Ids $ids -GroupType 'EntraDynamic' -Content $c
+    $dir = @{}; foreach ($k in @($w.Keys)) { $dir[$k] = @{ Dynamic = $w[$k].DynamicName; Eps = $w[$k].AssignedName; EpsExists = $true; Exclude = $(if ($k -like '*_Excluded') { $w[$k].AssignedName }) } }
+    $script:EpsCaNewDirMemo = @{ Content = $c; Dir = $dir }
+    $dir
+}
+
+function Get-EpsCaTemplateNeeds {
+    # PURE. The groups a new policy from this template needs -> @(@{ DefinitionId; Role = pilot | include | exclude }), each once
+    param([Parameter(Mandatory)]$Template, $Catalog = (Get-EpsCaTemplateCatalog))
+    $o = [ordered]@{}
+    foreach ($use in 'include', 'exclude') {
+        foreach ($v in @(@(Get-EpsCaV $Template.body "conditions.users.$($use)Groups") | ForEach-Object { $_ })) {
+            $id = switch -Regex ("$v") { '^\{policyPilotGroup\}$' { "$($Template.id)_Pilot"; break } '^\{policyExcludeGroup\}$' { "$($Template.id)_Excluded"; break } '^\{breakGlassGroup\}$' { "$($Catalog.breakGlassGroupRole)"; break } '^\{group:(.+)\}$' { $Matches[1]; break } }
+            if ($id) { $o[$id] = $(if ($use -eq 'exclude') { 'exclude' } elseif ("$v" -eq '{policyPilotGroup}') { 'pilot' } else { 'include' }) }
+        }
+    }
+    @(foreach ($k in @($o.Keys)) { @{ DefinitionId = $k; Role = $o[$k] } })
+}
+
+function Get-EpsCaStageReady {
+    <# The three things first, for a stage move or a promote (-Plan: Get-EpsCaStagePlan's, its needs = the NEW groups the move adds):
+       $null = nothing to ask: switched off, no new group, or an existing policy whose groups are all there. -Live: the engine, right
+       before the write #>
+    param([Parameter(Mandatory)][string]$ConnectionString, $Plan, [switch]$Live)
+    if (-not $Plan -or -not $Plan.ok -or -not @($Plan.needs).Count) { return $null }
+    $r = Get-EpsDeployReady -ConnectionString $ConnectionString -Module 'CA' -Needs @($Plan.needs) -Live:$Live
+    # an existing policy (no root in its name) on an install that did not choose names or type: only that choice is waived, and only when EVERY
+    # group it gets came back ready - missing, wrong, not readable or no answer is refused with its reason
+    $all = @($Plan.needs | ForEach-Object { "$($_.DefinitionId)" } | Select-Object -Unique)
+    $okG = @($r.Groups | Where-Object { $_.State -eq 'ready' } | ForEach-Object { "$($_.DefinitionId)" })
+    if (-not $Plan.newNames -and -not @($all | Where-Object { $okG -notcontains $_ }).Count) { return $null }
+    if ($r.Ok -and @($all | Where-Object { $okG -notcontains $_ }).Count) { $r.Ok = $false; $r.Reason = 'the groups it needs could not be checked' }
+    $r
+}
+
+function Select-EpsCaSlotName {
+    <# PURE. 2.1.135 D9: ONE name for a template place that allows more (Get-EpsCaDirectoryNames): the one the policy uses now (-Current:
+       its names at that path), else the type the policy uses elsewhere (-UsesEps / -UsesDynamic), else the first (the chosen type) #>
+    param([string[]]$Names = @(), [string[]]$Current = @(), [string]$Eps, [bool]$UsesEps, [bool]$UsesDynamic)
+    $n = @($Names | Where-Object { $_ })
+    if ($n.Count -le 1) { return "$(@($n)[0])" }
+    $hit = @($n | Where-Object { $c = $_; @($Current | Where-Object { "$_" -ieq $c }).Count })[0]
+    if ($hit) { return "$hit" }
+    if ($Eps -and $UsesEps -and -not $UsesDynamic) { $e = @($n | Where-Object { $_ -ieq $Eps })[0]; if ($e) { return "$e" } }
+    if ($Eps -and $UsesDynamic -and -not $UsesEps) { $o = @($n | Where-Object { $_ -ine $Eps })[0]; if ($o) { return "$o" } }
+    "$($n[0])"
 }
 
 function Resolve-EpsCaTemplateSlots {
@@ -189,8 +306,16 @@ function Resolve-EpsCaTemplateSlots {
         '^\{policyPilotGroup\}$' {
             $ix = switch ($Stage) { 'Pilot2' { 1 } 'Pilot3' { 2 } default { 0 } }
             $methods = if ($Ctx.Method) { @($Ctx.Method) } else { @($Catalog.groupTargetingMethods) }
-            & $one @(foreach ($m in $methods) { $l = @($Template.groups.pilot[$m]); if ($m -eq 'Dynamic_Using_Tags') { $l } elseif ($l.Count -gt $ix) { $l[$ix] } }); break }
-        '^\{policyExcludeGroup\}$' { & $one @($Template.groups.exclude); break }
+            $pl = @(foreach ($m in $methods) { $l = @($Template.groups.pilot[$m]); if ($m -eq 'Dynamic_Using_Tags') { $l } elseif ($l.Count -gt $ix) { $l[$ix] } })
+            # 2.1.135 D9: the policy's pilot group through its definition (<CAnnn>_Pilot): an EPS-filled one is accepted / chosen too
+            if ($Ctx.Method -eq 'Dynamic_Using_Tags') { $pl = @(Get-EpsCaDirectoryNames -Id "$($Template.id)_Pilot" -Names $pl -Ctx $Ctx) }
+            & $one $pl; break }
+        '^\{policyExcludeGroup\}$' {
+            # 2.1.135 D9: a NEW exclude group gets the EPS_ name (<CAnnn>_Excluded found by its definition); one that is there keeps its name
+            if ($Ctx.Strict) { & $one @("$($Ctx.Dir["$($Template.id)_Excluded"].Exclude)"); break }   # 2.1.146
+            $xn = @($Template.groups.exclude); $xe = if ($Ctx.Dir) { $Ctx.Dir["$($Template.id)_Excluded"] }
+            if ($xe -and $xe.Exclude -and -not @($xn | Where-Object { $_ -ieq "$($xe.Exclude)" }).Count) { $xn = @("$($xe.Exclude)") }
+            & $one $xn; break }
         '^\{breakGlassGroup\}$' { $g = Get-EpsCaRoleGroupNames -Role $Catalog.breakGlassGroupRole -Ctx $Ctx -Catalog $Catalog; & $one $g; break }
         '^\{group:(.+)\}$' { $g = Get-EpsCaRoleGroupNames -Role $Matches[1] -Ctx $Ctx -Catalog $Catalog; if (-not @($g).Count) { $g = @("$Item (unknown target group)") }; & $one $g; break }
         '^\{breakGlassAccounts(?::(\w+))?\}$' {
@@ -283,14 +408,16 @@ $script:EpsBreakGlassTargetPolicyPrefixes = @('CA095', 'CA096', 'CA097', 'CA098'
 function Test-EpsCaBreakGlassTargetName {
     # $true when the policy's name starts with one of the prefixes (CA097-..., CA097 alone; never CA0970)
     param([string]$DisplayName)
-    $n = "$DisplayName".Trim()
+    $n = (Split-EpsCaPolicyName "$DisplayName".Trim()).Bare
     foreach ($p in $script:EpsBreakGlassTargetPolicyPrefixes) { if ($n -match "^(?i)$p(?![0-9])") { return $true } }
     $false
 }
 function Get-EpsCaBreakGlassTargetSql {
     # the same rule as a SQL condition: the row is NOT one of the CA095-CA099 policies (a fixed text, no input)
     param([string]$Column = 'DisplayName')
-    '(' + (@($script:EpsBreakGlassTargetPolicyPrefixes | ForEach-Object { "$Column NOT LIKE '$_[^0-9]%' AND $Column <> '$_'" }) -join ' AND ') + ')'
+    # 2.1.146: with and without the root (letters, digits and _ only - the _ is escaped for LIKE)
+    $px = @(@('') + @($script:EpsCaNameRoots | Where-Object { $_ -match '^[A-Za-z0-9_]+$' }))
+    '(' + (@(foreach ($r in $px) { foreach ($p in $script:EpsBreakGlassTargetPolicyPrefixes) { "$Column NOT LIKE '$($r.Replace('_', '[_]'))$p[^0-9]%' AND $Column <> '$r$p'" } }) -join ' AND ') + ')'
 }
 function Test-EpsCaBreakGlassExclusion {
     <#
@@ -389,7 +516,7 @@ function Test-EpsCaBreakGlassExclusionCore {
     # unresolved ones are (Ok $false); only when every resolved account is excluded and some are unresolved is the answer
     # unknown (Ok $null) - "excludes every account" is never judged on a subset
     $noId = @(@($BreakGlass.Accounts) | Where-Object { $_ -and -not $_.Id } | ForEach-Object { "$($_.Upn)" })
-    $unresolved = "the break-glass account(s) $($noId -join ', ') could not be resolved to an id (deleted, or not readable) - the check cannot run this time; check the break-glass accounts in Get Started > Break-glass accounts"
+    $unresolved = "the break-glass account(s) $($noId -join ', ') could not be resolved to an id (deleted, or not readable) - the check cannot run this time; check the break-glass accounts in Conditional Access > Set up > Break-glass accounts"
     # 2.1.128 BG-ID-STORE-1 v2: in the web app's plan (-NoGraph) an account with no stored id - the text says what the targeting read
     # job's last lookup found (FillState) and whether that job runs (FillJobOff); not found = the "could not be resolved" text above;
     # nothing recorded yet = the wait, and what it means when it stays. Always fail closed (Ok $null: the confirm stays greyed out)
@@ -402,14 +529,14 @@ function Test-EpsCaBreakGlassExclusionCore {
         $offWhere = if ($offAcc) { "$($offAcc.FillJobOffWhere)" } else { '' }
         $unresolved = if ($offAcc -and $offWhere -eq 'master') { "$who when the targeting read job runs, but all jobs are switched off - switch on `"$(if ($offAcc.FillSetting -and $offAcc.FillSetting.MasterLabel) { $offAcc.FillSetting.MasterLabel } else { 'Jobs run (master switch)' })`" in Settings > General, then open this again after its next run" }
                       elseif ($offAcc -and $offWhere -eq 'setting') { "$who when the targeting read job runs, but that job is switched off - switch on `"$(if ($offAcc.FillSetting) { $offAcc.FillSetting.Label } else { 'Read the targeting groups, Conditional Access and Intune assignments' })`" in Settings > $(if ($offAcc.FillSetting) { $offAcc.FillSetting.Group } else { 'EPS-assigned groups: read' }), then open this again after its next run" }
-                      elseif ($offAcc) { "$who when the targeting read job runs, but that job is switched off - switch it on in Jobs & schedule, then open this again after its next run" }
-                      elseif (@($noIdAcc | Where-Object { "$($_.FillState)" -eq 'error' }).Count) { "$who on its next run (within about an hour), but its last lookup could not read the account; open this again then. If this still shows after that, open the targeting read job's last run (Jobs & schedule) for why" }
-                      elseif (@($noIdAcc | Where-Object { -not "$($_.FillState)" }).Count) { "$who on its next run (within about an hour); open this again then. If this still shows after that, the account is deleted or not readable - check the break-glass accounts in Get Started > Break-glass accounts" }
-                      else { "$who on its next run (within about an hour); open this again then. If this still shows after that, open the targeting read job's last run (Jobs & schedule) for why" }
+                      elseif ($offAcc) { "$who when the targeting read job runs, but that job is switched off - switch it on in Operations > Jobs, then open this again after its next run" }
+                      elseif (@($noIdAcc | Where-Object { "$($_.FillState)" -eq 'error' }).Count) { "$who on its next run (within about an hour), but its last lookup could not read the account; open this again then. If this still shows after that, open the targeting read job's last run (Operations > Jobs) for why" }
+                      elseif (@($noIdAcc | Where-Object { -not "$($_.FillState)" }).Count) { "$who on its next run (within about an hour); open this again then. If this still shows after that, the account is deleted or not readable - check the break-glass accounts in Conditional Access > Set up > Break-glass accounts" }
+                      else { "$who on its next run (within about an hour); open this again then. If this still shows after that, open the targeting read job's last run (Operations > Jobs) for why" }
     }
     if (-not $gids.Count -and -not $aids.Count) {
         if ($noId.Count) { return @{ Ok = $null; Exempt = $false; Text = $unresolved; Missing = @() } }
-        return @{ Ok = $null; Exempt = $false; Text = 'no break-glass group or account is known (import the v1 configuration, or set the accounts up) - the check cannot run'; Missing = @() }
+        return @{ Ok = $null; Exempt = $false; Text = 'no break-glass group or account is known (set the accounts up first) - the check cannot run'; Missing = @() }
     }
     $xg = & $low (Get-EpsCaList $Policy 'conditions.users.excludeGroups'); $xu = & $low (Get-EpsCaList $Policy 'conditions.users.excludeUsers')
     if (@($xg | Where-Object { $gids -contains $_ }).Count) { return @{ Ok = $true; Exempt = $false; Text = 'excludes the break-glass group'; Missing = @() } }
@@ -608,15 +735,16 @@ function Get-EpsCaReview {
     #>
     param([Parameter(Mandatory)]$Policy, [hashtable]$Names = @{}, $Ctx = @{}, $Catalog = (Get-EpsCaTemplateCatalog))
     $nm = Get-EpsCaNameMatch -DisplayName "$(Get-EpsCaV $Policy 'displayName')" -Catalog $Catalog
+    $Ctx = Select-EpsCaContext -Ctx $Ctx -DisplayName "$(Get-EpsCaV $Policy 'displayName')"   # 2.1.146: a policy with the root is compared with the new groups
     $st = Get-EpsCaStage -Policy $Policy -Names $Names -Catalog $Catalog
     $t = $nm.Template
     $diff = @(); $notes = [System.Collections.Generic.List[string]]::new()
     if ($t) {
         $diff = @(Compare-EpsCaPolicyToTemplate -Policy $Policy -Template $t -Stage $st.Stage -Ctx $Ctx -Names $Names -Catalog $Catalog)
         $want = "$($t.name)".Substring([Math]::Min("$($t.name)".Length, 6))
-        if (-not $nm.VersionCopy -and $nm.Rest -and $want -and $nm.Rest -ine $want) { $diff = @($diff) + @([ordered]@{ path = 'displayName'; expected = "$($nm.TemplateId)-<stage>-$want"; actual = "$(Get-EpsCaV $Policy 'displayName')"; missing = @(); extra = @() }) }
-        if ($t.incomplete) { $notes.Add("template $($t.id) is incomplete in v1 ($(@($t.gaps) -join '; '))") }
-        if ($st.Stage -eq 'Custom') { $notes.Add('the stage is not one of v1''s: compared with the template''s Prod body') }
+        if (-not $nm.VersionCopy -and $nm.Rest -and $want -and $nm.Rest -ine $want) { $diff = @($diff) + @([ordered]@{ path = 'displayName'; expected = "$($nm.Prefix)$($nm.TemplateId)-<stage>-$want"; actual = "$(Get-EpsCaV $Policy 'displayName')"; missing = @(); extra = @() }) }
+        if ($t.incomplete) { $notes.Add("template $($t.id) is incomplete ($(@($t.gaps) -join '; '))") }
+        if ($st.Stage -eq 'Custom') { $notes.Add('the stage is not one of the standard stages: compared with the template''s Prod body') }
     } elseif ($nm.TemplateId) { $notes.Add("$($nm.TemplateId) is not in the template library") }
     else { $notes.Add('the name does not carry a CA number (CAnnn-...): no template to compare with') }
     if (-not $Ctx.Method) { $notes.Add('the group-targeting method is not known (CA.GroupTargetingMethod): the names of every method are accepted') }
@@ -739,8 +867,10 @@ function Get-EpsCaStagePlan {
     param([Parameter(Mandatory)]$Policy, [Parameter(Mandatory)]$Review, [Parameter(Mandatory)][string]$To, $Ctx = @{}, [hashtable]$Names = @{}, $Catalog = (Get-EpsCaTemplateCatalog))
     $from = "$($Review.stage)"; $dn = "$(Get-EpsCaV $Policy 'displayName')"; $st = "$(Get-EpsCaV $Policy 'state')"
     $plan = [ordered]@{ ok = $false; reason = $null; from = $from; to = $To; templateId = $Review.templateId; displayNameBefore = $dn; displayNameAfter = $dn; stateBefore = $st; stateAfter = $st
-                        changes = [System.Collections.Generic.List[object]]::new(); set = [ordered]@{}; notes = [System.Collections.Generic.List[string]]::new(); breakGlass = $Review.breakGlass }
+                        changes = [System.Collections.Generic.List[object]]::new(); set = [ordered]@{}; notes = [System.Collections.Generic.List[string]]::new(); breakGlass = $Review.breakGlass
+                        needs = @(); newNames = [bool](Split-EpsCaPolicyName $dn).Prefix }
     $no = { param($why) $plan.reason = $why; $plan.changes = @($plan.changes); $plan.notes = @($plan.notes); $plan }
+    $Ctx = Select-EpsCaContext -Ctx $Ctx -DisplayName $dn   # 2.1.146
     $moves = @(Get-EpsCaStageMoves $from)
     if ($To -notin $moves) { return & $no $(if ($moves.Count) { "from $from it moves to $($moves -join ', ')" } else { "the policy is at $from - there is no move from there" }) }
     $fi = [array]::IndexOf($script:EpsCaStageOrder, $from); $ti = [array]::IndexOf($script:EpsCaStageOrder, $To)
@@ -752,31 +882,45 @@ function Get-EpsCaStagePlan {
     if ($To -eq 'Disabled') {
         $plan.stateAfter = 'disabled'
         $plan.changes.Add([ordered]@{ field = 'state'; before = (& $word $st); after = 'off' })
-        $plan.notes.Add('Disable (v1''s Disable_Policy): only the state changes - the policy is off for everyone; its name and targets stay, so it can move up again.')
+        $plan.notes.Add('Disable: only the state changes - the policy is off for everyone; its name and targets stay, so it can move up again.')
         $plan.ok = $true; $plan.changes = @($plan.changes); $plan.notes = @($plan.notes); return $plan
     }
     $nm = Get-EpsCaNameMatch -DisplayName $dn -Catalog $Catalog; $t = $nm.Template
     if (-not $t) { return & $no 'the policy has no template in the library: it cannot move by the template''s stages' }
     if ($nm.VersionCopy) { return & $no "a test copy ($($nm.TemplateId)-$($nm.VersionCopy)-...) does not move through the stages" }
     if (-not $Ctx.Method) { return & $no 'the group-targeting method is not set (Settings > Conditional Access > CA.GroupTargetingMethod): the pilot and target groups cannot be named' }
-    $plan.displayNameAfter = "$($nm.TemplateId)-$To-$($nm.Rest)"
+    $plan.displayNameAfter = "$($nm.Prefix)$($nm.TemplateId)-$To-$($nm.Rest)"
     $plan.stateAfter = "$($Catalog.stageState[$To])"
     $paths = if ($To -eq 'Prod') { @($t.prod.Keys) } else { @('conditions.users.includeUsers', 'conditions.users.includeGroups') }
+    # 2.1.135 D9: a move KEEPS the type the policy uses (never undoes "Use EPS groups"): a place that allows its Entra dynamic group or
+    # its EPS group takes the one the policy has there, else the type its other groups are (Select-EpsCaSlotName)
+    $epsSet = @{}; $dynSet = @{}
+    if ($Ctx.Dir) { foreach ($k in @($Ctx.Dir.Keys)) { $x0 = $Ctx.Dir[$k]; if ($x0.EpsExists -and $x0.Eps) { $epsSet["$($x0.Eps)".ToLowerInvariant()] = 1 }; if ($x0.Dynamic) { $dynSet["$($x0.Dynamic)".ToLowerInvariant()] = 1 } } }
+    $polGroups = @(@((Get-EpsCaActualValues -Policy $Policy -Path 'conditions.users.includeGroups' -Kind 'group' -Names $Names)) + @((Get-EpsCaActualValues -Policy $Policy -Path 'conditions.users.excludeGroups' -Kind 'group' -Names $Names)) | ForEach-Object { "$_".ToLowerInvariant() })
+    $usesEps = [bool]@($polGroups | Where-Object { $epsSet.ContainsKey($_) }).Count; $usesDyn = [bool]@($polGroups | Where-Object { $dynSet.ContainsKey($_) }).Count
     foreach ($path in $paths) {
         $kind = $script:EpsCaComparePaths[$path]
         $vals = [System.Collections.Generic.List[string]]::new()
+        $cur = @(if ($kind -eq 'group') { (Get-EpsCaActualValues -Policy $Policy -Path $path -Kind $kind -Names $Names) | ForEach-Object { $_ } })   # its list enumerated (the function returns it whole)
         foreach ($x in @(@(Get-EpsCaTemplateValue $t $path $To) | Where-Object { $null -ne $_ -and "$_" -ne '' })) {
             if ("$x" -notmatch '^\{') { $vals.Add("$x"); continue }
             foreach ($s in (Resolve-EpsCaTemplateSlots -Item "$x" -Template $t -Stage $To -Ctx $Ctx -Catalog $Catalog)) {
                 $s = @($s)
-                if ($s.Count -ne 1 -or "$($s[0])" -match '\((not resolvable|unknown target group|no break-glass account)') { return & $no "$path cannot be named exactly: $(@($s) -join ' or ')" }
-                $vals.Add("$($s[0])")
+                if ($s.Count -lt 1 -or ($s.Count -gt 1 -and -not $Ctx.Dir) -or @($s | Where-Object { "$_" -match '\((not resolvable|unknown target group|no break-glass account)' }).Count) { return & $no "$path cannot be named exactly: $(@($s) -join ' or ')" }
+                # more than one name only from the D9 directory (the method is set): the one this policy uses
+                $epsAlt = @($s | Where-Object { $epsSet.ContainsKey("$_".ToLowerInvariant()) -or ($Ctx.GroupType -eq 'EpsAssigned' -and -not $dynSet.ContainsKey("$_".ToLowerInvariant())) })[0]
+                $vals.Add((Select-EpsCaSlotName -Names $s -Current $cur -Eps "$epsAlt" -UsesEps $usesEps -UsesDynamic $usesDyn))
             }
         }
         $before = Get-EpsCaActualValues -Policy $Policy -Path $path -Kind $kind -Names $Names   # NOT @(...): the function returns its list whole (", @()"), a second @() nested it - "System.Object[]" in the preview and every list "changed" (owner 2026-11-03)
         $a = (@($before | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object) -join '|'); $b = (@($vals | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object) -join '|')
         if ($a -ne $b) { $plan.changes.Add([ordered]@{ field = (($path -replace '^conditions\.users\.', '') -creplace '([a-z])([A-Z])', '$1 $2').ToLowerInvariant(); before = $(if ($before.Count) { $before -join ', ' } else { '(none)' }); after = $(if ($vals.Count) { $vals -join ', ' } else { '(none)' }) }) }
         $plan.set[$path] = [ordered]@{ kind = $kind; values = @($vals) }
+    }
+    # 2.1.146: the NEW groups (the chosen prefix) this move adds to the policy - they must be there first (Get-EpsCaStageReady)
+    if ($Ctx.NewDir) {
+        $adds = @(@($plan.set['conditions.users.includeGroups'].values) | Where-Object { $_ -and $polGroups -notcontains "$_".ToLowerInvariant() })
+        if ($adds.Count) { $plan.needs = @(foreach ($k in @($Ctx.NewDir.Keys)) { $x1 = $Ctx.NewDir[$k]; if (@($adds | Where-Object { $_ -ieq "$($x1.Dynamic)" -or $_ -ieq "$($x1.Eps)" }).Count) { @{ DefinitionId = $k; Role = $(if ($k -like '*_Pilot') { 'pilot' } else { 'include' }); Type = $(if (@($adds | Where-Object { $_ -ieq "$($x1.Eps)" }).Count) { 'Assigned' } else { 'Dynamic' }); Name = $(if (@($adds | Where-Object { $_ -ieq "$($x1.Eps)" }).Count) { "$($x1.Eps)" } else { "$($x1.Dynamic)" }) } } }) }
     }
     if ($plan.stateAfter -ne $st) { $plan.changes.Insert(0, [ordered]@{ field = 'state'; before = (& $word $st); after = (& $word $plan.stateAfter) }) }
     if ($plan.displayNameAfter -cne $dn) { $plan.changes.Insert(0, [ordered]@{ field = 'name'; before = $dn; after = $plan.displayNameAfter }) }
@@ -790,11 +934,11 @@ function Get-EpsCaStagePlan {
         $want = (@(1..$n | ForEach-Object { $Catalog.pilotRule["Pilot$_"] }) -join ', ')
         $rule = @($Names.Values | Where-Object { $_.Kind -eq 'group' -and "$($_.Name)" -ieq $g } | ForEach-Object { "$($_.Detail)" })[0]
         $takes = 0; foreach ($i in 1..3) { if ($rule -and $rule -match [regex]::Escape($Catalog.pilotRule["Pilot$i"])) { $takes = $i } }
-        $plan.notes.Add($(if ($null -eq $rule) { "The pilot group $g is dynamic: v1 widens its rule to take $want on $($Catalog.pilotRule.attribute). With the move, the engine sets its rule as v1 does (CA-GROUPS)." }
+        $plan.notes.Add($(if ($null -eq $rule) { "The pilot group $g is dynamic: its rule must take $want on $($Catalog.pilotRule.attribute). The engine sets its rule with the move." }
             elseif ($takes -eq $n) { "The pilot group $g already takes $want." }
-            else { "The pilot group $g is dynamic and its rule takes $(if ($takes) { "up to $($Catalog.pilotRule["Pilot$takes"])" } else { 'no pilot value' }) now: v1 changes it to take $want on $($Catalog.pilotRule.attribute). With the move, the engine sets its rule as v1 does (CA-GROUPS)." }))
+            else { "The pilot group $g is dynamic and its rule takes $(if ($takes) { "up to $($Catalog.pilotRule["Pilot$takes"])" } else { 'no pilot value' }) now; it must take $want on $($Catalog.pilotRule.attribute). The engine sets its rule with the move." }))
     }
-    if ($Ctx.Method -eq 'Dynamic_Using_Tags' -and $To -eq 'Prod') { $plan.notes.Add('At Prod the engine pauses the dynamic pilot group''s rule, as v1 does (CA-GROUPS).') }
+    if ($Ctx.Method -eq 'Dynamic_Using_Tags' -and $To -eq 'Prod') { $plan.notes.Add('At Prod the engine pauses the dynamic pilot group''s rule.') }
     if ($Ctx.Method -like 'Manual_*' -and $To -like 'Pilot*') { $plan.notes.Add("The policy applies to the members of $(@($plan.set['conditions.users.includeGroups'].values)[0]): check the group has the right members.") }
     if (-not $plan.changes.Count) { return & $no "the policy is already as $To wants it" }
     $plan.ok = $true; $plan.changes = @($plan.changes); $plan.notes = @($plan.notes)
@@ -812,6 +956,9 @@ function Get-EpsCaStagePlanFromStore {
     $rv = $r.ReviewJson | ConvertFrom-Json -AsHashtable -Depth 20
     $plan = Get-EpsCaStagePlan -Policy ($r.BodyJson | ConvertFrom-Json -AsHashtable -Depth 20) -Review $rv -To $To -Ctx $ctx -Names $names
     $plan.expected = $rv.hash
+    # moving many policies: one that blocks or asks for a managed device is moved last (information for the page only)
+    $plan.late = [bool]@(@(Get-EpsCaV ($r.BodyJson | ConvertFrom-Json -AsHashtable -Depth 20) 'grantControls.builtInControls') | Where-Object { $_ -in 'block', 'compliantDevice', 'domainJoinedDevice' }).Count
+    $plan.ready = Get-EpsCaStageReady -ConnectionString $ConnectionString -Plan $plan   # 2.1.146: prefix, group type and the new groups it needs
     $plan
 }
 
@@ -1080,16 +1227,20 @@ function Get-EpsCaDeployPlan {
     param([Parameter(Mandatory)]$Template, [string]$Stage = 'Initial', $Ctx = @{}, $Catalog = (Get-EpsCaTemplateCatalog), [object[]]$Existing = @(), [switch]$VersionCopy, [hashtable]$GroupState = @{})
     $t = $Template; $rest = Get-EpsCaTemplateRest $t
     $plan = [ordered]@{ ok = $false; reason = $null; mode = $(if ($VersionCopy) { 'version' } else { 'deploy' }); templateId = "$($t.id)"; version = "$($t.version)"; stage = $Stage
-        displayName = $null; state = $null; body = $null; groups = @(); rows = @(); breakGlass = $null; notes = [System.Collections.Generic.List[string]]::new() }
+        displayName = $null; state = $null; body = $null; groups = @(); rows = @(); breakGlass = $null; notes = [System.Collections.Generic.List[string]]::new()
+        needs = @(Get-EpsCaTemplateNeeds -Template $t -Catalog $Catalog) }
+    # 2.1.146 (DESIGN §15.2b): a new policy gets the root before its name and only the new groups - v1's policy and groups stay as they are
+    $Ctx = Get-EpsCaNewContext $Ctx; $root = if ($Ctx.Strict) { "$($Ctx.NameRoot)" } else { '' }
     $no = { param($why) $plan.reason = $why; $plan.notes = @($plan.notes); $plan }
     if ($Stage -notin $script:EpsCaDeployStages) { return & $no "stage: $($script:EpsCaDeployStages -join ' or ') (a new policy starts off or report-only; move it on from there)" }
-    if ($t.incomplete) { return & $no "$($t.id) is incomplete in v1 ($(@($t.gaps) -join '; ')) - complete the template first" }
+    if ($t.incomplete) { return & $no "$($t.id) is incomplete ($(@($t.gaps) -join '; ')) - complete the template first" }
     if (-not $Ctx.Method) { return & $no 'the group-targeting method is not set (Settings > Conditional Access > CA.GroupTargetingMethod): the pilot and target groups cannot be named' }
-    $plan.displayName = if ($VersionCopy) { "$($t.id)-$($t.version)-$rest" } else { "$($t.id)-$Stage-$rest" }
+    $plan.displayName = if ($VersionCopy) { "$root$($t.id)-$($t.version)-$rest" } else { "$root$($t.id)-$Stage-$rest" }
     if ($VersionCopy) {
         if (@($Existing | Where-Object { "$($_.displayName)" -ieq $plan.displayName }).Count) { return & $no "$($plan.displayName) is already in the tenant - the version is being tested already" }
     } else {
-        $there = @($Existing | Where-Object { "$($_.templateId)" -eq "$($t.id)" -and -not $_.versionCopy } | ForEach-Object { "$($_.displayName)" })
+        # 2.1.146: only Entra Policy Suite's OWN policies count (adopted, or named with the root) - v1's policy with the number never blocks
+        $there = @($Existing | Where-Object { "$($_.templateId)" -eq "$($t.id)" -and -not $_.versionCopy -and $_.own -ne $false } | ForEach-Object { "$($_.displayName)" })
         if ($there.Count) { return & $no "$($t.id) is already in the tenant ($($there -join ', ')) - a template is deployed once; a newer version is tested NEXT TO it (Test a new version, on its policy page)" }
         if (@($Existing | Where-Object { "$($_.displayName)" -ieq $plan.displayName }).Count) { return & $no "a policy named $($plan.displayName) is already in the tenant" }
     }
@@ -1101,14 +1252,18 @@ function Get-EpsCaDeployPlan {
         if ($v -is [System.Collections.IDictionary]) { $o = [ordered]@{}; foreach ($k in @($v.Keys)) { $o["$k"] = & $walk $v[$k] $(if ($path) { "$path.$k" } else { "$k" }) }; return $o }
         if ($v -is [System.Collections.IList]) {
             $l = [System.Collections.Generic.List[object]]::new()
-            foreach ($i in $v) { foreach ($x in @(& $walk $i $path)) { $l.Add($x) } }
+            # 2.1.135 (a customer install 2026-12-14, 111 deploys refused): never @(...) around the walk's wrapped list - with two or more names
+            # (two or more break-glass accounts) the list stayed ONE item and excludeUsers became one "a b c" string
+            foreach ($i in $v) { foreach ($x in (& $walk $i $path)) { $l.Add($x) } }
             return , @($l)
         }
         if ($v -is [string] -and $v -match '^\{.+\}$') {
             $names = [System.Collections.Generic.List[string]]::new()
             foreach ($s in (Resolve-EpsCaTemplateSlots -Item $v -Template $t -Stage 'Pilot1' -Ctx $Ctx -Catalog $Catalog)) {
                 $s = @($s)
-                if ($s.Count -ne 1 -or "$($s[0])" -match '\((not resolvable|unknown target group|no break-glass account)') { if (-not $script:EpsCaDeployBad) { $script:EpsCaDeployBad = "$path cannot be named exactly: $(@($s) -join ' or ')" }; continue }
+                # 2.1.135 D9: more than one name only from the definition directory (the method is set) - a NEW policy gets the first, the
+                # chosen type's group (Get-EpsCaDirectoryNames)
+                if ($s.Count -lt 1 -or ($s.Count -gt 1 -and -not $Ctx.Dir) -or "$($s[0])" -match '\((not resolvable|unknown target group|no break-glass account)') { if (-not $script:EpsCaDeployBad) { $script:EpsCaDeployBad = "$path cannot be named exactly: $(@($s) -join ' or ')" }; continue }
                 $names.Add("$($s[0])")
             }
             if ($names.Count -eq 1) { return "$($names[0])" }
@@ -1134,22 +1289,26 @@ function Get-EpsCaDeployPlan {
     foreach ($use in 'include', 'exclude') {
         foreach ($n in (Get-EpsCaList $body "conditions.users.$($use)Groups")) {
             $f = if ($GroupState.ContainsKey($n)) { $GroupState[$n] } else { $null }
-            $gs.Add([ordered]@{ name = $n; use = $use; inTenant = $(if ($f -eq $true) { 'yes' } elseif ($f -eq $false) { 'missing' } else { 'unknown' }) })
+            $gs.Add([ordered]@{ name = $n; use = $use; definitionId = $(if ($Ctx.Strict) { @($plan.needs | Where-Object { $xd = $Ctx.Dir[$_.DefinitionId]; $xd -and ($xd.Dynamic -ieq $n -or $xd.Eps -ieq $n) } | ForEach-Object { $_.DefinitionId })[0] }); inTenant = $(if ($f -is [string]) { 'check' } elseif ($f -eq $true) { 'yes' } elseif ($f -eq $false) { 'missing' } else { 'unknown' }) })
         }
     }
     $plan.groups = @($gs)
     $miss = @($gs | Where-Object { $_.inTenant -eq 'missing' })
-    if ($miss.Count) { $plan.notes.Add("$($miss.Count) group(s) are not in the tenant: they are created first, as v1's Initial_Setup does ($(@($miss | ForEach-Object name) -join ', ')).") }
-    if (@($gs | Where-Object { $_.inTenant -eq 'unknown' }).Count) { $plan.notes.Add('Some groups were not read yet (Conditional Access > Groups > Create groups > Read the groups): the engine reads them before it deploys and creates any that are missing.') }
+    $twice = @($gs | Where-Object { $_.inTenant -eq 'check' })   # GROUP-SAME-NAME-1: the engine refuses the deploy until one is left
+    if ($twice.Count) { $plan.notes.Add("Several groups have the same name: $(@($twice | ForEach-Object { $_.name } | Select-Object -Unique) -join ', '). Keep one, delete the others in Microsoft Entra, then read the groups again - until then this policy is not deployed.") }
+    if ($miss.Count) { $plan.notes.Add("$($miss.Count) group(s) are not in the tenant: create them first ($(@($miss | ForEach-Object name) -join ', ')).") }
+    if (-not $Ctx.Strict -and @($gs | Where-Object { $_.inTenant -eq 'unknown' }).Count) { $plan.notes.Add('Some groups were not read yet (Conditional Access > Groups > Read the groups): the engine reads them before it deploys.') }
     # the break-glass check, by NAME (the engine checks it again by id on the result)
-    $bgNames = @(Get-EpsCaRoleGroupNames -Role $Catalog.breakGlassGroupRole -Ctx $Ctx -Catalog $Catalog | ForEach-Object { "$_".ToLowerInvariant() })
+    $bgNames = @((Get-EpsCaRoleGroupNames -Role $Catalog.breakGlassGroupRole -Ctx $Ctx -Catalog $Catalog) | ForEach-Object { "$_".ToLowerInvariant() })
     $acc = @($Ctx.BreakGlass.Accounts | Where-Object { $_ } | ForEach-Object { "$($_.Upn)".ToLowerInvariant() })
-    $xg = @(Get-EpsCaList $body 'conditions.users.excludeGroups' | ForEach-Object { "$_".ToLowerInvariant() }); $xu = @(Get-EpsCaList $body 'conditions.users.excludeUsers' | ForEach-Object { "$_".ToLowerInvariant() })
+    # 2.1.135 (a customer install, every template deploy refused): Get-EpsCaList returns its list WRAPPED - piped straight on it is ONE item,
+    # "$_" joined the names with spaces and no exclusion ever matched; it is evaluated in parentheses first
+    $xg = @((Get-EpsCaList $body 'conditions.users.excludeGroups') | ForEach-Object { "$_".ToLowerInvariant() }); $xu = @((Get-EpsCaList $body 'conditions.users.excludeUsers') | ForEach-Object { "$_".ToLowerInvariant() })
     $bgOk = [bool]$t.breakGlassPolicy -or @($xg | Where-Object { $bgNames -contains $_ }).Count -or ($acc.Count -and -not @($acc | Where-Object { $xu -notcontains $_ }).Count)
     $plan.breakGlass = [ordered]@{ ok = [bool]$bgOk; exempt = [bool]$t.breakGlassPolicy; text = $(if ($t.breakGlassPolicy) { 'a break-glass template - the engine checks the result before it writes: it may target only the break-glass accounts and groups' } elseif ($bgOk) { 'excludes the break-glass group / accounts' } else { 'does NOT exclude the break-glass group or accounts - a lock-out risk' }) }
     if (-not $bgOk) { return & $no "the break-glass check refuses it: the new policy $($plan.breakGlass.text)" }
     $plan.rows = @(Compare-EpsCaCanonical -Before ([ordered]@{}) -After (ConvertTo-EpsCaCanonical $body) | ForEach-Object { [ordered]@{ path = $_.path; value = $_.after } })
-    $plan.notes.Add($(if ($Stage -eq 'Initial') { 'It is created OFF (v1''s Initial_Setup): nobody is affected until you move it to Pilot1.' } else { 'It is created report-only for the pilot group (Pilot1): evaluated and logged, nothing enforced.' }))
+    $plan.notes.Add($(if ($Stage -eq 'Initial') { 'It is created OFF: nobody is affected until you move it to Pilot1.' } else { 'It is created report-only for the pilot group (Pilot1): evaluated and logged, nothing enforced.' }))
     if ($VersionCopy) { $plan.notes.Add('The policy it replaces is NOT touched. Promote turns this one on in Prod and the old one off; Roll back undoes that.') }
     $plan.ok = $true; $plan.notes = @($plan.notes)
     $plan
@@ -1193,6 +1352,7 @@ function Get-EpsCaPairPlan {
     $no = { param($why) $plan.reason = $why; $plan.changes = @($plan.changes); $plan.notes = @($plan.notes); $plan }
     if (-not $t) { return & $no "$($Pair.TemplateId) is not in the template library" }
     $ver = { param($v) if ("$v" -match '^v\d+(\.\d+)*$') { "$v" } else { 'v1.0' } }
+    $px = { param($p) (Split-EpsCaPolicyName "$(Get-EpsCaV $p 'displayName')").Prefix }   # 2.1.146: each policy keeps its own root (or none)
     $oldVer = & $ver (& $nv $Pair.OldVersion); $newVer = & $ver $Pair.NewVersion
     $word = { param($s) if ($script:EpsCaStateWord[$s]) { $script:EpsCaStateWord[$s] } else { "$s" } }
     $add = { param($who, $f, $b, $a) if ("$b" -cne "$a") { $plan.changes.Add([ordered]@{ policy = $who; field = $f; before = $b; after = $a }) } }
@@ -1200,9 +1360,9 @@ function Get-EpsCaPairPlan {
         'Promote' {
             if ($st -notin 'Testing', 'RolledBack') { return & $no "the pair is $st - only a version under test (or rolled back) is promoted" }
             if (-not $NewStagePlan -or -not $NewStagePlan.ok) { return & $no "the new version cannot move to Prod: $(if ($NewStagePlan) { $NewStagePlan.reason } else { 'no plan' })" }
-            $plan.new = [ordered]@{ id = "$($Pair.NewPolicyId)"; displayNameBefore = "$(Get-EpsCaV $New 'displayName')"; displayNameAfter = "$($t.id)-Prod-$rest"; stateBefore = "$(Get-EpsCaV $New 'state')"; stateAfter = $NewStagePlan.stateAfter; set = $NewStagePlan.set }
-            $plan.old = [ordered]@{ id = "$($Pair.OldPolicyId)"; displayNameBefore = "$(Get-EpsCaV $Old 'displayName')"; displayNameAfter = "$($t.id)-$oldVer-$rest"; stateBefore = "$(Get-EpsCaV $Old 'state')"; stateAfter = 'disabled'
-                           patch = [ordered]@{ displayName = "$($t.id)-$oldVer-$rest"; state = 'disabled' } }
+            $plan.new = [ordered]@{ id = "$($Pair.NewPolicyId)"; displayNameBefore = "$(Get-EpsCaV $New 'displayName')"; displayNameAfter = "$(& $px $New)$($t.id)-Prod-$rest"; stateBefore = "$(Get-EpsCaV $New 'state')"; stateAfter = $NewStagePlan.stateAfter; set = $NewStagePlan.set }
+            $plan.old = [ordered]@{ id = "$($Pair.OldPolicyId)"; displayNameBefore = "$(Get-EpsCaV $Old 'displayName')"; displayNameAfter = "$(& $px $Old)$($t.id)-$oldVer-$rest"; stateBefore = "$(Get-EpsCaV $Old 'state')"; stateAfter = 'disabled'
+                           patch = [ordered]@{ displayName = "$(& $px $Old)$($t.id)-$oldVer-$rest"; state = 'disabled' } }
             & $add 'new' 'name' $plan.new.displayNameBefore $plan.new.displayNameAfter; & $add 'new' 'state' (& $word $plan.new.stateBefore) (& $word $plan.new.stateAfter)
             foreach ($c in @($NewStagePlan.changes | Where-Object { $_.field -notin 'name', 'state' })) { & $add 'new' $c.field $c.before $c.after }
             & $add 'old' 'name' $plan.old.displayNameBefore $plan.old.displayNameAfter; & $add 'old' 'state' (& $word $plan.old.stateBefore) 'off'
@@ -1216,8 +1376,8 @@ function Get-EpsCaPairPlan {
             $op = [ordered]@{ displayName = "$($ob.displayName)"; state = "$($ob.state)" }
             if ($ob.users) { $op.conditions = [ordered]@{ users = $ob.users } }
             $plan.old = [ordered]@{ id = "$($Pair.OldPolicyId)"; displayNameBefore = "$(Get-EpsCaV $Old 'displayName')"; displayNameAfter = $op.displayName; stateBefore = "$(Get-EpsCaV $Old 'state')"; stateAfter = $op.state; patch = $op }
-            $plan.new = [ordered]@{ id = "$($Pair.NewPolicyId)"; displayNameBefore = "$(Get-EpsCaV $New 'displayName')"; displayNameAfter = "$($t.id)-$newVer-$rest"; stateBefore = "$(Get-EpsCaV $New 'state')"; stateAfter = 'disabled'
-                           patch = [ordered]@{ displayName = "$($t.id)-$newVer-$rest"; state = 'disabled' } }
+            $plan.new = [ordered]@{ id = "$($Pair.NewPolicyId)"; displayNameBefore = "$(Get-EpsCaV $New 'displayName')"; displayNameAfter = "$(& $px $New)$($t.id)-$newVer-$rest"; stateBefore = "$(Get-EpsCaV $New 'state')"; stateAfter = 'disabled'
+                           patch = [ordered]@{ displayName = "$(& $px $New)$($t.id)-$newVer-$rest"; state = 'disabled' } }
             & $add 'old' 'name' $plan.old.displayNameBefore $plan.old.displayNameAfter; & $add 'old' 'state' (& $word $plan.old.stateBefore) (& $word $plan.old.stateAfter)
             & $add 'old' 'users' 'as now' 'as before the promote'
             & $add 'new' 'name' $plan.new.displayNameBefore $plan.new.displayNameAfter; & $add 'new' 'state' (& $word $plan.new.stateBefore) 'off'
@@ -1242,10 +1402,70 @@ function Get-EpsCaVersionPair {
 }
 
 function Get-EpsCaExistingPolicies {
-    # the tenant's policies as the engine last read them: @{ id; displayName; templateId; versionCopy }
+    # the tenant's policies as the engine last read them: @{ id; displayName; templateId; versionCopy; own } - own (2.1.146) = Entra Policy
+    # Suite's: adopted (its stored id), or named with the root
     param([Parameter(Mandatory)][string]$ConnectionString)
-    @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT PolicyId, DisplayName, JSON_VALUE(ReviewJson, '$.templateId') AS TemplateId, JSON_VALUE(ReviewJson, '$.versionCopy') AS VersionCopy FROM eps.CaPolicy" | ForEach-Object {
-        @{ id = "$($_.PolicyId)"; displayName = "$($_.DisplayName)"; templateId = $(if ($_.TemplateId -is [DBNull]) { $null } else { "$($_.TemplateId)" }); versionCopy = $(if ($_.VersionCopy -is [DBNull]) { $null } else { "$($_.VersionCopy)" }) } })
+    Use-EpsCaNameRoot -ConnectionString $ConnectionString
+    @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT p.PolicyId, p.DisplayName, JSON_VALUE(p.ReviewJson, '$.templateId') AS TemplateId, JSON_VALUE(p.ReviewJson, '$.versionCopy') AS VersionCopy, a.Status AS Adoption FROM eps.CaPolicy p LEFT JOIN eps.CaAdoption a ON a.PolicyId = p.PolicyId" | ForEach-Object {
+        @{ id = "$($_.PolicyId)"; displayName = "$($_.DisplayName)"; own = ("$($_.Adoption)" -eq 'Adopted' -or [bool](Split-EpsCaPolicyName "$($_.DisplayName)").Prefix); templateId = $(if ($_.TemplateId -is [DBNull]) { $null } else { "$($_.TemplateId)" }); versionCopy = $(if ($_.VersionCopy -is [DBNull]) { $null } else { "$($_.VersionCopy)" }) } })
+}
+
+function Get-EpsGroupRuleUnmatchedValues {
+    <# PURE (2.1.135, the 2.1.133 review low / owner decision e8f81315): the tag values a dynamic group's rule looks for that NO current
+       tag value matches - -Values = what the tagging writes now (the enabled user rules' AD and cloud values). Reads the rule's
+       extensionAttribute tests: -eq / -in (exact, case-insensitive), -startsWith, -contains, -match; -ne / -notIn are left out.
+       -> the values that match nothing (empty = every value is written by some rule, or the rule tests no tag value) #>
+    param([string]$Rule, [string[]]$Values = @())
+    $vals = @($Values | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() })
+    $out = [System.Collections.Generic.List[string]]::new()
+    foreach ($m in [regex]::Matches("$Rule", '(?i)user\.extensionAttribute\d{1,2}\s+-(eq|in|startsWith|contains|match)\s+(\[[^\]]*\]|"[^"]*")')) {
+        $op = $m.Groups[1].Value.ToLowerInvariant()
+        $lits = @([regex]::Matches($m.Groups[2].Value, '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value } | Where-Object { $_ })
+        foreach ($l in $lits) {
+            $hit = switch ($op) {
+                'startswith' { [bool]@($vals | Where-Object { $_.StartsWith($l, [StringComparison]::OrdinalIgnoreCase) }).Count }
+                'contains' { [bool]@($vals | Where-Object { $_.IndexOf($l, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count }
+                'match' { $rx = try { [regex]::new($l, 'IgnoreCase') } catch { $null }; if ($rx) { [bool]@($vals | Where-Object { $rx.IsMatch($_) }).Count } else { $true } }
+                default { [bool]@($vals | Where-Object { [string]::Equals($_, $l, [StringComparison]::OrdinalIgnoreCase) }).Count }
+            }
+            if (-not $hit -and -not $out.Contains($l)) { $out.Add($l) }
+        }
+    }
+    @($out)
+}
+
+function Add-EpsCaDeployTagValueNotes {
+    <# SQL READ (the web app's deploy preview, 2.1.135): a dynamic group the deploy would CREATE (missing or not read yet) whose rule looks
+       for a tag value no current tagging rule writes is said in the preview - it would start with nobody in it. Nothing is refused
+       or changed (the rule is v1's; the correction is a separate, approved step). No user rule at all = not known, nothing said. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Plan, [string]$TemplateId)
+    if (-not $Plan -or -not $Plan.ok -or -not @($Plan.groups).Count) { return }
+    try {
+        $vals = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT TagValueAD AS V FROM eps.UserTagRule WHERE Enabled = 1 AND TagValueAD IS NOT NULL UNION SELECT TagValueCloud FROM eps.UserTagRule WHERE Enabled = 1 AND TagValueCloud IS NOT NULL' | ForEach-Object { "$($_.V)" } | Where-Object { $_ })
+        if (-not $vals.Count) { return }
+        $mg = Get-EpsManagedGroups -ConnectionString $ConnectionString -Templates @("$TemplateId" | Where-Object { $_ })
+        $warn = [System.Collections.Generic.List[object]]::new()
+        foreach ($g in @($Plan.groups | Where-Object { $_.inTenant -in 'missing', 'unknown' })) {
+            $def = $mg.Groups["$($g.name)"]
+            if (-not $def -or "$($def.assignment)" -ne 'Dynamic' -or -not "$($def.rule)") { continue }
+            $un = @(Get-EpsGroupRuleUnmatchedValues -Rule "$($def.rule)" -Values $vals)
+            if ($un.Count) { $warn.Add([ordered]@{ group = "$($g.name)"; values = $un }) }
+        }
+        if (-not $warn.Count) { return }
+        $Plan.tagWarnings = @($warn)
+        $Plan.notes = @(@($Plan.notes) + @($warn | ForEach-Object { "Warning: the dynamic group $($_.group) would be created with a rule that looks for $(@($_.values | ForEach-Object { "'$_'" }) -join ', ') - no tagging rule writes that value now, so the group starts with nobody in it and the policy reaches nobody through it. Check the tag values on Tagging > Rules first." }))
+    } catch { }
+}
+
+function Add-EpsCaDeployReady {
+    # SQL READ (the web app's deploy preview, 2.1.146): plan.ready = the three things first and what the policy needs (Get-EpsDeployReady);
+    # each group of the plan shows the same state
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Plan, [string]$TemplateId)
+    $Plan.ready = Get-EpsDeployReady -ConnectionString $ConnectionString -Module 'CA' -Needs @($Plan.needs) -Templates @($TemplateId)
+    foreach ($g in @($Plan.groups | Where-Object { $_.definitionId })) {
+        $x = @($Plan.ready.Groups | Where-Object { $_.DefinitionId -eq $g.definitionId })[0]
+        if ($x) { $g.inTenant = switch ($x.State) { 'ready' { 'yes' } 'missing' { 'missing' } 'wrong' { 'check' } default { 'unknown' } } }
+    }
 }
 
 function Get-EpsCaDeployPlanFromStore {
@@ -1256,7 +1476,7 @@ function Get-EpsCaDeployPlanFromStore {
     $cat = Get-EpsCaTemplateCatalog
     $names = Get-EpsCaNameMap -ConnectionString $ConnectionString
     $ctx = Get-EpsCaContext -ConnectionString $ConnectionString -Names $names -NoGraph
-    $gs = @{}; foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Name, Found FROM eps.ManagedGroup')) { $gs["$($r.Name)"] = $(if ($r.Found -is [DBNull]) { $null } else { [bool]$r.Found }) }
+    $gs = @{}; foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Name, Found, Error FROM eps.ManagedGroup')) { $gs["$($r.Name)"] = $(if ("$($r.Error)" -match '^\d+ groups have this name') { 'several' } elseif ($r.Found -is [DBNull]) { $null } else { [bool]$r.Found }) }
     # a group the engine resolved for a policy it read is in the tenant
     foreach ($k in $names.Keys) { $n = $names[$k]; if ($n.Kind -eq 'group' -and $n.Name -and -not $gs.ContainsKey($n.Name)) { $gs["$($n.Name)"] = $true } }
     if ($VersionOf) {
@@ -1270,11 +1490,16 @@ function Get-EpsCaDeployPlanFromStore {
         if ($open -and "$($open.Status)" -in 'Testing', 'RolledBack') { return [ordered]@{ ok = $false; reason = "a version is already being tested next to this policy ($($open.NewVersion)) - promote it, or roll it back"; mode = 'version'; versionInfo = $vi; groups = @(); rows = @(); notes = @() } }
         $plan = Get-EpsCaDeployPlan -Template $t -Stage $Stage -Ctx $ctx -Catalog $cat -Existing (Get-EpsCaExistingPolicies -ConnectionString $ConnectionString) -VersionCopy -GroupState $gs
         $plan.versionInfo = $vi; $plan.versionOf = $VersionOf; $plan.expected = $rv.hash
+        Add-EpsCaDeployReady -ConnectionString $ConnectionString -Plan $plan -TemplateId "$($t.id)"
+        Add-EpsCaDeployTagValueNotes -ConnectionString $ConnectionString -Plan $plan -TemplateId "$($t.id)"   # 2.1.135: a group it creates that matches no tag value
         return $plan
     }
     $t = $cat.ById["$TemplateId".ToUpperInvariant()]
     if (-not $t) { return $null }
-    Get-EpsCaDeployPlan -Template $t -Stage $Stage -Ctx $ctx -Catalog $cat -Existing (Get-EpsCaExistingPolicies -ConnectionString $ConnectionString) -GroupState $gs
+    $plan = Get-EpsCaDeployPlan -Template $t -Stage $Stage -Ctx $ctx -Catalog $cat -Existing (Get-EpsCaExistingPolicies -ConnectionString $ConnectionString) -GroupState $gs
+    Add-EpsCaDeployReady -ConnectionString $ConnectionString -Plan $plan -TemplateId "$($t.id)"
+    Add-EpsCaDeployTagValueNotes -ConnectionString $ConnectionString -Plan $plan -TemplateId "$($t.id)"   # 2.1.135: a group it creates that matches no tag value
+    $plan
 }
 
 function Get-EpsCaPairPlanFromStore {
@@ -1293,6 +1518,7 @@ function Get-EpsCaPairPlanFromStore {
         $sp = Get-EpsCaPromoteStagePlan -New $n.Body -NewReview $n.Review -TemplateId "$($pair.TemplateId)" -Ctx $ctx -Names $names
     }
     $plan = Get-EpsCaPairPlan -Action $Action -Pair $pair -Old $(if ($o) { $o.Body }) -New $n.Body -NewStagePlan $sp
+    if ($Action -eq 'Promote') { $plan.ready = Get-EpsCaStageReady -ConnectionString $ConnectionString -Plan $sp }   # 2.1.146
     $plan.expectedOld = $(if ($o) { $o.Review.hash }); $plan.expectedNew = $n.Review.hash; $plan.pairId = "$($pair.PairId)"
     $plan
 }
@@ -1305,7 +1531,7 @@ function Get-EpsCaPromoteStagePlan {
     if (-not $t) { return [ordered]@{ ok = $false; reason = "$TemplateId is not in the library" } }
     $as = ConvertTo-Json -InputObject $New -Depth 30 -Compress | ConvertFrom-Json -AsHashtable -Depth 30
     $from = "$($NewReview.stage)"; if ($from -notin $script:EpsCaStageOrder) { $from = 'Pilot1' }
-    $as.displayName = "$TemplateId-$from-$(Get-EpsCaTemplateRest $t)"
+    $as.displayName = "$((Split-EpsCaPolicyName "$(Get-EpsCaV $New 'displayName')").Prefix)$TemplateId-$from-$(Get-EpsCaTemplateRest $t)"
     $rv = @{}; foreach ($k in @($NewReview.Keys)) { $rv["$k"] = $NewReview[$k] }; $rv.stage = $from
     Get-EpsCaStagePlan -Policy $as -Review $rv -To 'Prod' -Ctx $Ctx -Names $Names -Catalog $Catalog
 }
@@ -1420,7 +1646,7 @@ function Get-EpsCaPolicyDetail {
     if ($body) {
         foreach ($path in $script:EpsCaComparePaths.Keys) { $kind = $script:EpsCaComparePaths[$path]; if ($kind -notin 'user', 'group', 'role', 'location') { continue }
             foreach ($v in (Get-EpsCaList $body $path)) { $n = $names["$kind|$("$v".ToLowerInvariant())"]; if ($n) { $used[$v] = $(if ($kind -eq 'user' -and $n.Detail) { $n.Detail } else { $n.Name }) } } }
-        foreach ($v in @(Get-EpsCaList $body 'conditions.applications.includeApplications') + @(Get-EpsCaList $body 'conditions.applications.excludeApplications')) { $n = $names["application|$("$v".ToLowerInvariant())"]; if ($n) { $used[$v] = $n.Name } }
+        foreach ($v in @((Get-EpsCaList $body 'conditions.applications.includeApplications')) + @((Get-EpsCaList $body 'conditions.applications.excludeApplications'))) { $n = $names["application|$("$v".ToLowerInvariant())"]; if ($n) { $used[$v] = $n.Name } }
     }
     # CA-LIFECYCLE: the stage moves made from here (newest first)
     $mv = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ p = $PolicyId } -Query 'SELECT TOP 50 MoveId, DisplayName, FromStage, ToStage, Result, ResultText, RequestedBy, Reason, MovedAtUtc FROM eps.CaStageMove WHERE PolicyId = @p ORDER BY MovedAtUtc DESC')
@@ -1486,8 +1712,15 @@ COMMIT;
 function Resolve-EpsCaDirectoryNames {
     # every id the policies name -> its name, by GET only, with the rights the engine already has; what it cannot read
     # is said in -Notes and stays an id (never a guess). Returns "kind|id" -> @{ Kind; Name; Detail }.
-    param([object[]]$Policies = @(), [System.Collections.Generic.List[string]]$Notes)
+    # -ReuseSeconds (2.1.138 SWITCH-SPEED-1): the lists that are the same for every policy (the directory roles, the named locations) may be
+    # that old - a batch of switches reads them once. Names for people to read only; 0 (every other caller) = read now
+    param([object[]]$Policies = @(), [System.Collections.Generic.List[string]]$Notes, [int]$ReuseSeconds = 0)
     $note = { param($m) if ($null -ne $Notes) { $Notes.Add($m) } }
+    $same = { param($path, $read)
+        if ($null -eq $script:EpsCaSameNames) { $script:EpsCaSameNames = @{} }
+        $c = $script:EpsCaSameNames[$path]
+        if ($ReuseSeconds -gt 0 -and $c -and ([datetime]::UtcNow - $c.At).TotalSeconds -lt $ReuseSeconds) { return $c.Rows }
+        $rows = @(& $read); if ($ReuseSeconds -gt 0) { $script:EpsCaSameNames[$path] = @{ At = [datetime]::UtcNow; Rows = $rows } }; $rows }
     $ids = @{ user = [System.Collections.Generic.HashSet[string]]::new(); group = [System.Collections.Generic.HashSet[string]]::new(); application = [System.Collections.Generic.HashSet[string]]::new(); servicePrincipal = [System.Collections.Generic.HashSet[string]]::new() }
     $add = { param($kind, $vals) foreach ($v in @($vals)) { if ("$v" -match $script:EpsCaGuidRx) { [void]$ids[$kind].Add("$v".ToLowerInvariant()) } } }
     foreach ($p in @($Policies)) {
@@ -1504,9 +1737,9 @@ function Resolve-EpsCaDirectoryNames {
     catch { & $note "group names could not be read: $($_.Exception.Message)" }
     try { foreach ($c in (& $chunks $ids.user)) { foreach ($u in @(Invoke-EpsGraph -Path "v1.0/users?`$filter=id in ($((@($c) | ForEach-Object { "'$_'" }) -join ','))&`$select=id,displayName,userPrincipalName" -All)) { & $put 'user' $u.id $u.displayName $u.userPrincipalName } } }
     catch { & $note "user names could not be read: $($_.Exception.Message)" }
-    try { foreach ($r in @(Invoke-EpsGraph -Path 'v1.0/roleManagement/directory/roleDefinitions?$select=id,displayName,templateId' -All)) { & $put 'role' $r.id $r.displayName $null; if ($r.templateId) { & $put 'role' $r.templateId $r.displayName $null } } }
+    try { foreach ($r in @(& $same 'roles' { Invoke-EpsGraph -Path 'v1.0/roleManagement/directory/roleDefinitions?$select=id,displayName,templateId' -All })) { & $put 'role' $r.id $r.displayName $null; if ($r.templateId) { & $put 'role' $r.templateId $r.displayName $null } } }
     catch { & $note "role names could not be read: $($_.Exception.Message)" }
-    try { foreach ($l in @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All)) { & $put 'location' $l.id $l.displayName $(if ($l.'@odata.type') { ($l.'@odata.type' -replace '^#microsoft\.graph\.', '') }) } }
+    try { foreach ($l in @(& $same 'locations' { Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All })) { & $put 'location' $l.id $l.displayName $(if ($l.'@odata.type') { ($l.'@odata.type' -replace '^#microsoft\.graph\.', '') }) } }
     catch { & $note "named location names could not be read: $($_.Exception.Message)" }
     # application names: Application.Read.All, read only (owner 2026-11-01: "Grant Application.Read.All"). An install that
     # does not have it (yet) is refused: the ids stay, and the documentation says why (the 'note|application' entry)
@@ -1524,6 +1757,16 @@ function Get-EpsCaStoredContext {
     # location names. Returns @{ Method; TargetGroups; AuthStrength; NamedLocation; Accounts (Upn; Method; Id) }.
     param([Parameter(Mandatory)][string]$ConnectionString)
     $set = { param($n) "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $n -Default '')".Trim() }
+    # 2.1.146 (DESIGN §15.2b): the root new policies get, whether a person chose the names, and the new group names (Get-EpsCaNewContext)
+    $nr = Get-EpsNameRoot -ConnectionString $ConnectionString
+    $nd = try { Get-EpsCaNewGroupDir -ConnectionString $ConnectionString } catch { $null }
+    $script:EpsCaNewPilotDir = if ($nr.Chosen) { $nd } else { $null }; $script:EpsCaNewPilotRoot = $nr.Root   # Get-EpsCaBreakGlassPilotIds
+    # the groups under an earlier root that are in the tenant (Select-EpsCaContext) - read only when there is an earlier root
+    $have = $null
+    if ($nr.Chosen -and @($script:EpsCaNameRoots | Where-Object { $_ -ine $nr.Root }).Count) {
+        $have = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        try { foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT DisplayName AS GroupName FROM eps.TgtGroupSnap WHERE PackageId = N'CA' UNION SELECT Name FROM eps.ManagedGroup WHERE Found = 1")) { if ("$($r.GroupName)") { [void]$have.Add("$($r.GroupName)") } } } catch { $have = $null }
+    }
     $tg = @{}
     # 2.1.133 (review A LOW): v1's OLD sample config names two roles Users_Non_Managed_*; they are the library's Users_NonManaged_*
     # (ConvertTo-EpsTargetGroupRole) - an old-name row fills its slot only when no row of the new name does (the new name wins)
@@ -1534,7 +1777,12 @@ function Get-EpsCaStoredContext {
     }
     $acc = @(foreach ($a in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT UserPrincipalName, AuthenticationMethod, ObjectId FROM eps.BreakGlassAccount WHERE Enabled = 1 AND Directory = 'Entra'")) {
         @{ Upn = ([string]$a.UserPrincipalName).ToLowerInvariant(); Method = $(if ($a.AuthenticationMethod -is [DBNull]) { '' } else { [string]$a.AuthenticationMethod }); Id = $(if ($a.ObjectId -and $a.ObjectId -isnot [DBNull]) { "$($a.ObjectId)" }) } })
-    @{ Method = (ConvertTo-EpsCaTargetingMethod (& $set 'CA.GroupTargetingMethod')); TargetGroups = $tg; Accounts = $acc
+    # 2.1.135 D9 (DESIGN §15.2): the ONE group setting (CA.GroupType) and the definition directory the templates name groups through
+    # (EPS-GroupManage.ps1; without it - a caller that does not load it - the v1 names as before)
+    $gt = if (Get-Command ConvertTo-EpsGroupType -ErrorAction SilentlyContinue) { ConvertTo-EpsGroupType (& $set 'CA.GroupType') } else { '' }
+    $method = if (Get-Command Get-EpsGroupMethodFor -ErrorAction SilentlyContinue) { Get-EpsGroupMethodFor -Method (& $set 'CA.GroupTargetingMethod') -GroupType $gt } else { ConvertTo-EpsCaTargetingMethod (& $set 'CA.GroupTargetingMethod') }
+    $dir = if ($method -eq 'Dynamic_Using_Tags' -and (Get-Command Get-EpsCaGroupDir -ErrorAction SilentlyContinue)) { try { Get-EpsCaGroupDir -ConnectionString $ConnectionString -GroupType $gt -TargetGroups $tg } catch { $null } } else { $null }
+    @{ Method = $method; GroupType = $gt; Dir = $dir; NewDir = $nd; HaveNames = $have; NameRoot = $nr.Root; NamesChosen = $nr.Chosen; TargetGroups = $tg; Accounts = $acc
        AuthStrength = @{ FIDO = (& $set 'CA.AuthStrengthFidoName'); WHfB = (& $set 'CA.AuthStrengthWhfbName') }; NamedLocation = @{ DeniedCountries = (& $set 'CA.DeniedCountriesLocationName') } }
 }
 
@@ -1722,7 +1970,7 @@ function Set-EpsBreakGlassFillState {
     }
     $at = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     foreach ($k in $Results.Keys) { $cur[$k] = @{ s = "$($Results[$k])"; at = $at } }
-    $keep = [ordered]@{}; foreach ($k in @($cur.Keys | Sort-Object { "$($cur[$_].at)" } -Descending | Select-Object -First 60)) { $keep[$k] = $cur[$k] }
+    $keep = [ordered]@{}; foreach ($k in @($cur.Keys | Sort-Object { $w = $cur[$_].at; if ($w -is [datetime]) { $w.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } else { "$w" } } -Descending | Select-Object -First 60)) { $keep[$k] = $cur[$k] }
     [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsBreakGlassFillStateName; v = (ConvertTo-Json -InputObject $keep -Compress -Depth 3) } -Query @"
 MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT @n AS Name) AS s ON t.Name = s.Name
 WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME()
@@ -1754,6 +2002,49 @@ function Get-EpsBreakGlassFillView {
     @{ States = $st; JobOff = $off; JobOffWhere = $where; SettingLabel = $label; SettingGroup = $group; MasterLabel = $master }
 }
 
+# ---- 2.1.147 BG-GONE-1: does each account on the break-glass list still work in Entra? The engine checks and stores the answer
+# (Invoke-EpsBreakGlassAliveCheck, EPS-TamperMonitor.ps1); the break-glass list reads it here
+$script:EpsBreakGlassGoneAttribute = 'breakGlassGone'
+$script:EpsBreakGlassAliveStateName = 'breakglass.alive'
+function Get-EpsBreakGlassAliveState {
+    # SQL READ (engine and web). -> @{ <upn-key> = @{ s; at; since } }. A read that fails = nothing known
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $out = @{}
+    try {
+        $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsBreakGlassAliveStateName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n'
+        if ($v -and $v -isnot [DBNull]) { $o = ConvertFrom-Json -InputObject "$v" -AsHashtable; foreach ($k in @($o.Keys)) { $out[$k] = $o[$k] } }
+    } catch { $out = @{} }
+    $out
+}
+function ConvertTo-EpsBreakGlassAliveView {
+    # PURE. One stored answer -> @{ Level = good | bad | unknown; Text; AtUtc; SinceUtc } for the list. Older than 2.5 hours = not known any
+    # more (no check runs; with the two 15-minute jobs off it rides on the hourly ones). The times are fields (BRAND-2.10: the page shows them in the person's own time), never in the text
+    param($Entry, [datetime]$NowUtc = [datetime]::UtcNow)
+    $iso = { param($d) if ($d -is [datetime]) { $d.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } }
+    $v = { param($l, $x, $s = $null) @{ Level = $l; Text = $x; AtUtc = (& $iso $at); SinceUtc = (& $iso $s) } }
+    $ci = [Globalization.CultureInfo]::InvariantCulture
+    $t = { param($v) if ($v -is [datetime]) { $v.ToUniversalTime() } else { $d = [datetime]::MinValue; if ("$v" -and [datetime]::TryParse("$v", $ci, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$d)) { $d } } }
+    $at = if ($Entry) { & $t $Entry.at }
+    if (-not $at) { return (& $v 'unknown' 'Waiting for the first check') }
+    if (($NowUtc - $at).TotalMinutes -gt 150) { return (& $v 'unknown' 'Not known') }
+    switch ("$($Entry.s)") {
+        'ok'       { return (& $v 'good' 'Works') }
+        'deleted'  { return (& $v 'bad' 'Deleted in Entra' (& $t $Entry.since)) }
+        'disabled' { return (& $v 'bad' 'Disabled in Entra') }
+        'missing'  { return (& $v 'bad' 'Not in Entra') }
+        'replaced' { return (& $v 'bad' 'Its sign-in name belongs to another account') }
+        'suspect'  { return (& $v 'unknown' 'Not known - Entra did not find it; the next check decides') }
+    }
+    & $v 'unknown' 'Not known - it could not be read'
+}
+function Get-EpsBreakGlassGone {
+    # SQL READ (engine and web): the accounts in use on the list with an open finding -> @{ <upn, lower case> = deleted | disabled | missing | replaced (BG-REUSE-1, not answered yet) }
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $out = @{}
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ a = $script:EpsBreakGlassGoneAttribute } -Query "SELECT b.UserPrincipalName AS GoneUpn, CASE WHEN e.Attribute = @a THEN e.NewValue ELSE N'replaced' END AS GoneState FROM eps.TamperEvent e JOIN eps.BreakGlassAccount b ON b.UserPrincipalName = e.ObjectName WHERE e.Attribute IN (@a, N'breakGlassAccount') AND e.Status = N'Open' AND b.Enabled = 1 AND b.Directory = N'Entra'")) { if ($r -and "$($r.GoneUpn)") { $out["$($r.GoneUpn)".Trim().ToLowerInvariant()] = "$($r.GoneState)" } }
+    $out
+}
+
 function Update-EpsBreakGlassAccountIds {
     <# ENGINE (the targeting read job, every run - BG-ID-STORE-1 v2, review A HIGH): EVERY enabled Entra break-glass account is read
        live (Resolve-EpsBreakGlassAccountLive, one GET each): an empty id is set, a 404 clears it, a transient error leaves it; a
@@ -1770,7 +2061,7 @@ function Update-EpsBreakGlassAccountIds {
         if ($x.State -eq 'ok') { if ($x.Changed) { $filled++ } }
         elseif ($x.State -eq 'kept') { }   # 2.1.131 BG-REUSE-1: answered with "Keep the stored account" - the stored id is used
         elseif ($x.State -eq 'reused') { $reused.Add($upn); & $Log 'Warning' "break-glass account (key $(Get-EpsBreakGlassUpnKey $upn)): its sign-in name now belongs to another user - the stored account stays the break-glass account, the new user gets nothing; answer it on Tamper Detection" }
-        elseif ($x.State -eq 'notfound') { $failed.Add($upn); if ($x.Changed) { $cleared++ }; & $Log 'Warning' 'a break-glass account was not found in Entra (deleted, or renamed) - its stored id is cleared; the plans that check break-glass stay stopped until it is fixed in Get Started > Break-glass accounts' }
+        elseif ($x.State -eq 'notfound') { $failed.Add($upn); if ($x.Changed) { $cleared++ }; & $Log 'Warning' 'a break-glass account was not found in Entra (deleted, or renamed) - its stored id is cleared; the plans that check break-glass stay stopped until it is fixed in Conditional Access > Set up > Break-glass accounts' }
         else { $errs.Add($upn); & $Log 'Warning' "a break-glass account could not be read ($($x.Message)) - its stored id is left as it is; tried again next run" }
     }
     try { Set-EpsBreakGlassFillState -ConnectionString $ConnectionString -Results $res -Replace } catch { & $Log 'Warning' "the break-glass lookup results could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0]))" }
@@ -1794,13 +2085,17 @@ function Get-EpsCaContext {
     $note = { param($m) if ($null -ne $Notes) { $Notes.Add($m) } }
     $s = Get-EpsCaStoredContext -ConnectionString $ConnectionString
     $tg = $s.TargetGroups
-    $ctx = @{ Method = $s.Method; TargetGroups = $tg; AuthStrength = $s.AuthStrength; NamedLocation = $s.NamedLocation }
+    $ctx = @{ Method = $s.Method; GroupType = $s.GroupType; Dir = $s.Dir; NewDir = $s.NewDir; HaveNames = $s.HaveNames; NameRoot = $s.NameRoot; TargetGroups = $tg; AuthStrength = $s.AuthStrength; NamedLocation = $s.NamedLocation }   # 2.1.135 D9: GroupType, Dir
     # the break-glass group(s): the target group the templates exclude, both its Dynamic and its Assigned name
     $bgNames = @{}; $relNames = @{}; $mfaNames = @{}; $fidoNames = @{}
+    # 2.1.146 (SAFETY): also under every other name a break-glass group has in the last targeting read (found by its definition: another
+    # prefix, chosen now or before) - each read by its name below like the known ones
+    $snapBg = @{}
+    try { foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT DefinitionId, DisplayName FROM eps.TgtGroupSnap WHERE DefinitionId LIKE N'BreakGlassAccounts%'")) { if ("$($r.DefinitionId)") { $snapBg["$($r.DefinitionId)"] = @(@($snapBg["$($r.DefinitionId)"]) + "$($r.DisplayName)" | Where-Object { $_ }) } } } catch { }
     foreach ($role in @($Catalog.groupRoles.Keys) + @($tg.Keys) | Select-Object -Unique) {
         if ($role -notlike 'BreakGlassAccounts*') { continue }
         $g = if ($tg[$role]) { $tg[$role] } else { $Catalog.groupRoles[$role] }
-        foreach ($n in @($g.Dynamic, $g.Assigned) | Where-Object { $_ }) { $relNames[$n] = 1; if ($role -eq $Catalog.breakGlassGroupRole) { $bgNames[$n] = 1 }; if ($role -like '*_MFA_*') { $mfaNames[$n] = 1 }; if ($role -like '*_FIDO_*') { $fidoNames[$n] = 1 } }
+        foreach ($n in @(@($g.Dynamic, $g.Assigned, $(if ($s.NamesChosen -and $s.NewDir) { $s.NewDir[$role].Dynamic })) + @($snapBg[$role]) | Where-Object { $_ })) { $relNames[$n] = 1; if ($role -eq $Catalog.breakGlassGroupRole) { $bgNames[$n] = 1 }; if ($role -like '*_MFA_*') { $mfaNames[$n] = 1 }; if ($role -like '*_FIDO_*') { $fidoNames[$n] = 1 } }
     }
     # 2.1.110 gate round 4 (reviewer A, LOW 3): a configured break-glass group whose read FAILED is named here - BG-FINDING-EXEMPT-1 case (i) then gives no relief
     $unreadBg = [System.Collections.Generic.List[string]]::new()
@@ -1812,7 +2107,7 @@ function Get-EpsCaContext {
             continue
         }
         try {
-            foreach ($g in @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=displayName eq '$($n.Replace("'", "''"))'&`$select=id,displayName,membershipRule" -All)) {
+            foreach ($g in @(Get-EpsGroupsNamed -Name $n -Select 'id,displayName,membershipRule')) {
                 $Names["group|$("$($g.id)".ToLowerInvariant())"] = @{ Kind = 'group'; Name = [string]$g.displayName; Detail = $(if ($g.membershipRule) { [string]$g.membershipRule }) }
                 $rel.Add([string]$g.id); if ($bgNames.ContainsKey($n)) { $gids.Add([string]$g.id) }; if ($mfaNames.ContainsKey($n)) { $mfa.Add([string]$g.id) }; if ($fidoNames.ContainsKey($n)) { $fido.Add([string]$g.id) }
             }
@@ -1886,7 +2181,9 @@ function Get-EpsCaBreakGlassPilotIds {
     $pilotNames = @{}; $shared = @{}
     foreach ($t in @($Catalog.ById.Values | Where-Object { $_.breakGlassPolicy })) {
         $k = & $kind $t
-        foreach ($n in (& $namesOf $t)) { if (-not $want -or $k -eq $want) { $pilotNames[$n] = 1 } elseif ($want) { $shared[$n] = 1 } }
+        # 2.1.146: its pilot group under the new names too (known once a person chose the names)
+        $own = if ($script:EpsCaNewPilotDir) { $x1 = $script:EpsCaNewPilotDir["$($t.id)_Pilot"]; $rt = "$($script:EpsCaNewPilotRoot)"; @(@($x1.Dynamic, $x1.Eps) | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant(); if ($rt -and "$_".StartsWith($rt, [StringComparison]::OrdinalIgnoreCase)) { foreach ($r0 in @($script:EpsCaNameRoots)) { "$r0$("$_".Substring($rt.Length))".ToLowerInvariant() } } }) } else { @() }   # under every root
+        foreach ($n in @(@(& $namesOf $t) + $own)) { if (-not $want -or $k -eq $want) { $pilotNames[$n] = 1 } elseif ($want) { $shared[$n] = 1 } }
     }
     foreach ($n in @($shared.Keys)) { $pilotNames.Remove($n) }
     @(foreach ($k in @($Names.Keys)) { $x = $Names[$k]; if ($x.Kind -eq 'group' -and $pilotNames.ContainsKey("$($x.Name)".ToLowerInvariant())) { ($k -split '\|', 2)[1] } })
@@ -1899,7 +2196,8 @@ function Update-EpsCaInventory {
       towards the tenant: GETs only. Returns @{ Reviews ("<id>" -> review); Names; Notes; Monitor }.
       A failure here never fails the analyzer: the reviews it could not make are left out, and said.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Policies = @(), [string]$Version = '2.0.0', [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
+    # -ReadStartedUtc (2.1.138): when the caller began to read -Policies (the monitor's own-change rule)
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Policies = @(), [string]$Version = '2.0.0', [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" }, $ReadStartedUtc)
     $notes = [System.Collections.Generic.List[string]]::new()
     # JOB-PROGRESS (2.1.88): each longer step says it starts, so a hang is placed by the log
     & $Log 'Info' 'resolving the names the policies use (users, groups, roles, apps, locations) ...'
@@ -1918,8 +2216,10 @@ function Update-EpsCaInventory {
     foreach ($n in $notes) { & $Log 'Warning' "  $n" }
     $mon = $null
     & $Log 'Info' 'the Conditional Access monitor check (adopted policies) ...'
-    try { $mon = Invoke-EpsCaMonitorCheck -ConnectionString $ConnectionString -Policies $Policies -Reviews $reviews -Names $names -Version $Version -Log $Log }
+    try { $mon = Invoke-EpsCaMonitorCheck -ConnectionString $ConnectionString -Policies $Policies -Reviews $reviews -Names $names -Version $Version -Log $Log -ReadStartedUtc $ReadStartedUtc }
     catch { & $Log 'Error' "eps-rule-0102: the CA monitor failed (nothing was cleared): $($_.Exception.Message)"; $mon = @{ Enabled = $true; Failed = $true; Codes = @('eps-rule-0102') } }
+    # 2.1.135 D8: a check that completed is "Policies last checked" (the analyzer's read of the list too, not only the scheduled one)
+    if ($mon -and $mon.Enabled -and -not $mon.Failed) { try { Set-EpsCaCheckState -ConnectionString $ConnectionString -Ok -By 'CAPolicyAnalyzer' -Policies @($Policies).Count } catch { & $Log 'Warning' "the time of the check was not stored ($((("$($_.Exception.Message)") -split "`n")[0]))" } }
     @{ Reviews = $reviews; Names = $names; Notes = @($notes); Monitor = $mon }
 }
 
@@ -2006,21 +2306,67 @@ COMMIT;
     $ended
 }
 
+function Get-EpsCaOwnChangesNow {
+    <# SQL READ (engine). 2.1.138 DRIFT-OWN-CHANGE-1 (internal 2026-12-15: a false "changed since adopted" on a policy while Entra Policy Suite
+       itself was switching its groups): the policies Entra Policy Suite is changing right now, or finished changing after the check began to
+       read (-SinceUtc) - what the check read of them may be older than the record of the change. Not judged for a change in THIS check
+       only; the next one judges them. Never longer: a request that is Running for more than 10 minutes is a dead run (the same limit as
+       the queue's own claim) and hides nothing, and what the engine closed as dead counts as nothing.
+       A failed read throws (the caller then judges everything). -> @{ <policy id, lower case> = why } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][datetime]$SinceUtc)
+    $out = @{}; $rx = '[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}'
+    foreach ($q in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ s = $SinceUtc } -Query @'
+SELECT q.Job, q.Status, q.Scope, s.TargetId FROM eps.JobRequest q LEFT JOIN eps.TgtSwitch s ON q.Job = N'TargetingSwitch' AND s.TargetKind = N'CA' AND s.SwitchId = TRY_CONVERT(BIGINT, CASE WHEN ISJSON(q.Scope) = 1 THEN JSON_VALUE(q.Scope, '$.switchId') END)
+WHERE q.Job IN (N'Config', N'TargetingSwitch') AND ((q.Status = N'Running' AND q.UpdatedAtUtc > DATEADD(MINUTE, -10, SYSUTCDATETIME()))
+   OR (q.Status IN (N'Done', N'Failed') AND q.UpdatedAtUtc >= @s AND ISNULL(q.StatusText, N'') NOT LIKE N'the job ended without finishing%'))
+'@)) {
+        $ids = @()
+        if ("$($q.TargetId)" -match "^$rx$") { $ids = @("$($q.TargetId)") }
+        elseif ("$($q.Job)" -eq 'Config') {
+            $sc = try { "$($q.Scope)" | ConvertFrom-Json } catch { $null }; $path = "$($sc.path)"
+            # only the routes that write a policy; a record (adopt, release, keep, accept a finding) changes nothing in the tenant
+            if ($path -notmatch '^/api/(capolicies|targeting|backups?)/' -or $path -match '/(adopt|release|keep|accept)$') { continue }
+            $ids = @([regex]::Matches("$($q.Scope)", $rx) | ForEach-Object { $_.Value })
+        }
+        foreach ($i in $ids) { $out[$i.ToLowerInvariant()] = $(if ("$($q.Status)" -eq 'Running') { 'Entra Policy Suite is changing it right now' } else { 'Entra Policy Suite changed it while the policies were read' }) }
+    }
+    $out
+}
+
 function Invoke-EpsCaMonitorCheck {
     <#
       CA.Monitoring.Enabled (off by default): for every ADOPTED policy - Drift (its body differs from the body recorded at
       adopt), Missing (it is no longer in the tenant), BreakGlass (it does not exclude the break-glass group / accounts).
       A finding is SHOWN (eps.CaFinding, the Conditional Access page) and alerted once (one mail per run for the new
       ones); a finding that is no longer true is cleared. EPS never acts on a finding (owner 2026-10-30).
+      2.1.135 D8 (DESIGN §15.1, a security fix): the break-glass check covers EVERY policy in the read, also the ones that are
+      not adopted; Drift and Missing stay on adopted policies (the adopted body is their reference).
+      2.1.135 D11 (DESIGN §15.4): a NEW drift (or one that changed again) names who changed the policy - Entra's directory
+      audit (AuditLog.Read.All, read only); unknown when it cannot be read (no Entra ID P1) - the finding is raised either way.
       Returns @{ Enabled; Adopted; Open; New; Mail }.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Policies = @(), [hashtable]$Reviews = @{}, [hashtable]$Names = @{}, [string]$Version = '2.0.0', [scriptblock]$Log = { param($l, $m) })
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Policies = @(), [hashtable]$Reviews = @{}, [hashtable]$Names = @{}, [string]$Version = '2.0.0', [scriptblock]$Log = { param($l, $m) },
+          # 2.1.138 DRIFT-OWN-CHANGE-1: when the read of -Policies began (not given = 10 minutes ago)
+          $ReadStartedUtc)
     if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.Monitoring.Enabled' -Default 'true')" -ne 'true') { return @{ Enabled = $false } }
     $byId = @{}; foreach ($p in @($Policies)) { $byId["$($p.id)".ToLowerInvariant()] = $p }
     $now = @{}   # "<policyId>|<kind>" -> @{ Detail; Json; Hash }
     $reviewFailed = 0   # adopted policies whose review failed this run (eps-rule-0102 even without an open finding)
     $notChecked = @{}   # "<policyId>|<kind>" -> why it could not be checked this run (TRUST-1: kept, never cleared)
-    $adopted = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT PolicyId, DisplayName, AdoptedBodyJson, AdoptedBodyHash FROM eps.CaAdoption WHERE Status = 'Adopted'")
+    $adopted = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT PolicyId, DisplayName, AdoptedBodyJson, AdoptedBodyHash, AdoptedAtUtc FROM eps.CaAdoption WHERE Status = 'Adopted'")
+    # 2.1.138 DRIFT-OWN-CHANGE-1: read AFTER the adopted records, so a change that ended before them is in them and one that ends later is here
+    $own = try { Get-EpsCaOwnChangesNow -ConnectionString $ConnectionString -SinceUtc $(if ($ReadStartedUtc) { ([datetime]$ReadStartedUtc).AddMinutes(-1) } else { [datetime]::UtcNow.AddMinutes(-10) }) }
+           catch { & $Log 'Warning' "CA monitor: Entra Policy Suite's own running changes could not be read - every policy is judged: $((("$($_.Exception.Message)") -split "`n")[0])"; @{} }
+    $ownSkipped = [System.Collections.Generic.List[string]]::new()
+    $adoptedAt = @{}; foreach ($a in $adopted) { $adoptedAt["$($a.PolicyId)".ToLowerInvariant()] = $a.AdoptedAtUtc }
+    # D8: the break-glass check of every policy that is NOT adopted (the adopted ones are checked in the loop below, as before)
+    foreach ($p in @($Policies)) {
+        $k = "$($p.id)".ToLowerInvariant()
+        if (-not $k -or $adoptedAt.ContainsKey($k)) { continue }
+        $rv = $Reviews[$k]
+        if (-not $rv -or $null -eq $rv.breakGlass -or $null -eq $rv.breakGlass.ok) { $notChecked["$k|BreakGlass"] = $(if (-not $rv) { 'its review failed this run' } else { "$($rv.breakGlass.text)" }) }
+        if ($rv -and $rv.breakGlass.ok -eq $false -and $rv.breakGlass.enforced -ne $false) { $now["$k|BreakGlass"] = @{ Name = [string]$p.displayName; Detail = "$($rv.breakGlass.text)"; Json = (ConvertTo-Json -InputObject @($rv.breakGlass.missing) -Compress); Hash = "bg:$(@($rv.breakGlass.missing) -join ',')" } }
+    }
     foreach ($a in $adopted) {
         $k = "$($a.PolicyId)".ToLowerInvariant(); $p = $byId[$k]
         # TRUST-1 point 2: a policy not in the list (deleted, or not readable) cannot be checked for drift or the
@@ -2028,7 +2374,10 @@ function Invoke-EpsCaMonitorCheck {
         if (-not $p) { $notChecked["$k|Drift"] = 'the policy is not in the list this run'; $notChecked["$k|BreakGlass"] = 'the policy is not in the list this run' }
         if (-not $p) { $now["$k|Missing"] = @{ Name = [string]$a.DisplayName; Detail = 'the adopted policy is no longer in the tenant (deleted, or the engine cannot read it)'; Json = $null; Hash = 'missing' }; continue }
         $h = Get-EpsCaBodyHash $p
-        if ($h -ne "$($a.AdoptedBodyHash)") {
+        if ($h -ne "$($a.AdoptedBodyHash)" -and $own[$k]) {
+            # its own change: neither found nor cleared now - an open finding stays as it is; the next check judges the policy
+            $ownSkipped.Add("$k|Drift"); & $Log 'Info' "CA monitor: $($p.displayName) is not judged for a change in this check ($($own[$k])) - the next check does"
+        } elseif ($h -ne "$($a.AdoptedBodyHash)") {
             $before = $a.AdoptedBodyJson | ConvertFrom-Json -AsHashtable -Depth 20
             $after = (ConvertTo-EpsCaCanonical $p) | ConvertTo-Json -Compress -Depth 20 | ConvertFrom-Json -AsHashtable -Depth 20
             $d = @(Compare-EpsCaCanonical -Before $before -After $after | ForEach-Object { [ordered]@{ path = $_.path; before = (Format-EpsCaIds $_.before $Names); after = (Format-EpsCaIds $_.after $Names) } })
@@ -2045,10 +2394,23 @@ function Invoke-EpsCaMonitorCheck {
     $new = 0
     foreach ($key in $now.Keys) {
         $pid0, $kind = $key -split '\|', 2; $x = $now[$key]
-        $j = ConvertTo-Json -InputObject @{ hash = $x.Hash; detail = $(if ($x.Json) { $x.Json | ConvertFrom-Json }) } -Compress -Depth 8
+        $prevJ = if ($open[$key]) { try { $open[$key].DetailJson | ConvertFrom-Json } catch { $null } } else { $null }
+        # D11: who changed it - looked up once per new drift (or a drift that changed again); an unchanged drift keeps what it found
+        $by = $null
+        if ($kind -eq 'Drift') {
+            # 2.1.135 (2.1.134 review A LOW): an earlier lookup is kept only when it NAMED someone - an "unknown" (the audit log
+            # could not be read, no P1 yet) is looked up again on the next run
+            if ($prevJ -and "$($prevJ.hash)" -eq $x.Hash -and $prevJ.changedBy -and "$($prevJ.changedBy.who)".Trim()) { $by = $prevJ.changedBy }
+            else {
+                $by = try { Find-EpsCaPolicyChanger -PolicyId $pid0 -Since $(if ($adoptedAt[$pid0]) { [datetime]$adoptedAt[$pid0] } else { [datetime]::UtcNow.AddDays(-30) }) }
+                      catch { @{ who = $null; kind = 'unknown'; at = $null; unavailable = 'the audit log could not be read' } }
+            }
+            $x.Detail = "$($x.Detail) - changed by $(if ($by -and "$($by.who)") { "$($by.who)" } else { 'unknown' })"
+        }
+        $j = ConvertTo-Json -InputObject @{ hash = $x.Hash; detail = $(if ($x.Json) { $x.Json | ConvertFrom-Json }); changedBy = $by } -Compress -Depth 8
         if ($open[$key]) {
             # the same finding: refreshed; a drift that changed AGAIN (another hash) is alerted again
-            $same = try { ($open[$key].DetailJson | ConvertFrom-Json).hash -eq $x.Hash } catch { $false }
+            $same = [bool]($prevJ -and "$($prevJ.hash)" -eq $x.Hash)
             [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [long]$open[$key].FindingId; d = $x.Detail.Substring(0, [Math]::Min(2000, $x.Detail.Length)); j = $j; re = [bool](-not $same) } -Query 'UPDATE eps.CaFinding SET Detail = @d, DetailJson = @j, LastSeenUtc = SYSUTCDATETIME(), AlertedAtUtc = CASE WHEN @re = 1 THEN NULL ELSE AlertedAtUtc END WHERE FindingId = @id')
         } else {
             $new++
@@ -2069,10 +2431,10 @@ function Invoke-EpsCaMonitorCheck {
     # BG-FINDING-EXEMPT-1 (B): an accept ends by itself when its policy changed or its 90 days are over - the finding is alerted again
     try { $acEnded = Update-EpsCaFindingAccepts -ConnectionString $ConnectionString -Policies $Policies; if ($acEnded) { & $Log 'Warning' "CA monitor: $acEnded accepted finding(s) came back (the policy changed, or the $script:EpsCaAcceptDays days ended)" } }
     catch { & $Log 'Warning' "CA monitor: the accepted findings could not be checked this run: $((("$($_.Exception.Message)") -split "`n")[0])" }
-    foreach ($key in @($open.Keys | Where-Object { -not $now.ContainsKey($_) -and -not $notChecked.ContainsKey($_) })) {
+    foreach ($key in @($open.Keys | Where-Object { -not $now.ContainsKey($_) -and -not $notChecked.ContainsKey($_) -and $_ -notin $ownSkipped })) {
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [long]$open[$key].FindingId } -Query "UPDATE eps.CaFinding SET Status = 'Cleared', ClearedAtUtc = SYSUTCDATETIME() WHERE FindingId = @id AND Status = 'Open'")
     }
-    & $Log $(if ($now.Count) { 'Warning' } else { 'Info' }) "CA monitor: $($adopted.Count) adopted policy(ies), $($now.Count) open finding(s), $new new - shown and alerted only, nothing is changed"
+    & $Log $(if ($now.Count) { 'Warning' } else { 'Info' }) "CA monitor: $(@($Policies).Count) policies checked for the break-glass exclusion, $($adopted.Count) adopted policy(ies) checked for changes, $($now.Count) open finding(s), $new new - shown and alerted only, nothing is changed"
     $mail = Send-EpsCaMonitorAlert -ConnectionString $ConnectionString -Version $Version
     if ($mail.Findings) { & $Log 'Info' "  alert: $($mail.Findings) finding(s), $(if ($mail.Sent) { 'mailed' } else { "NOT mailed - $($mail.Reason); tried again next run" })" }
     @{ Enabled = $true; Adopted = $adopted.Count; Open = $now.Count; New = $new; Mail = $mail; Kept = $kept; Codes = @(if ($kept -or $reviewFailed) { 'eps-rule-0102' }) }
@@ -2080,22 +2442,143 @@ function Invoke-EpsCaMonitorCheck {
 
 function Send-EpsCaMonitorAlert {
     # ONE mail for the open findings not alerted yet (MAIL-1 / MAIL-3, the tamper alert's pattern); each is alerted once,
-    # a failed send is tried again by the next run. Never throws. Returns @{ Findings; Sent; Reason }.
+    # a failed send is tried again by the next run. Never throws. A security alert: mailed at every alert level (ALERT-MAIL-1
+    # pt 3). Not mailed (every recipient switched it off) = Skipped, never marked alerted. Returns @{ Findings; Sent; Skipped; Reason }.
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version = '2.0.0')
     # BG-FINDING-EXEMPT-1 (B): an accepted finding is not alerted while its accept holds
     $open = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT f.FindingId, f.DisplayName, f.Kind, f.Detail, f.FirstSeenUtc FROM eps.CaFinding f WHERE f.Status = 'Open' AND f.AlertedAtUtc IS NULL AND NOT $(Get-EpsCaAcceptedSql 'f') ORDER BY CASE f.Kind WHEN 'BreakGlass' THEN 0 WHEN 'Missing' THEN 1 ELSE 2 END, f.FirstSeenUtc")
     if (-not $open.Count) { return @{ Findings = 0; Sent = $false; Reason = 'nothing new to alert' } }
     $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
     $bg = @($open | Where-Object { $_.Kind -ne 'Drift' }).Count
-    $what = "Conditional Access: $($open.Count) finding(s) on adopted policies$(if ($bg) { ", $bg break-glass / missing" })"
+    $what = "Conditional Access: $($open.Count) finding(s)$(if ($bg) { ", $bg break-glass / missing" })"
     $rows = @(foreach ($f in $open) { [pscustomobject]@{ Finding = $(switch ($f.Kind) { 'Drift' { 'changed since adopted' } 'BreakGlass' { 'break-glass NOT excluded' } default { 'no longer in the tenant' } }); Policy = $f.DisplayName; Detail = $f.Detail; Found = ([datetime]$f.FirstSeenUtc).ToString('yyyy-MM-dd HH:mm') + ' UTC' } })
-    $html = New-EpsMailBody -Summary "The Entra Policy Suite CA monitor found $($open.Count) finding(s) on Conditional Access policies you adopted. Entra Policy Suite changed nothing and will not: what happens next is your decision." `
+    # 2.1.135 D8: the break-glass check covers every policy, the change check the adopted ones
+    $html = New-EpsMailBody -Summary "The Entra Policy Suite Conditional Access check found $($open.Count) finding(s): a policy that does not leave out the break-glass accounts, or an adopted policy that changed or is gone. Entra Policy Suite changed nothing and will not: what happens next is your decision." `
         -Rows $rows -Columns 'Finding', 'Policy', 'Detail', 'Found' `
-        -WhatToDo 'Open the Conditional Access page for the details. A change you made yourself: adopt the policy again (its new body becomes the baseline). A missing break-glass exclusion is a lock-out risk: fix it in the tenant yourself.' -ButtonText 'Open Conditional Access' -ButtonPage 'capolicies' `
+        -WhatToDo 'Open the Conditional Access page for the details. A policy changed outside Entra Policy Suite: press Put back ... to write the recorded version back, or Keep ... to record it as it is now. A missing break-glass exclusion is a lock-out risk: press "Add the break-glass exclusion ..." on the Conditional Access page, or fix it in the tenant.' -ButtonText 'Open Conditional Access' -ButtonPage 'capolicies' `
         -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
-    $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What $what -Severity $(if ($bg) { 'Action needed' } else { 'Warning' })) -Html $html -Importance $(if ($bg) { 'high' } else { 'normal' })
-    if ($r.Sent) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query "UPDATE eps.CaFinding SET AlertedAtUtc = SYSUTCDATETIME() WHERE FindingId IN ($((@($open | ForEach-Object { [long]$_.FindingId })) -join ','))") }
-    @{ Findings = $open.Count; Sent = $r.Sent; Reason = $r.Reason }
+    # 2.1.142 MAIL-2 pts 1 + 2: each recipient's Notifications settings (Conditional Access findings); a missing break-glass
+    # exclusion is the pinned security alert eps.ca.breakglass-exclusion-missing - it reaches everyone it is addressed to
+    $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What $what -Severity $(if ($bg) { 'Action needed' } else { 'Warning' })) -Html $html -Importance $(if ($bg) { 'high' } else { 'normal' }) -PrefType 'ca' -Severity $(if ($bg) { 'critical' } else { 'warning' }) -AlertId $(if ($bg) { 'eps.ca.breakglass-exclusion-missing' } else { '' }) -SecurityAlert
+    $mailed = [bool]$r.Sent -and -not $r.Skipped   # 2.1.145: AlertedAtUtc = mailed (the heartbeat's lastMail reads it)
+    if ($mailed) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query "UPDATE eps.CaFinding SET AlertedAtUtc = SYSUTCDATETIME() WHERE FindingId IN ($((@($open | ForEach-Object { [long]$_.FindingId })) -join ','))") }
+    @{ Findings = $open.Count; Sent = $mailed; Skipped = [bool]$r.Skipped; Reason = $r.Reason }
+}
+
+# ---- 2.1.135 D11 (DESIGN §15.4, decision 32292d8c A): "Changed by" on a changed-policy finding --------------------------------
+# Entra's directory audit (AuditLog.Read.All - the engine holds it, eps-rights.json engine.182a413834; read only), as the tag tamper
+# monitor names who changed a tag (Find-EpsAuditInitiator). Without Entra ID P1 the audit cannot be read: the finding is still raised
+# and says "changed by unknown".
+$script:EpsCaAuditDays = 30   # Entra keeps the directory audit 30 days (P1)
+function Find-EpsCaPolicyChanger {
+    <# ENGINE (GET only). The newest Conditional Access audit entry for -PolicyId since -Since (at most 30 days back) ->
+       @{ who; kind = user | app | engine | unknown; at; unavailable }. Never throws. #>
+    param([Parameter(Mandatory)][string]$PolicyId, [datetime]$Since = [datetime]::UtcNow.AddDays(-30), [string]$EngineAppId = $env:EPS_ManagedIdentityClientId)
+    $from = $Since.ToUniversalTime(); $floor = [datetime]::UtcNow.AddDays(-$script:EpsCaAuditDays); if ($from -lt $floor) { $from = $floor }
+    $id = "$PolicyId".ToLowerInvariant()
+    if ($id -notmatch '^[0-9a-f-]{36}$') { return @{ who = $null; kind = 'unknown'; at = $null; unavailable = 'not a policy id' } }
+    $f = "activityDateTime ge $($from.ToString('yyyy-MM-ddTHH:mm:ssZ')) and targetResources/any(t:t/id eq '$id')"
+    $rows = try { @(Invoke-EpsGraph -Path "v1.0/auditLogs/directoryAudits?`$filter=$([uri]::EscapeDataString($f))&`$top=50" -All) }
+            catch { return @{ who = $null; kind = 'unknown'; at = $null; unavailable = "the Entra audit log could not be read ($((("$($_.Exception.Message)") -split '->')[-1].Trim() -split "`n" | Select-Object -First 1)) - Entra ID P1 is needed to say who" } }
+    $hit = @($rows | Where-Object { "$($_.activityDisplayName)" -match '(?i)conditional access policy' -or "$($_.category)" -eq 'Policy' } | Sort-Object { [datetime]$_.activityDateTime } -Descending)[0]
+    if (-not $hit) { return @{ who = $null; kind = 'unknown'; at = $null; unavailable = $null } }
+    $at = try { ([datetime]$hit.activityDateTime).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } catch { $null }
+    $app = $hit.initiatedBy.app; $usr = $hit.initiatedBy.user
+    if ($usr -and "$($usr.userPrincipalName)") { return @{ who = "$($usr.userPrincipalName)"; kind = 'user'; at = $at; unavailable = $null } }
+    if ($app -and ("$($app.appId)" -or "$($app.displayName)")) {
+        $kind = if ($EngineAppId -and "$($app.appId)" -eq $EngineAppId) { 'engine' } else { 'app' }
+        return @{ who = $(if ($kind -eq 'engine') { 'Entra Policy Suite' } else { "$($app.displayName) (app $($app.appId))" }); kind = $kind; at = $at; unavailable = $null }
+    }
+    @{ who = $null; kind = 'unknown'; at = $at; unavailable = $null }
+}
+
+# ---- 2.1.135 D8 (DESIGN §15.1, a security fix): the Conditional Access policies are read on a schedule ------------------------
+# Inside the hourly TargetingSync run (or, when that job is off, inside the next scheduled engine run that is on - job-entry.ps1):
+# never a job start, a wake or a cost of its own. READ ONLY towards the tenant. It raises the existing findings (Invoke-EpsCaMonitorCheck
+# through Update-EpsCaInventory) and records "Policies last checked" in eps.UplinkState 'ca.check'. A read that fails is itself a
+# finding (fail closed): recorded with why, shown on Home and the Conditional Access page, and mailed once per failure.
+$script:EpsCaCheckStateName = 'ca.check'
+$script:EpsCaCheckEveryHours = 1
+function Get-EpsCaCheckState {
+    # SQL READ (engine and web): @{ lastOkUtc; lastTryUtc; failedUtc; failedWhy; by; policies; alertedFailUtc } - an empty hashtable when never checked
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsCaCheckStateName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n'
+    if (-not $v -or $v -is [DBNull]) { return @{} }
+    try { "$v" | ConvertFrom-Json -AsHashtable } catch { @{} }
+}
+function Set-EpsCaCheckState {
+    # ENGINE only. -Ok: a check that completed (the failure, if any, is over); else -Why = why it failed (kept until a check completes)
+    param([Parameter(Mandatory)][string]$ConnectionString, [switch]$Ok, [string]$Why, [string]$By, [int]$Policies = -1, [switch]$Alerted)
+    $s = try { Get-EpsCaCheckState -ConnectionString $ConnectionString } catch { @{} }
+    $at = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $s.lastTryUtc = $at; if ($By) { $s.by = $By }
+    if ($Ok) { $s.lastOkUtc = $at; $s.failedUtc = $null; $s.failedWhy = $null; $s.alertedFailUtc = $null; if ($Policies -ge 0) { $s.policies = $Policies } }
+    elseif ($Alerted) { $s.alertedFailUtc = $at }
+    else { if (-not $s.failedUtc) { $s.failedUtc = $at }; $w = "$Why".Trim(); if ($w.Length -gt 400) { $w = $w.Substring(0, 400) }; $s.failedWhy = $(if ($w) { $w } else { 'the read did not complete' }) }
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsCaCheckStateName; v = (ConvertTo-Json -InputObject $s -Compress -Depth 3) } -Query @"
+MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT @n AS Name) AS s ON t.Name = s.Name
+WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME()
+WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);
+"@)
+}
+function Test-EpsCaCheckDue {
+    # PURE. Is a scheduled check due? -LastOkUtc / -LastTryUtc: the state's times ('' = never). Due when it never completed, or
+    # the last completed one is an hour old - a failed try is tried again at the next run (no wait).
+    param([string]$LastOkUtc, [datetime]$NowUtc = [datetime]::UtcNow, [double]$EveryHours = $script:EpsCaCheckEveryHours)
+    if (-not "$LastOkUtc".Trim()) { return $true }
+    $t = try { ([datetime]::Parse("$LastOkUtc", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')) } catch { return $true }
+    ($NowUtc - $t).TotalHours -ge ($EveryHours - 0.1)   # a few minutes early still counts: the run that carries it is hourly itself
+}
+function Test-EpsCaCheckFallbackJob {
+    # PURE. D8: the jobs that may carry the check when TargetingSync is off - a scheduled WORK job of the engine. Never the checks
+    # and wake-ups (Tick, Wake), the web app, the set-up / support / probe jobs that run as another identity, the update, the
+    # Config job (a person's save), the analyzer (it reads the list itself) or TargetingSync (it carries it when on).
+    param([string]$Job)
+    [bool]($Job -and $Job -notin 'Tick', 'Wake', 'Web', 'DbInit', 'SupportAccess', 'SupportRead', 'MailProbe', 'Config', 'Update', 'Uplink', 'CAPolicyAnalyzer', 'TargetingSync')
+}
+function Send-EpsCaCheckFailedAlert {
+    # ONE mail per failure (the first failed check after a completed one); a failed send is tried at the next run. Never throws.
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Why, [string]$Version = '2.0.0')
+    try {
+        $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
+        $html = New-EpsMailBody -Summary "The scheduled check of your Conditional Access policies could not read them: $Why. Until a check completes, a policy that does not leave out the break-glass accounts or an adopted policy that changed is NOT found. Entra Policy Suite changed nothing." `
+            -Rows @() -Columns @() -WhatToDo 'Open the Conditional Access page and use Read the policy list. If it fails again, the run''s log under Runs says why.' -ButtonText 'Open Conditional Access' -ButtonPage 'capolicies' `
+            -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
+        $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What 'Conditional Access: the policy check failed' -Severity 'Action needed') -Html $html -Importance 'high' -PrefType 'ca' -Severity 'critical' -Pinned   # 2.1.142 MAIL-2; review 2.1.142: PINNED like the break-glass alert it guards - no person can switch it off
+        @{ Sent = [bool]$r.Sent; Reason = $r.Reason }
+    } catch { @{ Sent = $false; Reason = (("$($_.Exception.Message)") -split "`n")[0] } }
+}
+function Invoke-EpsCaScheduledCheck {
+    <# ENGINE, inside a run that is already going (TargetingSync, or the fallback job). Read only towards the tenant: one paged
+       GET of the policies, the names they use, the review and the monitor check (Update-EpsCaInventory). Never throws.
+       -> @{ Ran; Ok; Off; Policies; Open; New; Why } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$By = 'TargetingSync', [string]$Version = '2.0.0', [scriptblock]$Log = { param($l, $m) })
+    $on = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.Monitoring.Enabled' -Default 'true')" -eq 'true' } catch { $true }
+    if (-not $on) { & $Log 'Info' 'Conditional Access check: the monitor is switched off (Settings > Conditional Access) - no policy check runs while it is off'; return @{ Ran = $false; Ok = $false; Off = $true } }
+    $why = $null; $pol = @(); $inv = $null
+    try {
+        $readAt = [datetime]::UtcNow
+        $pol = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies' -All)
+        Save-EpsCaPolicyList -ConnectionString $ConnectionString -Policies $pol
+        $inv = Update-EpsCaInventory -ConnectionString $ConnectionString -Policies $pol -Version $Version -Log $Log -ReadStartedUtc $readAt
+        Save-EpsCaPolicyList -ConnectionString $ConnectionString -Policies $pol -Reviews $inv.Reviews
+        if (-not $inv.Monitor -or $inv.Monitor.Failed) { $why = 'the break-glass and change check did not complete (eps-rule-0102)' }
+    } catch { $why = "the policies could not be read: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    if (-not $why) {
+        try { Set-EpsCaCheckState -ConnectionString $ConnectionString -Ok -By $By -Policies $pol.Count } catch { & $Log 'Warning' "Conditional Access check: the time of the check was not stored ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+        & $Log 'Info' "Conditional Access check: $($pol.Count) policies read and checked (read only) - $([int]$inv.Monitor.Open) open finding(s), $([int]$inv.Monitor.New) new"
+        return @{ Ran = $true; Ok = $true; Policies = $pol.Count; Open = [int]$inv.Monitor.Open; New = [int]$inv.Monitor.New }
+    }
+    & $Log 'Error' "Conditional Access check FAILED: $why - nothing is found until a check completes; tried again at the next run"
+    try {
+        Set-EpsCaCheckState -ConnectionString $ConnectionString -Why $why -By $By
+        $st = Get-EpsCaCheckState -ConnectionString $ConnectionString
+        if (-not $st.alertedFailUtc) {
+            $m = Send-EpsCaCheckFailedAlert -ConnectionString $ConnectionString -Why $why -Version $Version
+            if ($m.Sent) { Set-EpsCaCheckState -ConnectionString $ConnectionString -Alerted; & $Log 'Info' '  alert: mailed' } else { & $Log 'Warning' "  alert: NOT mailed - $($m.Reason); tried again next run" }
+        }
+    } catch { & $Log 'Warning' "Conditional Access check: the failure could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    @{ Ran = $true; Ok = $false; Why = $why; Policies = $pol.Count }
 }
 
 # ---- CA-TEMPLATES left-over: remove policies that are OFF (v1's optional "REMOVE CA POLICIES" block, E-CM L984-1003:
@@ -2147,4 +2630,218 @@ function Get-EpsCaRemovePlanFromStore {
     param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$PolicyIds = @(), [string]$Pattern)
     $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT p.PolicyId, p.DisplayName, p.State, JSON_VALUE(p.ReviewJson, '$.hash') AS Hash, CASE WHEN a.Status = 'Adopted' THEN 1 ELSE 0 END AS Adopted, (SELECT TOP (1) v.Status FROM eps.CaVersionPair v WHERE v.OldPolicyId = p.PolicyId OR v.NewPolicyId = p.PolicyId ORDER BY v.PairId DESC) AS PairStatus FROM eps.CaPolicy p LEFT JOIN eps.CaAdoption a ON a.PolicyId = p.PolicyId")
     Get-EpsCaRemovePlan -Rows $rows -PolicyIds $PolicyIds -Pattern $Pattern
+}
+
+# ---- 2.1.135 CA-PUTBACK-1 (owner 2026-12-14, decision cfce25ca A: "both in 2.1.135"; DESIGN §15.7 c): an adopted policy that was
+# changed OUTSIDE Entra Policy Suite (an open "changed since adopted" finding) gets two answers, SuperAdmin only:
+#   Put back - the recorded body written back to the tenant: the restore of EPS-CaWrite.ps1 with the body made here, so the
+#              SAME guards as every Conditional Access write hold: read live, refused unless it is the policy the person looked at,
+#              the break-glass check on the RESULT (refused, never fixed), a backup first, ONE PATCH, read back, recorded, journaled.
+#   Keep     - the policy as it is now becomes the recorded body (Save-EpsCaKeep): a RECORD only, nothing in the tenant changes.
+function Get-EpsCaPutBackBody {
+    <# PURE. The body that makes -Live read as the recorded (adopted) body -Baseline again (both: policies; the baseline is the
+       canonical body ConvertTo-EpsCaCanonical stored at adopt). Only the parts an operator sets (name, state, conditions, grant,
+       session). A part the baseline does not hold (empty when it was recorded) is cleared explicitly: a list -> @(), an object
+       -> its parts cleared, a value -> $null - so the write never keeps what was added outside EPS. Read-only details (ids,
+       times, @odata, the strength's own details) are kept as they are. The result's canonical body equals -Baseline. #>
+    param([Parameter(Mandatory)]$Live, [Parameter(Mandatory)]$Baseline)
+    $h = { param($o) if ($null -eq $o) { return $null }; ConvertTo-Json -InputObject $o -Depth 30 -Compress | ConvertFrom-Json -AsHashtable -Depth 30 }
+    $lv = & $h $Live; $bl = & $h $Baseline
+    if ($bl -isnot [System.Collections.IDictionary]) { $bl = @{} }
+    $keep = { param($k) "$k" -like '@odata*' -or "$k" -in 'createdDateTime', 'modifiedDateTime', 'id', 'templateId' }
+    $merge = $null
+    $merge = {
+        param($cur, $want, [bool]$has, [string]$key)
+        if ($key -eq 'authenticationStrength') { if ($has) { return $want }; return $null }
+        if ($cur -is [System.Collections.IDictionary]) {
+            if ($has -and $want -isnot [System.Collections.IDictionary]) { return $want }
+            $o = [ordered]@{}
+            foreach ($k in @(@($cur.Keys) + @(if ($has) { @($want.Keys) }) | Select-Object -Unique)) {
+                $wHas = [bool]($has -and $want.Contains($k))
+                if ((& $keep $k) -and -not $wHas) { $o["$k"] = $cur[$k]; continue }
+                $o["$k"] = & $merge $cur[$k] $(if ($wHas) { $want[$k] }) $wHas "$k"
+            }
+            return $o
+        }
+        if ($has) { return $want }
+        if ($cur -is [System.Collections.IList]) { return , @() }
+        $null
+    }
+    $out = [ordered]@{}
+    foreach ($k in $script:EpsCaEditTop) {
+        $wHas = $bl.Contains($k)
+        if (-not $wHas -and -not $lv.Contains($k)) { continue }
+        $v = & $merge $lv[$k] $(if ($wHas) { $bl[$k] }) $wHas $k
+        if ($k -eq 'conditions' -and $null -eq $v) { continue }
+        $out[$k] = $v
+    }
+    $out
+}
+
+function Save-EpsCaKeep {
+    <# The ENGINE (POST /api/capolicies/policies/{policy}/keep, a SuperAdmin's signed request): "Keep" - the policy as the engine
+       last read it becomes its recorded (adopted) body, so the change made outside Entra Policy Suite is no longer a finding.
+       -Expected = the review hash the person saw (a newer read is refused). A RECORD only: nothing in the tenant changes.
+       Journaled (CaAdoption, Update: the hash before and after); the open "changed since adopted" finding is cleared.
+       -> @{ Result = ok | missing | notadopted | changed | same; Reason; Before; After } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$PolicyId, [string]$Expected, [Parameter(Mandatory)][string]$Actor, [string]$Reason)
+    if (-not "$Expected".Trim()) { return @{ Result = 'changed'; Reason = 'the version of the policy you looked at is missing - reload the page and look again' } }
+    $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ p = $PolicyId } -Query 'SELECT p.DisplayName, p.BodyJson, a.Status, a.AdoptedBodyHash FROM eps.CaPolicy p LEFT JOIN eps.CaAdoption a ON a.PolicyId = p.PolicyId WHERE p.PolicyId = @p')[0]
+    if (-not $r -or -not $r.BodyJson -or $r.BodyJson -is [DBNull]) { return @{ Result = 'missing'; Reason = 'the policy is not in the last read of the policy list - read the list again' } }
+    if ("$($r.Status)" -ne 'Adopted') { return @{ Result = 'notadopted'; Reason = 'only an adopted policy has a recorded version to keep - adopt it first' } }
+    $body = $r.BodyJson | ConvertFrom-Json -AsHashtable -Depth 30
+    $hash = Get-EpsCaBodyHash $body
+    if ("$Expected".Trim() -ne $hash) { return @{ Result = 'changed'; Reason = 'the policy changed since you looked at it (a newer read of the tenant) - reload and look again' } }
+    if ($hash -eq "$($r.AdoptedBodyHash)") { return @{ Result = 'same'; Reason = 'the policy is as recorded already - nothing to keep' } }
+    $before = [ordered]@{ recordedHash = "$($r.AdoptedBodyHash)" }
+    $after = [ordered]@{ recordedHash = $hash; displayName = [string]$r.DisplayName; kept = 'the policy as it is in the tenant now'; reason = "$Reason" }
+    $p = @{ p = $PolicyId; n = [string]$r.DisplayName; b = ((ConvertTo-EpsCaCanonical $body) | ConvertTo-Json -Compress -Depth 20); h = $hash; old = "$($r.AdoptedBodyHash)" } +
+         (New-EpsJournalParameters -Actor $Actor -Entity 'CaAdoption' -Key "$PolicyId" -Action 'Update' -Before ($before | ConvertTo-Json -Compress) -After ($after | ConvertTo-Json -Compress))
+    $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters $p -Query @"
+SET XACT_ABORT ON; BEGIN TRAN;
+UPDATE eps.CaAdoption SET DisplayName = @n, AdoptedBodyJson = @b, AdoptedBodyHash = @h WHERE PolicyId = @p AND Status = 'Adopted' AND AdoptedBodyHash = @old;
+DECLARE @done INT = @@ROWCOUNT;
+IF @done = 1
+BEGIN
+    UPDATE eps.CaFinding SET Status = 'Cleared', ClearedAtUtc = SYSUTCDATETIME() WHERE PolicyId = @p AND Kind = 'Drift' AND Status = 'Open';
+    $(Get-EpsJournalSql)
+END
+COMMIT;
+SELECT @done;
+"@)
+    if ($n -ne 1) { return @{ Result = 'changed'; Reason = 'the recorded version changed at the same time (another change) - reload and look again' } }
+    @{ Result = 'ok'; Before = $before; After = $after }
+}
+
+# ---- 2.1.135 CA-EXCEPTION-1 (owner 2026-12-14, decision cfce25ca A; DESIGN §15.7 b): "Exclude a user from all policies until a
+# date". ONE user at a time, with an end date and a reason. Through Entra Policy Suite's own exclude mechanism: the user is added to
+# the per-policy exclude groups (the assigned groups of kind exclude that the policies already exclude) - no policy body changes.
+# The engine takes the user out again at the end date (Invoke-EpsCaExceptionExpiry, EPS-GroupWrite.ps1). Never a broad scope: never
+# All users, a group, a role or a guest keyword; never a break-glass account or a member of a break-glass group; never the
+# break-glass group itself or the exclude groups of the break-glass policies (CA095-CA099). These functions read SQL and plan;
+# the writes are EPS-GroupWrite.ps1's (engine only).
+$script:EpsCaExceptionMaxDays = 90       # an exception is temporary: at most 90 days ahead (the length of an accepted finding)
+$script:EpsCaExceptionMaxActive = 50     # at most 50 active exceptions at once - an exception is never a way to exclude many people
+
+function ConvertTo-EpsCaExceptionUntil {
+    <# PURE. The end date as given -> @{ Ok; Utc; Reason }. A date (yyyy-MM-dd) = through that day (until 00:00 UTC of the next
+       day); a date and time (ISO 8601) as given, in UTC. In the future and at most 90 days ahead. #>
+    param([string]$Value, [datetime]$Now = [datetime]::UtcNow)
+    $v = "$Value".Trim()
+    $no = { param($w) @{ Ok = $false; Utc = $null; Reason = $w } }
+    if (-not $v) { return (& $no 'the end date is empty - give the last day of the exception (yyyy-MM-dd)') }
+    $inv = [Globalization.CultureInfo]::InvariantCulture; $st = [Globalization.DateTimeStyles]::AssumeUniversal -bor [Globalization.DateTimeStyles]::AdjustToUniversal; $d = [datetime]::MinValue
+    if ([datetime]::TryParseExact($v, 'yyyy-MM-dd', $inv, $st, [ref]$d)) { $u = [datetime]::SpecifyKind($d.Date.AddDays(1), 'Utc') }
+    elseif ($v -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}' -and [datetime]::TryParse($v, $inv, $st, [ref]$d)) { $u = [datetime]::SpecifyKind($d, 'Utc') }
+    else { return (& $no "the end date '$v' is not a date (yyyy-MM-dd)") }
+    $n = $Now.ToUniversalTime()
+    if ($u -le $n) { return (& $no 'the end date has passed - give a date in the future') }
+    if ($u -gt $n.AddDays($script:EpsCaExceptionMaxDays)) { return (& $no "the end date is more than $($script:EpsCaExceptionMaxDays) days ahead - an exception is temporary; give a nearer date") }
+    @{ Ok = $true; Utc = $u; Reason = '' }
+}
+
+function Test-EpsCaExceptionUser {
+    <# PURE. What a person typed as THE user of an exception -> @{ Ok; Value; Reason }. One user principal name (name@domain) or
+       one object id - never a keyword for many (All, All users, guests, None), a wildcard or a list. #>
+    param([string]$User)
+    $v = "$User".Trim()
+    if (-not $v) { return @{ Ok = $false; Reason = 'name the user (a user principal name, name@domain)' } }
+    if ($v -match '[,;*?\s]' -or $v -match '(?i)^(all|allusers|all users|everyone|none|guestsorexternalusers|guests)$') { return @{ Ok = $false; Reason = 'one user at a time - never all users, a group, guests or a list' } }
+    if ($v -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { return @{ Ok = $true; Value = $v.ToLowerInvariant() } }
+    if ($v -notmatch '^[^@\s]{1,200}@[A-Za-z0-9.-]{3,100}$') { return @{ Ok = $false; Reason = 'the user: a user principal name (name@domain)' } }
+    @{ Ok = $true; Value = $v }
+}
+
+function Get-EpsCaExceptionPlan {
+    <# PURE. The plan of ONE exception, from what the engine last read:
+         -User      the user as typed (Test-EpsCaExceptionUser); -UserId: its id when known (the engine: read live)
+         -Until     the end date as typed (ConvertTo-EpsCaExceptionUntil)
+         -Policies  @(@{ PolicyId; DisplayName; State; ExcludeGroups = @(ids) }) - the policies as last read
+         -Groups    "<group id>" -> @{ Name; Dynamic } - the managed EXCLUDE groups (kind exclude) known by id
+         -BreakGlass the break-glass context (GroupIds, RelatedGroupIds, Accounts @{ Upn; Id }, GroupMembers)
+         -Active    the user ids / names with an active exception; -ActiveCount: how many are active
+       The groups: every managed exclude group (assigned, never dynamic) that a policy in the read excludes - never a
+       break-glass group, never one only the break-glass policies (CA095-CA099) exclude. Covered = the policies that exclude
+       one of those groups; NotCovered = the policies (on or report-only) that exclude none.
+       -> @{ ok; reason; user; userId; untilUtc; groups (@{ id; name; policies }); covered; notCovered; planHash } #>
+    param([string]$User, [string]$UserId, [string]$Until, [object[]]$Policies = @(), [hashtable]$Groups = @{}, $BreakGlass = @{}, [string[]]$Active = @(), [int]$ActiveCount = 0, [datetime]$Now = [datetime]::UtcNow)
+    $plan = [ordered]@{ ok = $false; reason = $null; user = $null; userId = $null; untilUtc = $null; groups = @(); covered = @(); notCovered = @(); planHash = $null }
+    $no = { param($w) $plan.reason = $w; $plan }
+    $u = Test-EpsCaExceptionUser -User $User
+    if (-not $u.Ok) { return (& $no $u.Reason) }
+    $plan.user = $u.Value; $plan.userId = $(if ($UserId) { "$UserId".ToLowerInvariant() })
+    $t = ConvertTo-EpsCaExceptionUntil -Value $Until -Now $Now
+    if (-not $t.Ok) { return (& $no $t.Reason) }
+    $plan.untilUtc = $t.Utc
+    $low = { param($a) @(@($a) | Where-Object { $null -ne $_ -and "$_" -ne '' } | ForEach-Object { "$_".Trim().ToLowerInvariant() }) }
+    # break-glass: an account (by name or id), or a member of a break-glass group EPS knows, is never given an exception
+    $bgUpns = & $low @($BreakGlass.Accounts | ForEach-Object { $_.Upn }); $bgIds = & $low @($BreakGlass.Accounts | ForEach-Object { $_.Id })
+    $me = & $low @($u.Value, $plan.userId)
+    if (@($me | Where-Object { $bgUpns -contains $_ -or $bgIds -contains $_ }).Count) { return (& $no "$($u.Value) is a break-glass account - the break-glass accounts are left out of the policies by the break-glass setup, never by an exception") }
+    $gm = $BreakGlass.GroupMembers
+    if ($gm -is [System.Collections.IDictionary]) { foreach ($k in @($gm.Keys)) { if (@(& $low $gm[$k] | Where-Object { $me -contains $_ }).Count) { return (& $no "$($u.Value) is a member of a break-glass group - an exception is never given to a break-glass identity") } } }
+    if (@(& $low $Active | Where-Object { $me -contains $_ }).Count) { return (& $no "$($u.Value) has an active exception already - end it first (Exceptions: End now), then make the new one") }
+    if ($ActiveCount -ge $script:EpsCaExceptionMaxActive) { return (& $no "$ActiveCount exceptions are active - at most $($script:EpsCaExceptionMaxActive) at once; end one that is no longer needed first") }
+    $bgGroups = & $low (@($BreakGlass.GroupIds) + @($BreakGlass.RelatedGroupIds))
+    $byGroup = [ordered]@{}; $covered = [System.Collections.Generic.List[string]]::new(); $notCovered = [System.Collections.Generic.List[string]]::new()
+    foreach ($p in @($Policies | Sort-Object { "$($_.DisplayName)" })) {
+        $name = "$($p.DisplayName)"
+        $bgPolicy = Test-EpsCaBreakGlassTargetName -DisplayName $name
+        $mine = @(& $low $p.ExcludeGroups | Where-Object { $Groups.ContainsKey($_) -and -not $Groups[$_].Dynamic -and $bgGroups -notcontains $_ })
+        if ($bgPolicy) { continue }   # CA095-CA099 are aimed at the break-glass accounts - never touched by an exception
+        if (-not $mine.Count) { if ("$($p.State)" -ne 'disabled') { $notCovered.Add($name) }; continue }
+        $covered.Add($name)
+        foreach ($g in $mine) { if (-not $byGroup.Contains($g)) { $byGroup[$g] = [System.Collections.Generic.List[string]]::new() }; $byGroup[$g].Add($name) }
+    }
+    $plan.groups = @(foreach ($g in $byGroup.Keys) { [ordered]@{ id = $g; name = "$($Groups[$g].Name)"; policies = @($byGroup[$g]) } })
+    $plan.covered = @($covered); $plan.notCovered = @($notCovered)
+    if (-not $plan.groups.Count) { return (& $no 'no policy in the last read excludes one of Entra Policy Suite''s exclude groups - deploy or adopt a policy from a template (each has its own exclude group), then read the policy list again') }
+    $sig = "$(@($me)[0])|$($t.Utc.ToString('o'))|$(@($plan.groups | ForEach-Object { $_.id } | Sort-Object) -join ',')"
+    $plan.planHash = -join ([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sig)) | ForEach-Object { $_.ToString('x2') })
+    $plan.ok = $true
+    $plan
+}
+
+function Get-EpsCaExceptionInputs {
+    <# SQL READ (the web app's preview and the engine): what Get-EpsCaExceptionPlan needs from the last read - the policies with
+       the groups they exclude, the managed exclude groups by id (their names as the engine stored them; a group with a rule
+       is dynamic), the break-glass context (-Engine: read live, else the stored ids) and the active exceptions. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [switch]$Engine)
+    $names = Get-EpsCaNameMap -ConnectionString $ConnectionString
+    $mg = Get-EpsManagedGroups -ConnectionString $ConnectionString
+    $exNames = @{}; foreach ($n in @($mg.Groups.Keys)) { if ("$($mg.Groups[$n].kind)" -eq 'exclude' -and "$($mg.Groups[$n].assignment)" -eq 'Assigned') { $exNames["$n".ToLowerInvariant()] = $n } }
+    $groups = @{}
+    foreach ($k in @($names.Keys)) { $x = $names[$k]; if ($x.Kind -ne 'group') { continue }; if ($exNames.ContainsKey("$($x.Name)".ToLowerInvariant())) { $groups[($k -split '\|', 2)[1]] = @{ Name = "$($x.Name)"; Dynamic = [bool]"$($x.Detail)".Trim() } } }
+    $pol = @(foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT PolicyId, DisplayName, State, BodyJson FROM eps.CaPolicy')) {
+        $b = if ($r.BodyJson -and $r.BodyJson -isnot [DBNull]) { $r.BodyJson | ConvertFrom-Json -AsHashtable -Depth 30 } else { @{} }
+        $xg = Get-EpsCaList $b 'conditions.users.excludeGroups'   # (Get-EpsCaList returns its list wrapped: assigned first)
+        @{ PolicyId = "$($r.PolicyId)"; DisplayName = "$($r.DisplayName)"; State = "$($r.State)"; ExcludeGroups = @($xg) } })
+    $ctx = if ($Engine) { Get-EpsCaContext -ConnectionString $ConnectionString -Names $names } else { Get-EpsCaContext -ConnectionString $ConnectionString -Names $names -NoGraph }
+    $act = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT UserId, UserPrincipalName FROM eps.CaException WHERE Status = N'Active'")
+    @{ Policies = $pol; Groups = $groups; BreakGlass = $ctx.BreakGlass; Active = @($act | ForEach-Object { "$($_.UserId)"; "$($_.UserPrincipalName)" }); ActiveCount = $act.Count }
+}
+
+function Get-EpsCaExceptionPlanFromStore {
+    # the web app's preview of one exception (no Graph): which exclude groups, which policies it covers, the hash the engine checks
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$User, [string]$Until)
+    $x = Get-EpsCaExceptionInputs -ConnectionString $ConnectionString
+    Get-EpsCaExceptionPlan -User $User -Until $Until -Policies $x.Policies -Groups $x.Groups -BreakGlass $x.BreakGlass -Active $x.Active -ActiveCount $x.ActiveCount
+}
+
+function Get-EpsCaExceptionList {
+    # SQL READ: the active exceptions (with their groups) and the ones ended in the last 30 days, newest first
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $ex = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query @'
+SELECT TOP (200) ExceptionId, UserId, UserPrincipalName, Reason, UntilUtc, Status, CreatedBy, CreatedAtUtc, EndedAtUtc, EndedBy, EndedWhy, LastTryUtc, LastError,
+       CASE WHEN Status = N'Active' AND UntilUtc <= SYSUTCDATETIME() THEN 1 ELSE 0 END AS Overdue
+FROM eps.CaException WHERE Status = N'Active' OR EndedAtUtc >= DATEADD(day, -30, SYSUTCDATETIME()) ORDER BY CASE WHEN Status = N'Active' THEN 0 ELSE 1 END, UntilUtc, ExceptionId DESC
+'@)
+    $gr = @{}
+    if ($ex.Count) {
+        foreach ($g in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ a = (ConvertTo-Json -InputObject @($ex | ForEach-Object { [long]$_.ExceptionId }) -Compress) } -Query 'SELECT ExceptionId, GroupId, GroupName, Policies, AddedByEps, RemovedAtUtc FROM eps.CaExceptionGroup WHERE ExceptionId IN (SELECT CONVERT(BIGINT, value) FROM OPENJSON(@a))')) {
+            $k = "$($g.ExceptionId)"; if (-not $gr.ContainsKey($k)) { $gr[$k] = [System.Collections.Generic.List[object]]::new() }
+            $gr[$k].Add([ordered]@{ groupId = "$($g.GroupId)"; groupName = "$($g.GroupName)"; policies = @(if ($g.Policies -and $g.Policies -isnot [DBNull]) { @("$($g.Policies)" | ConvertFrom-Json) }); addedByEps = [bool]$g.AddedByEps; removed = ($g.RemovedAtUtc -and $g.RemovedAtUtc -isnot [DBNull]) })
+        }
+    }
+    @{ Exceptions = $ex; Groups = $gr }
 }

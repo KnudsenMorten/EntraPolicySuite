@@ -182,7 +182,10 @@ function Find-EpsCaDirectoryNames {
       on the name (and a user's UPN); at most -Top. Returns @{ value (the id, or the name when EPS knows no id); name;
       detail; kind }.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('user', 'group', 'role', 'location', 'application', 'authStrength')][string]$Kind, [string]$Text = '', [int]$Top = 20)
+    # 2.1.135 (owner 2026-12-14, the break-glass picker: "searching doesnt work, the newly created bga 1 bga2 doesnt show"): -TenantOnly =
+    # only users read from the tenant (the names a read or a tenant search stored) - the break-glass LIST entries are never offered as
+    # if they were tenant results (Get-EpsBreakGlassPickListed shows them apart)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('user', 'group', 'role', 'location', 'application', 'authStrength')][string]$Kind, [string]$Text = '', [int]$Top = 20, [switch]$TenantOnly)
     $t = "%$(("$Text".Trim()) -replace '([\[\]%_])', '[$1]')%"
     $out = [System.Collections.Generic.List[object]]::new(); $seen = @{}
     $put = { param($v, $n, $d) if (-not $v) { return }; $k = "$v".ToLowerInvariant(); if ($seen.ContainsKey($k) -or $out.Count -ge $Top) { return }; $seen[$k] = 1; $out.Add([ordered]@{ value = [string]$v; name = [string]$n; detail = $(if ($null -ne $d -and $d -isnot [DBNull] -and "$d" -ne '') { [string]$d }); kind = $Kind }) }
@@ -197,10 +200,31 @@ function Find-EpsCaDirectoryNames {
         foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $t; n = $Top } -Query 'SELECT TOP (@n) Name, ObjectId FROM eps.ManagedGroup WHERE Name LIKE @t ORDER BY Name')) { & $put $(if ($r.ObjectId -and $r.ObjectId -isnot [DBNull]) { $r.ObjectId } else { $r.Name }) $r.Name 'managed group' }
         foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $t; n = $Top } -Query 'SELECT DISTINCT TOP (@n) DisplayName FROM eps.TargetGroup WHERE DisplayName LIKE @t ORDER BY DisplayName')) { & $put $r.DisplayName $r.DisplayName 'target group (looked up by name)' }
     }
-    if ($Kind -eq 'user') {
+    if ($Kind -eq 'user' -and -not $TenantOnly) {
         foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $t; n = $Top } -Query "SELECT TOP (@n) UserPrincipalName, DisplayName, ObjectId FROM eps.BreakGlassAccount WHERE Directory = 'Entra' AND (UserPrincipalName LIKE @t OR DisplayName LIKE @t) ORDER BY UserPrincipalName")) { & $put $(if ($r.ObjectId -and $r.ObjectId -isnot [DBNull]) { "$($r.ObjectId)" } else { $r.UserPrincipalName }) $(if ($r.DisplayName -and $r.DisplayName -isnot [DBNull]) { $r.DisplayName } else { $r.UserPrincipalName }) "$($r.UserPrincipalName) (break-glass)" }
     }
     @($out)
+}
+
+function Get-EpsBreakGlassPickListed {
+    <# The web app (SQL only, 2.1.135): the break-glass picker's tenant users marked "already in the list", and the list entries that
+       match the text shown APART (never as tenant results). -Rows: Find-EpsCaDirectoryNames -TenantOnly. -> @{ Rows (each + inList);
+       Listed = @(@{ upn; name; inUse }) - the matching list entries no tenant row stands for } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Rows = @(), [string]$Text = '', [int]$Top = 20)
+    $t = "%$(("$Text".Trim()) -replace '([\[\]%_])', '[$1]')%"
+    $all = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT UserPrincipalName, DisplayName, Enabled, CONVERT(NVARCHAR(40), ObjectId) AS ObjectId FROM eps.BreakGlassAccount WHERE Directory = 'Entra'")
+    $byUpn = @{}; $byId = @{}
+    foreach ($a in $all) { $byUpn["$($a.UserPrincipalName)".ToLowerInvariant()] = $a; if ($a.ObjectId -is [string] -and $a.ObjectId) { $byId["$($a.ObjectId)".ToLowerInvariant()] = $a } }
+    $hit = @{}
+    $rows = @(foreach ($r in @($Rows)) {
+        $a = $byId["$($r.value)".ToLowerInvariant()]; if (-not $a) { $a = $byUpn["$($r.detail)".ToLowerInvariant()] }
+        if ($a) { $hit["$($a.UserPrincipalName)".ToLowerInvariant()] = 1 }
+        $o = [ordered]@{}; foreach ($k in $r.Keys) { $o[$k] = $r[$k] }; $o.inList = [bool]$a; $o
+    })
+    $listed = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $t; n = $Top } -Query "SELECT TOP (@n) UserPrincipalName, DisplayName, Enabled FROM eps.BreakGlassAccount WHERE Directory = 'Entra' AND (UserPrincipalName LIKE @t OR DisplayName LIKE @t) ORDER BY UserPrincipalName" |
+        Where-Object { -not $hit.ContainsKey("$($_.UserPrincipalName)".ToLowerInvariant()) } |
+        ForEach-Object { [ordered]@{ upn = "$($_.UserPrincipalName)"; name = $(if ($_.DisplayName -is [string] -and $_.DisplayName) { "$($_.DisplayName)" } else { "$($_.UserPrincipalName)" }); inUse = [bool]$_.Enabled } })
+    @{ Rows = $rows; Listed = $listed }
 }
 
 function Search-EpsCaTenantDirectory {

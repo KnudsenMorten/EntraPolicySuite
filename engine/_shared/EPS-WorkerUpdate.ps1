@@ -966,6 +966,21 @@ function Invoke-EpsIcaclsPlan {
     ''
 }
 
+function Set-EpsWorkerRootEntries {
+    <# HYBRID-WORKER-LOCK-1 point 4 (2.1.138): the entries of an EXISTING <Root> are read first and rewritten only when they are not exactly
+       the lock's (Test-EpsWorkerRootEntriesRight); then read back. Entries that cannot be read count as wrong. -> @{ Ok; Written; Reason }.
+       Seams (tests): -Icacls as Invoke-EpsIcaclsPlan; -RootFacts { param($Root) } -> Get-EpsWorkerAclFacts' answer #>
+    param([Parameter(Mandatory)][string]$Root, [AllowEmptyString()][string]$WorkerSid = '', [scriptblock]$Icacls,
+          [scriptblock]$RootFacts = { param($r) Get-EpsWorkerAclFacts -Path $r -IsRoot })
+    $right = { $f = try { & $RootFacts $Root } catch { $null }; [bool]($f -and (Test-EpsWorkerRootEntriesRight -Facts $f -WorkerSid $WorkerSid)) }
+    if (& $right) { return @{ Ok = $true; Written = $false; Reason = "the permissions of $Root read back as they must be - not written again" } }
+    $ic = @{}; if ($Icacls) { $ic.Icacls = $Icacls }
+    $e = Invoke-EpsIcaclsPlan -Plan @(,(@(Get-EpsWorkerAclPlan -Root $Root -WorkerSid $WorkerSid)[0])) @ic
+    if ($e) { return @{ Ok = $false; Written = $false; Reason = $e } }
+    if (-not (& $right)) { return @{ Ok = $false; Written = $true; Reason = "the permissions of $Root were set but do not read back as they must be" } }
+    @{ Ok = $true; Written = $true; Reason = "the permissions of $Root were set and read back" }
+}
+
 # ------------------------------------------------ HYBRID-WORKER-1 reviews U/V round 5: a root nobody else can have prepared
 function Get-EpsForeignOwnedItems {
     <# Windows. Every item under -Root (links are not followed; <Root>\logs is the worker's own and left out) whose owner is
