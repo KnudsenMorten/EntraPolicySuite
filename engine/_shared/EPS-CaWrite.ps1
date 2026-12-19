@@ -126,7 +126,7 @@ function Invoke-EpsCaStageMove {
     # when the policy's PATCH fails (the compensation below)
     $pg = $null
     $pilotArgs = Get-EpsCaPilotGroupArgs -ConnectionString $ConnectionString -Policy $live -Plan $plan -TemplateId "$($review.templateId)" -Names $names -Ctx $ctx
-    $setPilot = { param($stage) Set-EpsPilotGroupForStage -ConnectionString $ConnectionString -TemplateId "$($review.templateId)" -To $stage -Actor $Actor -Reason $Reason -Log $Log @pilotArgs }
+    $setPilot = { param($stage, [switch]$Always, [object[]]$OnlyOver = @()) Set-EpsPilotGroupForStage -ConnectionString $ConnectionString -TemplateId "$($review.templateId)" -To $stage -Actor $Actor -Reason $Reason -Log $Log -Always:$Always -OnlyOver $OnlyOver @pilotArgs }
     # 2.1.146 (DESIGN §15.2b): the move adds a new group = prefix, type and that group are checked live, now, before anything is written
     $rdy = Get-EpsCaStageReady -ConnectionString $ConnectionString -Plan $plan -Live
     if ($rdy -and -not $rdy.Ok) { Save-EpsCaReadyMissing -ConnectionString $ConnectionString -Ready $rdy; return @{ Result = 'refused'; Reason = $rdy.Reason; Plan = $plan } }
@@ -980,7 +980,8 @@ function Undo-EpsCaStagePilotGroup {
     $was = "$($PilotResult.Before.membershipRule)"; $wasP = "$($PilotResult.Before.membershipRuleProcessingState)"
     if ($From -notin 'Pilot1', 'Pilot2', 'Pilot3', 'Prod') { & $Log 'Warning' "  the pilot group keeps the new rule: the policy's stage $From has no pilot rule to go back to"; return @{ Result = 'failed'; Text = "the pilot group keeps its new rule - set it back on Groups to: $was ($wasP)" } }
     try {
-        $back = & $SetPilot $From
+        $back = & $SetPilot $From -Always -OnlyOver @($PilotResult.Before, $PilotResult.After)   # written also when the read still shows the old rule: Microsoft may show the new one late, and then nothing was put back
+        if ("$($back.Result)" -eq 'leftalone') { & $Log 'Warning' "  the pilot group's rule is left as it is: $($back.Reason)"; return @{ Result = 'differs'; Text = "the pilot group's rule is left as it is, because $($back.Reason). Before this move it was $was ($wasP)" } }
         if ("$($back.Result)" -notin 'ok', 'unchanged') { return @{ Result = 'failed'; Text = "the pilot group's rule could not be put back ($($back.Reason)) - set it back on Groups to: $was ($wasP)" } }
         $norm = { param($r) if (Get-Command ConvertTo-EpsGroupRuleText -ErrorAction SilentlyContinue) { ConvertTo-EpsGroupRuleText "$r" } else { "$r".Trim() } }
         $now = $back.After

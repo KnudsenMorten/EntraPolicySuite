@@ -8,7 +8,7 @@ People sign in to the Entra Policy Suite web app with their Microsoft Entra acco
 |---|---|
 | **Reader** | See every page except People & roles and Audit: rules, runs, tag changes, the identity report, the tamper events, Conditional Access, jobs and settings |
 | **Admin** | Everything a Reader can, plus: stage and commit rule changes, run jobs (Preview or Apply), change schedules and most settings, accept or restore tamper events, export, and read the audit trail |
-| **SuperAdmin** | Everything an Admin can, plus: grant and remove access, change the protection settings, every Conditional Access change (deploy a template, edit or copy a policy, move it to another stage, promote or roll back a new version, put it back from a backup, delete policies that are off, adopt and release policies), the Conditional Access groups and the Get Started steps, share saved views |
+| **SuperAdmin** | Everything an Admin can, plus: grant and remove access, change the protection settings, every Conditional Access change (deploy a template, edit or copy a policy, move it to another stage, promote or roll back a new version, put it back from a backup, delete policies that are off, adopt and release policies), the Conditional Access groups and the Get Started steps, record the write grant of a change (see [A right for one change](rights-for-one-change)), make [Temporary Access Passes](temporary-access-pass), share saved views |
 
 Someone who signs in and is not named on the People & roles page (**Administration > People & roles**) is a Reader. The last SuperAdmin cannot be removed.
 

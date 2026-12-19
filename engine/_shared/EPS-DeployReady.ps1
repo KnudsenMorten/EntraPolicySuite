@@ -192,9 +192,12 @@ function Get-EpsWantedGroups {
     $out = @{}
     if (-not (Get-Command Get-EpsTgtContent -ErrorAction SilentlyContinue)) { return $out }
     if (-not $Content) { $Content = Get-EpsTgtContent -ConnectionString $ConnectionString }
+    # 2.1.159: a name is worked out once per content (the content is the same object until its version changes, as Get-EpsTgtOrderNames)
+    if (-not $script:EpsWantedNameMemo -or -not [object]::ReferenceEquals($script:EpsWantedNameMemo.Content, $Content)) { $script:EpsWantedNameMemo = @{ Content = $Content; Map = @{} } }
+    $memo = $script:EpsWantedNameMemo.Map
     foreach ($id in @($Ids | Where-Object { $_ } | Select-Object -Unique)) {
         $d = $Content.Definitions["$id"]; if (-not $d) { continue }
-        $mk = { param($t) try { "$(ConvertTo-EpsTgtName -Definition $d -GroupType $t -Content $Content)" } catch { '' } }
+        $mk = { param($t) $mk0 = "$id|$t"; if (-not $memo.ContainsKey($mk0)) { $memo[$mk0] = try { "$(ConvertTo-EpsTgtName -Definition $d -GroupType $t -Content $Content)" } catch { '' } }; $memo[$mk0] }
         $type = Get-EpsWantedGroupType -Definition $d -GroupType $GroupType
         $dn = & $mk 'Dynamic'; $an = & $mk 'Assigned'
         $out["$id"] = @{ DefinitionId = "$id"; Name = $(if ($type -eq 'Dynamic') { $dn } else { $an }); Type = $type; DynamicName = $dn; AssignedName = $an; Purpose = "$($d.purpose)"; Definition = $d }
@@ -206,7 +209,7 @@ function Get-EpsWantedGroups {
     if ($old.Count) {
         $there = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $j = ConvertTo-Json -InputObject @(@($old.Keys) + @($old.Values | ForEach-Object { $_.New })) -Compress
-        foreach ($x in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $j } -Query 'SELECT DisplayName AS OrderName FROM eps.TgtGroupSnap WHERE DisplayName IN (SELECT value FROM OPENJSON(@j)) UNION SELECT Name FROM eps.ManagedGroup WHERE Found = 1 AND Name IN (SELECT value FROM OPENJSON(@j))')) { [void]$there.Add("$($x.OrderName)") }
+        foreach ($x in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $j } -Query 'SELECT g.DisplayName AS OrderName FROM eps.TgtGroupSnap g JOIN (SELECT DISTINCT n FROM OPENJSON(@j) WITH (n NVARCHAR(400) ''$'')) x ON x.n = g.DisplayName UNION SELECT g.Name FROM eps.ManagedGroup g JOIN (SELECT DISTINCT n FROM OPENJSON(@j) WITH (n NVARCHAR(400) ''$'')) x ON x.n = g.Name WHERE g.Found = 1 OPTION (HASH JOIN)')) { [void]$there.Add("$($x.OrderName)") }
         foreach ($o in @($old.Keys)) { $e = $old[$o]; if (-not $there.Contains($o) -or $there.Contains($e.New)) { continue }
             $e.W["$($e.T)Name"] = $o; if ($e.W.Type -eq $e.T) { $e.W.Name = $o } }
     }
@@ -362,7 +365,7 @@ function Get-EpsDeployReady {
             # into a group - a stored count older than that is not used ("not known", and the window reads it again), never "empty"
             $wrote = @{}
             if ($gidsJ.Count) { try { foreach ($x in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject $gidsJ -Compress) } -Query "SELECT LOWER(CONVERT(NVARCHAR(36), GroupObjectId)) AS Id, MAX(AtUtc) AS LastWriteUtc FROM eps.GroupMemberChange WHERE Status = N'Applied' AND Mode = N'Live' AND GroupObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j)) GROUP BY GroupObjectId")) { $wrote["$($x.Id)"] = $x.LastWriteUtc } } catch { } }
-            if ($gidsJ.Count) { foreach ($x in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject $gidsJ -Compress) } -Query "SELECT DISTINCT j.value AS Id FROM OPENJSON(@j) j JOIN eps.ConfigChange c ON c.Action = 'Create' AND ((c.Entity = 'TgtGroup' AND c.EntityKey = j.value) OR (c.Entity = 'Group' AND CASE WHEN ISJSON(c.AfterJson) = 1 THEN JSON_VALUE(c.AfterJson, '$.after.id') END = j.value))")) { $made["$($x.Id)".ToLowerInvariant()] = 1 } }
+            if ($gidsJ.Count) { foreach ($x in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject $gidsJ -Compress) } -Query "SELECT DISTINCT x.Id FROM (SELECT c.EntityKey AS Id FROM eps.ConfigChange c WHERE c.Action = 'Create' AND c.Entity = 'TgtGroup' UNION ALL SELECT CASE WHEN ISJSON(c.AfterJson) = 1 THEN JSON_VALUE(c.AfterJson, '$.after.id') END FROM eps.ConfigChange c WHERE c.Action = 'Create' AND c.Entity = 'Group') x WHERE x.Id IN (SELECT value FROM OPENJSON(@j))")) { $made["$($x.Id)".ToLowerInvariant()] = 1 } }
             $ov = @{}; if (Get-Command Get-EpsGroupRuleOverrides -ErrorAction SilentlyContinue) { $ov = Get-EpsGroupRuleOverrides -ConnectionString $ConnectionString }
             foreach ($k in @($need.Keys)) {
                 $w = $want[$k]; $g = @{ DefinitionId = $k; Name = $(if ($w) { $w.Name } else { '' }); Type = $(if ($w) { $w.Type } else { '' }); Role = $need[$k]; ObjectId = $null; State = 'unknown'; Members = $null; Reason = '' }

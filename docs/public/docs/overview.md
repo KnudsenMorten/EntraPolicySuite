@@ -47,11 +47,12 @@ The Operations menu (2.1.135): **Home** is one link again; **Operations** holds 
 | Conditional Access | Policies | Your policies against their templates: adopt, deploy, edit, clone, stage moves, versions, remove. The **Guidance and targeting** tab has every policy with its guidance, linked groups, break-glass and targeting checks. See [Conditional Access](conditional-access). |
 | Conditional Access | Templates | The template library of this release; the **Updates** tab shows what a newer library brings - you decide what to take |
 | Conditional Access | Sign-in impact | Who a policy blocked or challenged in the sign-ins, and why; monitors that mail when users are impacted |
+| Conditional Access | Registration | Who has a passkey, registration waves, and one-time passes for the people still missing. See [Temporary Access Passes](temporary-access-pass). |
 | Conditional Access | Policies: the **Documentation** button | Every policy with its ids resolved, as Excel or CSV |
 | Conditional Access | Policies: the **Named locations** button | The Azure service-tag named locations Entra Policy Suite keeps, and the duplicates of their names to remove |
 | Conditional Access | Policies: the **Policy as code (Pro)** button | Your policies as JSON in Git |
 | Intune | Assignments | Who gets each Intune policy and app: its assignments and filters; **Assign to a group** adds a group, after a preview |
-| Intune | Waiting requests | Prepared Intune changes that wait for their write grant; the person who asked runs a granted one with **Run it now** |
+| Operations | Jobs: the **Pending changes** button | Every change that waits, why it waits, and what became of the changes of the last 7 days. A SuperAdmin records the write grant of a change here; the person who asked for an Intune change clicks its name and runs it with **Run it now**. See [A right for one change](rights-for-one-change). |
 | Tagging | Rules, with the **Test runs** button | The rules that set the tags, and test runs on the people you pick. See [Rules](rules). |
 | Tagging | Users and devices | Every user and device with the tag values stored on it. Search, filter each column (**no value** is a choice) and export. **Read now** reads one directly from Microsoft Entra; open a name to see what the rules give it, by which rule, and its last changes |
 | Tagging | Tag values | The tags Entra Policy Suite writes and their values; the **Condition types** tab has what a rule can test. See [Tag types and conditions](tag-types-and-conditions). |
@@ -70,6 +71,7 @@ The Operations menu (2.1.135): **Home** is one link again; **Operations** holds 
 | Administration | Settings: the **Import from the older scripts** button | Only if you used the older Entra Policy Suite scripts: upload their files, see the plan, approve. See [Import from the older scripts](move-from-v1). |
 | Administration | Settings: the **API & MCP (Pro)** button | With Pro, in a later release, your own scripts and AI assistants use it with your own sign-in and role (switched off in this release) |
 | Security | Tamper Detection of Attribute Changes | Changes to watched tags made outside Entra Policy Suite. See [Tamper monitor](tamper-monitor). |
+| Security | Break-glass | The break-glass accounts with their sign-in methods and policies, the alarm and the weekly check; a one-time pass to register a new key or phone. See [Temporary Access Passes](temporary-access-pass#a-pass-for-one-break-glass-account). |
 | Security | Release timeline | Each security image release for this install: detected, work started, and when each update ring got it. See [Jobs and runs](jobs-and-runs). |
 | Help | What's new, API reference | What each release brings; the API route by route |
 

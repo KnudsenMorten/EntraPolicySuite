@@ -1116,6 +1116,15 @@ function Get-EpsGrantScript {
     # columns only (SEC-AUDIT-1 S1 / S3: a component that only moves a status may not rewrite what was asked).
     param([Parameter(Mandatory)]$GrantList)
     $lines = [System.Collections.Generic.List[string]]::new()
+    # 2.1.159: the views that stand for a right ("views" in the list: name -> its one SELECT), made right before the roles that are granted on
+    # them, so a grants-only run has them too and no schema number is needed. A view reads its table as its owner: the role needs nothing on the table
+    if ($GrantList.views) {
+        foreach ($v in $GrantList.views.Keys | Sort-Object) {
+            $vq = "$($GrantList.views[$v])"
+            if ($v -notmatch '^[A-Za-z]{2,60}$' -or $vq -notmatch '^SELECT ' -or $vq -match ';|--|/\*|(?i)\b(INSERT|UPDATE|DELETE|EXEC|GRANT)\b') { throw "unsafe view '$v'" }
+            $lines.Add("EXEC(N'CREATE OR ALTER VIEW eps.$v AS $($vq.Replace("'", "''"))');")
+        }
+    }
     foreach ($role in $GrantList.roles.Keys | Sort-Object) {
         if ($role -notmatch '^eps_[a-z]{2,20}$') { throw "unsafe role name '$role'" }
         # NAMING-PROGRAMME-1 (owner 2026-11-09: no '-tick'): a role renamed in the list is renamed IN PLACE - its members and
@@ -1390,7 +1399,9 @@ function Invoke-EpsInstallStepCore {
                 $acrBody.properties.networkRuleBypassOptions = if ($old) { if ("$($old.properties.networkRuleBypassOptions)") { "$($old.properties.networkRuleBypassOptions)" } else { 'AzureServices' } } else { 'None' }
             }
             $acr = Invoke-EpsArm -Method PUT -Path "$rg/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)" -ApiVersion $script:EpsApi.acr -Body $acrBody
-            foreach ($k in 'EngineIdentity', 'TickIdentity', 'WebIdentity', 'DbInitIdentity', 'UpdaterIdentity', 'SupportReadIdentity', 'LegacySupportReadIdentity') { if (-not $Ctx.Identities[$k].PrincipalId) { continue }; Add-EpsRoleAssignment -Scope $acr.id -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.AcrPull)" -PrincipalId $Ctx.Identities[$k].PrincipalId }
+            # 2.1.159: the earlier support identity pulls an image only while its job is still there - the role is never given again after that
+            $oldSupJob = [bool]($Ctx.Identities.LegacySupportReadIdentity.PrincipalId -and (Invoke-EpsArm -Path "$rg/providers/Microsoft.App/jobs/$($n.LegacySupportReadJob)" -ApiVersion $script:EpsApi.acajob -AllowNotFound))
+            foreach ($k in 'EngineIdentity', 'TickIdentity', 'WebIdentity', 'DbInitIdentity', 'UpdaterIdentity', 'SupportReadIdentity', 'LegacySupportReadIdentity') { if (-not $Ctx.Identities[$k].PrincipalId -or ($k -eq 'LegacySupportReadIdentity' -and -not $oldSupJob)) { continue }; Add-EpsRoleAssignment -Scope $acr.id -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.AcrPull)" -PrincipalId $Ctx.Identities[$k].PrincipalId }
         }
         'image' {
             $regId = "$rg/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)"

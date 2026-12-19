@@ -212,12 +212,14 @@ function Get-EpsTgtDimensionValue {
     # PURE: the value object of a dimension, by value id (or $null)
     param([Parameter(Mandatory)]$Package, [Parameter(Mandatory)][string]$DimensionId, [AllowEmptyString()][string]$ValueId)
     $d = $Package.Dims[$DimensionId]; if (-not $d) { return $null }
-    @($d.values | Where-Object { "$($_.id)" -eq $ValueId })[0]
+    foreach ($dv in $d.values) { if ($dv -and "$($dv.id)" -eq $ValueId) { return $dv } }   # a plain loop: asked thousands of times for one page
+    $null
 }
 
 function Get-EpsTgtDefaultValue {
     param([Parameter(Mandatory)]$Dimension)
-    @($Dimension.values | Where-Object { $_.default })[0]
+    foreach ($dv in $Dimension.values) { if ($dv.default) { return $dv } }
+    $null
 }
 
 # ===================================================================================================== naming =====
@@ -265,9 +267,14 @@ function ConvertTo-EpsTgtName {
     $tokOf = { param($dim, $valueId)
         if ($dim.freeText) { return "$valueId" }
         if ($dim.pattern) { return "$valueId" }
-        $v = @($dim.values | Where-Object { "$($_.id)" -eq "$valueId" })[0]
-        if (-not $v) { throw "'$valueId' is not a value of $($pk.Id) dimension '$($dim.id)'" }
-        "$($v.token)" }
+        # 2.1.159: a value's token is looked up by its id, listed once per dimension of a package object - this runs for every part of every name
+        $tix = $nameMemo.Tok["$($dim.id)"]
+        if (-not $tix -or -not [object]::ReferenceEquals($tix.Dim, $dim)) { $tix = @{ Dim = $dim; Map = @{} }; foreach ($vx in $dim.values) { if ($vx -and -not $tix.Map.ContainsKey("$($vx.id)")) { $tix.Map["$($vx.id)"] = "$($vx.token)" } }; $nameMemo.Tok["$($dim.id)"] = $tix }
+        if (-not $tix.Map.ContainsKey("$valueId")) { throw "'$valueId' is not a value of $($pk.Id) dimension '$($dim.id)'" }
+        $tix.Map["$valueId"] }
+    if (-not $script:EpsTgtNameMemo -or -not [object]::ReferenceEquals($script:EpsTgtNameMemo.Package, $pk)) {
+        $script:EpsTgtNameMemo = @{ Package = $pk; Prefix = @{}; Tok = @{}; Dims = @($pk.Dims.Values | Where-Object { "$($_.slot)" -eq 'Dimensions' } | Sort-Object { [int]$_.position }) } }
+    $nameMemo = $script:EpsTgtNameMemo
     $usePx = @($pk.PrefixSlots).Count -and ($Prefix -or "$($pk.TargetPrefix)")
     # NAME-ORDER-1 (owner 2026-12-17): the policy number stands after who the group is for (the package's policyRefAfter), when the name has both
     $refAfter = if ($PolicyFirst) { '' } else { "$($pk.Raw.policyRefAfter)" }; $refTok = ''
@@ -276,7 +283,7 @@ function ConvertTo-EpsTgtName {
         if ($refTok -and $slot -eq 'PolicyRef') { continue }
         if ($usePx -and $slot -in @($pk.PrefixSlots)) { continue }   # the prefix stands for these slots
         if ($slot -eq 'Dimensions') {
-            foreach ($d in @($pk.Dims.Values | Where-Object { "$($_.slot)" -eq 'Dimensions' } | Sort-Object { [int]$_.position })) {
+            foreach ($d in $nameMemo.Dims) {
                 if (-not $Spec.Contains("$($d.id)")) { continue }
                 if ($d.shownInName -eq $false) { continue }
                 $t = & $tokOf $d $Spec["$($d.id)"]; if ("$t") { $parts.Add("$t") }
@@ -294,7 +301,11 @@ function ConvertTo-EpsTgtName {
     if ($usePx) {
         # the prefix slots must still be values of their dimensions (a wrong Product is refused as before)
         foreach ($sl in @($pk.PrefixSlots)) { $d = $pk.SlotDim[$sl]; if ($d -and $Spec.Contains("$($d.id)") -and "$($Spec["$($d.id)"])") { [void](& $tokOf $d $Spec["$($d.id)"]) } }
-        $name = (Get-EpsTgtBuildPrefix -Package $pk -Spec $Spec -Prefix $Prefix) + $name
+        # 2.1.159: the prefix is the same for every name with the same values in the prefix slots - worked out once per package object
+
+        $pmk = "$Prefix|$(@(foreach ($sl in @($pk.PrefixSlots)) { $d = $pk.SlotDim[$sl]; if ($d) { "$($Spec["$($d.id)"])" } }) -join '|')"
+        if (-not $nameMemo.Prefix.ContainsKey($pmk)) { $nameMemo.Prefix[$pmk] = Get-EpsTgtBuildPrefix -Package $pk -Spec $Spec -Prefix $Prefix }
+        $name = $nameMemo.Prefix[$pmk] + $name
     }
     # every name EPS builds uses '_' only (owner 2026-12-06): a v1 '-' in a token or a policy scope becomes the separator; what still
     # holds a '-' is refused (Test-EpsTgtNamePart)
@@ -507,6 +518,19 @@ function New-EpsTgtValueCmp {
     if ($v.Count -eq 1) { New-EpsTgtCmp $Attr '-eq' $v[0] } else { New-EpsTgtCmp $Attr '-in' $v }
 }
 
+function Test-EpsTgtHandOnly {
+    # PURE. Nobody is expected in this definition's group by attributes (New-EpsTgtFilter gives none): a person fills it. A filter that cannot be made = $false.
+    # 2.1.159: worked out once per definition of a content, as Get-EpsTgtPurposeText
+    param([Parameter(Mandatory)]$Definition, [Parameter(Mandatory)]$Content)
+    $own = [object]::ReferenceEquals($Content.Definitions["$($Definition.id)"], $Definition)
+    if ($own) {
+        if (-not $script:EpsTgtHandMemo -or -not [object]::ReferenceEquals($script:EpsTgtHandMemo.Content, $Content)) { $script:EpsTgtHandMemo = @{ Content = $Content; Map = @{} } }
+        if ($script:EpsTgtHandMemo.Map.ContainsKey("$($Definition.id)")) { return $script:EpsTgtHandMemo.Map["$($Definition.id)"] }
+    }
+    $no = [bool]$(try { $null -eq (New-EpsTgtFilter -Definition $Definition -Stage 'Pilot1' -Content $Content) } catch { $false })
+    if ($own) { $script:EpsTgtHandMemo.Map["$($Definition.id)"] = $no }
+    $no
+}
 function New-EpsTgtFilter {
     <# PURE. THE GENERATOR: a definition -> ONE expression tree. The same tree is the EPS filter (Test-EpsTgtMember) and,
        rendered, the Entra dynamic rule (ConvertTo-EpsTgtRuleText) - one source (spec). Returns $null for a definition
@@ -1032,7 +1056,7 @@ function Get-EpsTgtContent {
             $o | Add-Member -NotePropertyName dimensions -NotePropertyValue @($dl) -Force; $o
         }
         $ring = @(foreach ($r in $rs) { [pscustomobject]@{ id = $r.RingSetId; package = $r.PackageId; purpose = $r.Purpose; cumulative = [bool]$r.Cumulative; members = @("$($r.Members)" | ConvertFrom-Json) } })
-        $cc = New-EpsTgtContent -Packages @($packages) -Definitions @($defs | ForEach-Object { "$($_.ContentJson)" | ConvertFrom-Json -Depth 30 }) -RingSets $ring
+        $cc = New-EpsTgtContent -Packages @($packages) -Definitions @(if ($defs.Count) { ConvertFrom-Json "[$(@($defs | ForEach-Object { "$($_.ContentJson)" }) -join ',')]" -Depth 30 }) -RingSets $ring
         $cc = Use-EpsTgtContentTokens -Content $cc -ConnectionString $ConnectionString   # 2.1.116 item 33
         $cc = Use-EpsTgtContentPrefixes -Content $cc -ConnectionString $ConnectionString
         $cc = Use-EpsTgtContentPilotStages -Content (Use-EpsTgtContentNonManaged -Content $cc -ConnectionString $ConnectionString) -ConnectionString $ConnectionString   # 2.1.135 e8f81315 A + D9 stored pilot stages
@@ -1110,6 +1134,18 @@ function Get-EpsTgtPurposeText {
     # PURE. What a group is for, in plain words, from its definition's dimensions ("Admins, all", "Internal admins, MFA", "Internal
     # users, pilot of CA200"). A purpose a person wrote is shown as it is - only the shipped "Target Users for <an old group name>" texts are replaced
     param($Definition, $Content)
+    # 2.1.159: worked out once per definition of a content (the content is the same object until its version changes); a changed copy of a definition is not kept
+    if ($Definition -and $Content -and [object]::ReferenceEquals($Content.Definitions["$($Definition.id)"], $Definition)) {
+        if (-not $script:EpsTgtPurposeMemo -or -not [object]::ReferenceEquals($script:EpsTgtPurposeMemo.Content, $Content)) { $script:EpsTgtPurposeMemo = @{ Content = $Content; Map = @{} } }
+        $pmap = $script:EpsTgtPurposeMemo.Map; $pid1 = "$($Definition.id)"
+        if (-not $pmap.ContainsKey($pid1)) { $pmap[$pid1] = "$(Get-EpsTgtPurposeWords -Definition $Definition -Content $Content)" }
+        return $pmap[$pid1]
+    }
+    Get-EpsTgtPurposeWords -Definition $Definition -Content $Content
+}
+function Get-EpsTgtPurposeWords {
+    # PURE. The words of Get-EpsTgtPurposeText, worked out
+    param($Definition, $Content)
     $p = "$($Definition.purpose)".Trim()
     if (-not $Definition -or $p -notmatch '^(Target( Users| device)? for |Devices (within|in) |Excluded Users for |Pilot Users for |All Break Glass)') { return $p }
     if ("$($Definition.id)" -eq 'SSPR_All') { return 'MFA and password reset registration' }
@@ -1130,15 +1166,24 @@ function Get-EpsTgtPurposeText {
 function ConvertTo-EpsTgtGroupRow {
     # one eps.TgtGroupSnap row (+ link counts, twin) -> the contract's grid row
     param($Row, $Content, [hashtable]$Links = @{}, [hashtable]$Twins = @{})
+    # 2.1.159: what is the same for many rows is worked out once per content: the parsed dimensions of a text, and a dimension's value -> its words
+    if (-not $script:EpsTgtRowMemo -or -not [object]::ReferenceEquals($script:EpsTgtRowMemo.Content, $Content)) { $script:EpsTgtRowMemo = @{ Content = $Content; Dims = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal); Words = @{} } }
+    $memo = $script:EpsTgtRowMemo
     $dims = [ordered]@{}
-    $raw = if ("$($Row.Dims)") { try { "$($Row.Dims)" | ConvertFrom-Json -AsHashtable } catch { @{} } } else { @{} }
+    $dtx = "$($Row.Dims)"; $raw = $null
+    if (-not $memo.Dims.TryGetValue($dtx, [ref]$raw)) { $raw = if ($dtx) { try { $dtx | ConvertFrom-Json -AsHashtable } catch { @{} } } else { @{} }; $memo.Dims[$dtx] = $raw }
     $pk = if ($Row.PackageId -and $Content) { $Content.Packages["$($Row.PackageId)"] }
     foreach ($k in $raw.Keys) {
         $disp = "$($raw[$k])"
-        if ($pk -and $pk.Dims[$k]) { $v = @($pk.Dims[$k].values | Where-Object { "$($_.id)" -eq "$($raw[$k])" })[0]; if ($v -and "$($v.display)") { $disp = "$($v.display)" } }
+        if ($pk -and $pk.Dims[$k]) {
+            $wk = "$($Row.PackageId)|$k"; $wm = $memo.Words[$wk]
+            if (-not $wm) { $wm = @{}; foreach ($v in $pk.Dims[$k].values) { if ($v -and -not $wm.ContainsKey("$($v.id)")) { $wm["$($v.id)"] = "$($v.display)" } }; $memo.Words[$wk] = $wm }
+            $dw = $wm[$disp]; if ($dw) { $disp = $dw }
+        }
         $dims[$k] = $disp
     }
     $def = if ($Row.DefinitionId -and $Content) { $Content.Definitions["$($Row.DefinitionId)"] }
+    $purpose = if ($def) { Get-EpsTgtPurposeText -Definition $def -Content $Content } else { '' }
     $l = $Links["$($Row.ObjectId)".ToLowerInvariant()]
     $mode = if ("$($Row.GroupType)" -eq 'Dynamic') { 'Dynamic' } else { 'Assigned' }
     # the prefix the group has (eps.TgtGroupSnap.Prefix) and the one EPS would give it: the package's target with the group's own prefix
@@ -1153,8 +1198,8 @@ function ConvertTo-EpsTgtGroupRow {
     [pscustomobject]@{
         objectId = "$($Row.ObjectId)"; name = "$($Row.DisplayName)"; definitionId = "$($Row.DefinitionId)"; packageId = "$($Row.PackageId)"
         prefix = "$($Row.Prefix)"; targetPrefix = $tp; newName = (Test-EpsTgtNewName -Name "$($Row.DisplayName)" -Prefix $tp); hasDynamic = $(if ($def) { @($def.groupTypes) -contains 'Dynamic' } else { $null })   # 2.1.146: may a new assignment use it (the chosen prefix and type)
-        purpose = $(if ($def) { Get-EpsTgtPurposeText -Definition $def -Content $Content } else { '' }); lifecycle = "$($Row.Lifecycle)"; target = "$($Row.Target)"; role = "$($Row.Role)"; policyRef = "$($Row.PolicyRef)"
-        purposeLong = $(if ($def) { Get-EpsTgtPurposeText -Definition $def -Content $Content } else { '' })
+        purpose = $purpose; lifecycle = "$($Row.Lifecycle)"; target = "$($Row.Target)"; role = "$($Row.Role)"; policyRef = "$($Row.PolicyRef)"
+        purposeLong = $purpose
         dims = $dims; groupType = "$($Row.GroupType)"; mode = $mode; assignmentMode = $(if ($def -and $mode -eq 'Assigned') { "$($def.assignmentMode)" } else { '' })
         assignMode = $(if ($def -and $mode -eq 'Assigned') { "$($def.assignmentMode)" } else { '' })   # the name the page reads (tgtModeText)
         unmanagedMembers = $null   # members outside the definition's scope: per group in its member list (GET .../members, state unmanaged), not counted per row
@@ -1182,7 +1227,8 @@ function Set-EpsTgtRowMode {
     param([Parameter(Mandatory)]$Row, [hashtable]$Modes = @{})
     $own = $Modes["$($Row.objectId)".ToLowerInvariant()]; $def = "$($Row.assignMode)"
     if ($own -and "$($Row.mode)" -eq 'Assigned') { $Row.assignMode = $own; $Row.assignmentMode = $own }
-    $Row | Add-Member -Force -NotePropertyName handAllowed -NotePropertyValue ([bool]("$($Row.mode)" -eq 'Assigned' -and "$($Row.assignMode)" -ne 'AutoEnforce' -and ("$($Row.assignMode)" -match '(?i)manual' -or $def -match '(?i)manual')))
+    $hv = ([bool]("$($Row.mode)" -eq 'Assigned' -and "$($Row.assignMode)" -ne 'AutoEnforce' -and ("$($Row.assignMode)" -match '(?i)manual' -or $def -match '(?i)manual')))
+    $hp = $Row.PSObject.Properties['handAllowed']; if ($hp) { $hp.Value = $hv } else { $Row.PSObject.Properties.Add([psnoteproperty]::new('handAllowed', $hv)) }   # (Add-Member cost more than the rest of the row)
 }
 
 function Get-EpsTgtGroups {

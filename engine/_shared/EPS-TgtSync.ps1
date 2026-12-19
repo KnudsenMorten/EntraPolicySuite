@@ -1443,6 +1443,8 @@ function Invoke-EpsTgtSyncJob {
     }
     # 2.1.110 TGT-USED-IS-MANAGED-1: the snapshot was written again - the groups a policy uses are taken in at once (the last read's links)
     if ($g) { try { [void](Update-EpsTgtAdoptByUse -ConnectionString $ConnectionString -Log $Log) } catch { & $Log 'Warning' "groups used by a policy: not taken in yet ($((("$($_.Exception.Message)") -split "`n")[0])) - the end of this run tries again" } }
+    # 2.1.159: a rename that happened in Microsoft Entra and is not in our records yet (a run that ended in between, or one called a failure too early)
+    if ($g -and (Get-Command Repair-EpsTgtOrderNames -ErrorAction SilentlyContinue)) { try { [void](Repair-EpsTgtOrderNames -ConnectionString $ConnectionString -Content $c -Log $Log) } catch { & $Log 'Warning' "names: the stored names could not follow yet ($((("$($_.Exception.Message)") -split "`n")[0])) - the next read tries again" } }
     # item 35 (c, i): the transitive members of every group that holds a package role (the delegation's store), read each run
     if (Get-Command Update-EpsTgtPrincipalGroups -ErrorAction SilentlyContinue) {
         [void](& $part 'roles' { $x = Update-EpsTgtPrincipalGroups -ConnectionString $ConnectionString -Log $Log; if (@($x.Failed).Count) { throw "the members of $(@($x.Failed).Count) package role group(s) could not be read - their rights are withdrawn until the next read" }; @{ Reason = "$($x.Groups) package role group(s), $($x.Users) member(s)"; Items = $x.Users } })
@@ -1473,6 +1475,8 @@ function Invoke-EpsTgtSyncJob {
     if ($Snapshot -or $Full -or (& $age 'intune')) {
         $it = & $part 'intune' { $x = Invoke-EpsTgtIntuneSnapshot -ConnectionString $ConnectionString -RunId $RunId -Log $Log; @{ Reason = "$($x.Objects) object(s), $($x.Links) assignment(s)$(if ($x.Refused.Count) { "; not readable: $($x.Refused -join ', ')" })"; Items = $x.Objects; X = $x } }
         if ($it) { $r.IntuneObjects = $it.X.Objects; foreach ($x in $it.X.Refused) { $r.Refused.Add("intune $x") }; if ($it.X.Refused.Count -or $it.X.Failed.Count) { $r.Partial = $true; $r.PartialWhy.Add('Intune parts not readable') } }
+        # SHOWN-LATER-1: the Intune changes that were accepted and not shown yet are settled now (done, or a difference with its names)
+        if (Get-Command Update-EpsTgtIntuneNotShown -ErrorAction SilentlyContinue) { try { [void](Update-EpsTgtIntuneNotShown -ConnectionString $ConnectionString -Log $Log) } catch { & $Log 'Warning' "Intune changes not shown before: $((("$($_.Exception.Message)") -split "`n")[0])" } }
     }
     # 2.1.116 item 18: the Intune devices mapped to their Entra devices (read only; never fails the run)
     if ($Snapshot -or $Full -or (& $age 'devicemap')) { try { [void](Invoke-EpsTgtDeviceMapSnapshot -ConnectionString $ConnectionString -RunId $RunId -Log $Log) } catch { & $Log 'Warning' "devices: $((("$($_.Exception.Message)") -split "`n")[0])" } }

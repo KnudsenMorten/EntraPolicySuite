@@ -279,6 +279,41 @@ function Send-EpsNonManagedNoticeMail {
     $out
 }
 
+$script:EpsHomeStandInMinutes = 60   # Home's numbers this old (or missing) are worked out by the engine's check itself: no other job has done it for an hour
+
+function Get-EpsHousekeepingPart {
+    <# PURE. 2.1.159: the engine's check does AT MOST ONE larger part after its decisions - both in one process came over the memory of its small job ->
+         hourly  the steps of the hour (they have not run in this clock hour yet)
+         home    Home's numbers: only as the STAND-IN, when they are missing or 60 minutes old. Every work job stores them when it ends (about 1,000 times a
+                 day at the installations measured on 2026-12-19, this check 0 to 2 times), and those jobs have far more memory. Numbers stored by another
+                 version are no reason: the next work job replaces them within minutes
+         ''      neither is due
+       Neither starves the other: Home's numbers go first when both are due, the hourly steps then come in the next check.
+       A try of Home's numbers counts whether it worked or not (-HomeTriedMinutes since the last one, -LastWasHome = it was the last larger part): numbers that
+       always fail, or a check that always dies in them, are tried once an hour and never keep the hourly steps from running. #>
+    param([bool]$HourlyDue, [bool]$HomeMissing, [int]$HomeAgeMinutes = 0, [int]$HomeTriedMinutes = 1000000, [bool]$LastWasHome)
+    $homeDue = $HomeTriedMinutes -ge $script:EpsHomeStandInMinutes -and ($HomeMissing -or $HomeAgeMinutes -ge $script:EpsHomeStandInMinutes)
+    if ($HourlyDue -and ($LastWasHome -or -not $homeDue)) { return 'hourly' }
+    if ($homeDue) { 'home' } else { '' }
+}
+function Select-EpsHousekeepingPart {
+    # ENGINE (SQL). The larger part THIS check does (Get-EpsHousekeepingPart). The hourly steps are taken by the first check that writes the hour
+    # (eps.UplinkState 'engine.hourly'), so two checks at once never both run them. A try of Home's numbers is noted BEFORE it starts ('engine.home'), so a check
+    # that dies in it counts too. Never throws: nothing could be read = no larger part now
+    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $hour = $NowUtc.ToString('yyyy-MM-ddTHH', [Globalization.CultureInfo]::InvariantCulture)
+        $h = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT COUNT(*) AS N, ISNULL(MAX(DATEDIFF(MINUTE, ComputedAtUtc, SYSUTCDATETIME())), 0) AS Age, (SELECT TOP (1) Value FROM eps.UplinkState WHERE Name = N'engine.hourly') AS Hourly, ISNULL((SELECT TOP (1) DATEDIFF(MINUTE, UpdatedAtUtc, SYSUTCDATETIME()) FROM eps.UplinkState WHERE Name = N'engine.home'), 1000000) AS Tried, (SELECT COUNT(*) FROM eps.UplinkState x WHERE x.Name = N'engine.home' AND NOT EXISTS (SELECT 1 FROM eps.UplinkState y WHERE y.Name = N'engine.hourly' AND y.UpdatedAtUtc >= x.UpdatedAtUtc)) AS LastHome FROM eps.HomeCache")[0]
+        $part = Get-EpsHousekeepingPart -HourlyDue ("$($h.Hourly)" -cne $hour) -HomeMissing ([int]$h.N -lt $script:EpsHomeCacheParts.Count) -HomeAgeMinutes ([int]$h.Age) -HomeTriedMinutes ([int]$h.Tried) -LastWasHome ([int]$h.LastHome -gt 0)
+        if ($part -eq 'hourly') {
+            $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ h = $hour } -Query "DECLARE @n INT = 0; UPDATE eps.UplinkState SET Value = @h, UpdatedAtUtc = SYSUTCDATETIME() WHERE Name = N'engine.hourly' AND Value <> @h; SET @n = @@ROWCOUNT; IF @n = 0 BEGIN INSERT INTO eps.UplinkState (Name, Value) SELECT N'engine.hourly', @h WHERE NOT EXISTS (SELECT 1 FROM eps.UplinkState WITH (UPDLOCK, HOLDLOCK) WHERE Name = N'engine.hourly'); SET @n = @@ROWCOUNT; END; SELECT @n")
+            if (-not $n) { return '' }
+        } elseif ($part -eq 'home') {
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'engine.home' AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = N'tried', UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'engine.home', N'tried');")
+        }
+        $part
+    } catch { '' }
+}
 function Send-EpsGetStartedReminder {
     <#
       WIZARD-1 (owner via Invardia 2026-12-04): once a day while a required Get Started step is open, ONE mail to the alert
@@ -291,7 +326,9 @@ function Send-EpsGetStartedReminder {
     # 2.1.135 owner decision e8f81315 A: the PRIVATE notice mail, once per install (its own mark; never in a public text)
     try { $nm = Send-EpsNonManagedNoticeMail -ConnectionString $ConnectionString -Version $Version -NowUtc $NowUtc; foreach ($l in @($nm.Lines)) { $out.Lines.Add($l) } } catch { $out.Lines.Add("Non-managed notice: $($_.Exception.Message)") }
     try {
-        $state = Get-EpsWizardState -ConnectionString $ConnectionString
+        # 2.1.159: the steps as they are NOW, never a stored state: a step done a minute ago is not named. Only the steps - the numbers of the groups
+        # are no part of the mail, and they were most of this work
+        $state = Get-EpsWizardState -ConnectionString $ConnectionString -StepsOnly
         # the HOLD (Invardia 2026-12-04): on an install that existed before the release that introduced a step, that step
         # neither makes the mail due nor appears in it until 14 days after the release reached the install (the Overview bar
         # and the badge count it from the first day)

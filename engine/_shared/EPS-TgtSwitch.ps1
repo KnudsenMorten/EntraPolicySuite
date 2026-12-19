@@ -8,7 +8,7 @@
 #   Red parity after a switch only PRE-FILLS a rollback for an operator to sign (New-EpsTgtRollbackDraft).
 #
 #   Every write uses the stage-move pattern (item 13): read live -> refuse when it changed since the preview (-Expected) ->
-#   backup -> write -> read back -> compensate on failure. A CA policy is changed through Invoke-EpsTgtCaSlotSwap in
+#   backup -> write -> read back. After a change Microsoft accepted nothing is put back: a different list is said with its names. A CA policy is changed through Invoke-EpsTgtCaSlotSwap in
 #   EPS-CaWrite.ps1 (the engine-only file that holds every Conditional Access write), which goes through the CA edit path.
 #   An Intune write needs a per-operation delegated grant (owner item 34: Intune write rights are never standing): without
 #   one the request is kept as "needs delegation", prepared, and nothing is written.
@@ -349,7 +349,20 @@ COMMIT;
 }
 
 # ---- the preview (web: from the snapshot; engine: live) -------------------------------------------------------------------
+$script:EpsTgtPlanReads = $null
+function Get-EpsTgtPlanRead {
+    # 2.1.159: what many plans of ONE request read alike is read once. The memo is there only while Get-EpsTgtPlanPreviews (the web's preview) runs; everywhere
+    # else, the engine always, the block simply runs
+    param([Parameter(Mandatory)][string]$MemoName, [Parameter(Mandatory)][scriptblock]$MemoBlock)
+    if ($script:EpsTgtPlanReads -isnot [hashtable]) { return (& $MemoBlock) }
+    if (-not $script:EpsTgtPlanReads.ContainsKey($MemoName)) { $script:EpsTgtPlanReads[$MemoName] = @(& $MemoBlock) }
+    $script:EpsTgtPlanReads[$MemoName]
+}
 function Get-EpsTgtSnapMembers {
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$GroupObjectId)
+    @(Get-EpsTgtPlanRead "members|$GroupObjectId".ToLowerInvariant() { Get-EpsTgtSnapMembersNow -ConnectionString $ConnectionString -GroupObjectId $GroupObjectId })
+}
+function Get-EpsTgtSnapMembersNow {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$GroupObjectId)
     @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $GroupObjectId } -Query 'SELECT MemberId, DisplayName, MemberType FROM eps.TgtMemberSnap WHERE GroupObjectId = @g' | ForEach-Object { @{ Id = "$($_.MemberId)"; Name = "$($_.DisplayName)"; Type = "$($_.MemberType)" } })
 }
@@ -671,12 +684,153 @@ function Get-EpsTgtGroupKinds {
 }
 
 # ---- engine side --------------------------------------------------------------------------------------------------------
+$script:EpsIntuneNotShownText = 'Intune accepted the change but has not shown it yet. Entra Policy Suite looks again at the next check.'
+$script:EpsIntuneOnTopText = 'It was made on top of the change before it, which Intune accepted but did not show at that moment.'
+$script:EpsIntuneUnclearText = 'Intune has not shown it yet. It also did not answer clearly when the old group was taken off, so this is not certain: both groups may be assigned. Entra Policy Suite looks again at the next check.'
+# a change that did not end as asked although it was sent: the STATE travels with the answer (State = different | unsure), and its words begin what a person reads
+$script:EpsTgtStateLead = @{ different = 'Intune accepted the change, but shows something else'; unsure = 'It is not certain whether this was changed' }
+$script:EpsIntuneWaitMinutes = 60   # so long a change that was accepted and is not shown counts as made; after that what Intune shows is said, and it is settled
+function Get-EpsTgtIntuneSeen {
+    # PURE. What Intune's answer -Now is, after a change from -Before to -Want: wanted | old | between | other. Between = only for the kinds without an
+    # assign action (-PerItem: created one by one, then deleted one by one): nothing but entries of the old and the new list, so the change is on its way
+    # -Older: @{ L = list }, the lists from before -Before that Intune may still show (changes made one on top of the other): old too
+    param([object[]]$Now = @(), [object[]]$Before = @(), [object[]]$Want = @(), [bool]$PerItem, [object[]]$Older = @())
+    $hs = { param($l) Get-EpsTgtIntuneHash -Tuples @(@($l) | Where-Object { $_ } | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ }) }
+    $n = & $hs $Now
+    if ($n -eq (& $hs $Want)) { return 'wanted' }
+    if ($n -eq (& $hs $Before) -or @($Older | Where-Object { $_ -and (& $hs @($_.L)) -eq $n }).Count) { return 'old' }
+    if ($PerItem) {
+        $mine = @(@(@($Before) + @($Want) + @($Older | Where-Object { $_ } | ForEach-Object { $_.L })) | Where-Object { $_ } | ForEach-Object { & $hs @($_) })
+        if (-not @(@($Now) | Where-Object { $_ } | Where-Object { $mine -notcontains (& $hs @($_)) }).Count) { return 'between' }
+    }
+    'other'
+}
+
+function Get-EpsTgtIntuneGroupNames {
+    # ENGINE (SQL READ). The groups of a list of assignment tuples by name, one line
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Tuples = @())
+    @($Tuples | Where-Object { $_ } | ForEach-Object { $gid = "$($_.GroupId)"; $gn = if ($gid) { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ g = $gid } -Query 'SELECT DisplayName FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)')" }; "$(if ($gn) { $gn } elseif ($gid) { $gid } else { $_.Role })$(if ($_.Role -eq 'exclude') { ' (left out)' })" }) -join ', '
+}
+
+function Get-EpsTgtIntuneDiffText {
+    # ENGINE (SQL READ, the names). What is different between the list a change made (-Want) and the one Intune shows (-Now), in words. -Before: entries of the list
+    # before the change are not named as somebody else's
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Want = @(), [object[]]$Now = @(), [object[]]$Before = @())
+    $tu = { param($l) @(@($l) | Where-Object { $_ } | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ }) }; $key = { param($x) "$($x.Role)|$("$($x.GroupId)".ToLowerInvariant())" }
+    $w = @(& $tu $Want); $n = @(& $tu $Now); $wk = @(@($w) + @(& $tu $Before) | ForEach-Object { & $key $_ }); $nk = @($n | ForEach-Object { & $key $_ })
+    $nm = { param($list) Get-EpsTgtIntuneGroupNames -ConnectionString $ConnectionString -Tuples @($list) }
+    $miss = & $nm @($w | Where-Object { $_.Role -in 'include', 'exclude' -and (& $key $_) -notin $nk }); $more = & $nm @($n | Where-Object { $_.Role -in 'include', 'exclude' -and (& $key $_) -notin $wk })
+    "$(if ($miss) { " Not there: $miss." })$(if ($more) { " There, and not from this change: $more." })$(if (-not $miss -and -not $more) { ' The groups are the same; a filter or an intent is different.' })"
+}
+
+function Get-EpsTgtIntuneListKey {
+    # PURE. A whole list of assignments as ONE text, order-free, to see whether two lists are the same in everything: the role (a group, a group left out, all users, all
+    # devices), the group, the filter and its mode, the intent and the settings of an app. (Get-EpsTgtIntuneHash sees only the groups)
+    param([object[]]$List = @())
+    $canon = { param($v)
+        if ($null -eq $v) { return '' }
+        if ($v -is [System.Collections.IDictionary]) { return '{' + ((@($v.Keys | ForEach-Object { "$_" } | Sort-Object) | ForEach-Object { $c0 = & $canon $v[$_]; if ($c0 -ne '') { "$($_):$c0" } }) -join ',') + '}' }
+        if ($v -is [System.Collections.IEnumerable] -and $v -isnot [string]) { return '[' + ((@($v) | ForEach-Object { & $canon $_ }) -join ',') + ']' }
+        ConvertTo-Json -InputObject $v -Compress }
+    (@(foreach ($a in @($List | Where-Object { $_ })) {
+        $tp = ConvertTo-EpsTgtAssignmentTuple $a; $bd = ConvertTo-EpsTgtAssignBody $a
+        "$($tp.Role)|$($tp.GroupId)|$($tp.FilterId)|$("$($tp.FilterType)".ToLowerInvariant())|$("$($tp.Intent)".ToLowerInvariant())|$(& $canon $bd.settings)$(if ($tp.Role -eq 'other') { "|$(& $canon $bd.target)" })"
+    }) | Sort-Object -CaseSensitive) -join "`n"
+}
+
+function Get-EpsTgtMadeSql {
+    # PURE. SQL: when the change in row -Row of eps.TgtSwitch was made - its first result in the journal (a request may run long after it was made, and in another order than its
+    # number); without one its applied or requested time. The base of a new change and the settling of the open ones go by the same time
+    param([string]$Row = 's')
+    "COALESCE((SELECT MIN(c.AtUtc) FROM eps.ConfigChange c WHERE c.Entity = N'TgtSwitch' AND c.EntityKey = CONVERT(NVARCHAR(20), $Row.SwitchId) AND ISJSON(c.AfterJson) = 1 AND JSON_VALUE(c.AfterJson, '$.status') IN (N'Applied', N'SentUnconfirmed', N'Failed')), $Row.AppliedAtUtc, $Row.RequestedAtUtc)"
+}
+
+function Get-EpsTgtIntuneBase {
+    <# ENGINE (SQL READ). What a new change of an Intune object is made on: the list as it was read (-Live) - in every doubt. Only when the LAST change made to this object is
+       one Intune accepted in the last hour and does not show yet, and the list read is in everything (Get-EpsTgtIntuneListKey) the stored old list of that change - or of the
+       ones it was made on top of, one after the other, none of them shown - its stored new list is what is true, and is the base: so the change before is not taken away again.
+       A change that was shown, or that Intune did not answer clearly, is never a reason. -> @{ List; Older = @(@{ L = list }); OnTop } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)][string]$ObjectId, [object[]]$Live = @())
+    $o = @{ List = @($Live); Older = [System.Collections.Generic.List[object]]::new(); OnTop = $false }
+    $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $ObjectId; i = [long]$SwitchId } -Query @"
+SELECT TOP (20) s.Status, s.BeforeJson, s.AfterJson, s.ResultText, DATEDIFF(SECOND, m.MadeUtc, SYSUTCDATETIME()) AS MadeSeconds
+FROM eps.TgtSwitch s CROSS APPLY (SELECT $(Get-EpsTgtMadeSql 's') AS MadeUtc) m
+WHERE s.TargetKind = N'Intune' AND s.TargetId = @t AND s.SwitchId <> @i AND s.BeforeJson IS NOT NULL AND (s.Status IN (N'Applied', N'RolledBack', N'SentUnconfirmed') OR (s.Status = N'Failed' AND s.ResultText LIKE N'%did not answer clearly%'))
+ORDER BY m.MadeUtc DESC, s.SwitchId DESC
+"@ | Where-Object { $_ })
+    $ls = { param($j) @(if ("$j".Trim()) { ConvertFrom-Json "$j" -Depth 30 | ForEach-Object { $_ } }) }
+    $open = { param($r) "$($r.Status)" -eq 'SentUnconfirmed' -and "$($r.AfterJson)".Trim() -and "$($r.ResultText)" -notmatch 'did not answer clearly' -and [int]"$($r.MadeSeconds)" -lt 60 * $script:EpsIntuneWaitMinutes }
+    if (-not $rows.Count -or -not (& $open $rows[0])) { return $o }
+    $old = [System.Collections.Generic.List[object]]::new()
+    for ($k = 0; $k -lt $rows.Count -and (& $open $rows[$k]); $k++) {
+        if ($k -and (Get-EpsTgtIntuneListKey -List @(& $ls $rows[$k].AfterJson)) -cne (Get-EpsTgtIntuneListKey -List @($old[-1].L))) { break }   # not what the next one was made on
+        $old.Add(@{ L = @(& $ls $rows[$k].BeforeJson) })
+    }
+    $now = Get-EpsTgtIntuneListKey -List $Live
+    if (-not @($old | Where-Object { (Get-EpsTgtIntuneListKey -List @($_.L)) -ceq $now }).Count) { return $o }
+    @{ List = @(& $ls $rows[0].AfterJson); Older = $old; OnTop = $true }
+}
+
+function Update-EpsTgtIntuneNotShown {
+    <# ENGINE (reads only, after every read of Intune). The Intune changes that were accepted and not shown yet (Status SentUnconfirmed): the object's assignments
+       read now are the changed ones = done; still the old ones = it waits for the next check, for one hour; then, and for any other list, what Intune shows is said with the
+       names, and the change is settled. Several changes of one object, each made on top of the one before, are looked at together. Nothing is written in Intune.
+       -> @{ Seen; Waiting; Different } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) })
+    $out = @{ Seen = 0; Waiting = 0; Different = 0 }
+    $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT $script:EpsTgtSwitchCols, DATEDIFF(MINUTE, m.MadeUtc, SYSUTCDATETIME()) AS WaitedMinutes FROM eps.TgtSwitch s CROSS APPLY (SELECT $(Get-EpsTgtMadeSql 's') AS MadeUtc) m WHERE TargetKind = N'Intune' AND Status = N'SentUnconfirmed' AND AfterJson IS NOT NULL ORDER BY m.MadeUtc, SwitchId" | Where-Object { $_ })
+    $ls = { param($j) @(if ("$j".Trim()) { ConvertFrom-Json "$j" | ForEach-Object { $_ } }) }; $hs = { param($l) Get-EpsTgtIntuneHash -Tuples @(@($l) | Where-Object { $_ } | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ }) }
+    $all = @(foreach ($row in $rows) { $bf = & $ls $row.BeforeJson; $af = & $ls $row.AfterJson; @{ Row = $row; Before = @($bf); Want = @($af); Hb = (& $hs $bf); Hw = (& $hs $af) } }); $shown = @{}
+    foreach ($e in $all) {
+        $row = $e.Row; $col = $script:EpsTgtIntuneCollections["$($row.TargetType)"]; if (-not $col) { continue }
+        try {
+            # a later change of the same object: made on a list WITHOUT this one = this one is not there any more; made on top of this one = the two are looked at together
+            $next = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = "$($row.TargetId)"; i = [long]"$($row.SwitchId)" } -Query "SELECT TOP (1) n.Status, n.BeforeJson FROM eps.TgtSwitch s CROSS APPLY (SELECT $(Get-EpsTgtMadeSql 's') AS MadeUtc) m JOIN eps.TgtSwitch n ON n.TargetKind = N'Intune' AND n.TargetId = @t AND n.SwitchId <> s.SwitchId CROSS APPLY (SELECT $(Get-EpsTgtMadeSql 'n') AS MadeUtc) k WHERE s.SwitchId = @i AND (k.MadeUtc > m.MadeUtc OR (k.MadeUtc = m.MadeUtc AND n.SwitchId > s.SwitchId)) AND n.Status IN (N'Applied', N'SentUnconfirmed', N'RolledBack') AND n.BeforeJson IS NOT NULL ORDER BY k.MadeUtc, n.SwitchId")[0]
+            $nb = if ($next) { & $ls $next.BeforeJson }; $gone = $next -and (& $hs $nb) -ne $e.Hw
+            if ($gone) {
+                $rk = { param($l) @(@($l) | Where-Object { $_ } | ForEach-Object { $tk = ConvertTo-EpsTgtAssignmentTuple $_; "$($tk.Role)|$($tk.GroupId)" }) }; $kn = @(& $rk $nb); $kw = @(& $rk $e.Want)
+                if (-not @($kw | Where-Object { $kn -notcontains $_ }).Count -and -not @(& $rk $e.Before | Where-Object { $kw -notcontains $_ -and $kn -contains $_ }).Count) {
+                    Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.SwitchId)" -Status 'Applied' -Text "Intune showed this change when the next change of this object was made. Something else was different then:$(Get-EpsTgtIntuneDiffText -ConnectionString $ConnectionString -Want $e.Want -Now $nb)" -Row $row -Actor 'Entra Policy Suite'
+                    if ("$($row.RollbackOf)" -match '^\d{1,18}$') { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $($row.SwitchId)" -Row $row -Actor 'Entra Policy Suite' }
+                    $out.Seen++; continue
+                }
+            }
+            if ($gone) { $now = @($nb); $seen = 'other' }
+            elseif ($next -and "$($next.Status)" -ne 'SentUnconfirmed') { $now = @($nb); $seen = 'wanted' }
+            else {
+                if (-not $shown.ContainsKey("$($row.TargetId)")) { $shown["$($row.TargetId)"] = @(Invoke-EpsGraph -Path "$($col.Path)/$($row.TargetId)/assignments" -All) }
+                $now = @($shown["$($row.TargetId)"]); $hn = & $hs $now
+                $same = @($all | Where-Object { "$($_.Row.TargetId)" -eq "$($row.TargetId)" }); $at = [array]::IndexOf($same, $e)
+                $older = [System.Collections.Generic.List[object]]::new(); for ($k = $at - 1; $k -ge 0 -and $same[$k].Hw -eq $same[$k + 1].Hb; $k--) { $older.Add(@{ L = $same[$k].Before }) }
+                $later = @(for ($k = $at + 1; $k -lt $same.Count -and $same[$k].Hb -eq $same[$k - 1].Hw; $k++) { $same[$k] })
+                $seen = Get-EpsTgtIntuneSeen -Now $now -Before $e.Before -Want $e.Want -PerItem ("$($col.Mode)" -eq 'PerItem') -Older @($older)
+                if (@($later | Where-Object { $_.Hw -eq $hn }).Count) { $seen = 'wanted' }   # Intune shows a later list, made on top of this one
+                elseif ($seen -eq 'other' -and "$($col.Mode)" -eq 'PerItem' -and $later.Count) { $seen = Get-EpsTgtIntuneSeen -Now $now -Before $e.Want -Want $later[-1].Want -PerItem $true -Older @(@($older) + @{ L = $e.Before } + @($later | ForEach-Object { @{ L = $_.Before } })) }
+            }
+            if ($seen -eq 'wanted') {
+                Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.SwitchId)" -Status 'Applied' -Text 'Intune shows the change now.' -Row $row -Actor 'Entra Policy Suite'
+                if ("$($row.RollbackOf)" -match '^\d{1,18}$') { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $($row.SwitchId)" -Row $row -Actor 'Entra Policy Suite' }
+                $out.Seen++; continue
+            }
+            $mins = 0; [void][int]::TryParse("$($row.WaitedMinutes)", [ref]$mins); $late = $seen -in 'old', 'between'
+            if ($late -and $mins -lt $script:EpsIntuneWaitMinutes) { $out.Waiting++; continue }
+            $txt = if ($late) { $is = Get-EpsTgtIntuneGroupNames -ConnectionString $ConnectionString -Tuples @($now | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ }); "Intune does not show this change, more than an hour after it was sent. It shows: $(if ($is) { $is } else { 'no group' }). Perhaps somebody changed it in Intune. Check the assignments there." }
+                   else { "Intune $(if ($gone) { 'did not show this change when the next change of this object was made.' } else { 'shows other assignments than this change made.' })$(Get-EpsTgtIntuneDiffText -ConnectionString $ConnectionString -Want $e.Want -Now $now)$(if ($gone) { ' Check the assignments in Intune.' } else { ' Entra Policy Suite changed nothing more.' })" }
+            Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.SwitchId)" -Status 'Failed' -Text $txt -Row $row -Actor 'Entra Policy Suite'; $out.Different++
+            & $Log 'Warning' "Intune change $($row.SwitchId) ($($row.TargetName)): $txt"
+        } catch { $out.Waiting++; & $Log 'Warning' "Intune change $($row.SwitchId): not read now ($((("$($_.Exception.Message)") -split "`n")[0])) - the next check looks again" }
+    }
+    if ($rows.Count) { & $Log 'Info' "Intune changes not shown before: $($out.Seen) shown now, $($out.Waiting) still waiting, $($out.Different) different" }
+    $out
+}
+
 function Invoke-EpsTgtIntuneWrite {
     <#
       ENGINE. ONE Intune object, the stage-move pattern (item 13): read the assignments LIVE -> refuse when they are not
       what the operator looked at (-Expected) -> merge (-Swap / -Add) -> validity (item 14) -> the backup (the live list in
-      the request's row, written BEFORE the assign; no backup, no change) -> ONE assign -> read back -> on a refusal or a
-      read back that differs: the live list as it was is assigned again (compensate) and read back.
+      the request's row, written BEFORE the assign; no backup, no change) -> ONE assign -> read back. A refusal = nothing was changed. 2.1.159: once Intune accepted
+      the change nothing is ever put back - the list may hold what somebody else did meanwhile; another list is said with its names, as a difference. Only for a
+      kind that is changed one by one (Autopilot), a clear refusal in the middle takes back what WE did, and nothing else.
       Returns @{ Result = ok | changed | refused | failed; Reason; Before; After; Compensated }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)][string]$ObjectType, [Parameter(Mandatory)][string]$ObjectId,
@@ -688,9 +842,13 @@ function Invoke-EpsTgtIntuneWrite {
     $col = $script:EpsTgtIntuneCollections[$ObjectType]
     if (-not $col) { return @{ Result = 'refused'; Reason = "$ObjectType is not an Intune object type EPS can assign" } }
     if (Test-EpsTgtIntuneDefault $ObjectId) { return @{ Result = 'refused'; Reason = $script:EpsTgtIntuneDefaultWhy } }   # 2.1.146
+    $perItem = "$($col.Mode)" -eq 'PerItem'
     $live = @(Invoke-EpsGraph -Path "$($col.Path)/$ObjectId/assignments" -All)
-    $hash = Get-EpsTgtIntuneHash -Tuples @($live | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ })
-    if (-not $Expected -or $Expected -ne $hash) { return @{ Result = 'changed'; Reason = 'the object''s assignments are not the ones you looked at (they changed since) - look at the preview again' } }
+    $hashOf = { param($l) Get-EpsTgtIntuneHash -Tuples @(@($l) | Where-Object { $_ } | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ }) }
+    # a change before this one that Intune accepted and does not show yet counts as made: this one is made on top of it (Get-EpsTgtIntuneBase)
+    $base = Get-EpsTgtIntuneBase -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectId $ObjectId -Live $live
+    $older = @($base.Older); $live = @($base.List); $hash = & $hashOf $live; $onTop = $(if ($base.OnTop) { $script:EpsIntuneOnTopText })
+    if (-not $Expected -or ($Expected -ne $hash -and -not @($older | Where-Object { (& $hashOf @($_.L)) -eq $Expected }).Count)) { return @{ Result = 'changed'; Reason = 'the object''s assignments are not the ones you looked at (they changed since) - look at the preview again' } }
     $m = if ($null -ne $Replace) { @{ Ok = $true; List = @($Replace | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Changed = 1 } } else { Merge-EpsTgtAssignments -Live $live -Swap $Swap -Add $Add -Remove $Remove -AllowNone:$AllowNone }
     if (-not $m.Ok) { return @{ Result = 'refused'; Reason = $m.Reason } }
     # 2.1.146 DEPLOY-READY-1: the prefix, the group type and every group that comes IN, read live right before the write (a removal, a
@@ -706,23 +864,54 @@ function Invoke-EpsTgtIntuneWrite {
     catch { return @{ Result = 'refused'; Reason = "the backup before the change could not be written ($($_.Exception.Message))" } }
     $assign = { param($list) [void](Invoke-EpsGraph -Method 'POST' -Path "$($col.Path)/$ObjectId/assign" -Body (ConvertTo-Json -Depth 20 -Compress -InputObject @{ $col.Key = @($list) })) }
     # 2.1.151 (Autopilot profiles): no assign action - the assignments that go are deleted one by one, the new ones created one by one
-    if ("$($col.Mode)" -eq 'PerItem') { $assign = { param($list) Invoke-EpsTgtIntunePerItemAssign -CollectionPath "$($col.Path)" -ObjectId $ObjectId -List @($list) } }
+    $steps = [System.Collections.Generic.List[object]]::new()   # what was really done, so a refusal in the middle is taken back from THAT - never from a list Intune may show late
+    if ($perItem) { $assign = { param($list) Invoke-EpsTgtIntunePerItemAssign -CollectionPath "$($col.Path)" -ObjectId $ObjectId -List @($list) -Live $live -Steps $steps } }
     $want = Get-EpsTgtIntuneHash -Tuples @($m.List | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ })
     & $Log 'Info' "Intune assign: $ObjectType $ObjectId ($($m.Changed) change(s))"
     $err = $null
-    try { & $assign $m.List } catch { $err = "the tenant refused the change: $((("$($_.Exception.Message)") -split '->')[-1].Trim())" }
-    $now = if (-not $err) { try { @(Invoke-EpsGraph -Path "$($col.Path)/$ObjectId/assignments" -All) } catch { $null } }
-    $nowHash = if ($null -ne $now) { Get-EpsTgtIntuneHash -Tuples @($now | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ }) }
-    if (-not $err -and $nowHash -eq $want) { return @{ Result = 'ok'; Before = $before; After = @($now | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Compensated = $false } }
-    if (-not $err) { $err = 'the read back differs from the change' }
-    # compensate: the list as it was
+    $clear = $true   # a clear refusal, or no clear answer (then the change may have been made)
+    try { & $assign $m.List } catch { $clear = "$($_.Exception.Message)" -like 'Intune does not show*' -or (Test-EpsGraphRefused $_); $err = "$(if ("$($_.Exception.Message)" -like 'Intune does not show*') { "$($_.Exception.Message)" } else { "the tenant refused the change: $((("$($_.Exception.Message)") -split '->')[-1].Trim())" })" }
+    # one by one, and Intune did not answer one of them clearly: nothing is taken back on a guess (that could leave the profile without a group)
+    $unclear = @($steps | Where-Object { $_.Do -eq 'unclear' })
+    if ($unclear.Count -and ($err -or @($unclear | Where-Object { $_.What -eq 'create' }).Count)) {
+        $why = "$($script:EpsTgtStateLead.unsure). Intune did not answer clearly while the groups were changed one by one$(if ($err) { " ($err)" }), so it is not known which groups are assigned now. Entra Policy Suite put nothing back. Check the assignments in Intune."
+        & $Log 'Warning' "  Intune assign: $ObjectType $ObjectId - $why"; return @{ Result = 'failed'; State = 'unsure'; Reason = $why; Before = $before; Compensated = $false }
+    }
+    $diff = { param($seenL) "$($script:EpsTgtStateLead.different).$(Get-EpsTgtIntuneDiffText -ConnectionString $ConnectionString -Want @($m.List) -Now @($seenL) -Before @(@($live) + @($older | ForEach-Object { $_.L }))) Entra Policy Suite changed nothing more. Check the assignments in Intune." }
+    # ONE call for the whole list: refused = nothing was changed. No clear answer = look what is there; made = done, else said as not certain
+    if ($err -and -not $perItem) {
+        if ($clear) { & $Log 'Warning' "  Intune assign failed: $err"; return @{ Result = 'failed'; Reason = "$err; nothing was changed"; Before = $before; Compensated = $true } }
+        $wu = Wait-EpsWriteShows -Read { , @(Invoke-EpsGraph -Path "$($col.Path)/$ObjectId/assignments" -All) } -Shown { param($x) (& $hashOf $x) -eq $want }
+        if ($wu.Shown) { return @{ Result = 'ok'; Before = $before; After = @($wu.Value | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Compensated = $false; Reason = $onTop } }
+        $why = "$($script:EpsTgtStateLead.unsure). Intune did not answer clearly ($($err -replace '^the tenant refused the change: ', '')), and it does not show the change. Entra Policy Suite put nothing back. Check the assignments in Intune."
+        & $Log 'Warning' "  Intune assign: $ObjectType $ObjectId - $why"; return @{ Result = 'failed'; State = 'unsure'; Reason = $why; Before = $before; Compensated = $false }
+    }
+    # SHOWN-LATER-1 (2.1.159): the change was accepted - the assignments as they were BEFORE it = Microsoft does not show it yet: read again, and after the
+    # limit it is "accepted, not shown yet" (a state of its own: not done, not failed), never put back (that would undo a change that was made) and never sent
+    # again; the next read of Intune settles it (Update-EpsTgtIntuneNotShown). Anything else than before or wanted is a real difference
+    if (-not $err) {
+        # an Autopilot profile is changed one assignment at a time: a list in between (the old and the new group together, or neither) is on its way, no difference
+        $ws = Wait-EpsWriteShows -Read { , @(Invoke-EpsGraph -Path "$($col.Path)/$ObjectId/assignments" -All) } -Shown { param($x) (Get-EpsTgtIntuneSeen -Now @($x) -Before $live -Want @($m.List) -PerItem $perItem -Older $older) -in 'wanted', 'other' }
+        $now = $ws.Value; $nowHash = if ($null -ne $now) { & $hashOf $now }
+        if ($nowHash -eq $want) { return @{ Result = 'ok'; Before = $before; After = @($now | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Compensated = $false; Reason = $onTop } }
+        $late = "$(if ($unclear.Count) { $script:EpsIntuneUnclearText } else { $script:EpsIntuneNotShownText })$(if ($onTop) { " $onTop" })"
+        if (-not $ws.Shown) { & $Log 'Warning' "  Intune assign: $ObjectType $ObjectId - $late"; return @{ Result = 'ok'; Before = $before; After = @($m.List | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Compensated = $false; NotShown = $true; Reason = $late } }
+        # somebody else changed the object at the same time (a person in Intune, or a second request), and the list may still be on its way: nothing is put back - that would
+        # take away what the other one did
+        $why = & $diff $now; & $Log 'Warning' "  Intune assign: $ObjectType $ObjectId - $why"
+        return @{ Result = 'failed'; State = 'different'; Reason = $why; Before = $before; After = @($now | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Compensated = $false }
+    }
+    # from here: one by one, and a clear refusal
+    if (-not $steps.Count) { & $Log 'Warning' "  Intune assign failed: $err"; return @{ Result = 'failed'; Reason = "$err$(if ($err -notmatch 'nothing was changed') { '; nothing was changed' })"; Before = $before; Compensated = $true } }
+    # what was done before the refusal is taken back, the newest first - only that
     $comp = 'put back'
     try {
-        & $assign $before
-        $back = @(Invoke-EpsGraph -Path "$($col.Path)/$ObjectId/assignments" -All)
-        if ((Get-EpsTgtIntuneHash -Tuples @($back | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ })) -ne $hash) { $comp = 'put back, but the read back still differs - check the object in Intune' }
+        Invoke-EpsTgtIntunePerItemAssign -CollectionPath "$($col.Path)" -ObjectId $ObjectId -Steps $steps -Undo
+        if (-not (Wait-EpsWriteShows -Read { , @(Invoke-EpsGraph -Path "$($col.Path)/$ObjectId/assignments" -All) } -Shown { param($x) (& $hashOf $x) -eq $hash }).Shown) { $comp = 'put back, but Microsoft does not show it yet - check the object in Intune' }
     } catch { $comp = "NOT put back ($((("$($_.Exception.Message)") -split '->')[-1].Trim())) - the backup is in the request's history" }
     & $Log 'Warning' "  Intune assign failed: $err - $comp"
+    # what could not be taken back is still there: then nobody may say that nothing was changed
+    if ($comp -like 'NOT put back*') { return @{ Result = 'failed'; State = 'unsure'; Reason = "$($script:EpsTgtStateLead.unsure). $err; the assignments as they were: $comp"; Before = $before; Compensated = $false } }
     @{ Result = 'failed'; Reason = "$err; the assignments as they were: $comp"; Before = $before; Compensated = ($comp -eq 'put back') }
 }
 
@@ -739,12 +928,38 @@ function Get-EpsTgtPerItemPlan {
 
 function Invoke-EpsTgtIntunePerItemAssign {
     # ENGINE (2.1.151): the list -List made true on <collection>/<object>/assignments one assignment at a time; the caller reads back.
-    # -CollectionPath is an Intune collection of $script:EpsTgtIntuneCollections (deviceManagement/... only)
-    param([Parameter(Mandatory)][string]$CollectionPath, [Parameter(Mandatory)][string]$ObjectId, [object[]]$List = @())
+    # -CollectionPath is an Intune collection of $script:EpsTgtIntuneCollections (deviceManagement/... only). -Live: the list as it was read before the change.
+    # -Steps notes every create and delete Intune took; -Undo takes exactly those back, the newest first (2.1.159)
+    param([Parameter(Mandatory)][string]$CollectionPath, [Parameter(Mandatory)][string]$ObjectId, [object[]]$List = @(), [object[]]$Live = @(), [AllowEmptyCollection()][System.Collections.Generic.List[object]]$Steps = [System.Collections.Generic.List[object]]::new(), [switch]$Undo)
     if ($CollectionPath -notin @($script:EpsTgtIntuneCollections.Values | ForEach-Object { $_.Path })) { throw "$CollectionPath is not an Intune collection EPS assigns" }
-    $p = Get-EpsTgtPerItemPlan -Live @(Invoke-EpsGraph -Path "$CollectionPath/$ObjectId/assignments" -All) -Want $List
-    foreach ($b in $p.Create) { [void](Invoke-EpsGraph -Method 'POST' -Path "$CollectionPath/$ObjectId/assignments" -Body (ConvertTo-Json -Depth 20 -Compress -InputObject (ConvertTo-EpsTgtAssignBody $b))) }
-    foreach ($id in $p.Delete) { [void](Invoke-EpsGraph -Method 'DELETE' -Path "$CollectionPath/$ObjectId/assignments/$id") }
+    $send = { param($b) Invoke-EpsGraph -Method 'POST' -Path "$CollectionPath/$ObjectId/assignments" -Body (ConvertTo-Json -Depth 20 -Compress -InputObject (ConvertTo-EpsTgtAssignBody $b)) }
+    if ($Undo) {
+        for ($i = $Steps.Count - 1; $i -ge 0; $i--) {
+            $s0 = $Steps[$i]; if ($s0.Do -eq 'unclear') { continue }; if ($s0.Do -eq 'delete') { [void](& $send $s0.Item); continue }
+            $cid = "$($s0.Id)"
+            if (-not $cid) { $cid = "$(@((Get-EpsTgtPerItemPlan -Live @(Invoke-EpsGraph -Path "$CollectionPath/$ObjectId/assignments" -All | Where-Object { -not @((Get-EpsTgtPerItemPlan -Live @($_) -Want @($s0.Item)).Delete).Count }) -Want @()).Delete)[0])"; if (-not $cid) { throw 'the new assignment is not shown by Intune yet, so it could not be taken out' } }
+            try { [void](Invoke-EpsGraph -Method 'DELETE' -Path "$CollectionPath/$ObjectId/assignments/$cid") } catch { if ("$_" -notmatch '(?i)404|not ?found') { throw } }
+        }
+        return
+    }
+    # an entry to take off that Intune does not show yet has no id here: it is waited for BEFORE anything is changed
+    $isIn = { param($x, $l) -not @((Get-EpsTgtPerItemPlan -Live @($l) -Want @($x)).Create).Count }
+    $noId = @($Live | Where-Object { $_ -and -not "$($_.id)" } | Where-Object { -not (& $isIn $_ $List) })
+    if ($noId.Count) {
+        $wl = Wait-EpsWriteShows -Read { , @(Invoke-EpsGraph -Path "$CollectionPath/$ObjectId/assignments" -All) } -Shown { param($x) -not @($noId | Where-Object { -not (& $isIn $_ $x) }).Count }
+        if (-not $wl.Shown) { throw 'Intune does not show the group that is to be taken off yet, so nothing was changed. Try again in a few minutes' }
+        $Live = @(@($Live | Where-Object { "$($_.id)" -or (& $isIn $_ $List) }) + @($wl.Value | Where-Object { $v9 = $_; @($noId | Where-Object { & $isIn $_ @($v9) }).Count }))
+    }
+    $p = Get-EpsTgtPerItemPlan -Live $Live -Want $List
+    # a clear refusal (4xx) is thrown. No clear answer (5xx, none at all): it may have been done - noted as unclear, and never taken back on a guess
+    foreach ($b in $p.Create) {
+        try { $made = & $send $b; $Steps.Add(@{ Do = 'create'; Id = "$(@($made)[0].id)"; Item = $b }) } catch { if (Test-EpsGraphRefused $_) { throw }; $Steps.Add(@{ Do = 'unclear'; What = 'create' }); return }
+    }
+    foreach ($id in $p.Delete) {
+        $one = @{ Do = 'delete'; Item = @($Live | Where-Object { "$($_.id)" -eq $id })[0] }
+        try { [void](Invoke-EpsGraph -Method 'DELETE' -Path "$CollectionPath/$ObjectId/assignments/$id"); $Steps.Add($one) }
+        catch { if (Test-EpsGraphNotFound -ErrorRecord $_) { $Steps.Add($one) } elseif (Test-EpsGraphRefused $_) { throw } else { $Steps.Add(@{ Do = 'unclear'; What = 'delete' }) } }   # not there any more = done (a first try that was not answered, or somebody else)
+    }
 }
 
 function Confirm-EpsTgtSwitchSigner {
@@ -986,14 +1201,22 @@ function Get-EpsTgtPerChangeView {
         before = @($s.rows | Where-Object { $_ -and $_.state -eq 'before' } | ForEach-Object { "$($_.right)" }) }
 }
 
+$script:EpsTgtPerChangeKeptHours = 48
 function Get-EpsTgtPerChangeKept {
     # SQL READ. The rights of the per-change list that are no extra right now, by the stored answer the pages show: held from before 2.1.156, or
     # granted for a change that goes on. A right left behind is not one of them. Nothing stored, or not readable = none (then it counts as extra)
-    param([Parameter(Mandatory)][string]$ConnectionString)
+    # 2.1.159 (the reviews of 2.1.158): an answer older than 48 hours (the engine reads at least once a day), one without its time or one from the
+    # future is none either; and a stored "granted" counts only while a grant of that right counts NOW (Get-EpsPerChangeGrantsNow; not readable = it does not)
+    param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow)
     try {
         $s = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsTgtPerChangeStateName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')" | ConvertFrom-Json -ErrorAction Stop
+        $at = [datetime]::ParseExact((ConvertTo-EpsTgtTimeText $s.readUtc), "yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
+        $age = $NowUtc.ToUniversalTime() - $at
+        if ($age.TotalHours -gt $script:EpsTgtPerChangeKeptHours -or $age.TotalHours -lt -1) { return @() }
         $allowed = @(Get-EpsTgtPerChangeRightNames)
-        @($s.rows | Where-Object { $_ -and "$($_.state)" -cin 'before', 'granted' -and $allowed -ccontains "$($_.right)" } | ForEach-Object { "$($_.right)" })
+        $rows = @($s.rows | Where-Object { $_ -and "$($_.state)" -cin 'before', 'granted' -and $allowed -ccontains "$($_.right)" })
+        $now = @(if (@($rows | Where-Object { "$($_.state)" -ceq 'granted' }).Count) { try { Get-EpsPerChangeGrantsNow -ConnectionString $ConnectionString | ForEach-Object { "$($_.RightName)" } } catch { } })
+        @($rows | Where-Object { "$($_.state)" -ceq 'before' -or $now -ccontains "$($_.right)" } | ForEach-Object { "$($_.right)" })
     } catch { @() }
 }
 
@@ -1109,13 +1332,15 @@ function Invoke-EpsTgtSwitch {
     }
     # 2.1.96 review A-M1: a CA write sent but not confirmed (no read back / its record failed) = SentUnconfirmed with the backup
     # id in the text - never Failed (a rollback may start from it)
-    $status = switch ($res.Result) { 'ok' { if ("$($row.Action)" -eq 'rollback') { 'Applied' } else { 'Applied' } } 'failed' { if ($res.Unconfirmed) { 'SentUnconfirmed' } else { 'Failed' } } default { 'Refused' } }
+    $status = switch ($res.Result) { 'ok' { if ($res.NotShown) { 'SentUnconfirmed' } else { 'Applied' } } 'failed' { if ($res.Unconfirmed) { 'SentUnconfirmed' } else { 'Failed' } } default { 'Refused' } }
     $txt = "$($res.Reason)"; if ($res.Unconfirmed -and $res.BackupId -and $txt -notmatch [regex]::Escape("$($res.BackupId)")) { $txt = "$txt (backup $($res.BackupId))" }
     & $saveAll $status $txt $res.After $sg.ApprovedBy
     # 2.1.111 review A M5: the roll back of an Intune assign (a restore) marks the change it undid
-    if ($res.Result -eq 'ok' -and "$($row.Kind)" -eq 'IntuneAssign' -and "$($row.RollbackOf)" -match '^\d{1,18}$') { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $SwitchId" -Row $row }
-    if ($res.Result -eq 'ok' -and "$($row.Action)" -eq 'rollback') { foreach ($rw in @($mine)) { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($rw.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $($rw.SwitchId)" -Row $rw } }
-    @{ Result = $res.Result; Reason = $res.Reason }
+    if ($res.Result -eq 'ok' -and -not $res.NotShown -and "$($row.Kind)" -eq 'IntuneAssign' -and "$($row.RollbackOf)" -match '^\d{1,18}$') { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($row.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $SwitchId" -Row $row }
+    if ($res.Result -eq 'ok' -and -not $res.NotShown -and "$($row.Action)" -eq 'rollback') { foreach ($rw in @($mine)) { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($rw.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $($rw.SwitchId)" -Row $rw } }
+    # a policy that was sent and could not be confirmed is not certain either
+    $state = if ($res.State) { "$($res.State)" } elseif ($res.Unconfirmed) { 'unsure' } else { '' }
+    @{ Result = $res.Result; State = $state; Reason = $(if ($res.Unconfirmed -and -not $res.State) { "$($script:EpsTgtStateLead.unsure). $($res.Reason)" } else { $res.Reason }); NotShown = [bool]$res.NotShown }
     } catch {
         # 2.1.96 A-M5: a claimed row never stays Applying - an error ends it Failed (a backup, if one was taken, is in its BeforeJson)
         $e = (("$($_.Exception.Message)") -split "`n")[0]

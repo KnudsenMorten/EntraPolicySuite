@@ -323,7 +323,8 @@ function Invoke-EpsGroupRoute {
     if ($Action -eq 'create' -and $s.Result -in 'ok', 'partial' -and (Get-Command Start-EpsTgtFillNow -ErrorAction SilentlyContinue)) { [void](Start-EpsTgtFillNow -ConnectionString $Context.Ctx.ConnectionString -Actor $Context.Caller.identity) }   # the new groups get their people in the same run
     if ($s.Result -eq 'refused') { return New-EpsWebResponse -Status 409 -Body @{ error = "Not changed: $($s.Reason). Nothing in the tenant was changed." } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = "$($s.Reason)" } }
     $after = @{ items = @($s.Items | ForEach-Object { "$($_.do) $($_.name): $($_.result)$(if ($_.error) { " ($($_.error))" })" }) }
-    if ($s.Result -eq 'failed') { return New-EpsWebResponse -Status 502 -Body @{ error = "Not changed: $($s.Text)" } -Audit @{ Target = $t; Outcome = 'error'; OutcomeText = "$($s.Reason)"; After = $after } }
+    # (journaled = Microsoft took the change and then showed something else)
+    if ($s.Result -eq 'failed') { return New-EpsWebResponse -Status 502 -Body @{ error = "$(if (@($s.Items | Where-Object { $_.journaled }).Count) { 'Microsoft accepted the change, but shows something else' } else { 'Not changed' }): $($s.Text)" } -Audit @{ Target = $t; Outcome = 'error'; OutcomeText = "$($s.Reason)"; After = $after } }
     New-EpsWebResponse -Body @{ ok = $true; partial = ($s.Result -eq 'partial'); text = "Groups ($Action): $($s.Text)" } -Audit @{ Target = $t; After = $after; Outcome = $(if ($s.Result -eq 'partial') { 'error' } else { 'ok' }); OutcomeText = $(if ($s.Result -eq 'partial') { "$($s.Reason)" }) }
 }
 
@@ -415,7 +416,8 @@ function Invoke-EpsOnboardRoute {
     $s = Invoke-EpsOnboardChange -ConnectionString $Context.Ctx.ConnectionString -Action $Action -Names (& $list $b.names) -Location $loc -Actor $Context.Caller.identity -Reason "$($b.reason)"
     if ($s.Result -eq 'refused') { return New-EpsWebResponse -Status 409 -Body @{ error = "Not changed: $($s.Reason). Nothing in the tenant was changed." } -Audit @{ Target = $t; Outcome = 'refused'; OutcomeText = "$($s.Reason)" } }
     $after = @{ items = @($s.Items | ForEach-Object { "$($_.do) $($_.name): $($_.result)$(if ($_.error) { " ($($_.error))" })" }) }
-    if ($s.Result -eq 'failed') { return New-EpsWebResponse -Status 502 -Body @{ error = "Not changed: $($s.Text)" } -Audit @{ Target = $t; Outcome = 'error'; OutcomeText = "$($s.Reason)"; After = $after } }
+    # (after = it was made, but it is not as it should be: a break-glass account that is disabled, a strength with other methods)
+    if ($s.Result -eq 'failed') { return New-EpsWebResponse -Status 502 -Body @{ error = "$(if (@($s.Items | Where-Object { $_.after }).Count) { 'It was made, but it is not as it should be' } else { 'Not changed' }): $($s.Text)" } -Audit @{ Target = $t; Outcome = 'error'; OutcomeText = "$($s.Reason)"; After = $after } }
     New-EpsWebResponse -Body @{ ok = $true; partial = ($s.Result -eq 'partial'); text = "Get started ($Action): $($s.Text)" } -Audit @{ Target = $t; After = $after; Outcome = $(if ($s.Result -eq 'partial') { 'error' } else { 'ok' }); OutcomeText = $(if ($s.Result -eq 'partial') { "$($s.Reason)" }) }
 }
 
@@ -715,6 +717,30 @@ function Hide-EpsWebTgtStopPeople {
         }
         $r })
 }
+function Get-EpsWebTgtPlanPackages {
+    # SQL READ. The packages a plan is about by its own target, whatever package= says: the policy or Intune object, the stored change, the definition. $null = it
+    # could not be read (refused: fail closed). A change or a definition that is not there = none (the plan says so itself)
+    param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)][string]$Action, $Query)
+    $cs = $Context.Ctx.ConnectionString; $out = [System.Collections.Generic.List[string]]::new(); $v = { param($n) "$($Query[$n])".Trim() }
+    try {
+        if ($Action -in 'migrate', 'moveback') { $out.Add($(if ((& $v 'targetKind') -eq 'Intune') { 'Intune' } else { 'CA' })) }
+        elseif ($Action -eq 'switch') { $out.Add($(if ((& $v 'kind') -match '^(?i)intune$') { 'Intune' } else { 'CA' })) }
+        elseif ($Action -in 'assign', 'intunestage', 'intuneunassign') { $out.Add('Intune') }
+        foreach ($i in @((& $v 'changeId'), (& $v 'proposalId') | Where-Object { $_ -match '^\d{1,18}$' })) {
+            foreach ($r in @(Invoke-EpsSql -ConnectionString $cs -Parameters @{ i = [long]$i } -Query 'SELECT TargetKind AS PlanKind, PackageId AS PlanPackage FROM eps.TgtSwitch WHERE SwitchId = @i')) { foreach ($x in "$($r.PlanKind)", "$($r.PlanPackage)") { if ($x) { $out.Add($x) } } } }
+        # a safety stop counts with the package it is in (its own, its group's; the whole tenant, or a group that is not known = both), a deleted group with the one it was in
+        if ($Action -in 'release', 'releasemany') {
+            $si = @("$(& $v 'stopId'),$(& $v 'stopIds')" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\d{1,18}$' } | Select-Object -Unique)
+            if ($si.Count) { foreach ($r in @(Invoke-EpsSql -ConnectionString $cs -Parameters @{ j = (ConvertTo-Json -InputObject $si -Compress) } -Query "SELECT DISTINCT CASE s.Scope WHEN N'Package' THEN s.ScopeKey WHEN N'Group' THEN g.PackageId END AS PlanPackage FROM eps.TgtStop s LEFT JOIN eps.TgtGroupSnap g ON s.Scope = N'Group' AND g.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, s.ScopeKey) WHERE s.StopId IN (SELECT TRY_CONVERT(BIGINT, value) FROM OPENJSON(@j))")) { foreach ($x in $(if ("$($r.PlanPackage)") { "$($r.PlanPackage)" } else { 'CA', 'Intune' })) { $out.Add($x) } } }
+        }
+        if ($Action -eq 'restore' -and (& $v 'deletedId') -match '^\d{1,9}$') {
+            foreach ($r in @(Invoke-EpsSql -ConnectionString $cs -Parameters @{ i = [int](& $v 'deletedId') } -Query 'SELECT PackageId AS PlanPackage FROM eps.TgtDeletedGroup WHERE DeletedId = @i')) { foreach ($x in $(if ("$($r.PlanPackage)") { "$($r.PlanPackage)" } else { 'CA', 'Intune' })) { $out.Add($x) } }
+        }
+        $ids = @((& $v 'definitionId'), (& $v 'from'), $(if ((& $v 'definition')) { try { "$((ConvertFrom-Json (& $v 'definition')).id)" } catch { '' } }) | Where-Object { $_ })
+        if ($ids.Count -and (Get-Command Get-EpsTgtContent -ErrorAction SilentlyContinue)) { $ct = Get-EpsTgtContent -ConnectionString $cs; foreach ($i in $ids) { $d = $ct.Definitions[$i]; if ($d -and "$($d.package)") { $out.Add("$($d.package)") } } }
+    } catch { return $null }
+    , @($out | Select-Object -Unique)
+}
 function Test-EpsWebTgtNeed {
     # $null = allowed; else the refusal (403) - used by the reads (Viewer, 35k) and by every change, at the click and in the engine
     param([Parameter(Mandatory)]$Context, [string]$PackageId, [Parameter(Mandatory)][ValidateSet('Viewer', 'Operator', 'Manager')][string]$Need, [string]$GroupObjectId, [string]$Target = 'Targeting')
@@ -946,8 +972,9 @@ function Get-EpsWebTgtGroupRows {
     foreach ($r in $rows) {
         $v = $vr["$($r.objectId)".ToLowerInvariant()]; $v = if ($v) { $v.Verify }
         $gap = if ($v -and $v.computed -and $null -ne $v.missing -and $null -ne $v.extra) { [int]$v.missing + [int]$v.extra } else { $null }
-        $r | Add-Member -Force -NotePropertyName verifyGap -NotePropertyValue $gap
-        $r | Add-Member -Force -NotePropertyName verifiedAtUtc -NotePropertyValue $(if ($v) { "$($v.atUtc)" } else { $null })
+        $vat = if ($v) { "$($v.atUtc)" } else { $null }; $pr = $r.PSObject.Properties
+        if ($pr['verifyGap']) { $r.verifyGap = $gap } else { $pr.Add([psnoteproperty]::new('verifyGap', $gap)) }
+        if ($pr['verifiedAtUtc']) { $r.verifiedAtUtc = $vat } else { $pr.Add([psnoteproperty]::new('verifiedAtUtc', $vat)) }
     }
     if (Get-Command Add-EpsTgtGroupUse -ErrorAction SilentlyContinue) { Add-EpsTgtGroupUse -ConnectionString $cs -Rows $rows }   # 2.1.148: who fills it, what uses it
     @{ Rows = @($rows) }
@@ -1459,6 +1486,8 @@ function Invoke-EpsWebTgtChange {
     switch ($res) {
         { $_ -in 'refused', 'held', 'missing' } { $aud.Outcome = 'refused'; $aud.OutcomeText = $why; return New-EpsWebResponse -Status 409 -Body @{ error = "Not changed: $(if ($why) { $why } else { $text })" } -Audit $aud }
         'changed' { $aud.Outcome = 'refused'; $aud.OutcomeText = $why; return New-EpsWebResponse -Status 409 -Body @{ error = "Not changed: it changed since the preview$(if ($why) { " ($why)" }). Open the preview again." } -Audit $aud }
+        # 2.1.159: sent, and it ended different or not certain (State): the answer begins with that, never with "Not changed"
+        { $_ -eq 'failed' -and "$(Get-EpsWebTgtField $s 'State')" } { $aud.Outcome = 'error'; $aud.OutcomeText = $why; return New-EpsWebResponse -Status 502 -Body @{ error = $(if ($text) { $text } else { $why }) } -Audit $aud }
         'failed' { $aud.Outcome = 'error'; $aud.OutcomeText = $why; return New-EpsWebResponse -Status 502 -Body @{ error = "Not changed: $(if ($text) { $text } else { $why })" } -Audit $aud }
         'partial' { $aud.Outcome = 'error'; $aud.OutcomeText = $why; return New-EpsWebResponse -Body @{ ok = $true; partial = $true; text = "Partly done: $text" } -Audit $aud }
         { $_ -in 'pending', 'awaitingapproval', 'needsdelegation' } { $aud.After = @{ waitsFor = $(if ($_ -eq 'needsdelegation') { 'Intune write grant' } else { 'second approver' }) }; return New-EpsWebResponse -Body @{ ok = $true; pending = $true; text = $(if ($text) { $text } else { 'Waiting for a second approver of this package (Administration > People & roles > Package access).' }) } -Audit $aud }
@@ -1682,7 +1711,7 @@ FROM eps.Run $w ORDER BY StartedAtUtc DESC OFFSET @k ROWS FETCH NEXT @n ROWS ONL
                 mode = [ordered]@{ mode = $st.Mode; until = (ConvertTo-EpsWebTime $st.Until); since = (ConvertTo-EpsWebTime $st.Since); startedBy = $st.StartedBy; endedEarlyAt = (ConvertTo-EpsWebTime $st.EndedEarlyAt); endedBy = $st.EndedBy; endedReason = $st.EndedReason }
                 # 2.1.121 walk-through: a hold's severity on the page is "held" (a mass wipe stays "critical") - never "warning", the
                 # word Data quality uses for what only warns; the heartbeat keeps Invardia's warning / critical (ConvertTo-EpsUplinkActiveGuards)
-                active = @(foreach ($g in @(Get-EpsActiveGuards -ConnectionString $cs)) { [ordered]@{ id = $g.Id; label = (Get-EpsGuardLabel -Id "$($g.Id)"); kind = $g.Kind; job = $g.Job; outcome = $g.Outcome; severity = $(if ("$($g.Severity)" -eq 'critical') { 'critical' } else { 'held' }); sinceUtc = (ConvertTo-EpsWebTime $g.SinceUtc); text = $g.Text; count = $g.Count; runId = $g.RunId; planHash = $g.PlanHash; releasable = [bool]($g.Releasable -and $relOn); scoped = [bool]$g.Scoped } })
+                active = @(foreach ($g in @(Get-EpsActiveGuards -ConnectionString $cs)) { [ordered]@{ id = $g.Id; label = (Get-EpsGuardLabel -Id "$($g.Id)"); kind = $g.Kind; job = $g.Job; outcome = $g.Outcome; severity = $(if ("$($g.Severity)" -eq 'critical') { 'critical' } else { 'held' }); sinceUtc = (ConvertTo-EpsWebTime $g.SinceUtc); text = $g.Text; count = $g.Count; runId = $g.RunId; planHash = $g.PlanHash; releasable = [bool]$g.Releasable; scoped = [bool]$g.Scoped } })
                 limits = @($limits); holdLimits = @(foreach ($h in @(Get-EpsGuardHoldLimits -Settings $tgs -TagLimits $tagL -FillsGroups (Get-EpsWebTagFillsGroups -ConnectionString $cs))) { $h['settings'] = @(foreach ($hk in @($h.keys)) { [ordered]@{ key = "$hk"; label = $(try { "$((Get-EpsSettingEntry -Key "$hk").label)" } catch { '' }) } }); $h })
                 # GUARD-STRICT v2 pt 2 (was 2.1.111 GUARD-STRICT-WARN-1): the strict-mode anomalies of the last 2 days - the plain line
                 # and what to check per run (Get-EpsAnomalyReport; shown in the Data quality part, the runs went on)
@@ -1870,6 +1899,13 @@ FROM eps.Run $w ORDER BY StartedAtUtc DESC OFFSET @k ROWS FETCH NEXT @n ROWS ONL
                 $lf = Get-EpsWebServiceFault -Status "$($r.LastStatus)" -Text "$($r.LastHeldReason) $($r.LastError)"
                 $r | Add-Member -NotePropertyName LastThrottled -NotePropertyValue ([bool]$lf); $r | Add-Member -NotePropertyName LastFault -NotePropertyValue $lf
             }
+            # 2.1.159 SECURITY-LANE-1: under the Update job, what an off switch means for security updates ('' = nothing to say). Its own read, in try
+            try {
+                if (Get-EpsSecurityLaneLive) {
+                    $laneOn = { param($k) "$(Get-EpsSetting -ConnectionString $c.Ctx.ConnectionString -Name $k -Default 'true')" -eq 'true' }
+                    foreach ($r in @($rows | Where-Object { "$($_.Job)" -eq 'Update' })) { $r | Add-Member -NotePropertyName SecurityNote -NotePropertyValue (Get-EpsUpdateJobNote -JobsOn (& $laneOn 'Platform.JobsEnabled') -JobOn ([bool]$r.Enabled) -UpdatesOn (& $laneOn 'Update.Enabled')); $r | Add-Member -NotePropertyName SecurityNoteOff -NotePropertyValue (Get-EpsUpdateJobNote -JobOn $false) }
+                }
+            } catch { }
             # 2.1.135 (owner 2026-12-14: "it newer shows as started or succeedd"): a request not started yet (Pending / Dispatched) is the
             # job's state on the page - Waiting / Starting with the engine's reason - instead of a bare "Started"
             try {
@@ -2718,7 +2754,7 @@ FROM eps.Run $w ORDER BY StartedAtUtc DESC OFFSET @k ROWS FETCH NEXT @n ROWS ONL
             if (-not (Get-Command Invoke-EpsCaStageMove -ErrorAction SilentlyContinue)) { return New-EpsWebResponse -Status 500 -Body @{ error = 'only the engine changes a Conditional Access policy' } -Audit @{ Target = $t; Outcome = 'error'; OutcomeText = 'not the engine' } }
             $s = Invoke-EpsCaStageMove -ConnectionString $c.Ctx.ConnectionString -PolicyId ([guid]$m.policy) -To $to -Expected "$($c.Body.expected)" -Actor $c.Caller.identity -Reason "$($c.Body.reason)"
             $code = switch ($s.Result) { 'ok' { 200 } 'missing' { 404 } 'changed' { 409 } 'notadopted' { 409 } 'refused' { 409 } default { 502 } }
-            if ($s.Result -ne 'ok') { return New-EpsWebResponse -Status $code -Body @{ error = "Not moved: $($s.Reason). The policy was not changed." } -Audit @{ Target = $t; Outcome = $(if ($code -eq 502) { 'error' } else { 'refused' }); OutcomeText = "$($s.Reason)" } }
+            if ($s.Result -ne 'ok') { return New-EpsWebResponse -Status $code -Body @{ error = $(if ($s.Unconfirmed) { "It is not certain whether the policy was changed: $($s.Reason)." } else { "Not moved: $($s.Reason). The policy was not changed." }) } -Audit @{ Target = $t; Outcome = $(if ($code -eq 502) { 'error' } else { 'refused' }); OutcomeText = "$($s.Reason)" } }
             New-EpsWebResponse -Body @{ ok = $true; verified = [bool]$s.Verified; text = "Moved $($s.Before.displayName) from $($s.Before.stage) to $to$(if ($s.After.displayName -cne $s.Before.displayName) { " (now $($s.After.displayName))" }).$(if (-not $s.Verified) { " Read back, it differs from the plan: $($s.Differs -join '; ')." })" } `
                 -Audit @{ Target = "$t ($($s.After.displayName))"; Before = $s.Before; After = $s.After } } }
         # CA-EDIT (owner 2026-11-05: "where is the option to modify or/and clone a policy" -> "Edit + clone, any field"; "but
@@ -2737,7 +2773,7 @@ FROM eps.Run $w ORDER BY StartedAtUtc DESC OFFSET @k ROWS FETCH NEXT @n ROWS ONL
             if (-not (Get-Command Invoke-EpsCaPolicyEdit -ErrorAction SilentlyContinue)) { return New-EpsWebResponse -Status 500 -Body @{ error = 'only the engine changes a Conditional Access policy' } -Audit @{ Target = $t; Outcome = 'error'; OutcomeText = 'not the engine' } }
             $s = Invoke-EpsCaPolicyEdit -ConnectionString $c.Ctx.ConnectionString -PolicyId ([guid]$m.policy) -Policy $c.Body.policy -Expected "$($c.Body.expected)" -Actor $c.Caller.identity -Reason "$($c.Body.reason)"
             $code = switch ($s.Result) { 'ok' { 200 } 'invalid' { 400 } 'missing' { 404 } 'changed' { 409 } 'notadopted' { 409 } 'refused' { 409 } default { 502 } }
-            if ($s.Result -ne 'ok') { return New-EpsWebResponse -Status $code -Body @{ error = "Not changed: $($s.Reason). The policy was not changed." } -Audit @{ Target = $t; Outcome = $(if ($code -eq 502) { 'error' } else { 'refused' }); OutcomeText = "$($s.Reason)" } }
+            if ($s.Result -ne 'ok') { return New-EpsWebResponse -Status $code -Body @{ error = $(if ($s.Unconfirmed) { "It is not certain whether the policy was changed: $($s.Reason)." } else { "Not changed: $($s.Reason). The policy was not changed." }) } -Audit @{ Target = $t; Outcome = $(if ($code -eq 502) { 'error' } else { 'refused' }); OutcomeText = "$($s.Reason)" } }
             New-EpsWebResponse -Body @{ ok = $true; verified = [bool]$s.Verified; text = "Changed $($s.Before.displayName) ($(@($s.After.parts) -join ', '))$(if ($s.After.displayName -cne $s.Before.displayName) { " - now $($s.After.displayName)" }).$(if (-not $s.Verified) { " Read back, it differs from the plan: $($s.Differs -join '; ')." })" } `
                 -Audit @{ Target = "$t ($($s.After.displayName))"; Before = $s.Before; After = $s.After } } }
         # BREAKGLASS-FIX-1 (owner 2026-12-07, Get started "Break-glass accounts": "where is the fix button" / "it is too noicy";
@@ -3470,29 +3506,48 @@ ORDER BY MAX(p.CommittedAtUtc) DESC
            Role = 'Admin'; Apply = 'Engine'; Action = 'intune.baseline.check'; Precheck = { param($c, $m) Test-EpsWebTgtChange -Context $c -Kind 'ibcheck' -Match $m }; Handler = { param($c, $m) Invoke-EpsWebTgtChange -Context $c -Kind 'ibcheck' -Match $m } }
         @{ Method = 'POST'; Pattern = '^/api/intune/baseline/deploy$'; Summary = 'Deploy the picked [INV] Intune baseline policies: creates only [INV] objects that are not there, never changes another object; waits for its Intune write grants.'; Body = 'policies: [{ key; groups: group object ids (none = unassigned) }]; featureUpdateVersion (optional); reason'; Public = $false
            Role = 'SuperAdmin'; Apply = 'Engine'; Action = 'intune.baseline.deploy'; NeedsReason = $true; Precheck = { param($c, $m) Test-EpsWebTgtChange -Context $c -Kind 'ibdeploy' -Match $m }; Handler = { param($c, $m) Invoke-EpsWebTgtChange -Context $c -Kind 'ibdeploy' -Match $m } }
-        @{ Method = 'GET'; Pattern = '^/api/targeting/plan$'; Summary = 'The preview of a targeting change: the people and devices that gain or lose each policy or Intune object, and the checks. Changes nothing.'; Body = 'action: switch, rollback, assign, members or proposal; and that change''s fields'; Public = $false
+        @{ Method = 'GET'; Pattern = '^/api/targeting/plan$'; Summary = 'The preview of a targeting change: the people and devices that gain or lose each policy or Intune object, and the checks. Changes nothing.'; Body = 'action: switch, rollback, assign, members or proposal; and that change''s fields. migrate and moveback: plans = policy:group,group;policy:group looks at up to 25 policies at once'; Public = $false
            Role = 'Reader'; Mark = 'targeting.plan.view'; Handler = { param($c, $m)
             # 2.1.103: + delete, pause, rename (GROUPS-MENU-1, TARGETING-PREFIX-MIGRATE) and the move's twins, migrate, rollback (MOVE-OFF-DYNAMIC-1)
             # 2.1.111: + moveback (CA-USE-EPS-GROUPS-1), intunestage and intuneunassign (INTUNE-STAGES-1)
             $a = "$($c.Query.action)"; if ($a -notin 'switch', 'rollback', 'assign', 'members', 'proposal', 'release', 'releasemany', 'create', 'definition', 'package', 'delete', 'pause', 'rename', 'movetwins', 'migrate', 'moveback', 'intunestage', 'intuneunassign', 'unlinkeddelete', 'restore', 'standardname') { return New-EpsWebError 400 'action: switch, rollback, assign, members, proposal, release, releasemany, create, definition, package, delete, pause, rename, movetwins, migrate, moveback, intunestage, intuneunassign, unlinkeddelete, restore or standardname' }
             $pk = "$($c.Query.package)"; if ($pk -and $pk -notmatch '^[A-Za-z0-9_-]{1,40}$') { return New-EpsWebError 400 'package: the package' }
             # 2.1.103: a plan of many groups (groupObjectIds) needs Operator in EVERY group's package(s); else the package / the one group
-            $gl = @("$($c.Query.groupObjectIds)" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' } | Select-Object -First 200)
-            if ($gl.Count -and -not $pk) { foreach ($g0 in $gl) { if ($no = Test-EpsWebTgtNeed -Context $c -PackageId '' -Need Operator -GroupObjectId $g0 -Target "Targeting|plan|$a") { return $no } } }
-            elseif ($no = Test-EpsWebTgtNeed -Context $c -PackageId $pk -Need Operator -GroupObjectId "$($c.Query.groupObjectId)" -Target "Targeting|plan|$a") { return $no }
+            $gl = @("$($c.Query.groupObjectIds)" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' })   # every one of them, never only the first ones
+            # 2.1.159: plans = policyId:group,group;policyId:group - the switch window asks for many policies in one request; the same right for every group
+            $many = [System.Collections.Generic.List[object]]::new()
+            if ("$($c.Query.plans)") {
+                $gx = '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$'
+                foreach ($one in @("$($c.Query.plans)" -split ';' | Where-Object { $_ })) { $hp = $one -split ':', 2; $hg = @("$($hp[1])" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }); if ($hp[0] -notmatch $gx -or -not $hg.Count -or @($hg | Where-Object { $_ -notmatch $gx }).Count) { return New-EpsWebError 400 'plans: policy:group,group;policy:group (ids)' }; $many.Add(@{ PolicyId = $hp[0]; Groups = $hg }) }
+                if ($a -notin 'migrate', 'moveback' -or -not $many.Count -or $many.Count -gt 25) { return New-EpsWebError 400 'plans: 1 to 25 policies, for migrate and moveback' }
+                $gl = @($many | ForEach-Object { $_.Groups } | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
+            }
+            # 2.1.159: package= never stands for what is asked about: the target, a definition, a stored change and every group count with their OWN package too (an
+            # Operator of one package saw the names in a plan of the other)
+            $own = Get-EpsWebTgtPlanPackages -Context $c -Action $a -Query $c.Query; if ($null -eq $own) { return New-EpsWebError 503 'what this plan is about could not be read just now - try again' }
+            $gl = @(@($gl) + @("$($c.Query.groupObjectId)", "$($c.Query.twinObjectId)" | Where-Object { $_ -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' }) | Where-Object { $_ } | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
+            foreach ($p0 in @(@($pk) + @($own) | Where-Object { $_ } | Select-Object -Unique)) { if ($no = Test-EpsWebTgtNeed -Context $c -PackageId $p0 -Need Operator -Target "Targeting|plan|$a") { return $no } }
+            foreach ($g0 in $gl) { if ($no = Test-EpsWebTgtNeed -Context $c -PackageId $pk -Need Operator -GroupObjectId $g0 -Target "Targeting|plan|$a") { return $no } }
+            if (-not $gl.Count -and -not $pk -and -not @($own).Count -and ($no = Test-EpsWebTgtNeed -Context $c -PackageId '' -Need Operator -Target "Targeting|plan|$a")) { return $no }
             $q = @{}; foreach ($k in @($c.Query.Keys)) { if ("$k" -match '^[A-Za-z]{1,40}$') { $q["$k"] = "$($c.Query[$k])" } }
             # the GUI's preview (the bridge); WRITE's Get-EpsTgtPlan is the membership engine's own pure plan, not this
-            $x = Invoke-EpsWebTgt 'Get-EpsTgtPlanPreview' @{ ConnectionString = $c.Ctx.ConnectionString; Action = $a; PackageId = $(if ($pk) { $pk }); Query = $q; Identity = "$($c.Caller.identity)"; ObjectId = "$($c.Caller.objectId)"; AppRole = "$($c.Role)" }
-            if (-not $x.Ready) { return New-EpsWebResponse -Body @{ ready = $false; ok = $false; reason = 'The preview is not available in this version yet.' } }
-            $p = $x.Value
-            New-EpsWebResponse -Body ([ordered]@{ ready = $true; ok = [bool](Get-EpsWebTgtField $p 'Ok'); reason = (Get-EpsWebTgtField $p 'Reason'); summary = (Get-EpsWebTgtField $p 'Summary'); expected = (Get-EpsWebTgtField $p 'Expected')
+            $view = { param($p) [ordered]@{ ready = $true; ok = [bool](Get-EpsWebTgtField $p 'Ok'); reason = (Get-EpsWebTgtField $p 'Reason'); summary = (Get-EpsWebTgtField $p 'Summary'); expected = (Get-EpsWebTgtField $p 'Expected')
                 allowed = (Get-EpsWebTgtField $p 'Allowed'); checks = @(ConvertTo-EpsWebTgtList (Get-EpsWebTgtField $p 'Checks') 'Checks'); people = @(ConvertTo-EpsWebTgtList (Get-EpsWebTgtField $p 'People') 'People')
                 objects = @(ConvertTo-EpsWebTgtList (Get-EpsWebTgtField $p 'Objects') 'Objects'); before = (Get-EpsWebTgtField $p 'Before'); after = (Get-EpsWebTgtField $p 'After'); dryRun = (Get-EpsWebTgtField $p 'DryRun'); needsSecondApprover = (Get-EpsWebTgtField $p 'NeedsSecondApprover')
                 confirmText = (Get-EpsWebTgtField $p 'ConfirmText'); newName = (Get-EpsWebTgtField $p 'NewName'); needs = (Get-EpsWebTgtField $p 'Needs')
                 # 2.1.133 CA-SWITCH-SCOPE-1: Use EPS groups / Use Entra dynamic groups - the users in scope now and after, and who differs
                 scope = (Get-EpsWebTgtField $p 'Scope')
                 # 2.1.146 DEPLOY-READY-1: the prefix, the group type and the groups a new Intune assignment needs
-                deploy = (Get-EpsWebTgtField $p 'Deploy') }) } }
+                deploy = (Get-EpsWebTgtField $p 'Deploy') } }
+            if ($many.Count) {
+                $x = Invoke-EpsWebTgt 'Get-EpsTgtPlanPreviews' @{ ConnectionString = $c.Ctx.ConnectionString; Action = $a; Plans = $many.ToArray(); Query = $q; Identity = "$($c.Caller.identity)"; ObjectId = "$($c.Caller.objectId)"; AppRole = "$($c.Role)" }
+                if (-not $x.Ready) { return New-EpsWebResponse -Body @{ ready = $false; ok = $false; reason = 'The preview is not available in this version yet.' } }
+                $all = [ordered]@{}; foreach ($k in @($x.Value.Keys)) { $all[$k] = & $view $x.Value[$k] }
+                return New-EpsWebResponse -Body ([ordered]@{ ready = $true; ok = $true; plans = $all })
+            }
+            $x = Invoke-EpsWebTgt 'Get-EpsTgtPlanPreview' @{ ConnectionString = $c.Ctx.ConnectionString; Action = $a; PackageId = $(if ($pk) { $pk }); Query = $q; Identity = "$($c.Caller.identity)"; ObjectId = "$($c.Caller.objectId)"; AppRole = "$($c.Role)" }
+            if (-not $x.Ready) { return New-EpsWebResponse -Body @{ ready = $false; ok = $false; reason = 'The preview is not available in this version yet.' } }
+            New-EpsWebResponse -Body (& $view $x.Value) } }
         @{ Method = 'POST'; Pattern = '^/api/targeting/members$'; Summary = 'Add or remove members of one Manual targeting group, after the preview.'; Body = 'package; groupObjectId; add, remove: user principal names or device ids; until: an optional end date (yyyy-MM-dd) for the members added; reason'; Public = $false
            Role = 'Admin'; Apply = 'Engine'; Action = 'targeting.members'; NeedsReason = $true; Precheck = { param($c, $m) Test-EpsWebTgtChange -Context $c -Kind 'members' -Match $m }; Handler = { param($c, $m) Invoke-EpsWebTgtChange -Context $c -Kind 'members' -Match $m } }
         # ---- 2.1.138 PILOT-MEMBERS-1 (owner 2026-12-15: "build the one pilot members dialog"): what the dialog shows and its preview (one
@@ -4797,7 +4852,8 @@ function Get-EpsOffSwitches {
                 $nm = if (Get-Command Get-EpsJobDisplayName -ErrorAction SilentlyContinue) { Get-EpsJobDisplayName -Job $j } else { $j }
                 $ar = @('Operations') + @(if ($j -like 'Targeting*') { 'Targeting' } elseif ($script:EpsOffJobAreas[$j]) { $script:EpsOffJobAreas[$j] })
                 $sc = "$($r.Schedule)".Trim()
-                if ($r.Enabled -isnot [DBNull] -and -not [bool]$r.Enabled) { & $add "job.$j" $ar "The job $nm is switched off" "It does not start on its schedule ($sc)." 'Operations > Jobs' '#jobs' 'Admin' 'job' }
+                $secT = if ($j -eq 'Update' -and (Get-Command Get-EpsUpdateJobNote -ErrorAction SilentlyContinue)) { Get-EpsUpdateJobNote -JobOn $false } else { '' }   # 2.1.159
+                if ($r.Enabled -isnot [DBNull] -and -not [bool]$r.Enabled) { & $add "job.$j" $ar "The job $nm is switched off" "It does not start on its schedule ($sc).$(if ($secT) { " $secT" })" 'Operations > Jobs' '#jobs' 'Admin' 'job' }
                 elseif ($sc -eq 'manual' -and "$($d.Schedule)" -ne 'manual') { & $add "job.$j" $ar "The job $nm runs only on Run now" "Its schedule is manual (by default: $($d.Schedule)): it never starts by itself." 'Operations > Jobs' '#jobs' 'Admin' 'job' }
             }
         } catch { $unread.Add('schedule') }
@@ -5811,7 +5867,7 @@ SELECT (SELECT COUNT(*) FROM eps.CaAdoption WHERE Status = N'Adopted') AS Adopte
 # Home took ~2 minutes at internal: the web app answers one request at a time and Home asked five slow ones (the fact tiles,
 # the licence, Get Started, the red counts, the overview with its last run of each job). Now the ENGINE computes Home's numbers
 # after each run that can change them (every work job's end, the wake-up after a person's request, and the 5-minute check
-# when the stored numbers are over 15 minutes old or from another version) and stores them in eps.HomeCache, one row per
+# when they are missing or no job has stored them for an hour, 2.1.159) and stores them in eps.HomeCache, one row per
 # part with its time. Home reads only that table (GET /api/home: one SELECT, the stored JSON passed through); a part never
 # computed is null - the page says unknown, never 0.
 $script:EpsHomeCacheParts = @('facts', 'overview', 'getstarted', 'attention', 'license')
@@ -5829,28 +5885,37 @@ function Get-EpsHomeCacheValue {
     throw "unknown Home part '$Part'"
 }
 
+function Clear-EpsUnusedMemory {
+    # ENGINE. 2.1.159: gives memory that nothing uses back to the system at once. The small jobs have 512 MiB and the libraries take about 340 of
+    # them; left alone, .NET waits with it until the limit is near. The web app has its own way and is left alone
+    if ($global:EpsWebShared -is [System.Collections.IDictionary]) { return }
+    [GC]::Collect(2, [System.GCCollectionMode]::Aggressive, $true, $true); [GC]::WaitForPendingFinalizers(); [GC]::Collect(2, [System.GCCollectionMode]::Aggressive, $true, $true)
+}
+
 function Save-EpsHomeCache {
     <# HOME-CACHE-1, ENGINE only (job-entry.ps1's end of every work job, the wake-up and the 5-minute check): compute Home's
        parts and store each in eps.HomeCache (MERGE, one row per part, with its time and the engine version). Never throws: a
        part that fails keeps its last stored value (and its older time - the page shows how old it is).
-       -IfOlderThanMinutes (the 5-minute check): only when a part is missing, older than that, or stored by another version. #>
+       -IfOlderThanMinutes (the 5-minute check): only when a part is missing or older than that. #>
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version, [scriptblock]$Log = { param($l, $m) }, [int]$IfOlderThanMinutes = 0, [string[]]$Parts = $script:EpsHomeCacheParts)
     $want = @($Parts | Where-Object { $script:EpsHomeCacheParts -contains $_ })
     if (-not $want.Count) { return }
     try {
         if ($IfOlderThanMinutes -gt 0) {
-            $st = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ v = "$Version" } -Query 'SELECT COUNT(*) AS N, MAX(DATEDIFF(MINUTE, ComputedAtUtc, SYSUTCDATETIME())) AS Age, SUM(CASE WHEN ProductVersion = @v THEN 0 ELSE 1 END) AS Other FROM eps.HomeCache')[0]
-            if (Test-EpsHomeCacheFresh -Count $st.N -AgeMinutes $st.Age -OtherVersion $st.Other -Parts $want.Count -IfOlderThanMinutes $IfOlderThanMinutes) { return }
+            $st = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT COUNT(*) AS N, MAX(DATEDIFF(MINUTE, ComputedAtUtc, SYSUTCDATETIME())) AS Age FROM eps.HomeCache')[0]
+            if (Test-EpsHomeCacheFresh -Count $st.N -AgeMinutes $st.Age -Parts $want.Count -IfOlderThanMinutes $IfOlderThanMinutes) { return }
         }
     } catch { & $Log 'Warning' "Home numbers: the stored ones could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - not refreshed now"; return }
     $ok = [System.Collections.Generic.List[string]]::new(); $bad = [System.Collections.Generic.List[string]]::new()
     foreach ($p in $want) {
+        $v = $null; $j = $null; Clear-EpsUnusedMemory   # what the steps before and the last part left behind goes first
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         try {
             $v = Get-EpsHomeCacheValue -ConnectionString $ConnectionString -Part $p -Version $Version
             if ($null -eq $v) { throw 'no value' }
             $j = ConvertTo-Json -InputObject $v -Depth 10 -Compress
             [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ p = $p; j = $j; pv = "$Version" } -Query 'MERGE eps.HomeCache AS d USING (SELECT @p AS Part) AS s ON d.Part = s.Part WHEN MATCHED THEN UPDATE SET ValueJson = @j, ComputedAtUtc = SYSUTCDATETIME(), ProductVersion = @pv WHEN NOT MATCHED THEN INSERT (Part, ValueJson, ProductVersion) VALUES (@p, @j, @pv);')
+            if ($p -eq 'getstarted' -and (Get-Command Save-EpsAdSyncedState -ErrorAction SilentlyContinue)) { Save-EpsAdSyncedState -ConnectionString $ConnectionString }
             $ok.Add("$p $([int]$sw.Elapsed.TotalMilliseconds) ms")
         } catch { $bad.Add("$p ($((("$($_.Exception.Message)") -split "`n")[0]))") }
     }
@@ -5859,11 +5924,10 @@ function Save-EpsHomeCache {
 }
 
 function Test-EpsHomeCacheFresh {
-    # PURE. The 5-minute check's rule: fresh = every part stored, the oldest younger than -IfOlderThanMinutes, all by this version
-    param($Count, $AgeMinutes, $OtherVersion, [int]$Parts, [int]$IfOlderThanMinutes)
+    # PURE. The 5-minute check's rule: fresh = every part stored, the oldest younger than -IfOlderThanMinutes (by which version does not matter, 2.1.159)
+    param($Count, $AgeMinutes, [int]$Parts, [int]$IfOlderThanMinutes)
     if ($null -eq $Count -or $Count -is [DBNull] -or [int]$Count -lt $Parts) { return $false }
     if ($null -eq $AgeMinutes -or $AgeMinutes -is [DBNull] -or [int]$AgeMinutes -ge $IfOlderThanMinutes) { return $false }
-    if ($null -ne $OtherVersion -and $OtherVersion -isnot [DBNull] -and [int]$OtherVersion -gt 0) { return $false }
     $true
 }
 
@@ -6384,7 +6448,7 @@ function Get-EpsWebBuiltInMails {
     foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Name, Value FROM eps.Setting WHERE Name IN (N'Mail.Recipients', N'Mail.Mode', N'Platform.TimeZone', N'Anomaly.Mail.Enabled', N'TamperMonitor.Enabled', N'Guard.Mail.Enabled', N'anomaly.mail-day')")) { if ($r) { $set["$($r.Name)"] = $(if ($r.Value -is [DBNull]) { '' } else { "$($r.Value)" }) } }
     $tzn = if ("$($set['Platform.TimeZone'])".Trim()) { "$($set['Platform.TimeZone'])".Trim() } else { 'UTC' }
     $openN = -1
-    try { if (Get-Command Get-EpsWizardState -ErrorAction SilentlyContinue) { $openN = @((Get-EpsWizardState -ConnectionString $ConnectionString).openRequired | Where-Object { $_ }).Count } } catch { $openN = -1 }
+    try { if (Get-Command Get-EpsWizardState -ErrorAction SilentlyContinue) { $openN = @((Get-EpsWizardState -ConnectionString $ConnectionString -StepsOnly).openRequired | Where-Object { $_ }).Count } } catch { $openN = -1 }
     $gsSent = $null
     try {
         $mk = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = N'getstarted.reminder'"

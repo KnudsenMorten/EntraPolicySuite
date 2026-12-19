@@ -1,0 +1,46 @@
+{
+  "version": "2.1.159",
+  "date": "2026-12-19",
+  "type": "feature",
+  "summary": "Most pages stay on the screen while they are read again, renaming groups no longer stops by mistake, and the regular check always does its most important work first. You do not have to do anything.",
+  "new": [
+    {
+      "title": "Pages stay while they refresh",
+      "text": "Most pages no longer disappear while they are read again. Filters, sorting and your place on the page stay. Get Started, Set up and Rules are still drawn from the start."
+    },
+    {
+      "title": "Plain words while you wait",
+      "text": "When a page takes long, it says what it is doing and offers Try again. A fault says which page it is and why, without technical codes."
+    },
+    {
+      "title": "Prepare the switch is calmer",
+      "text": "The window that moves policies to the new groups says what can move now, who a policy would no longer reach, and how to go back. When you close it, what is moved stays moved."
+    },
+    {
+      "title": "The license shows its end date",
+      "text": "The license stored in your Key Vault carries its end date plus the extra days, so your own overview shows when it ends."
+    },
+    {
+      "title": "The regular check does the important work first",
+      "text": "The check that runs every 5 minutes needs less memory. Before, it could stop before its last steps. It works out Home's numbers only when no other job did for an hour; that can still go over its limit."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Renaming groups",
+      "text": "Renaming could stop and say that it had failed although Microsoft Entra had accepted the new names. It now waits until Microsoft shows them and tells you at the end what is done."
+    },
+    {
+      "title": "Accepted is not the same as done",
+      "text": "A change that Microsoft accepted but does not show yet is called accepted. If Microsoft shows something else than what was set, for example a new break-glass account that is disabled, that is said as a failure."
+    },
+    {
+      "title": "Autopilot profiles keep their group",
+      "text": "When Intune showed a step in between, a change of an Autopilot profile was taken back and the profile could end without a group. It now waits until the change is through."
+    },
+    {
+      "title": "Smaller fixes",
+      "text": "The texts about Temporary Access Passes say exactly what is deleted and what stays valid. The image job tries again by itself before it asks for help."
+    }
+  ]
+}

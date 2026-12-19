@@ -14,11 +14,50 @@ $script:EpsSettingInfoFields = 'what', 'enabled', 'disabled', 'risk', 'requires'
 $script:EpsSettingTypes = 'boolean', 'enum', 'int', 'number', 'text', 'timezone', 'list'
 $script:EpsSettingConfirmWhen = 'on', 'off', 'value', 'widen', 'narrow', 'raise', 'change'
 
+# 2.1.159 SECURITY-LANE-1 (owner 2026-12-19: "Yes, security releases install anyway"): every text about it follows the ONE constant
+# $script:EpsSecurityLaneLive (EPS-Updater.ps1) and is read from engine/settings/security-lane-texts.json only while that is on
+$script:EpsSecurityLaneRead = $null
+function Get-EpsSecurityLaneLive {
+    # Is it on in this code? The engine's jobs have the constant; the web app and the documentation tools do not load EPS-Updater.ps1, so they
+    # read its one line. Not found = off. -FromFile: always the line (the documentation tool)
+    param([string]$Path = (Join-Path $PSScriptRoot 'EPS-Updater.ps1'), [switch]$FromFile)
+    if (-not $FromFile) { $v = Get-Variable -Name EpsSecurityLaneLive -Scope Script -ValueOnly -ErrorAction SilentlyContinue; if ($null -ne $v) { return ($v -is [bool] -and $v) } }
+    if (-not $script:EpsSecurityLaneRead -or $script:EpsSecurityLaneRead.Path -cne $Path -or $FromFile) {
+        $on = try { [regex]::IsMatch([IO.File]::ReadAllText([IO.Path]::GetFullPath($Path)), '(?m)^\$script:EpsSecurityLaneLive\s=\s\$true\b') } catch { $false }
+        $script:EpsSecurityLaneRead = @{ Path = $Path; On = $on }
+    }
+    $script:EpsSecurityLaneRead.On
+}
+function Get-EpsSecurityLaneTexts {
+    # The texts while it is on; $null while it is off (or when they cannot be read: the texts of before are then shown)
+    param([string]$Path = (Join-Path (Split-Path -Parent $PSScriptRoot) 'settings/security-lane-texts.json'))
+    if (-not (Get-EpsSecurityLaneLive)) { return $null }
+    try { [IO.File]::ReadAllText([IO.Path]::GetFullPath($Path)) | ConvertFrom-Json } catch { $null }
+}
+function Set-EpsSecurityLaneCatalogTexts {
+    # Lays the texts over a settings catalog as read (a sentence beside the switch and its More info). Off = the catalog as it is
+    param([AllowNull()]$Catalog)
+    $t = Get-EpsSecurityLaneTexts; if (-not $t -or -not $Catalog) { return }
+    foreach ($p in $t.settings.PSObject.Properties) {
+        $s = @($Catalog.settings | Where-Object { $_.key -ceq $p.Name })[0]; if (-not $s) { continue }
+        if ("$($p.Value.note)") { $s | Add-Member -NotePropertyName note -NotePropertyValue "$($p.Value.note)" -Force }
+        foreach ($i in $p.Value.info.PSObject.Properties) { $s.info | Add-Member -NotePropertyName $i.Name -NotePropertyValue "$($i.Value)" -Force }
+    }
+}
+function Get-EpsUpdateJobNote {
+    # PURE given the texts. The sentence under the Update job on the Jobs page: what an off switch means for security updates. '' = nothing is
+    # off, or it is not active. The full stops come first: they are the ones that stop security updates too
+    param([bool]$JobsOn = $true, [bool]$JobOn = $true, [bool]$UpdatesOn = $true, $Texts = (Get-EpsSecurityLaneTexts))
+    if (-not $Texts) { return '' }
+    if (-not $JobsOn) { "$($Texts.jobs.allJobsOff)" } elseif (-not $JobOn) { "$($Texts.jobs.updateJobOff)" } elseif (-not $UpdatesOn) { "$($Texts.jobs.updatesOff)" } else { '' }
+}
+
 function Get-EpsSettingsCatalog {
     param([string]$Path = (Join-Path (Split-Path -Parent $PSScriptRoot) 'settings\catalog.json'), [switch]$Reload)
     if ($Reload -or -not $script:EpsSettingsCatalog -or $script:EpsSettingsCatalog.Path -ne $Path) {
         $readSettings = {
             $c = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+            Set-EpsSecurityLaneCatalogTexts -Catalog $c
             $byKey = @{}; foreach ($s in @($c.settings)) { $byKey[$s.key] = $s }
             @{ Path = $Path; Catalog = $c; ByKey = $byKey }
         }

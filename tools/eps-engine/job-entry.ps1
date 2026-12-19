@@ -82,6 +82,15 @@ function Stop-EpsServiceRun {
     if (-not $RunId) { return }
     try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $RunId; s = $Status } -Query 'UPDATE eps.ServiceRun SET EndedAtUtc = SYSUTCDATETIME(), Status = @s, PhaseAtUtc = SYSUTCDATETIME() WHERE RunId = @r AND EndedAtUtc IS NULL' | Out-Null } catch { }
 }
+function Invoke-EpsPassSweep {
+    # The two steps for the sealed Temporary Access Passes (2.1.156 / 2.1.157), both checks (Tick and Wake). 2.1.159: they run FIRST after the check's
+    # decisions: the housekeeping after them can be stopped from outside (seen live: out of memory in the Get Started numbers), and the sweep stood
+    # behind it. (1) every sealed pass older than 30 minutes is removed; a check that ran no sweep leaves the row to the next one, and reading it is refused
+    # by its age (Read-EpsTapSealed). (2) a pass run whose request died is closed with the people to look at; a prepared change nobody used for 7
+    # days ends. Neither throws, neither says a pass
+    if (Get-Command Remove-EpsTapSealedExpired -ErrorAction SilentlyContinue) { $tg = Remove-EpsTapSealedExpired -ConnectionString $ConnectionString; if ($tg) { Say "sealed passes: $(if ($tg -lt 0) { 'the sweep FAILED (tried again at the next check)' } else { "$tg unread sealed pass(es) removed" })" } }
+    if (Get-Command Close-EpsTapDeadChanges -ErrorAction SilentlyContinue) { foreach ($l in @(Close-EpsTapDeadChanges -ConnectionString $ConnectionString)) { Say "sign-in passes: $l" } }
+}
 $script:__started = [datetime]::UtcNow
 
 if (-not $Job) { Say 'EPS_JOB is not set'; exit 2 }
@@ -148,26 +157,10 @@ try {
         $t = Invoke-EpsTick -ConnectionString $ConnectionString
         foreach ($d in $t.Decisions) { Say ("{0,-15} {1,-11} {2}" -f $d.Job, $d.Action, $d.Reason) }
         Say "tick $($t.RunId): $($t.Status)"
+        Invoke-EpsPassSweep   # 2.1.159: FIRST, before anything that can take long or be stopped from outside
         # 2.1.101 OFFSWITCH-STORED-1 (review): the tick runs even when every job is switched off - the stored switched-off list
         # is refreshed when it is missing or over 15 minutes old (the Uplink job may not run at all on such an install)
         Save-EpsOffSwitchesStored -ConnectionString $ConnectionString -IfOlderThanMinutes 15 -Log { param($l, $m) Say "$l $m" }
-        # V1-PARITY P16: run log lines older than Log.KeepDays go - the first tick of each hour, a bounded batch
-        if ([datetime]::UtcNow.Minute -lt 5) { $gone = Remove-EpsExpiredRunLogs -ConnectionString $ConnectionString; if ($gone) { Say "run log retention: $gone old line(s) removed$(if ($gone -lt 0) { ' - FAILED' })" } }
-        # 2.1.75 review L4: the analyzer's expired analyses in small batches for at most ~60 s, logged on their own (a failure here
-        # never hides the run log prune, and the next hour goes on where this one stopped)
-        if ([datetime]::UtcNow.Minute -lt 5) { $ga = Remove-EpsExpiredCaAnalyses -ConnectionString $ConnectionString; if ($ga) { Say "analysis retention: $(if ($ga -lt 0) { 'FAILED - the expired analyses could not be removed (tried again next hour)' } else { "$ga expired analysis(es) removed with their per-user rows" })" } }
-        # MAIL-RETRY (2.1.74, Invardia 2026-11-26): the first tick of each hour sends again what was not mailed - the newest
-        # un-mailed analyzer impact alert per monitor (older ones superseded) and the Support app's unsent fix notices (< 7 days)
-        if ([datetime]::UtcNow.Minute -lt 5) {
-            try { $ar = Invoke-EpsCaAlertResend -ConnectionString $ConnectionString -Version $version; foreach ($l in $ar.Lines) { Say $l } } catch { Say "analyzer alert resend: $($_.Exception.Message)" }
-            try { $nr = Invoke-EpsSupportNoticeResend -ConnectionString $ConnectionString -Version $version; foreach ($l in $nr.Lines) { Say $l } } catch { Say "support notice resend: $($_.Exception.Message)" }
-            # PEOPLE-SEARCH-1 (2.1.89): the people store's scoped collect, at most once a day (EPS-DirectoryEngine.ps1)
-            try { $dc = Update-EpsDirectoryStore -ConnectionString $ConnectionString; foreach ($l in $dc.Lines) { Say $l } } catch { Say "people store: $($_.Exception.Message)" }
-            # WIZARD-1 (2.1.89): the daily "Get Started not completed" mail while a required step is open
-            try { $gr = Send-EpsGetStartedReminder -ConnectionString $ConnectionString -Version $version; foreach ($l in $gr.Lines) { Say $l } } catch { Say "Get Started reminder: $($_.Exception.Message)" }
-            # 2.1.104 BLOCKERS-VS-ANOMALIES: ONE daily "Data quality alert" mail, only when a run's key numbers are off the median of its last 3 runs
-            try { $dq = Send-EpsDataQualityMail -ConnectionString $ConnectionString; foreach ($l in $dq.Lines) { Say $l } } catch { Say "data quality alert: $($_.Exception.Message)" }
-        }
         # 2.1.104 GUARD-STRICT pt 1: the engine hash of the version that runs (one SELECT while nothing changed; the first check
         # after an update starts the 24 h stricter guards when the engine code changed)
         try { $gsx = Sync-EpsEngineHash -ConnectionString $ConnectionString -Version $version; if ($gsx.Strict) { Say "guard mode: Strict until $($gsx.Until.ToString('yyyy-MM-dd HH:mm'))Z (release $($gsx.StartedBy))" } } catch { }
@@ -177,11 +170,27 @@ try {
         # 15 minutes, the nudge group) and the registration-based groups (15 minutes while their wave runs, else hourly) - nothing without an
         # operator's wave or group; never throws
         if (Get-Command Invoke-EpsArwTick -ErrorAction SilentlyContinue) { try { $aw = Invoke-EpsArwTick -ConnectionString $ConnectionString -Log { param($l, $m) Say "$l $m" }; foreach ($l in @($aw.Lines)) { Say $l } } catch { Say "registration waves: $($_.Exception.Message)" } }
-        # 2.1.156 AUTHREG-TAP-1: the sweep of the sealed Temporary Access Passes - every one older than 30 minutes goes at every check (at least every
-        # 15 minutes, so none lives an hour); never throws, never says a pass
-        if (Get-Command Remove-EpsTapSealedExpired -ErrorAction SilentlyContinue) { $tg = Remove-EpsTapSealedExpired -ConnectionString $ConnectionString; if ($tg) { Say "sealed passes: $(if ($tg -lt 0) { 'the sweep FAILED (tried again at the next check)' } else { "$tg unread sealed pass(es) removed" })" } }
-        # 2.1.157: a pass run whose request died is closed with the people to look at; a prepared change nobody used for 7 days ends; never throws
-        if (Get-Command Close-EpsTapDeadChanges -ErrorAction SilentlyContinue) { foreach ($l in @(Close-EpsTapDeadChanges -ConnectionString $ConnectionString)) { Say "sign-in passes: $l" } }
+        # 2.1.159: AT MOST ONE larger part per check - the hourly steps, or Home's numbers (the block at the end of this file), or neither. Both in one process
+        # came over the memory of this small job, and the process was killed in the middle
+        $script:__part = Select-EpsHousekeepingPart -ConnectionString $ConnectionString
+        Say "the larger part of this check: $(switch ("$script:__part") { 'hourly' { 'the hourly steps' } 'home' { 'the numbers for Home' } default { 'none is due' } })"
+        # V1-PARITY P16: run log lines older than Log.KeepDays go - once an hour, a bounded batch
+        if ($script:__part -eq 'hourly') { $gone = Remove-EpsExpiredRunLogs -ConnectionString $ConnectionString; if ($gone) { Say "run log retention: $gone old line(s) removed$(if ($gone -lt 0) { ' - FAILED' })" } }
+        # 2.1.75 review L4: the analyzer's expired analyses in small batches for at most ~60 s, logged on their own (a failure here
+        # never hides the run log prune, and the next hour goes on where this one stopped)
+        if ($script:__part -eq 'hourly') { $ga = Remove-EpsExpiredCaAnalyses -ConnectionString $ConnectionString; if ($ga) { Say "analysis retention: $(if ($ga -lt 0) { 'FAILED - the expired analyses could not be removed (tried again next hour)' } else { "$ga expired analysis(es) removed with their per-user rows" })" } }
+        # MAIL-RETRY (2.1.74, Invardia 2026-11-26): once an hour sends again what was not mailed - the newest
+        # un-mailed analyzer impact alert per monitor (older ones superseded) and the Support app's unsent fix notices (< 7 days)
+        if ($script:__part -eq 'hourly') {
+            try { $ar = Invoke-EpsCaAlertResend -ConnectionString $ConnectionString -Version $version; foreach ($l in $ar.Lines) { Say $l } } catch { Say "analyzer alert resend: $($_.Exception.Message)" }
+            try { $nr = Invoke-EpsSupportNoticeResend -ConnectionString $ConnectionString -Version $version; foreach ($l in $nr.Lines) { Say $l } } catch { Say "support notice resend: $($_.Exception.Message)" }
+            # PEOPLE-SEARCH-1 (2.1.89): the people store's scoped collect, at most once a day (EPS-DirectoryEngine.ps1)
+            try { $dc = Update-EpsDirectoryStore -ConnectionString $ConnectionString; foreach ($l in $dc.Lines) { Say $l } } catch { Say "people store: $($_.Exception.Message)" }
+            # WIZARD-1 (2.1.89): the daily "Get Started not completed" mail while a required step is open
+            try { $gr = Send-EpsGetStartedReminder -ConnectionString $ConnectionString -Version $version; foreach ($l in $gr.Lines) { Say $l } } catch { Say "Get Started reminder: $($_.Exception.Message)" }
+            # 2.1.104 BLOCKERS-VS-ANOMALIES: ONE daily "Data quality alert" mail, only when a run's key numbers are off the median of its last 3 runs
+            try { $dq = Send-EpsDataQualityMail -ConnectionString $ConnectionString; foreach ($l in $dq.Lines) { Say $l } } catch { Say "data quality alert: $($_.Exception.Message)" }
+        }
         exit $(if ($t.Status -eq 'Failed') { 1 } else { 0 })
     }
     if ($Job -eq 'DbInit') {
@@ -289,6 +298,7 @@ try {
         $t = Invoke-EpsTick -ConnectionString $ConnectionString -Wake
         foreach ($d in $t.Decisions) { Say ("{0,-15} {1,-11} {2}" -f $d.Job, $d.Action, $d.Reason) }
         Say "wake-up check $($t.RunId): $($t.Status)"
+        Invoke-EpsPassSweep   # 2.1.159: as in the timer's check - before the saved changes and Home's numbers
         # PEOPLE-SEARCH-1 (2.1.89): a lookup the web app queued is answered at once (the wake-up it sent) - before the Config apply
         try { $dl = Invoke-EpsDirectoryLookups -ConnectionString $ConnectionString; foreach ($l in $dl.Lines) { Say $l } } catch { Say "people store lookups: $($_.Exception.Message)" }
         # 2.1.135 D10 item 1 (DESIGN §15.3, Invardia as framework owner 2026-12-14): the waiting Config requests are applied HERE, by
@@ -1143,12 +1153,12 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
     } catch { Say "the rights given for one change: the check did not complete ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again at a later run" }
     # HOME-CACHE-1 (2.1.110, owner 2026-12-09 "yes build the cache"): Home's numbers are computed HERE, by the engine, after each
     # run that can change them, and stored in eps.HomeCache - the web app only reads them (Home opens in under a second). Every
-    # work job's end and the wake-up after a person's request store them now; the 5-minute check only when they are missing,
-    # over 15 minutes old or from another version. Not the jobs that run as another identity (the setup, the support jobs, the
+    # work job's end and the wake-up after a person's request store them now; the 5-minute check only as the
+    # stand-in (2.1.159): when they are missing or no job has stored them for an hour, and never in the check that runs the hourly steps. Not the jobs that run as another identity (the setup, the support jobs, the
     # mail probe) or the web app. Never fails the job (Save-EpsHomeCache never throws).
     try {
-        if ($Job -and $ConnectionString -and $Job -notin 'Web', 'DbInit', 'SupportAccess', 'SupportRead', 'MailProbe') {
-            Save-EpsHomeCache -ConnectionString $ConnectionString -Version $version -IfOlderThanMinutes $(if ($Job -eq 'Tick') { 15 } else { 0 }) -Log { param($l, $m) Say "$l $m" }
+        if ($Job -and $ConnectionString -and $Job -notin 'Web', 'DbInit', 'SupportAccess', 'SupportRead', 'MailProbe' -and ($Job -ne 'Tick' -or $script:__part -eq 'home')) {
+            Save-EpsHomeCache -ConnectionString $ConnectionString -Version $version -IfOlderThanMinutes $(if ($Job -eq 'Tick') { $script:EpsHomeStandInMinutes } else { 0 }) -Log { param($l, $m) Say "$l $m" }
         }
     } catch { Say "Home numbers: not stored ($((("$($_.Exception.Message)") -split "`n")[0]))" }
     # ENGINE-ONDEMAND-1 (EVENTS-WAKE-1 "wake only when work waits", 2.1.103): a WORK job that ends (every exit above runs this

@@ -431,7 +431,7 @@ function Invoke-EpsTapPrepare {
     if ($b -and "$($b.waveId)" -match '^\d{1,9}$') { $ids = @(Get-EpsTapWaveMissing -ConnectionString $cs -WaveId ([int]$b.waveId)); $target = "wave:$($b.waveId)" }
     else { $ids = @(@($(if ($b) { $b.userIds })) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
     if (-not $ids.Count) { return (& $no 400 'nobody to give a pass to: pick people, or a wave with people still missing') }
-    if ($ids.Count -gt $script:EpsTapMaxUsers) { return (& $no 400 "at most $script:EpsTapMaxUsers people in one change - split it") }
+    if ($ids.Count -gt $script:EpsTapMaxUsers) { return (& $no 400 "at most $script:EpsTapMaxUsers people in one change - make smaller waves") }
     $pol = Get-EpsTapPolicy
     if (-not $pol.On) { return (& $no 409 "$($pol.Text) Nothing was prepared.") }
     if ($lt.Minutes -gt $pol.MaxMinutes) { return (& $no 400 "lifetimeMinutes: the tenant allows at most $($pol.MaxMinutes) minutes") }
@@ -746,8 +746,9 @@ VALUES (N'AuthRegTap', N'Entra', N'CA', @t, N'authRegTapBreakGlass', @tn, @rj, N
 }
 
 function Remove-EpsTapSealedExpired {
-    # ENGINE (SQL). The sweep: every sealed pass older than 30 minutes goes (the scheduler's check runs it at least every 15 minutes, so
-    # none lives an hour). Never throws -> rows removed (-1 = failed)
+    # ENGINE (SQL). The sweep: every sealed pass older than 30 minutes goes. The engine's check runs it first, at least every 15 minutes: a row is gone
+    # within 45 minutes while those checks run. A check that does not run or fails leaves it longer; it is never handed out then either
+    # (Read-EpsTapSealed refuses a row over 30 minutes by its age, without any sweep). Never throws -> rows removed (-1 = failed)
     param([Parameter(Mandatory)][string]$ConnectionString)
     try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ m = $script:EpsTapSealedKeepMinutes } -Query 'DELETE FROM eps.TapSealed WHERE CreatedAtUtc < DATEADD(MINUTE, -@m, SYSUTCDATETIME())') } catch { -1 }
 }

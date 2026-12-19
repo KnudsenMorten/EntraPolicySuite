@@ -18,14 +18,25 @@ $script:EpsIu = @{
     Cron = '*/15 * * * *'; SecretName = 'iu-install-key'; KeySecret = 'uplink-key'; Dockerfile = 'tools/eps-engine/Dockerfile'
     Script = '/app/EntraPolicySuite/engine/_shared/vendor/image-update/Invoke-SharedImageUpdate.ps1'
     TagApi = '2021-04-01'
+    # 2.1.159: the job's start - it reads the customer's switch at every run, then runs the script above as it is
+    Start = '/app/EntraPolicySuite/tools/eps-engine/image-update-start.ps1'
 }
 $script:EpsIuTag = @{ Image = 'invardia-image'; Code = 'invardia-code-version'; Phase = 'invardia-updater-phase' }
 # the job's own settings (Invardia's names) - every one a plain value except the install key (a Key Vault reference)
-$script:EpsIuEnvNames = @('IU_IMAGE_MAP', 'IU_STAGE', 'IU_CHANNEL', 'IU_SUBSCRIPTION', 'IU_RESOURCE_GROUP', 'IU_SELF_JOB', 'IU_REGISTRY', 'IU_CLIENT_ID', 'IU_ACR_AGENT_POOL', 'IU_REPORT')
+$script:EpsIuEnvNames = @('IU_IMAGE_MAP', 'IU_STAGE', 'IU_CHANNEL', 'IU_SUBSCRIPTION', 'IU_RESOURCE_GROUP', 'IU_SELF_JOB', 'IU_REGISTRY', 'IU_CLIENT_ID', 'IU_ACR_AGENT_POOL', 'IU_REPORT', 'IU_REPORT_HOOK', 'EPS_SQL_CONNECTION')
 
-# 2.1.156 IU-REPORT: the tool can post the job's own status to Invardia, and does so ONLY while IU_REPORT = on. EPS always writes off: this
-# version sends no such report. (Following the customer's support link through the update job was not safe: while updates, the jobs or a roll
-# are stopped, a switch-off would not have reached the job - both reviews of 2.1.156.)
+# 2.1.156 IU-REPORT: the tool can post the job's own status to Invardia, and does so ONLY while IU_REPORT = on. EPS always writes off on the job.
+# (Following the customer's support link through the update job was not safe: while updates, the jobs or a roll are stopped, a switch-off would
+# not have reached the job - both reviews of 2.1.156.)
+# 2.1.159 IMAGE-STATUS-15MIN-1 (Invardia 2026-12-19): the tool asks a script of ours at every run (IU_REPORT_HOOK, from its 1.2.5) and sends only when
+# the answer is "on": tools/eps-engine/image-update-report-switch.ps1, the customer's own switch. The job's start script names it for that one run.
+# On the job itself IU_REPORT stays off and IU_REPORT_HOOK stays empty (one put there by hand is taken away): a start without our script sends nothing.
+
+function Get-EpsIuCommand {
+    # PURE. The job's command: the start script, or - on an image from before 2.1.159 (a roll back) - Invardia's script itself, so the job
+    # never points at a file its image does not have. It ends with the script: a staff start adds its own argument after it.
+    @('pwsh', '-NoProfile', '-NonInteractive', '-Command', "`$s = '$($script:EpsIu.Start)'; if (-not (Test-Path -LiteralPath `$s)) { `$s = '$($script:EpsIu.Script)' }; & `$s")
+}
 
 function Get-EpsImageUpdateToolVersion {
     # PURE (reads one file). The vendored tool's VERSION - the map pins it (tool.version)
@@ -126,7 +137,8 @@ function Get-EpsImageUpdateJobBody {
     $iuEnv = [System.Collections.Generic.List[object]]::new()
     foreach ($p in @(
             @('IU_IMAGE_MAP', (ConvertTo-EpsIuMapValue -Map $map)), @('IU_STAGE', $Stage), @('IU_CHANNEL', $Channel), @('IU_SUBSCRIPTION', $SubscriptionId),
-            @('IU_RESOURCE_GROUP', "$($Names.ResourceGroup)"), @('IU_SELF_JOB', $script:EpsIu.Job), @('IU_REGISTRY', "$($Names.Registry)"), @('IU_CLIENT_ID', $UpdaterClientId), @('IU_REPORT', 'off'))) {
+            @('IU_RESOURCE_GROUP', "$($Names.ResourceGroup)"), @('IU_SELF_JOB', $script:EpsIu.Job), @('IU_REGISTRY', "$($Names.Registry)"), @('IU_CLIENT_ID', $UpdaterClientId), @('IU_REPORT', 'off'),
+            @('EPS_SQL_CONNECTION', "Server=tcp:$($Names.SqlServer).database.windows.net,1433;Database=$($Names.Database);Encrypt=True;TrustServerCertificate=False;Connection Timeout=30"))) {
         $iuEnv.Add([ordered]@{ name = $p[0]; value = "$($p[1])" })
     }
     if ($PrivateRegistry) { $iuEnv.Add([ordered]@{ name = 'IU_ACR_AGENT_POOL'; value = "$($Names.AgentPool)" }) }
@@ -144,7 +156,7 @@ function Get-EpsImageUpdateJobBody {
                    registries = @([ordered]@{ server = "$($Names.Registry).azurecr.io"; identity = $UpdaterIdentityId })
                    secrets = @([ordered]@{ name = $script:EpsIu.SecretName; keyVaultUrl = "https://$($Names.KeyVault).vault.azure.net/secrets/$($script:EpsIu.KeySecret)"; identity = $EngineIdentityId }) }
                template = [ordered]@{ containers = @([ordered]@{ name = 'eps'; image = $Image
-                   command = @('pwsh', '-NoProfile', '-NonInteractive', '-File', $script:EpsIu.Script)
+                   command = @(Get-EpsIuCommand)
                    resources = [ordered]@{ cpu = 0.5; memory = '1Gi' }; env = @($iuEnv) }) } } } }
 }
 
@@ -192,6 +204,10 @@ function Get-EpsImageUpdateEnvPatch {
     $wantImage = "$($wc.image)"
     $haveImage = "$(@(@($Job.properties.template.containers) | Where-Object { $_ -and "$($_.name)" -eq 'eps' })[0].image)"
     $moveImage = [bool]($WithImage -and $wantImage -and $haveImage -cne $wantImage)
+    # 2.1.159: the job's command too (an installation from before has the old one)
+    $haveCmd = @(@(@($Job.properties.template.containers) | Where-Object { $_ -and "$($_.name)" -eq 'eps' })[0].command | Where-Object { $_ }); $wantCmd = @($wc.command | Where-Object { $_ })
+    $moveCmd = [bool]($wantCmd.Count -and ($haveCmd -join "`n") -cne ($wantCmd -join "`n"))
+    if ($moveCmd) { $changed = @($changed) + 'command' }
     if ($moveImage) { $changed = @($changed) + 'image' }
     if (-not $changed.Count) { return $null }
     $t = $Job.properties.template | ConvertTo-Json -Depth 30 | ConvertFrom-Json -Depth 30 -AsHashtable
@@ -199,6 +215,7 @@ function Get-EpsImageUpdateEnvPatch {
     if (-not $c) { return $null }
     $keep = @(@($c.env) | Where-Object { $_ -and "$($_.name)" -notin $names })
     $c.env = @($keep) + @(@($wc.env) | ForEach-Object { $x = [ordered]@{}; foreach ($k in $_.Keys) { $x[$k] = $_[$k] }; $x })
+    if ($moveCmd) { $c.command = @($wantCmd) }
     if ($moveImage) { $c.image = $wantImage; [void](Update-EpsIuDigestEnv -Container $c -Image $wantImage) }   # (fix round 4: IU_IMAGE_DIGEST with the image)
     @{ Template = $t; Changed = $changed; Image = $(if ($moveImage) { $wantImage } else { '' }) }
 }
@@ -507,9 +524,11 @@ function Test-EpsIuJobBehind {
 function Get-EpsIuStuckPhase {
     <# PURE. 2.1.158 (Invardia 2026-12-19): the image-update job's tag invardia-iu-phase says which step of its own image update it is in. The
        same step and the same sequence (invardia-iu-seq) for more than 24 hours = the tool never finished: one WARNING line per run of the
-       updater - no mail, no repair. -Seen = the stored first-seen mark (JSON { phase; seq; sinceUtc }) or empty.
+       updater - no mail, no repair. 2.1.159: the step "proving" has no upper limit of its own (tool 1.2.5: one group can wait while another starts its
+       own 30 hours), so its age says nothing. While it waits the job ends a run every 15 minutes; it is stuck when none has ended well for more
+       than 2 hours (-AnsweredUtc = the last one that did, or that runs now). Only where that time is not known its age counts, from 72 hours. -Seen = the stored first-seen mark (JSON { phase; seq; sinceUtc }) or empty.
        -> @{ Mark (the JSON to store, '' = none); Line (the warning, '' = none) } #>
-    param([AllowEmptyString()][AllowNull()][string]$Phase, [AllowEmptyString()][AllowNull()][string]$Seq, [AllowEmptyString()][AllowNull()][string]$Seen, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([AllowEmptyString()][AllowNull()][string]$Phase, [AllowEmptyString()][AllowNull()][string]$Seq, [AllowEmptyString()][AllowNull()][string]$Seen, [datetime]$NowUtc = [datetime]::UtcNow, $AnsweredUtc = $null)
     $ph = "$Phase".Trim(); $sq = "$Seq".Trim()
     if ($ph -in '', 'done') { return @{ Mark = ''; Line = '' } }
     $now = $NowUtc.ToUniversalTime(); $since = $null
@@ -523,7 +542,12 @@ function Get-EpsIuStuckPhase {
     } catch { $since = $null }
     if (-not $since) { $since = $now }
     $line = ''
-    if (($now - $since).TotalHours -gt 24) { $line = "WARNING image update: $($script:EpsIu.Job) has been at the same step ('$ph'$(if ($sq) { ", update $sq" })) since $($since.ToString('yyyy-MM-dd HH:mm'))Z, more than 24 hours. Its own image update did not finish. Nothing is changed by this check; look at the job's last runs." }
+    $most = if ($ph -eq 'proving') { 72 } else { 24 }
+    if ($ph -eq 'proving' -and $AnsweredUtc -is [datetime]) {
+        $an = ([datetime]$AnsweredUtc).ToUniversalTime()
+        if (($now - $an).TotalHours -gt 2) { $line = "WARNING image update: $($script:EpsIu.Job) has not answered since $($an.ToString('yyyy-MM-dd HH:mm'))Z. It is checking a new image and should run every 15 minutes until it is done. Nothing is changed by this check; look at the job's last runs." }
+    }
+    elseif (($now - $since).TotalHours -gt $most) { $line = "WARNING image update: $($script:EpsIu.Job) has been at the same step ('$ph'$(if ($sq) { ", update $sq" })) since $($since.ToString('yyyy-MM-dd HH:mm'))Z, more than $most hours. Its own image update did not finish. Nothing is changed by this check; look at the job's last runs." }
     @{ Mark = ([ordered]@{ phase = $ph; seq = $sq; sinceUtc = $since.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } | ConvertTo-Json -Compress); Line = $line }
 }
 
@@ -535,7 +559,7 @@ function Invoke-EpsIuStuckPhaseCheck {
     if (-not $Converge -or $null -eq $Converge.Phase) { return '' }
     try {
         $seen = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsIuPhaseSeenName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')"
-        $d = Get-EpsIuStuckPhase -Phase "$($Converge.Phase)" -Seq "$($Converge.Seq)" -Seen $seen -NowUtc $NowUtc
+        $d = Get-EpsIuStuckPhase -Phase "$($Converge.Phase)" -Seq "$($Converge.Seq)" -Seen $seen -NowUtc $NowUtc -AnsweredUtc $Converge.AnsweredUtc
         if ("$($d.Mark)" -cne $seen) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsIuPhaseSeenName; v = "$($d.Mark)" } -Query 'MERGE eps.UplinkState AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);' | Out-Null }
         "$($d.Line)"
     } catch { "WARNING image update: how long $($script:EpsIu.Job) has been at its step could not be checked ($((("$($_.Exception.Message)") -split "`n")[0]))" }
@@ -760,7 +784,14 @@ function Invoke-EpsImageUpdateConverge {
         # (1.1.0: on a run without -Image the tool owns its image - ImageOk then means "no fallback is due")
         # 2.1.158: Phase / Seq = the tool's own step on the job as it was read ('' = none) - Invoke-EpsIuStuckPhaseCheck
         $tagOf = { param($k) if (-not $cur -or -not $cur.tags) { '' } elseif ($cur.tags -is [System.Collections.IDictionary]) { "$($cur.tags[$k])" } else { "$($cur.tags.$k)" } }
-        @{ State = $state; Phase = (& $tagOf 'invardia-iu-phase'); Seq = (& $tagOf 'invardia-iu-seq'); Lines = @($lines); ImageOk = $(if ($imageArg -or $fbImage -or $bh.Behind -or -not $cur) { $lastImg -ceq $image } else { -not ($fb -and $fb.Due) }); Fallback = [bool]$fbImage; FallbackStopped = $fbStop; FallbackImage = $(if ($fbStop) { $fbRel } else { '' }) }
+        # 2.1.159: while the tool proves a new image: when the job last answered (a run that ended well, or one that runs now); not readable = not known
+        $answered = $null
+        if ((& $tagOf 'invardia-iu-phase') -ceq 'proving') {
+            try { foreach ($x in @(Get-EpsIuArmAll -Path "$jp/executions" -ApiVersion $script:EpsApi.acajob)) {
+                if ("$($x.properties.status)" -notin 'Succeeded', 'Running') { continue }
+                foreach ($tv in "$($x.properties.startTime)", "$($x.properties.endTime)") { $t1 = [datetime]::MinValue; if ([datetime]::TryParse($tv, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$t1) -and ($null -eq $answered -or $t1 -gt $answered)) { $answered = $t1 } } } } catch { $answered = $null }
+        }
+        @{ State = $state; AnsweredUtc = $answered; Phase = (& $tagOf 'invardia-iu-phase'); Seq = (& $tagOf 'invardia-iu-seq'); Lines = @($lines); ImageOk = $(if ($imageArg -or $fbImage -or $bh.Behind -or -not $cur) { $lastImg -ceq $image } else { -not ($fb -and $fb.Due) }); Fallback = [bool]$fbImage; FallbackStopped = $fbStop; FallbackImage = $(if ($fbStop) { $fbRel } else { '' }) }
     } catch {
         $lines.Add("WARNING image update: $($script:EpsIu.Job) could not be read or written ($((("$($_.Exception.Message)") -split "`n")[0])) - the next run tries again")
         # 2.1.145 review B: a refused write beside the image (the identity setting) must not hold the update job back when the image IS
@@ -936,17 +967,30 @@ function Save-EpsImageUpdateState {
         }
         $js = if ($st) { ConvertTo-Json -InputObject $st -Depth 5 -Compress } else { '' }
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $js } -Query "MERGE eps.UplinkState AS d USING (SELECT N'update.imageUpdate' AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'update.imageUpdate', @v);" | Out-Null
-        & $Log 'Info' "image update (shared job): $(if (-not $job) { 'no job at this install' } elseif (-not $st) { 'its state could not be read' } else { "$($st.imageUpdateResult) $(if ($st.imageUpdateSequence) { "(set $($st.imageUpdateSequence))" }), $($st.bases.Count) base(s) read" })"
+        $rw = Get-EpsIuResultText -Result "$(if ($st) { $st.imageUpdateResult })" -Tool "$(if ($st) { $st.imageUpdateTool })"
+        & $Log $(if ($job -and $st) { $rw.Level } else { 'Info' }) "image update (shared job): $(if (-not $job) { 'no job at this install' } elseif (-not $st) { 'its state could not be read' } else { "$($st.imageUpdateResult) $(if ($st.imageUpdateSequence) { "(set $($st.imageUpdateSequence))" }), $($st.bases.Count) base(s) read$(if ($rw.Text) { " - $($rw.Text)" })" })"
     } catch { & $Log 'Warning' "image update (shared job): its state was not stored ($((("$($_.Exception.Message)") -split "`n")[0]))" }
 }
 
+function Get-EpsIuResultText {
+    <# PURE. What the image-update job's result asks of a person -> @{ Level = Info | Warning; Text ('' = nothing to add) }. From the tool's 1.2.5 "retry" =
+       it tries again by itself, nobody has to do anything; "failed" = it has given up and somebody has to look. An older tool (a result stored
+       before the update, or after a put-back) also said "failed" for a try it repeats: then that is what is said. -Tool = the version that wrote it #>
+    param([AllowEmptyString()][string]$Result, [AllowEmptyString()][string]$Tool)
+    $new = [bool]("$Tool" -match '^(\d+\.\d+\.\d+)' -and [version]$Matches[1] -ge [version]'1.2.5')
+    switch -CaseSensitive ("$Result") {
+        'retry' { return @{ Level = 'Info'; Text = 'the job tries again by itself, nothing to do' } }
+        'failed' { return $(if ($new) { @{ Level = 'Warning'; Text = 'the job has given up on this image: somebody has to look at its last runs' } } else { @{ Level = 'Info'; Text = 'the last try failed; this version of the job may still try again' } }) }
+    }
+    @{ Level = 'Info'; Text = '' }
+}
 function Test-EpsUpdaterPrunes {
     <# The IMAGE-PRUNE owner (SHARED-IMAGE-JOB-MERGE-1 (e): "the updater stops pruning"): the shared job prunes the registry
        only after a successful swap, so the updater hands its own clean-up over only when the job is PROVEN to work here
        (2.1.122 review Q5): its last result (the job's tag invardia-iu-result) is a HEALTHY one - 'applied', 'nothing-new' (its
        usual result), 'nothing-to-move', 'building' or 'waiting' - AND it has a Succeeded execution started within the last
-       -Days (7). No job, a failing last result ('failed', 'retry', 'auth-failed', 'not-listed', 'rolled-back', 'dropped') or
-       none, or no such execution = the updater prunes as before. A read that fails = no prune (fail closed: images only accumulate until the next run).
+       -Days (7). No job, a last result that has no swap behind it ('retry' - it tries again by itself -, 'failed', 'auth-failed', 'not-listed',
+       'rolled-back', 'dropped') or none, or no such execution = the updater prunes as before. A read that fails = no prune (fail closed: images only accumulate until the next run).
        As the caller's token provider. -> bool (true = the updater prunes) #>
     param([Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Days = 7)
     if ($script:EpsImageUpdateOff) { return $true }   # the test seam: the update-flow suites keep the updater's own clean-up

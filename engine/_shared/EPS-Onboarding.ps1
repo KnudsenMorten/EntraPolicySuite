@@ -579,9 +579,16 @@ function Get-EpsSetupSteps {
     # 2.1.122 (PRIVATE-SUPPORT-READ-1 v3 point 13): the support query identity's registration with Invardia, as the update job
     # last recorded it (eps.UplinkState 'supportquery.identity'); not recorded yet = no step
     if ($SupportQueryIdentity -and "$($SupportQueryIdentity.state)".Trim()) { $out.Add((ConvertTo-EpsSupportQueryIdentityStep -Fact $SupportQueryIdentity -CheckedAt $at)) }
-    if ("$SupportQueryProven".Trim()) {
-        $out.Add([ordered]@{ key = 'retired-identity-support'; title = 'Identities this install no longer uses (information - nothing is removed automatically)'; state = 'n/a'; since = '2.1.119'; how = 'customer'; checkedAt = $at
-            detail = 'info: id-eps-support (the earlier support read job''s identity) is no longer used - can be removed, with its role assignments, by a person with Owner on the resource group' })
+    # 2.1.159 (Invardia 2026-12-19): "can be removed" is said only when the update job has SEEN that nothing is left: no role, no job, no app
+    # (setup.rights, retired). Something left = that is named; an installation without the identity, or not read yet = no step
+    $rt = if ($LiveRights) { $LiveRights.retired }
+    if ("$SupportQueryProven".Trim() -and $rt -and "$($rt.name)" -ceq 'id-eps-support' -and "$($rt.state)" -in 'unused', 'held', 'unknown') {
+        $rtLeft = (@(@($rt.usedBy) | Where-Object { "$_".Trim() } | ForEach-Object { "used by $_" }) + @(@($rt.roles) | Where-Object { "$_".Trim() } | ForEach-Object { "role $_" })) -join ', '
+        $out.Add([ordered]@{ key = 'retired-identity-support'; title = 'Identities this install no longer uses (information - nothing is removed automatically)'; state = 'n/a'; since = '2.1.119'; how = 'customer'; checkedAt = $lrAt
+            detail = $(switch ("$($rt.state)") {
+                'unused' { 'info: id-eps-support (the earlier support read job''s identity) is no longer used - can be removed by a person with Owner on the resource group' }
+                'held' { "info: id-eps-support is not needed any more, but still has: $rtLeft" }
+                default { 'info: id-eps-support is not needed any more; what it still has could not be read' } }) })
     }
     foreach ($s in $out) { if ($s.detail.Length -gt 200) { $s.detail = $s.detail.Substring(0, 200) } }
     @($out)
@@ -953,6 +960,17 @@ COMMIT;
     @{ Result = 'ok'; Before = $before; After = $after }
 }
 
+function Save-EpsAdSyncedState {
+    # ENGINE (SQL). Keeps what Get-EpsAdSyncedUsersState just found, so the next process does not read every user again: "none|<the newest change seen, less
+    # an hour>" while nobody is AD-synced, else "some" (that read ends at the first AD-synced user). Never throws
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try {
+        $m = if ($script:EpsAdSyncedMemo) { $script:EpsAdSyncedMemo[$ConnectionString] }; if (-not $m -or $null -eq $m.Value) { return }
+        $at = [datetime]::MinValue
+        $v = if ($m.Value) { 'some' } elseif ([datetime]::TryParse(("$($m.Stamp)" -split '\|')[0], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$at)) { "none|$($at.AddHours(-1).ToString('yyyy-MM-ddTHH:mm:ss'))" } else { return }
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ v = $v } -Query "MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT N'people.adsynced' AS Name) AS s ON t.Name = s.Name WHEN MATCHED AND t.Value <> @v THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'people.adsynced', @v);")
+    } catch { }
+}
 function Get-EpsAdSyncedUsersState {
     <# SQL READ (web and engine, 2.1.135): does the tenant have AD-synced users? From the targeting read's users (eps.TgtObject, the
        stored onPremisesSyncEnabled; the JSON is written compressed by the engine). $true = at least one; $false = users read, none
@@ -964,6 +982,17 @@ function Get-EpsAdSyncedUsersState {
     if (-not $script:EpsAdSyncedMemo) { $script:EpsAdSyncedMemo = @{} }
     $memo = $script:EpsAdSyncedMemo[$ConnectionString]
     if ($memo -and $memo.Stamp -eq $stamp) { return $memo.Value }
+    # 2.1.159: where nobody is AD-synced the read below goes through every user (2.6 s on 100,000). The engine keeps that answer and up to when it
+    # holds (Save-EpsAdSyncedState); then only the users changed since are looked at (a seek on IX_TgtObject_Type). No kept answer = the full read
+    $since = [datetime]::MinValue
+    if ($stamp) {
+        $kept = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = N'people.adsynced'")"
+        if ($kept -match '^none\|(\S+)$' -and [datetime]::TryParse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::None, [ref]$since)) {
+            $new = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ s = $since } -Query "SELECT CASE WHEN EXISTS (SELECT 1 FROM eps.TgtObject WHERE ObjectType = N'user' AND ChangedAtUtc >= @s AND Deleted = 0 AND AttrJson LIKE N'%`"onPremisesSyncEnabled`":true%') THEN 1 ELSE 0 END")
+            $script:EpsAdSyncedMemo[$ConnectionString] = @{ Stamp = $stamp; Value = ($new -eq 1) }
+            return ($new -eq 1)
+        }
+    }
     $v = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query @"
 SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM eps.TgtObject WHERE ObjectType = N'user') THEN -1
             WHEN EXISTS (SELECT 1 FROM eps.TgtObject WHERE ObjectType = N'user' AND Deleted = 0 AND AttrJson LIKE N'%"onPremisesSyncEnabled":true%') THEN 1

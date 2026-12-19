@@ -652,7 +652,8 @@ function Read-EpsManagedGroupState {
             if (-not $r.Ok) { $rows[$n] = @{ Name = $n; Found = $null; Error = $r.Error }; continue }
             $hit = @($r.Value | Where-Object { "$($_.displayName)" -ceq $n })
             $mk = $marks[$n]
-            if (-not $hit.Count -and $mk.Id -and $mk.AgeSeconds -lt 86400) { $hit = @($(try { Invoke-EpsGraph -Path "groups/$($mk.Id)?`$select=$sel" } catch { }) | Where-Object { "$($_.displayName)" -ceq $n }) }
+            # (2.1.159: just renamed to this name, and Microsoft still shows the name it had = it is there)
+            if (-not $hit.Count -and $mk.Id -and $mk.AgeSeconds -lt 86400) { $hit = @($(try { Invoke-EpsGraph -Path "groups/$($mk.Id)?`$select=$sel" } catch { }) | Where-Object { $_ -and ("$($_.displayName)" -ceq $n -or "$($_.displayName)" -ceq (Get-EpsOtherOrderName -ConnectionString $ConnectionString -Name $n)) }) }
             if ($hit.Count -gt 1) {
                 $same = @(foreach ($g in @($hit | Sort-Object { $_.createdDateTime } | Select-Object -First 20)) { $c = try { [int]"$(Invoke-EpsGraph -Path "groups/$($g.id)/members/`$count" -Eventual)" } catch { $null }; ConvertTo-EpsSameNameRow -Object $g -Members $c })
                 $rows[$n] = @{ Name = $n; Found = $null; Error = (Get-EpsSameNameText -Count $hit.Count); RuleInTenant = (ConvertTo-Json -InputObject $same -Compress) }; continue

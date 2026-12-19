@@ -1,0 +1,26 @@
+{
+  "_": "The texts about security updates while 'Install new versions' is off. ONE place: nothing reads them while $script:EpsSecurityLaneLive (engine/_shared/EPS-Updater.ps1) is off (Get-EpsSecurityLaneTexts, EPS-Settings.ps1). settings = laid over the settings catalog (the switch's sentence and its More info); jobs = the Jobs page and the 'Switched off' list; pack = the security pack.",
+  "settings": {
+    "Update.Enabled": {
+      "note": "Off: only security updates are installed.",
+      "info": {
+        "disabled": "Off: only security updates are installed. A security release brings everything released before it, also features that were held back. A hold, a step you do by hand and a stopped update job always come first. With all jobs off, or the Update job off, security updates are not installed either. The update job still runs every night and reports, on its run, what else it would install. To find a security release it reads the signed release list on invardia.com; an installation with its own key from Invardia can also send that key, its license and that new versions are off. A newer Microsoft base image for the version you run is installed as always."
+      }
+    },
+    "Platform.JobsEnabled": {
+      "note": "Off: security updates are not installed either.",
+      "info": {
+        "disabled": "At the next scheduler check (within 5 minutes) no job starts. Security updates are not installed either. No user or device tagging, no tamper monitoring and alerting, and every Run now / restore request is refused with 'all jobs are switched off'. A run that is already running finishes."
+      }
+    }
+  },
+  "jobs": {
+    "updatesOff": "Install new versions is off: only security updates are installed.",
+    "updateJobOff": "Security updates are not installed either while this job is off.",
+    "allJobsOff": "All jobs are switched off: security updates are not installed either."
+  },
+  "pack": {
+    "updater": "A SuperAdmin can switch off new versions (Update.Enabled); then only security updates are installed: a release that Invardia signed as a security release, and a newer Microsoft base image for the version you run. A security release brings everything released before it, also features that were held back. Every check of an update stays, and a hold, a step done by hand and a stopped updater always come first. With all jobs off, or the update job off, security updates are not installed either.",
+    "settingWhy": "Whether the update job installs every approved version, or only security updates"
+  }
+}

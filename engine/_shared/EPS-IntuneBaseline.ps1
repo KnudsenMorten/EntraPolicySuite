@@ -424,8 +424,10 @@ function Invoke-EpsIbDeploy {
                 $nid = "$($new.id)"
                 if (-not $nid) { throw 'the tenant answered without an id' }
                 $o.id = $nid; $refs[$row.displayName.ToLowerInvariant()] = $nid
-                $back = Invoke-EpsGraph -Path "$($path.Collection)/$nid"
-                if ("$($back.$($col.Name))" -cne $row.displayName) { $o.result = 'failed'; $o.reason = "created as $nid, but the read back shows another name ('$($back.$($col.Name))') - check it in Intune"; $report.Add($o); continue }
+                # SHOWN-LATER-1 (2.1.159): made (its id is in the answer); not shown at once = read again. Only another name is a fault
+                $ws = Wait-EpsWriteShows -Read { Invoke-EpsGraph -Path "$($path.Collection)/$nid" } -Shown { param($x) "$($x.$($col.Name))" -ceq $row.displayName }; $back = $ws.Value
+                if (-not $ws.Shown -and -not $back) { $o.notes += $script:EpsNotShownText }
+                elseif ("$($back.$($col.Name))" -cne $row.displayName) { $o.result = 'failed'; $o.reason = "created as $nid, but the read back shows another name ('$($back.$($col.Name))') - check it in Intune"; $report.Add($o); continue }
                 foreach ($f in @($p.followUp | Where-Object { $_ })) {
                     $fp = ConvertTo-EpsIbPath $f.endpoint
                     if (-not $fp -or $fp.Collection -ne $path.Collection -or -not $fp.Sub -or "$($f.method)" -ne 'POST') { $o.notes += 'a followUp call was left out: not a beta address under the new object'; continue }

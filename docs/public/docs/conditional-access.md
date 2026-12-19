@@ -80,6 +80,13 @@ The policies are read and checked every hour, inside the hourly targeting read (
 
 One user at a time: never all users, a group or a list. The break-glass accounts are never given an exception. The page lists the active exceptions with their end dates, and the ones that ended in the last 30 days. Every exception, every end and every removal is in the audit trail.
 
+## Registration
+
+**Conditional Access > Registration** is where you ask people to register a passkey, and see who has one. You do it wave by wave: pick the people of a wave, start it, and follow how many are registered and how many are missing. A deadline only lists who is missing. It never blocks anyone.
+
+- A change to the sign-in method settings, also the start and the end of a wave, waits on **Operations > Jobs > Pending changes** until a right is given for it. See [A right for one change](rights-for-one-change).
+- For people who cannot register by themselves, a SuperAdmin makes one-time passes under **Temporary Access Pass for the missing**. See [Temporary Access Passes](temporary-access-pass).
+
 ## Documentation and export
 
 The **Documentation** view is the Conditional Access documentation as a table: one row per policy, with users, groups, roles, applications, platforms, locations, grant and session controls, every id resolved to a name where the engine could read it. Export it as Excel or CSV.
@@ -89,5 +96,7 @@ The **Documentation** view is the Conditional Access documentation as a table: o
 ## Rights
 
 The engine reads with `Policy.Read.All`, `RoleManagement.Read.Directory`, `GroupMember.Read.All` and `Application.Read.All` (application names). It holds `Policy.ReadWrite.ConditionalAccess` for the actions a SuperAdmin approves - the stage move, edit and copy, deploy, and testing / promoting / rolling back / removing a template version: the engine reads the policy again, changes it only if it is unchanged since you looked and the break-glass accounts stay excluded, and reads it back. With `Group.ReadWrite.All` and `AdministrativeUnit.ReadWrite.All` it creates and keeps the groups the policies use (**Groups**, Create the missing groups) - each change only when a SuperAdmin approves it - and a stage move sets the policy's dynamic pilot group for the stage first.
+
+The rights to change sign-in method settings and to make Temporary Access Passes are not among them. They are given for one change at a time. See [A right for one change](rights-for-one-change).
 
 Verified against Entra Policy Suite 2.0.16 on 2026-11-01

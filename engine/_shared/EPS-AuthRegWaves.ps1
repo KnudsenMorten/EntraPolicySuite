@@ -251,7 +251,7 @@ function Get-EpsArwStartAdded {
     if ("$($Wave.StartChangeId)" -notmatch '^\d{1,18}$') { return @() }
     $aj = "$(try { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ i = [long]"$($Wave.StartChangeId)" } -Query "SELECT AfterJson FROM eps.TgtSwitch WHERE SwitchId = @i AND Kind = N'AuthRegistration' AND Status = N'Applied'" } catch { '' })"
     if (-not $aj.Trim()) { return @() }
-    $x = @(try { @((ConvertFrom-Json $aj -Depth 30).report) } catch { @() }) | Where-Object { "$($_.key)" -eq 'wave-campaign' -and "$($_.result)" -eq 'changed' } | Select-Object -First 1
+    $x = @(try { @((ConvertFrom-Json $aj -Depth 30).report) } catch { @() }) | Where-Object { "$($_.key)" -eq 'wave-campaign' -and "$($_.result)" -in 'changed', 'accepted' } | Select-Object -First 1
     if (-not $x) { return @() }
     @(Get-EpsArwAddedIds -Before $x.before -After $x.after)
 }

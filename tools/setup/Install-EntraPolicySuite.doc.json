@@ -257,7 +257,7 @@
     {
       "target": "SQL",
       "action": "create",
-      "object": "by the database setup job (as id-eps-dbinit, every principal read back): the eps schema; the roles eps_engine, eps_schedule, eps_web, eps_worker with object-level grants; the support query's views and journal and the exact rights of id-eps-support-read from sql/eps-grants.json (no db_datareader / db_datawriter); the database users id-eps-engine (roles eps_engine and eps_schedule - it is also the scheduler) and id-eps-web (eps_web)",
+      "object": "by the database setup job (as id-eps-dbinit, every principal read back): the eps schema; the roles eps_engine, eps_schedule, eps_web, eps_worker with object-level grants; the support query's views and journal and the exact rights of id-eps-support-read from sql/eps-grants.json (no db_datareader / db_datawriter); the database users id-eps-engine (roles eps_engine and eps_schedule - it is also the scheduler) and id-eps-web (eps_web), and - on Pro, trial, and Community installs that said yes to Invardia - id-eps-updater (eps_imagereport: read one view that answers whether the Invardia support link is on or off, so the image update job reports only while it is on)",
       "permission": "per role: SELECT / INSERT / UPDATE / DELETE on named tables only (the audit trail INSERT + SELECT only)",
       "scope": "the database eps",
       "why": "each part reads and writes only its own data (least privilege)",

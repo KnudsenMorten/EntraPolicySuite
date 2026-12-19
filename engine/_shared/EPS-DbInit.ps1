@@ -16,6 +16,9 @@
 #   EPS_DBINIT_DROP             per execution: database user names to remove (comma separated; never one in the list)
 #   EPS_DBINIT_SUPPORT_QUERY    '<client id of id-eps-support-read>' (2.1.119, PRIVATE-SUPPORT-READ-1 v2; the install id comes from eps.LicensePull): the
 #                               support query's journal, views and read identity (EPS-SupportQuery.ps1, dot-sourced first)
+#   EPS_DBINIT_IMAGE_REPORT     '<database user name>|<client id>' of the update identity (2.1.159): the user in the role eps_imagereport,
+#                               which reads the support link's switch for the image-update job. An input of its own, not a line of
+#                               EPS_DBINIT_PRINCIPALS: an older image (a roll back) refuses a list with a role it does not know
 # Dot-source EPS-SqlStore and EPS-Install (Get-EpsGrantList / Get-EpsGrantScript / Get-EpsSqlUserScript /
 # ConvertTo-EpsSqlSid) and EPS-InstallWeb (Get-EpsSigninDropSql / Get-EpsFirstSuperAdminSql) first.
 
@@ -328,6 +331,14 @@ function Invoke-EpsDbInit {
         elseif ($wk -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' -and $gl.roles.Contains('eps_worker')) { $in.Principals = @(@($in.Principals) + [pscustomobject]@{ Name = 'eps-hybrid-worker'; ClientId = $wk; Role = 'eps_worker' }) }
         else { & $Log "refused: EPS_DBINIT_WORKER is not a client id or 'remove'"; return 2 }
     }
+    # 2.1.159 IMAGE-STATUS-15MIN-1: the update identity as a user in eps_imagereport (SELECT on the view eps.ImageReportSwitch: on or off, nothing else)
+    $ir = "$(& $e 'EPS_DBINIT_IMAGE_REPORT')".Trim()
+    if ($ir) {
+        $irN, $irC = $ir -split '\|', 2; $irG = [guid]::Empty
+        if ("$irN" -notmatch $script:EpsDbInitNamePattern -or -not [guid]::TryParse("$irC", [ref]$irG) -or $irG -eq [guid]::Empty) { & $Log "refused: EPS_DBINIT_IMAGE_REPORT is not '<user name>|<client id>'"; return 2 }
+        if (@($in.Principals | Where-Object { $_.Name -eq $irN -or $_.ClientId -eq $irG.ToString() }).Count) { & $Log "refused: EPS_DBINIT_IMAGE_REPORT names $irN, which already has another role"; return 2 }
+        $in.Principals = @(@($in.Principals) + [pscustomobject]@{ Name = $irN; ClientId = $irG.ToString(); Role = 'eps_imagereport' })
+    }
     # the install's -SupportAppId (as SI / PIM): the Support app's STARTING level, written only when no level is there yet;
     # the support job then applies it until the customer's level from the Invardia portal arrives
     $seed = "$(& $e 'EPS_DBINIT_SUPPORT')".Trim().ToLowerInvariant()
@@ -489,6 +500,16 @@ function Get-EpsDbInitPrincipals {
     })
 }
 
+function Get-EpsDbInitImageReport {
+    # PURE. EPS_DBINIT_IMAGE_REPORT: '<name>|<client id>' of the update identity where the install has the image-update job (Pro, trial, and
+    # a Community install that said yes to Invardia); '' everywhere else - the identity then gets no database user.
+    # -Ctx: the installer's (Edition, ConnectInvardia, UpdaterIdentity) or the update job's facts (Identities.ImageReportIdentity, set only where wanted)
+    param([Parameter(Mandatory)]$Ctx)
+    $m = $Ctx.Identities.ImageReportIdentity
+    if (-not $m -and (Get-Command Test-EpsImageUpdateWanted -ErrorAction SilentlyContinue) -and "$($Ctx.Edition)" -and (Test-EpsImageUpdateWanted -Edition "$($Ctx.Edition)" -ConnectInvardia "$($Ctx.ConnectInvardia)")) { $m = $Ctx.Identities.UpdaterIdentity }
+    if ("$($m.ClientId)" -match '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' -and "$($Ctx.Names.UpdaterIdentity)") { "$($Ctx.Names.UpdaterIdentity)|$($m.ClientId)" } else { '' }
+}
+
 function Get-EpsDbInitJobBody {
     # PURE. caj-eps-dbinit: MANUAL trigger (the installer / the updater start it; never the tick, never a queue), the
     # engine image, its OWN identity id-eps-dbinit (the only identity in the SQL admin group), no secret.
@@ -519,7 +540,9 @@ function Get-EpsDbInitJobBody {
                         @{ name = 'EPS_DBINIT_WEB_USER'; value = $n.WebIdentity }) + @(
                         # PRIVATE-SUPPORT-READ-1 v2 (2.1.118): the support query's read identity (its client id) and the
                         # install id - the job deploys the journal, the views and exactly that identity's rights
-                        if ("$($Ctx.Identities.SupportReadIdentity.ClientId)" -match '^[0-9a-fA-F-]{36}$') { @{ name = 'EPS_DBINIT_SUPPORT_QUERY'; value = "$($Ctx.Identities.SupportReadIdentity.ClientId)" } }) }) }
+                        if ("$($Ctx.Identities.SupportReadIdentity.ClientId)" -match '^[0-9a-fA-F-]{36}$') { @{ name = 'EPS_DBINIT_SUPPORT_QUERY'; value = "$($Ctx.Identities.SupportReadIdentity.ClientId)" } }) + @(
+                        # 2.1.159: only where the image-update job is set up (Get-EpsDbInitImageReport)
+                        $irV = Get-EpsDbInitImageReport -Ctx $Ctx; if ($irV) { @{ name = 'EPS_DBINIT_IMAGE_REPORT'; value = $irV } }) }) }
             }
         }
     }

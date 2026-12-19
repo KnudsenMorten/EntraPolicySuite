@@ -627,7 +627,7 @@ function Get-EpsArUndoSource {
     foreach ($r in $rows) {
         if ($undone["$($r.SwitchId)"]) { continue }
         $rep = try { @((ConvertFrom-Json "$($r.AfterJson)" -Depth 30).report) } catch { @() }
-        $x = @($rep | Where-Object { "$($_.key)" -eq 'switch-broad' -and "$($_.result)" -eq 'changed' })[0]
+        $x = @($rep | Where-Object { "$($_.key)" -eq 'switch-broad' -and "$($_.result)" -in 'changed', 'accepted' })[0]
         if ($x) { return @{ changeId = "$($r.SwitchId)"; before = @($x.before); after = @($x.after) } }
     }
     $null
@@ -751,11 +751,12 @@ function Invoke-EpsArDeploy {
             if ((@($req.aaGuids | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object) -join ',') -ne (@($nowAa | Sort-Object) -join ',')) { $t = 'the allowed key models of device-bound passkeys changed since this change was prepared - prepare it again'; & $save 'Refused' $t $null; return @{ Result = 'refused'; Reason = $t } }
             & $Log 'Info' "Passkey strengths: change $sid - $(@($req.names) -join ', ')"
             $oc = Invoke-EpsOnboardChange -ConnectionString $ConnectionString -Action 'strengths' -Names @($req.names | ForEach-Object { "$_" }) -Actor $signer -Reason "$($Row.Reason)" -Log $Log
-            $rep = @(@($oc.Items) | ForEach-Object { [ordered]@{ key = "$($_.name)"; name = "$($_.name)"; result = $(if ("$($_.result)" -eq 'done') { 'created' } else { "$($_.result)" }); reason = "$(if ($_.error) { $_.error } else { $_.detail })" } })
+            $rep = @(@($oc.Items) | ForEach-Object { [ordered]@{ key = "$($_.name)"; name = "$($_.name)"; result = $(if ("$($_.result)" -eq 'done' -and $_.unconfirmed) { 'accepted' } elseif ("$($_.result)" -eq 'done') { 'created' } else { "$($_.result)" }); reason = "$(if ($_.error) { $_.error } elseif ($_.unconfirmed) { $_.note } else { $_.detail })" } })
             $after = [ordered]@{ report = $rep; summary = [ordered]@{ result = "$($oc.Result)" } }
             $st = if ("$($oc.Result)" -in 'ok', 'partial') { 'Applied' } elseif ("$($oc.Result)" -eq 'refused') { 'Refused' } else { 'Failed' }
             $txt = "Passkey strengths: $(if ($oc.Text) { $oc.Text } else { $oc.Reason })"
             & $save $st $txt $after
+            if ($st -eq 'Failed' -and @($oc.Items | Where-Object { $_.after }).Count) { return @{ Result = 'failed'; State = 'different'; Reason = "It was made, but it is not as it should be. $txt"; After = $after } }
             return @{ Result = $(if ($st -eq 'Applied') { 'ok' } elseif ($st -eq 'Refused') { 'refused' } else { 'failed' }); Reason = $txt; After = $after }
         }
         $b = Get-EpsArBaseline
@@ -791,10 +792,12 @@ function Invoke-EpsArDeploy {
                     $new = @($pp | ForEach-Object { $k = $_.key; New-EpsArProfileBody -Item (@($b.items | Where-Object { "$($_.key)" -eq $k })[0]) -AaGuids $aa })
                     & $Log 'Info' "  passkey settings: add $(@($pp | ForEach-Object { $_.name }) -join ', ')"
                     & $fido 'passkeyProfiles' (@($old) + @($new))
-                    $back = Invoke-EpsGraph -Path $script:EpsArFido2Path
+                    # SHOWN-LATER-1 (2.1.159), here and below: a change Microsoft accepted is read again in short steps until it shows; an old answer is not a failure
+                    $back = (Wait-EpsWriteShows -Read { $fr = Invoke-EpsGraph -Path $script:EpsArFido2Path; if ($fr) { $fr } else { throw 'no answer' } } -Shown { param($x) -not @($pp | Where-Object { $n0 = $_.name; -not @($x.passkeyProfiles | Where-Object { "$($_.name)" -ieq $n0 }).Count }).Count }).Value
+                    if (-not $back) { $back = $s.fido2 }   # nothing could be read: the settings as they were read before stay the base of the next step, never an empty list
                     $changed = @($old | Where-Object { $o = $_; $nb = @($back.passkeyProfiles | Where-Object { "$($_.id)" -eq "$($o.id)" })[0]; -not $nb -or (Get-EpsArHash $nb) -ne $oldHash["$($o.id)"] })
                     foreach ($row in $pp) { $nb = @($back.passkeyProfiles | Where-Object { "$($_.name)" -ieq $row.name })[0]
-                        if (-not $nb) { & $add $row 'failed' 'written, but the read back does not show it - check the passkey settings in Entra' '' $null $null } else { & $add $row 'created' "created and read back$(if ($changed.Count) { " - NOTE: $($changed.Count) other profile(s) read back different from before, check them in Entra" })" "$($nb.id)" $null $nb } }
+                        if (-not $nb) { & $add $row 'accepted' $script:EpsNotShownText '' $null $null } else { & $add $row 'created' "created and read back$(if ($changed.Count) { " - NOTE: $($changed.Count) other profile(s) read back different from before, check them in Entra" })" "$($nb.id)" $null $nb } }
                     $s.fido2 = $back
                 } catch { foreach ($row in $pp) { & $add $row 'failed' "the tenant refused it: $(& $err $_)" '' $null $null } }
             }
@@ -805,10 +808,10 @@ function Invoke-EpsArDeploy {
                     $new = Invoke-EpsGraph -Method 'POST' -Path 'policies/authenticationStrengthPolicies' -Body (ConvertTo-Json -InputObject $nb.Strength -Depth 10 -Compress) -Lookup { @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies?`$filter=policyType eq 'custom'" -All | Where-Object { "$($_.displayName)" -ieq $nm0 })[0] }.GetNewClosure()
                     $nid = "$($new.id)"; if (-not $nid) { throw 'the tenant answered without an id' }
                     [void](Invoke-EpsGraph -Method 'POST' -Path "policies/authenticationStrengthPolicies/$nid/combinationConfigurations" -Body (ConvertTo-Json -InputObject $nb.Combination -Depth 10 -Compress))
-                    $back = Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies/$nid"
-                    $got = @(@(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies/$nid/combinationConfigurations" -All) | Where-Object { "$($_.'@odata.type')" -match 'fido2' } | ForEach-Object { @($_.allowedAAGUIDs) } | ForEach-Object { "$_".ToLowerInvariant() })
-                    if ("$($back.displayName)" -cne $row.name) { & $add $row 'failed' "created as $nid, but the read back shows another name - check it in Entra" $nid $null $back; continue }
-                    if (@($aa | Where-Object { $got -notcontains $_ }).Count) { & $add $row 'failed' "created as $nid, but its AAGUID list did not read back - check it in Entra" $nid $null $back; continue }
+                    $ws = Wait-EpsWriteShows -Read { Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies/$nid" } -Shown { param($x) "$($x.displayName)" -ceq $row.name } -StillOld { param($x) -not "$($x.id)" }; $back = $ws.Value
+                    $wg = Wait-EpsWriteShows -Read { , @(@(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies/$nid/combinationConfigurations" -All) | Where-Object { "$($_.'@odata.type')" -match 'fido2' } | ForEach-Object { @($_.allowedAAGUIDs) } | ForEach-Object { "$_".ToLowerInvariant() }) } -Shown { param($x) -not @($aa | Where-Object { @($x) -notcontains $_ }).Count } -StillOld { param($x) -not @($x).Count }; $got = @($wg.Value)
+                    if ($ws.Differs -or $wg.Differs) { & $add $row 'failed' "it was made as $nid, but Microsoft shows $(if ($ws.Differs) { "the name $($back.displayName)" } else { "$(@($aa | Where-Object { $got -contains $_ }).Count) of its $($aa.Count) key models" }). Check it in Microsoft Entra" $nid $null ([ordered]@{ displayName = "$($back.displayName)"; aaGuids = @($got) }); continue }
+                    if (-not $ws.Shown -or -not $wg.Shown) { & $add $row 'accepted' "$script:EpsNotShownText Its id is $nid." $nid $null ([ordered]@{ displayName = "$($row.name)"; aaGuids = @($aa); shown = $false }); continue }
                     & $add $row 'created' "created and read back with $($aa.Count) AAGUID(s)" $nid $null ([ordered]@{ displayName = "$($back.displayName)"; aaGuids = @($got) })
                 } catch { & $add $row 'failed' "the tenant refused it: $(& $err $_)$(if ($nid) { " (created as $nid before the error)" })" $nid $null $null }
             }
@@ -819,12 +822,16 @@ function Invoke-EpsArDeploy {
                     $new = @($row.after.add | ForEach-Object { [ordered]@{ id = "$($_.id)"; targetType = 'group'; isRegistrationRequired = $false; allowedPasskeyProfiles = @("$($_.profileId)") } })
                     & $Log 'Info' "  passkey settings: add $($new.Count) target(s)"
                     & $fido 'includeTargets' (@($old) + @($new))
-                    $back = Invoke-EpsGraph -Path $script:EpsArFido2Path
-                    $miss = @($new | Where-Object { $n = $_; -not @($back.includeTargets | Where-Object { "$($_.id)" -eq $n.id -and @($_.allowedPasskeyProfiles) -contains "$(@($n.allowedPasskeyProfiles)[0])" }).Count })
+                    $missOf = { param($x) @($new | Where-Object { $n = $_; -not @($x.includeTargets | Where-Object { "$($_.id)" -eq $n.id -and @($_.allowedPasskeyProfiles) -contains "$(@($n.allowedPasskeyProfiles)[0])" }).Count }) }
+                    $ws = Wait-EpsWriteShows -Read { $fr = Invoke-EpsGraph -Path $script:EpsArFido2Path; if ($fr) { $fr } else { throw 'no answer' } } -Shown { param($x) -not @(& $missOf $x).Count } -StillOld { param($x) -not @($x.includeTargets | Where-Object { @($new | ForEach-Object { $_.id }) -contains "$($_.id)" }).Count }
+                    $back = $ws.Value; $miss = @(& $missOf $back)
+                    # what Microsoft took and does not show yet stays in the list the next step sends back - else that step would take it out again
+                    if ($miss.Count) { $hold = [pscustomobject]@{}; foreach ($pr0 in $s.fido2.PSObject.Properties) { $hold | Add-Member -NotePropertyName $pr0.Name -NotePropertyValue $pr0.Value }; $hold | Add-Member -NotePropertyName includeTargets -NotePropertyValue @(@($old) + @($new | ForEach-Object { [pscustomobject]$_ })) -Force; $back0 = $hold } else { $back0 = $back }
+                    if ($ws.Differs) { & $add $row 'failed' "Microsoft shows $($new.Count - $miss.Count) of the $($new.Count) new target(s) with their profile. Check the passkey settings in Microsoft Entra" '' $null ([ordered]@{ includeTargets = @($ws.Value.includeTargets) }); $s.fido2 = $ws.Value; continue }
                     $chg = @($old | Where-Object { $o = $_; $nb = @($back.includeTargets | Where-Object { "$($_.id)" -eq "$($o.id)" })[0]; -not $nb -or (Get-EpsArHash $nb) -ne $oh["$($o.id)"] })
-                    if ($miss.Count) { & $add $row 'failed' "written, but $($miss.Count) new target(s) do not read back - check the passkey settings in Entra" '' $null $null }
+                    if ($miss.Count) { & $add $row 'accepted' "$($new.Count) target(s): $script:EpsNotShownText" '' $null $row.after }
                     else { & $add $row 'created' "$($new.Count) target(s) added and read back: $(@($row.after.add | ForEach-Object { "$($_.name) -> $($_.profile)" }) -join '; ')$(if ($chg.Count) { " - NOTE: $($chg.Count) other target(s) read back different, check them in Entra" })" '' $null $row.after }
-                    $s.fido2 = $back
+                    $s.fido2 = $back0
                 } catch { & $add $row 'failed' "the tenant refused it: $(& $err $_)" '' $null $null }
             }
             foreach ($row in @($go | Where-Object { $_.kind -eq 'authenticatorTargets' })) {
@@ -833,17 +840,20 @@ function Invoke-EpsArDeploy {
                     $new = @($row.after.add | ForEach-Object { [ordered]@{ id = "$($_.id)"; targetType = 'group'; isRegistrationRequired = $false; authenticationMode = 'any' } })
                     & $Log 'Info' "  Microsoft Authenticator: add $($new.Count) group(s)"
                     [void](Invoke-EpsGraph -Method 'PATCH' -Path 'policies/authenticationMethodsPolicy/authenticationMethodConfigurations/microsoftAuthenticator' -Body (ConvertTo-Json -Depth 20 -Compress -InputObject ([ordered]@{ '@odata.type' = '#microsoft.graph.microsoftAuthenticatorAuthenticationMethodConfiguration'; includeTargets = @(@($old) + @($new)) })))
-                    $back = Invoke-EpsGraph -Path 'policies/authenticationMethodsPolicy/authenticationMethodConfigurations/microsoftAuthenticator'
-                    $miss = @($new | Where-Object { $n = $_; -not @($back.includeTargets | Where-Object { "$($_.id)" -eq $n.id }).Count })
-                    if ($miss.Count) { & $add $row 'failed' 'written, but the new groups do not read back - check the Authenticator method in Entra' '' $null $null } else { & $add $row 'created' "$($new.Count) group(s) added and read back" '' $null $row.after }
+                    $missOf = { param($x) @($new | Where-Object { $n = $_; -not @($x.includeTargets | Where-Object { "$($_.id)" -eq $n.id }).Count }) }
+                    $back = (Wait-EpsWriteShows -Read { Invoke-EpsGraph -Path 'policies/authenticationMethodsPolicy/authenticationMethodConfigurations/microsoftAuthenticator' } -Shown { param($x) -not @(& $missOf $x).Count }).Value
+                    $miss = @(& $missOf $back)
+                    if ($miss.Count -and $miss.Count -lt $new.Count) { & $add $row 'failed' "Microsoft shows $($new.Count - $miss.Count) of the $($new.Count) new group(s). Check Microsoft Authenticator in Microsoft Entra" '' $null ([ordered]@{ includeTargets = @($back.includeTargets) }) }
+                    elseif ($miss.Count) { & $add $row 'accepted' "$($new.Count) group(s): $script:EpsNotShownText" '' $null $row.after } else { & $add $row 'created' "$($new.Count) group(s) added and read back" '' $null $row.after }
                 } catch { & $add $row 'failed' "the tenant refused it: $(& $err $_)" '' $null $null }
             }
             foreach ($row in @($go | Where-Object { $_.kind -eq 'registrationCampaign' })) {
                 try {
                     & $Log 'Info' '  registration campaign'
                     [void](Invoke-EpsGraph -Method 'PATCH' -Path 'policies/authenticationMethodsPolicy' -Body (ConvertTo-Json -Depth 20 -Compress -InputObject ([ordered]@{ registrationEnforcement = [ordered]@{ authenticationMethodsRegistrationCampaign = $row.after } })))
-                    $back = (Invoke-EpsGraph -Path 'policies/authenticationMethodsPolicy').registrationEnforcement.authenticationMethodsRegistrationCampaign
-                    if ((Get-EpsArHash (ConvertTo-EpsArCampaignNow $back)) -ne (Get-EpsArHash $row.after)) { & $add $row 'failed' 'written, but the read back differs - check the registration campaign in Entra' '' $row.before $back; continue }
+                    $ws = Wait-EpsWriteShows -Read { (Invoke-EpsGraph -Path 'policies/authenticationMethodsPolicy').registrationEnforcement.authenticationMethodsRegistrationCampaign } -Shown { param($x) (Get-EpsArHash (ConvertTo-EpsArCampaignNow $x)) -eq (Get-EpsArHash $row.after) } -StillOld { param($x) (Get-EpsArHash (ConvertTo-EpsArCampaignNow $x)) -eq (Get-EpsArHash (ConvertTo-EpsArCampaignNow $row.before)) }; $back = $ws.Value
+                    if ($ws.Differs) { & $add $row 'failed' "Microsoft shows another registration campaign than the one that was set (state $($back.state), $(@($back.includeTargets | Where-Object { $_ }).Count) group(s) asked). Check it in Microsoft Entra" '' $row.before $back; continue }
+                    if (-not $ws.Shown) { & $add $row 'accepted' $script:EpsNotShownText '' $row.before $row.after; continue }
                     & $add $row 'changed' 'changed and read back' '' $row.before $back
                 } catch { & $add $row 'failed' "the tenant refused it: $(& $err $_)" '' $row.before $null }
             }
@@ -851,8 +861,9 @@ function Invoke-EpsArDeploy {
                 try {
                     & $Log 'Info' '  Temporary Access Pass defaults'
                     [void](Invoke-EpsGraph -Method 'PATCH' -Path 'policies/authenticationMethodsPolicy/authenticationMethodConfigurations/temporaryAccessPass' -Body (ConvertTo-Json -Depth 5 -Compress -InputObject ([ordered]@{ '@odata.type' = '#microsoft.graph.temporaryAccessPassAuthenticationMethodConfiguration'; isUsableOnce = [bool]$row.after.isUsableOnce; defaultLifetimeInMinutes = [int]$row.after.defaultLifetimeInMinutes })))
-                    $back = Invoke-EpsGraph -Path 'policies/authenticationMethodsPolicy/authenticationMethodConfigurations/temporaryAccessPass'
-                    if ([bool]$back.isUsableOnce -ne [bool]$row.after.isUsableOnce -or [int]$back.defaultLifetimeInMinutes -ne [int]$row.after.defaultLifetimeInMinutes) { & $add $row 'failed' 'written, but the read back differs - check the Temporary Access Pass in Entra' '' $row.before $back; continue }
+                    $ws = Wait-EpsWriteShows -Read { Invoke-EpsGraph -Path 'policies/authenticationMethodsPolicy/authenticationMethodConfigurations/temporaryAccessPass' } -Shown { param($x) [bool]$x.isUsableOnce -eq [bool]$row.after.isUsableOnce -and [int]$x.defaultLifetimeInMinutes -eq [int]$row.after.defaultLifetimeInMinutes } -StillOld { param($x) [bool]$x.isUsableOnce -eq [bool]$row.before.isUsableOnce -and [int]$x.defaultLifetimeInMinutes -eq [int]$row.before.defaultLifetimeInMinutes }
+                    if ($ws.Differs) { & $add $row 'failed' "Microsoft shows other defaults than the ones that were set: $(if ($ws.Value.isUsableOnce) { 'usable once' } else { 'usable more than once' }), $($ws.Value.defaultLifetimeInMinutes) minutes. Check it in Microsoft Entra" '' $row.before ([ordered]@{ isUsableOnce = [bool]$ws.Value.isUsableOnce; defaultLifetimeInMinutes = [int]$ws.Value.defaultLifetimeInMinutes }); continue }
+                    if (-not $ws.Shown) { & $add $row 'accepted' $script:EpsNotShownText '' $row.before $row.after; continue }
                     & $add $row 'changed' 'changed and read back' '' $row.before $row.after
                 } catch { & $add $row 'failed' "the tenant refused it: $(& $err $_)" '' $row.before $null }
             }
@@ -863,20 +874,24 @@ function Invoke-EpsArDeploy {
                     $tg = @($s.fido2.includeTargets | Where-Object { $_ } | ForEach-Object { if ($set.ContainsKey("$($_.id)")) { $c = $_ | ConvertTo-Json -Depth 10 | ConvertFrom-Json; $c | Add-Member -NotePropertyName allowedPasskeyProfiles -NotePropertyValue @($set["$($_.id)"]) -Force; $c } else { $_ } })
                     & $Log 'Info' "  passkey settings: $(if ($row.kind -eq 'switchBroad') { 'the switch' } else { 'the way back' }) on $($set.Count) target(s)"
                     & $fido 'includeTargets' $tg
-                    $back = Invoke-EpsGraph -Path $script:EpsArFido2Path
-                    $bad = @($set.Keys | Where-Object { $k = $_; $nb = @($back.includeTargets | Where-Object { "$($_.id)" -eq $k })[0]; -not $nb -or ((@($nb.allowedPasskeyProfiles) | Sort-Object) -join ',') -ne ((@($set[$k]) | Sort-Object) -join ',') })
-                    if ($bad.Count) { & $add $row 'failed' "written, but $($bad.Count) target(s) read back different - check the passkey settings in Entra" '' $row.before $row.after; continue }
+                    $badOf = { param($x) @($set.Keys | Where-Object { $k = $_; $nb = @($x.includeTargets | Where-Object { "$($_.id)" -eq $k })[0]; -not $nb -or ((@($nb.allowedPasskeyProfiles) | Sort-Object) -join ',') -ne ((@($set[$k]) | Sort-Object) -join ',') }) }
+                    $ws = Wait-EpsWriteShows -Read { Invoke-EpsGraph -Path $script:EpsArFido2Path } -Shown { param($x) -not @(& $badOf $x).Count } -StillOld { param($x) -not @($set.Keys | Where-Object { $k = $_; $of = { param($tl) (@(@($tl | Where-Object { "$($_.id)" -eq $k })[0].allowedPasskeyProfiles) | Sort-Object) -join ',' }; (& $of @($x.includeTargets)) -ne (& $of @($s.fido2.includeTargets)) }).Count }; $back = $ws.Value
+                    if ($ws.Differs) { & $add $row 'failed' "Microsoft shows other profiles than the ones that were set on: $(@(& $badOf $back) -join ', '). Check the passkey settings in Microsoft Entra" '' $row.before @($back.includeTargets | Where-Object { $set.ContainsKey("$($_.id)") } | ForEach-Object { [ordered]@{ id = "$($_.id)"; profiles = @($_.allowedPasskeyProfiles) } }); $s.fido2 = $back; continue }
+                    if (-not $ws.Shown) { & $add $row 'accepted' $script:EpsNotShownText '' $row.before $row.after; continue }
                     & $add $row 'changed' "changed and read back$(if ($row.kind -eq 'switchBroad' -and @($row.people).Count) { " - $(@($row.people).Count) person(s) with a synced passkey outside the PasskeySynced groups were confirmed" })" '' $row.before $row.after
                     $s.fido2 = $back
                 } catch { & $add $row 'failed' "the tenant refused it: $(& $err $_)" '' $row.before $null }
             }
         }
         $sum = [ordered]@{}; foreach ($x in $report) { $sum[$x.result] = 1 + [int]$sum[$x.result] }
-        $txt = "Authentication registration: $(@($sum.Keys | ForEach-Object { "$($sum[$_]) $_" }) -join ', ')"
+        $txt = "Authentication registration: $(@($sum.Keys | ForEach-Object { "$($sum[$_]) $(if ($_ -eq 'accepted') { 'accepted by Microsoft but not shown yet (look at it in Microsoft Entra in a few minutes)' } else { $_ })" }) -join ', ')"
         $after = [ordered]@{ report = @($report); summary = $sum }
-        $ok = [int]$sum['created'] + [int]$sum['changed']
+        $ok = [int]$sum['created'] + [int]$sum['changed'] + [int]$sum['accepted']   # accepted = written too, but never called created or changed
         $st = if ($ok -gt 0 -or -not [int]$sum['failed']) { 'Applied' } else { 'Failed' }
         & $save $st $txt $after
+        # nothing is as asked, but something was made or changed (its id or what was found is in the report): never "Not changed"
+        $sentD = @($report | Where-Object { $_.result -eq 'failed' -and ("$($_.id)" -or $null -ne $_.after) })
+        if ($st -eq 'Failed' -and $sentD.Count) { return @{ Result = 'failed'; State = 'different'; Reason = "Microsoft accepted the change, but shows something else. $(@($sentD | ForEach-Object { "$($_.name): $($_.reason)" }) -join '; '). $txt"; After = $after } }
         @{ Result = $(if ($st -eq 'Applied') { 'ok' } else { 'failed' }); Reason = $txt; After = $after }
     } catch {
         $e = (("$($_.Exception.Message)") -split "`n")[0]

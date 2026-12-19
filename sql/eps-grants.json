@@ -1,5 +1,8 @@
 {
   "_": "Framework §12.23 SQL-ACCESS: one custom role per runtime component, object-level grants, nothing more. The install applies it (Get-EpsGrantScript); tests/Test-EpsSqlGrants.ps1 fails when a component's code touches a table outside its grants (P7) AND when a grant is not used by its code (least privilege both ways). AuditEvent is INSERT + SELECT only for every role (append-only; schema v7 also DENYs UPDATE / DELETE to public).",
+  "views": {
+    "ImageReportSwitch": "SELECT CASE WHEN COUNT(*) = 0 THEN N'on' WHEN COUNT(*) = 1 AND MAX(CASE WHEN s.Value COLLATE Latin1_General_100_CI_AS LIKE N'true' THEN 1 ELSE 0 END) = 1 THEN N'on' WHEN COUNT(*) = 1 AND MAX(CASE WHEN s.Value COLLATE Latin1_General_100_CI_AS LIKE N'false' THEN 1 ELSE 0 END) = 1 THEN N'off' ELSE N'unknown' END AS Report FROM eps.Setting s WHERE s.Name = N'Uplink.Enabled'"
+  },
   "roles": {
     "eps_engine": {
       "identity": "EngineIdentity",
@@ -129,6 +132,12 @@
         "WebAccess": ["SELECT", "INSERT", "UPDATE", "DELETE"],
         "WorkerHeartbeat": ["SELECT", "DELETE", "UPDATE(DrainRequestedUtc, DrainDeadlineUtc, DrainChangedUtc, DrainChangedBy, DrainSource, DrainHoldUntilUtc, DrainClearedUtc, DrainClearedReason)"],
         "WorkPackage": ["SELECT", "INSERT", "UPDATE(HandledAtUtc, HandledBy, HandledReason)"]
+      }
+    },
+    "eps_imagereport": {
+      "identity": "UpdaterIdentity",
+      "grants": {
+        "ImageReportSwitch": ["SELECT"]
       }
     },
     "eps_supportread": {

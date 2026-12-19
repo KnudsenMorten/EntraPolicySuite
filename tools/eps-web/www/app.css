@@ -117,6 +117,7 @@ table.grid tbody tr:hover td { background:var(--surface-alt); }
 .st-Succeeded, .st-Done, .st-ok { color:var(--good); }
 .pager { display:flex; gap:8px; align-items:center; margin-top:8px; }
 .empty { color:var(--text-muted); padding:16px; }
+.grp-prep { width:100%; max-width:520px; height:10px; accent-color:var(--accent-fill); } .load-again { margin-left:10px; } .refresh-note { font-size:13px; font-weight:400; } .refresh-line { margin:0 0 8px; }   /* 2.1.159 REFRESH-IN-PLACE-1 */
 pre.log { background:var(--code-bg); border:1px solid var(--border); padding:8px; max-height:420px; overflow:auto; font-size:13px; white-space:pre-wrap; }
 
 button { font-family:inherit; font-size:13.5px; padding:6px 14px; border-radius:5px; border:1px solid var(--accent-fill); background:var(--accent-fill); color:#fff; cursor:pointer; }

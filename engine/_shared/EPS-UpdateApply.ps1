@@ -1379,7 +1379,7 @@ $script:EpsDbInitDefMark = @{ Pending = 'update.dbinit-def-pending'; Failed = 'u
     HoldNeedMinutes = 60 }
 # only the principal list and the web user changed = the grants-only run (DBINIT-GRANTS-ONLY, framework §8.18: roles, grants and
 # users - may run beside a pipeline run); any other input = the full setup, only while no pipeline run is active
-$script:EpsDbInitGrantsOnlyInputs = @('env:EPS_DBINIT_PRINCIPALS', 'env:EPS_DBINIT_WEB_USER')
+$script:EpsDbInitGrantsOnlyInputs = @('env:EPS_DBINIT_PRINCIPALS', 'env:EPS_DBINIT_WEB_USER', 'env:EPS_DBINIT_IMAGE_REPORT')   # 2.1.159: + the update identity's user (a role, a grant and a user: nothing else)
 
 function Get-EpsDbInitDefHash {
     # PURE. The difference as one short hash: the parts and the values the running code wants for them
@@ -2344,7 +2344,14 @@ function Get-EpsUpdateFacts {
         if ($m) { $ids[$k] = @{ Id = $m.id; ClientId = "$($m.properties.clientId)"; PrincipalId = "$($m.properties.principalId)" } }
     }
     $ids.TickIdentity = $ids.EngineIdentity
-    $acr = Invoke-EpsArm -Path "$rg/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)" -ApiVersion $script:EpsApi.acr
+    # 2.1.159: the update identity reads the support link's switch for the image-update job - only where the install has that job
+    # (the database setup job then makes its user: EPS_DBINIT_IMAGE_REPORT)
+    $selfEnv = Get-EpsIuJobEnv -Job $self
+    if (Test-EpsImageUpdateWanted -Edition $selfEnv['EPS_INSTALL_EDITION'] -ConnectInvardia $selfEnv['EPS_CONNECT_INVARDIA']) {
+        $um = Invoke-EpsArm -Path "$rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n.UpdaterIdentity)" -ApiVersion $script:EpsApi.mi -AllowNotFound
+        if ($um) { $ids.ImageReportIdentity = @{ Id = $um.id; ClientId = "$($um.properties.clientId)"; PrincipalId = "$($um.properties.principalId)" } }
+    }
+    $acr =Invoke-EpsArm -Path "$rg/providers/Microsoft.ContainerRegistry/registries/$($n.Registry)" -ApiVersion $script:EpsApi.acr
     $jobs = @(@(Get-EpsArmAll -Path "$rg/providers/Microsoft.App/jobs" -ApiVersion $script:EpsApi.acajob) | Where-Object {   # every page (2.1.123)
         "$($_.tags.product)" -eq 'EntraPolicySuite' -and @($_.properties.template.containers | Where-Object { "$($_.name)" -eq 'eps' }).Count })
     $web = Invoke-EpsArm -Path "$rg/providers/Microsoft.App/containerApps/$($n.WebApp)" -ApiVersion $script:EpsApi.aca -AllowNotFound

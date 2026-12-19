@@ -108,9 +108,47 @@
   // ---- LOADING-NOTE-1 + GETSTARTED-EMPTY-1 (2.1.99, owner 2026-12-07: "it takes 3-4 seconds to load many pics, maybe show a
   // Loading note"; Get Started showed only its intro, no steps and no error) - ONCE, centrally: render() starts a page load,
   // api() registers every request made while it runs. The page shows "Loading ..." where its content comes until it is
-  // drawn; past LOAD_SLOW_S it names the request(s) still loading; a failed request = "Could not load: <request> - <reason>"
-  // in the same place instead of a blank page.
-  var LOAD = null, LOAD_SLOW_S = 10;
+  // drawn. 2.1.159 (owner 2026-12-19: "i dont like to see api references" / "make it more user fiendly"): what is said is in plain
+  // words, each text once (a screen reader reads it once): after LOAD_SLOW_S that it takes a moment, after LOAD_LONG_S that it takes
+  // unusually long, with Try again; a failure names the page and the reason, with Try again. The address goes to the browser console only.
+  var LOAD = null, LOAD_SLOW_S = 10; var LOAD_LONG_S = 60;
+  function logTech(t) { try { console.warn('[Entra Policy Suite] ' + t); } catch (e) { /* no console */ } }
+  // a server's or Microsoft's answer as a person reads it: no address, method or status number
+  function plainWords(t) {
+    return String(t === null || t === undefined ? '' : t).replace(/; if it stays, the web app log has the details/g, '').replace(/ \(correlation id [0-9a-fA-F-]*\)/g, '')
+      .replace(/\b(?:Microsoft )?Graph (?:GET|POST|PUT|PATCH|DELETE) \S+ got no answer:? ?/g, 'Microsoft Entra did not answer. ')
+      .replace(/\b(?:Microsoft )?Graph (?:GET|POST|PUT|PATCH|DELETE) \S+ -> \d{3}:? ?/g, 'Microsoft Entra answered: ')
+      .replace(/\bARM (?:GET|POST|PUT|PATCH|DELETE) \S+ -> \d{3}:? ?/g, 'Azure answered: ').replace(/ \(HTTP \d{3}\)/g, '').trim();
+  }
+  var RX_TECH = /\/api\/|\/\.auth\/|\b(?:GET|POST|PUT|PATCH|DELETE) (?:\/|https?:)|\bHTTP\b|\binternal error\b|https:\/\/(?:graph|management)\./;
+  // the reason of a failed call; what cannot be said in plain words is said by what it means
+  function plainReason(st, t) {
+    var x = plainWords(t);
+    if (x && !RX_TECH.test(x)) return x;
+    return st === 404 ? 'It is not there any more.' : st === 403 ? 'Your role does not allow it.' : st === 429 ? 'Too much was asked at once. Try again in a minute.' : 'The app could not do this just now. Try again in a minute.';
+  }
+  function loadWhy(e) {
+    var m = e && e.message;
+    if (e && (e.status === 401 || e.status === 403 || /^not signed in$/i.test(m || ''))) return friendlyError(e);
+    if (!m || (e.name && e.name !== 'Error')) return 'Something went wrong on this page.';   // a fault of the page itself (TypeError ...)
+    m = plainReason(e.status, m); m = m.charAt(0).toUpperCase() + m.substring(1);
+    return /[.!?]$/.test(m) ? m : m + '.';
+  }
+  // a short reference a person can give to support: the first characters of the server's own id of this failure, else made here; the browser console has
+  // it with the details. Only for a failure there is something to look up for: the server's, or a fault of the page
+  function loadRef(e) {
+    if (!e || !(e.corr || e.status >= 500 || (e.name && e.name !== 'Error'))) return '';
+    if (!e.ref) {
+      var h = String(e.corr || '').replace(/[^0-9a-fA-F]/g, ''); if (h.length < 6) h = Math.floor(Math.random() * 0x1000000).toString(16);
+      h = ('000000' + h.substring(0, 6)).slice(-6).toUpperCase(); e.ref = h.substring(0, 4) + '-' + h.substring(4);
+      logTech('Reference ' + e.ref + ': ' + (e.message || String(e)) + (e.corr ? ' (' + e.corr + ')' : ''));
+    }
+    return ' Reference ' + e.ref + '.';
+  }
+  function loadSay(L, text, again) {
+    if (L.said === text) return; L.said = text; L.box.textContent = text;
+    if (again) L.box.appendChild(el('button', { type: 'button', class: 'secondary load-again', text: 'Try again', onclick: function () { renderNew(); } }));
+  }
   // 2.1.99 review: a page whose title is known only after its data is read (a run, an analysis, a policy) sets it HERE - the
   // page's first h2 (render()'s, renamed) or a new one placed FIRST - so the switched-off bar and "Loading ..." stay under it
   function pageTitle(p, text) {
@@ -130,15 +168,17 @@
   function loadTick(L) {
     if (LOAD !== L) { clearInterval(L.timer); return; }
     var secs = Math.round((Date.now() - L.t0) / 1000); if (secs < LOAD_SLOW_S) return;
-    var still = Object.keys(L.pending).map(function (k) { return L.pending[k]; });
-    L.box.textContent = 'Loading ... still waiting after ' + secs + ' s for ' + (still.length ? still.join(', ') : 'the page to be drawn');
+    var long = secs >= LOAD_LONG_S, step = long ? 2 : 1; if (L.step === step) return; L.step = step;
+    logTech(L.title + ': waiting after ' + secs + ' s for ' + (Object.keys(L.pending).map(function (k) { return L.pending[k]; }).join(', ') || 'the page to be drawn'));
+    if (long) loadSay(L, 'Still loading ' + L.title + ' ... This is taking unusually long. You can keep waiting or try again.', true);
+    else loadSay(L, 'Still loading ' + L.title + ' ... There is a lot to read, so this can take a moment.');
   }
   function loadEnd(L, err) {
     clearInterval(L.timer); if (LOAD === L) LOAD = null;
     if (!err) { if (L.box.parentNode) L.box.parentNode.removeChild(L.box); return; }
-    var what = L.failed ? L.failed.what : L.title, why = L.failed ? L.failed.reason : ((err && err.message) || String(err));
+    logTech(L.title + ' could not be loaded: ' + (L.failed ? L.failed.what + ' - ' : '') + ((err && err.message) || String(err)));
     L.box.className = 'empty c-danger loading-note'; L.box.setAttribute('role', 'alert');
-    L.box.textContent = 'Could not load: ' + what + ' - ' + why;
+    loadSay(L, L.title + ' could not be loaded. ' + loadWhy(err) + loadRef(err), true);
   }
   var LOAD_BACKGROUND = /^\/api\/(attention|version|offswitches)$/;   // the menu's red counts, the version check and the off bar (2.1.99) are never page content
   function loadReq(method, path) {
@@ -148,18 +188,24 @@
   function loadReqDone(tk, p) {
     if (!tk) return p;
     return p.then(function (j) { delete tk.L.pending[tk.id]; return j; },
-      function (e) { var w = tk.L.pending[tk.id]; delete tk.L.pending[tk.id]; if (!tk.L.failed) tk.L.failed = { what: w, reason: (e && e.message) || String(e) }; throw e; });
+      function (e) { var w = tk.L.pending[tk.id]; delete tk.L.pending[tk.id]; if (!tk.L.failed) tk.L.failed = { what: w, err: e }; throw e; });
   }
   // 2.1.107 (the owner hit it on internal 2026-12-08: Home and the menu sent 20+ calls at once, the web app answers ONE at a
   // time, and its health probe waited behind them): at most API_MAX calls are in flight; the rest wait here, in order. A
   // change (not GET) the person clicked goes before the waiting reads, AFTER the changes already waiting (in click order: on,
   // then off ends off - 2.1.107 review). A slot is freed when the answer arrives (or fails).
-  var API_MAX = 4, apiActive = 0, apiQueue = [];
+  // 2.1.159: a read that gets no answer ends after API_READ_S (the slowest page needs under a minute): its place is free and the page can ask again. A change
+  // is never cut off. apiStop: the reads of a page that a person asks again from the start
+  var API_MAX = 4, apiActive = 0, apiQueue = [], API_READ_S = 180, apiOpen = [];
+  function apiStop(paths) { apiOpen.slice().forEach(function (x) { if (paths.indexOf(x.path) >= 0) x.stop(); }); }
   function apiFetch(method, path, opt) {
     return new Promise(function (ok, no) {
       var go = function () {
+        var ctl = method === 'GET' && typeof AbortController === 'function' ? new AbortController() : null, me = null, by = false;
+        var end = function () { apiOpen = apiOpen.filter(function (x) { return x !== me; }); apiNext(); };
+        if (ctl) { me = { path: String(path).split('?')[0], stop: function () { by = true; ctl.abort(); } }; apiOpen.push(me); setTimeout(function () { ctl.abort(); }, API_READ_S * 1000); }
         apiActive++;
-        fetch(path, opt).then(function (r) { apiNext(); ok(r); }, function (e) { apiNext(); no(e); });
+        fetch(path, ctl ? Object.assign({}, opt, { signal: ctl.signal }) : opt).then(function (r) { end(); ok(r); }, function (e) { end(); no(by ? { stopped: true } : e); });
       };
       go.write = method !== 'GET';
       if (apiActive < API_MAX) { go(); return; }
@@ -203,6 +249,7 @@
   // one change at a time in click order, so two changes never carry the same token. Reads are not touched.
   var changeTail = Promise.resolve();
   function apiChange(method, path, body, retried) {
+    if (typeof SHOWN !== 'undefined' && SHOWN) SHOWN.main._acted = Date.now();   // what is filled in up to now goes with this change
     if (!retried && authMode !== 'front') {
       var run = function () { return refreshToken().then(function () { return apiCall(method, path, body, false); }); };
       var p = changeTail.then(run, run);
@@ -226,7 +273,7 @@
     // asks for a reason here - its plan and its ONE confirm click (withReason / tgtPreview / bulkAction) stay
     var opt ={ method: method, credentials: 'same-origin', headers: { 'Accept': 'application/json' } };
     if (method !== 'GET') { opt.headers['X-EPS-Request'] = '1'; opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body || {}); }
-    // LOADING-NOTE-1: a request made while a page loads is named on its Loading note until it answers
+    // LOADING-NOTE-1: a request made while a page loads is followed until it answers (its address: the browser console only)
     return loadReqDone(loadReq(method, path), apiFetch(method, path, opt).then(function (r) {
       if (r.status === 401 && !retried && authMode !== 'front') {
         return refreshToken().then(function (ok) { if (ok) return api(method, path, body, true); document.getElementById('sessionBar').hidden = false; throw new Error('not signed in'); });
@@ -238,14 +285,15 @@
       return r.text().then(function (t) {
         var j = null; try { j = t ? JSON.parse(t) : null; } catch (x) { j = null; }
         // 2.1.125 review: only no answer or a 5xx raises the restart bar (a non-JSON 404 is said, never a restart)
+        if (!r.ok || j === null) logTech(method + ' ' + path + ' answered ' + r.status + (j && j.error ? ': ' + j.error : '') + (j && j.correlationId ? ' (' + j.correlationId + ')' : ''));
         if (j === null) { var e0 = new Error(plainNonJson(r.status)); e0.status = r.status; if (!r.status || r.status >= 500) noteRestart(); throw e0; }
-        if (!r.ok) { var e = new Error(j && j.error ? j.error : ('HTTP ' + r.status)); e.status = r.status; throw e; }
+        if (!r.ok) { var e = new Error(plainReason(r.status, j.error)); e.status = r.status; e.corr = j.correlationId; e.own = !!v; throw e; }
         return j;
-      });
-    }, function () { noteRestart(); throw new Error(plainNonJson(0)); }));
+      }, function () { throw new Error(plainNonJson(0)); });
+    }, function (x) { if (!(x && x.stopped)) noteRestart(); throw new Error(plainNonJson(0)); }));
   }
   function plainNonJson(st) {
-    return (st === 0 || st >= 500 || !st) ? 'The app did not answer in time - try again in a moment.' : 'The app gave an answer this page could not read (HTTP ' + st + ') - try again in a minute.';
+    return (st === 0 || st >= 500 || !st) ? 'The app did not answer in time - try again in a moment.' : 'The app gave an answer this page could not read. Try again in a minute.';
   }
   // 2.1.96 B-H1: EVERY grid's export goes through here. The file comes straight back when it is small; over 20,000 rows the
   // app answers 413 + job, and the ENGINE builds the file (POST /api/exports: the grid's own export path + its filter) - this
@@ -292,7 +340,8 @@
         var j = null; try { j = t ? JSON.parse(t) : null; } catch (x) { j = null; }
         if (j === null) throw new Error(plainNonJson(r.status));
         if (r.status === 413 && j.job) return exportJob(url);
-        throw new Error(j.error || ('HTTP ' + r.status));
+        logTech('GET ' + path + ' answered ' + r.status + (j.error ? ': ' + j.error : ''));
+        throw new Error(plainReason(r.status, j.error));
       });
     }, function () { throw new Error(plainNonJson(0)); }).catch(function (e) { status('Export: ' + e.message); try { window.alert('Export: ' + e.message); } catch (x) { } });
   }
@@ -436,7 +485,7 @@
     return textOf(t).replace(/ \(v1's Initial_Setup\)/g, '').replace(/v1's three methods/g, 'filled by Entra or by Entra Policy Suite').replace(/waits for the engine to take it/g, 'starts by itself').replace(/\bthe engine\b/g, 'Entra Policy Suite').replace(/\bThe engine\b/g, 'Entra Policy Suite').replace(/\bENFORCES\b/g, 'enforces').replace(/\bcreated OFF\b/g, 'created off');
   }
   function plainRefusal(t) {
-    return String(t === null || t === undefined ? '' : t)
+    return plainWords(t)
       .replace(/all jobs are switched off \((Platform\.JobsEnabled)\)/g, function (m0, k) { return settingLabel(k).replace(/\.$/, ''); })
       .replace(/the feature is switched off \(([A-Z][A-Za-z]*(?:\.[A-Za-z]+)*\.Enabled)\)/g, function (x, k) { return settingLabel(k).replace(/\.$/, ''); })
       .replace(/\b([A-Z][A-Za-z]+) is switched off \(Settings\)/g, function (x, j) { return settingLabel(j + '.Enabled').replace(/\.$/, ''); });
@@ -455,8 +504,8 @@
       return 'You can\'t do this: ' + sentence(m || 'your role does not allow it');
     }
     if (s === 409) return sentence(m || 'Someone changed this meanwhile') + ' Reload and try again.';
-    if (s >= 500 || /^HTTP 5\d\d$/.test(m)) return 'Something went wrong on the server - try again; if it keeps failing, contact support.';
-    return 'Not done: ' + sentence(/^HTTP \d+$/.test(m) ? 'the request was refused' : m);
+    if (s >= 500) return 'Something went wrong on the server - try again; if it keeps failing, contact support.';
+    return 'Not done: ' + sentence(m || 'the app refused it');
   }
   // BULK-1 (owner 2026-11-02: "wording is wrong 'the engine applies them...'"): show how many are applied, and follow them
   // all with ONE call per round (GET /api/requests/mine: the caller's own requests only, one SELECT)
@@ -771,7 +820,7 @@
   // CA-MONPEND (owner 2026-11-05: "it was not shown even though i refreshed the page ... no info"): a reload forgot the
   // changes this person sent and the engine had not applied yet - take them up again, so the bar keeps following them
   // what a change taken up again after a reload was, in words (never its path)
-  var REQ_LABELS = [[/^\/api\/groups\/create$/, 'Create groups'], [/^\/api\/groups\/au$/, 'Administrative units'], [/^\/api\/groups\//, 'Change a group'], [/^\/api\/capolicies\/.*\/stage$/, 'Move a policy to a stage'], [/^\/api\/catemplates\/.*\/deploy$/, 'Deploy a policy'],
+  var REQ_LABELS = [[/^\/api\/targeting\/names\/order$/, 'Rename groups'], [/^\/api\/groups\/create$/, 'Create groups'], [/^\/api\/groups\/au$/, 'Administrative units'], [/^\/api\/groups\//, 'Change a group'], [/^\/api\/capolicies\/.*\/stage$/, 'Move a policy to a stage'], [/^\/api\/catemplates\/.*\/deploy$/, 'Deploy a policy'],
     [/^\/api\/targeting\/move\//, 'Switch groups'], [/^\/api\/targeting\/groups\//, 'Change groups'], [/^\/api\/settings/, 'Save a setting'], [/^\/api\/rules\//, 'Save a rule']];
   // after a reload the action's line says how many: "Deploy a policy" x 107 = "Deploy 107 policies" (progTitle: "Deploying 107 policies")
   function reqMany(l, n) { return String(l).replace(/^(.+?) a policy\b/, function (x, v) { return v + ' ' + fmtNum(n) + ' policies'; }); }
@@ -898,7 +947,7 @@
     var pgPrev = el('button', { type: 'button', class: 'secondary', text: 'Previous', onclick: function () { if (state.page > 1) { state.page--; draw(); } } });
     var pgNext = el('button', { type: 'button', class: 'secondary', text: 'Next', onclick: function () { state.page++; draw(); } });
     pager.appendChild(pgPrev); pager.appendChild(pgInfo); pager.appendChild(pgNext);
-    var host = el('div');
+    var host = el('div', { class: 'tbl-host' }), colTyped = {}, colSet = {};   // colSet: column key -> puts a filter back (REFRESH-IN-PLACE-1)
     var search = el('input', { type: 'search', placeholder: 'Search all columns', 'aria-label': 'Search' });
     var count = el('span', { class: 'count' });
     var clearBtn = el('button', { type: 'button', class: 'link', text: 'Clear filters' });
@@ -962,11 +1011,13 @@
         });
         var dt = el('details', { class: 'msel', 'aria-label': 'Filter ' + c.label }, sum, box);
         dt._reset = function () { picked = {}; Array.prototype.forEach.call(box.querySelectorAll('input'), function (x) { x.checked = false; }); sum.textContent = 'any'; };
+        colSet[c.key] = function (on) { Object.keys(vals).sort().forEach(function (v, n) { if (on.indexOf(v) >= 0) { picked[v] = true; box.querySelectorAll('input')[n].checked = true; } }); if (Object.keys(picked).length) upd(); };
         fc.appendChild(dt);
       } else if (c.type !== 'num' && !c.nofilter && !(c.render && /^_/.test(c.key || ''))) {
         // ADMIN-WALK: no "contains" box over a render-only column (actions, check boxes) - it has nothing to filter on
         var i = el('input', { type: 'search', placeholder: c.type === 'date' ? 'contains (yyyy-mm-dd)' : 'contains', 'aria-label': 'Filter ' + c.label });
         i.addEventListener('input', function () { state.f[c.key] = i.value.toLowerCase(); draw(); }); fc.appendChild(i);
+        colSet[c.key] = function (v, as) { i.value = as || v; state.f[c.key] = v; }; colTyped[c.key] = function () { return i.value; };
       }
       filt.appendChild(fc);
     });
@@ -1088,6 +1139,15 @@
     host.appendChild(el('div', { class: 'twrap' }, el('table', { class: 'grid' }, el('thead', null, head, filt), tb)));
     host.appendChild(pager);
     draw();
+    // REFRESH-IN-PLACE-1: what a person set on this table (search, filters, order, page), read from the table shown and put on the one that replaces it
+    host._keep = { id: opts.id || cols.map(function (c) { return c.label || ''; }).join('|'),
+      get: function () { var typed = {}; Object.keys(colTyped).forEach(function (k) { if (state.f[k]) typed[k] = colTyped[k](); }); return big ? JSON.stringify([state.q, state.f, state.sort, state.dir, state.page, !filt.hidden, search.value, typed]) : JSON.stringify(['', {}, state.sort, state.dir, 1, false, '', {}]); },
+      set: function (json) {
+        var v = JSON.parse(json);
+        if (big) { state.q = v[0]; search.value = v[6]; if (v[5]) { filt.hidden = false; funnel.setAttribute('aria-expanded', 'true'); funnel.classList.add('on'); }
+          Object.keys(v[1]).forEach(function (k) { if (v[1][k] && colSet[k]) colSet[k](v[1][k], v[7][k]); }); }
+        state.sort = v[2]; state.dir = v[3]; draw(); if (v[4] > 1) { state.page = v[4]; draw(); }
+      } };
     return host;
   }
   // D-9 (2.1.96): a table's rows as a CSV file, built in the browser from what the table shows (the values as shown: a
@@ -1409,15 +1469,15 @@
   function pagedTable(path, filters, cols, opts) {
     opts = opts || {};
     var st = { page: 1, values: {} };
-    var host = el('div'), body = el('div'), info = el('span', { class: 'count' });
-    var bar = el('div', { class: 'toolbar' });
+    var host = el('div', { class: 'tbl-host' }), body = el('div'), info = el('span', { class: 'count' }), inps = {};
+    var bar = el('div', { class: 'toolbar tbl-filters' });
     filters.forEach(function (f) {
       if (f.hidden) { st.values[f.key] = f.value; return; }   // a fixed filter the page sets (no input)
       var inp;
       if (f.options) { inp = el('select', { 'aria-label': f.label }, f.options.map(function (o) { return el('option', { value: o, text: f.optionText && f.optionText[o] !== undefined ? f.optionText[o] : (o === '' ? f.label + ': any' : jobName(o)) }); })); inp.addEventListener('change', function () { st.values[f.key] = inp.value; st.page = 1; load(); }); }
       else { inp = el('input', { type: f.type || 'search', placeholder: f.label, 'aria-label': f.label }); inp.addEventListener('change', function () { st.values[f.key] = inp.value; st.page = 1; load(); }); }
       if (f.value) { inp.value = f.value; st.values[f.key] = f.value; }
-      bar.appendChild(inp);
+      inps[f.key] = inp; bar.appendChild(inp);
     });
     bar.appendChild(info);
     // D-9 / B-H1 (2.1.96): ONE export path - downloadExport(): the file comes straight back up to 20,000 rows; over that the app
@@ -1436,9 +1496,12 @@
         st.total = j.total || 0;
         info.textContent = j.total ? fmtNum(from) + '-' + fmtNum(to) + ' of ' + fmtNum(j.total) : '0 rows';
         prev.disabled = st.page <= 1; next.disabled = to >= j.total;
-      }).catch(function (e) { clear(body).appendChild(el('div', { class: 'empty', text: e.message })); });
+      }).catch(function (e) { if (LOAD) LOAD.listFailed = e; clear(body).appendChild(el('div', { class: 'empty', text: e.message })); });
     }
     load();
+    // REFRESH-IN-PLACE-1: the filters and the page a person is on go over to the list that replaces this one
+    host._keep = { id: path, get: function () { return JSON.stringify([Object.keys(inps).map(function (k) { return [k, st.values[k] || '']; }), st.page]); },
+      set: function (json) { var v = JSON.parse(json); v[0].forEach(function (x) { if (inps[x[0]]) { inps[x[0]].value = x[1]; st.values[x[0]] = x[1]; } }); st.page = v[1]; load(); } };
     return host;
   }
 
@@ -6736,8 +6799,8 @@ function schedPicker(current, job) {
         ((tj && tj.rows) || []).forEach(function (t) { if (t.policyId) { by[String(t.policyId).toLowerCase()] = t; if (tgtTwinLinks(t).length) any = true; } });
         capTgt = { by: by, role: (tj && tj.myRole) || 'Viewer', syncing: !(tj && tj.sync && tj.sync.firstSyncDone), fills: !!(tj && tj.epsFillsGroups) };
         // 2.1.111: always drawn again - the Groups column and the two-way switch items read it (any = a twin exists, kept for "Change targeting")
-        if ((any || rows.length) && tblHost.isConnected) drawTbl();
-      }).catch(function () { /* no targeting view for this person: the Groups column says unknown, the switch items say what they need */ capTgtNone = true; if (tblHost.isConnected) drawTbl(); });
+        if (any || rows.length) drawTbl();   // also while the page is prepared beside the one shown (REFRESH-IN-PLACE-1)
+      }).catch(function () { /* no targeting view for this person: the Groups column says unknown, the switch items say what they need */ capTgtNone = true; drawTbl(); });
     });
   }
   // ---- TEMPLATE-DIFF-VIEW-1 (2.1.110, owner 2026-12-09: "where is the view button to show the differences and what to fix"):
@@ -6864,6 +6927,7 @@ function schedPicker(current, job) {
       };
       var stateOf = function (r) {
         if (r.Status !== 'Active') return el('span', null, el('span', { text: 'Ended' }), el('div', { class: 'smeta', text: textOf(r.EndedWhy) + (r.EndedBy ? ' (' + textOf(r.EndedBy) + ')' : '') }));
+        if (/^Microsoft (accepted|does not show)/.test(textOf(r.LastError)) && !r.Overdue) return el('span', null, el('span', { text: 'Active' }), el('div', { class: 'smeta', text: textOf(r.LastError) + ' Entra Policy Suite looks again at its next run.' }));
         if (r.LastError) return el('span', null, el('span', { class: 'c-danger', text: r.Overdue ? 'Past its end date - not taken out yet' : 'Active' }), el('div', { class: 'smeta', text: textOf(r.LastError) + ' - Entra Policy Suite tries again at its next run; End now tries at once.' }));
         if (r.Overdue) return el('span', null, el('span', { text: 'Past its end date' }), el('div', { class: 'smeta', text: 'Taken out at the next run of Entra Policy Suite. If this stays, check Operations > Jobs: a job must be switched on.' }));
         return 'Active';
@@ -7781,7 +7845,8 @@ function schedPicker(current, job) {
     var closed = false;
     var close = function () { if (closed) return; closed = true; try { d.close(); } catch (e) { /* already closed */ } if (d.parentNode) d.parentNode.removeChild(d); };
     d.addEventListener('close', close);
-    var body = el('div', null, el('p', { class: 'smeta', text: 'Working out what changes ...' }));
+    var reading = function () { return el('p', null, el('strong', { text: 'Nothing is changed. ' }), 'We are working out what is missing.'); };   // 2.1.159: a window that only reads says so first
+    var body = el('div', null, reading());
     d.appendChild(el('h3', { text: o.title }));
     d.appendChild(body);
     document.body.appendChild(d); d.showModal();
@@ -7809,10 +7874,11 @@ function schedPicker(current, job) {
         body.appendChild(el('div', { class: 'toolbar' }, copyBtn, el('button', { type: 'button', class: 'secondary', text: 'Close', onclick: close })));
         return;
       }
+      body.appendChild(el('p', { class: 'smeta', text: 'Nothing is changed yet.' }));
       body.appendChild(el('p', { class: 'plan-state' }, el('strong', { text: planSentence(todo, o.noun) })));
       if (unitsShown) {
         var ucb = el('input', { type: 'checkbox' }); ucb.checked = withUnits;
-        ucb.addEventListener('change', function () { withUnits = ucb.checked; clear(body).appendChild(el('p', { class: 'smeta', text: 'Working out what changes ...' })); load(); });
+        ucb.addEventListener('change', function () { withUnits = ucb.checked; clear(body).appendChild(reading()); load(); });
         body.appendChild(el('label', { class: 'rf-check' }, ucb, ' Create the missing administrative unit' + (pl.unitsMissing.length === 1 ? '' : 's') + ' first: ' + pl.unitsMissing.join(', ')));
       }
       body.appendChild(lines(todo));
@@ -8678,7 +8744,7 @@ function schedPicker(current, job) {
       }
       wizDraw(p, g, steps, arg, null);
       // every step done: the page says what comes next (the last step has it in its own card)
-      if (!g.requiredOpen && !document.querySelector('.wiz-next-list')) { var on = {}; (g.modules || []).forEach(function (m) { if (m.on) on[m.key] = true; }); if (g.intuneOn) on.intune = true; wizNext(p, g, on, null); }
+      if (!g.requiredOpen && !p.querySelector('.wiz-next-list')) { var on = {}; (g.modules || []).forEach(function (m) { if (m.on) on[m.key] = true; }); if (g.intuneOn) on.intune = true; wizNext(p, g, on, null); }
     });
   }
   // ---- 2.1.146 (DESIGN 15.2b, owner 2026-12-17: "should they be linked to their module" / "not mandatory"): a module's Set up - the same card,
@@ -8971,7 +9037,7 @@ function schedPicker(current, job) {
       var dl = el('dl', { class: 'info' });
       [['Support level', su.level ? (LEVEL[su.level] || su.level) + (su.levelAtUtc ? ' (applied ' + fmtTime(su.levelAtUtc) + ')' : '') : 'not reported to this install yet'],
        ['Support session', ses ? (ses.active ? 'OPEN until ' + fmtTime(ses.untilUtc) + (ses.level ? ', level ' + ses.level : '') : 'none open') : 'none recorded'],
-       ['Invardia support link', (su.uplinkOn ? 'on' : 'off') + (su.heartbeatUtc ? ', last report ' + fmtTime(su.heartbeatUtc) : ', not reported yet')]].forEach(function (x) { dl.appendChild(el('dt', { text: x[0] })); dl.appendChild(el('dd', { text: x[1] })); });
+       ['Invardia support link', ({ on: 'on', off: 'switched off by you', unknown: 'could not be read' }[su.uplinkState] || (su.uplinkOn ? 'on' : 'switched off by you')) + (su.heartbeatUtc ? ', last report ' + fmtTime(su.heartbeatUtc) : ', not reported yet')]].forEach(function (x) { dl.appendChild(el('dt', { text: x[0] })); dl.appendChild(el('dd', { text: x[1] })); });
       body.appendChild(dl);
       body.appendChild(el('p', { class: 'guide', text: 'You set the support level in the Invardia customer portal (invardia.com), not here: none, read, troubleshoot or setup. The text above says what that level does in the database. At level Setup, an open support session or an active support ticket makes the Support app database admin. Entra Policy Suite closes this access after 8 hours at the latest. While a ticket is active, it opens the access again by itself, after a pause. A ticket is active until 24 hours after its last change; a message from Invardia counts too. Entra Policy Suite applies what you set there and records every change in the audit trail.' }));
     }).catch(function (e) { body.appendChild(el('p', { class: 'c-danger', text: 'Could not read the support level: ' + friendlyError(e) })); });
@@ -9213,9 +9279,11 @@ function schedPicker(current, job) {
     return el('div', { class: 'tgt-syncline' }, el('span', { class: 'smeta' }, 'Last sync ', timeEl(sync.lastRunUtc), '. '),
       bad.length ? el('span', { class: 'c-warning', text: 'Not read: ' + bad.map(function (x) { return textOf(x.Part) + (x.Reason ? ' (' + textOf(x.Reason) + ')' : ''); }).join('; ') + '. ' }) : null, run);
   }
+  var tgtSyncTimer = null;
   function tgtFollowSync(sync, hash) {
     // while a sync runs the page reads again every 15 s (only while it is still the page shown)
-    if (sync && sync.syncing) setTimeout(function () { if (location.hash === hash) { TGT.at = 0; render(); } }, 15000);
+    if (tgtSyncTimer) { clearTimeout(tgtSyncTimer); tgtSyncTimer = null; }   // one timer, however often the page is read
+    if (sync && sync.syncing) tgtSyncTimer = setTimeout(function () { tgtSyncTimer = null; if (location.hash === hash) { TGT.at = 0; renderQuiet(); } }, 15000);
   }
   // one preview of a change: its checks, the named people and objects, before / after - and only then the reason and Send
   // ---- 2.1.146 DEPLOY-READY-1 (owner 2026-12-17: "a) prefix naming, b) type of groups c) actual groups are deployed - same for intune"):
@@ -9360,9 +9428,9 @@ function schedPicker(current, job) {
     TGT.at = 0;
     if (q && q.Status !== 'Done') return;
     store.set('eps.released', String(Date.now()));   // the other open tabs read again (the storage event below)
-    setTimeout(function () { var open = document.querySelector('dialog[open]'); apiForget(); TGT.at = 0; loadAttention(); if (!open && /^#(guards|run|runs|jobs|targeting|overview|setup)/.test(location.hash || '#overview')) render(); }, 20000);   // the numbers the engine stores when its run ends
+    setTimeout(function () { var open = document.querySelector('dialog[open]'); apiForget(); TGT.at = 0; loadAttention(); if (!open && /^#(guards|run|runs|jobs|targeting|overview|setup)/.test(location.hash || '#overview')) renderQuiet(); }, 20000);   // the numbers the engine stores when its run ends
   }
-  window.addEventListener('storage', function (ev) { if (ev.key !== 'eps.released') return; apiForget(); TGT.at = 0; loadAttention(); if (!document.querySelector('dialog[open]')) render(); });
+  window.addEventListener('storage', function (ev) { if (ev.key !== 'eps.released') return; apiForget(); TGT.at = 0; loadAttention(); if (!document.querySelector('dialog[open]')) renderQuiet(); });
   function heldWho(p) { return (p.breakGlass ? 'Break-glass account ' : '') + textOf(p.name); }
   function heldHappened(x) {
     if (heldReleasing(x)) return el('span', { class: 'c-warning', role: 'status', text: 'Releasing ...' });
@@ -10253,7 +10321,7 @@ function schedPicker(current, job) {
   // one switch, both directions (TGT-SWITCH-MENU-1, 2.1.99): g = the group in the slot now. A Dynamic group is replaced by its
   // Assigned twin; an Assigned group by its Dynamic twin (back). Principle 0: the preview (named people, the switch rules -
   // an exclude slot needs nobody missing, an include slot the pair in step), a reason, the signed request; the server reads the
-  // target live, refuses it if it changed since this preview, takes a backup, writes, reads back and puts it back on a failure
+  // target live, refuses it if it changed since this preview, takes a backup, writes and reads back (nothing is put back by itself after Microsoft accepted it)
   function tgtSwitchGo(kind, r, role, g) {
     var ca = kind === 'CA', id = ca ? r.policyId : r.objectId, gid = g.objectId || g.groupObjectId;
     var back = textOf(g.groupType) === 'Assigned', slot = /^exc/i.test(textOf(g.role)) ? 'exclude' : 'include';
@@ -10709,6 +10777,8 @@ function schedPicker(current, job) {
     // 2.1.152 AUTHREG-1: an Authentication registration change needs the sign-in methods write right, not an Intune one
     var ar = x.authreg === true || /^(Apply Entra Policy Suite authentication settings|Authentication registration)/.test(textOf(x.title));
     var gw = ar ? 'sign-in methods' : 'Intune';
+    // 2.1.159: where the change is run after the grant (there is no run button on Pending changes itself)
+    var runHow = ar ? 'The person who asked runs the change: Administration > People & roles > Package access, then Run it now.' : 'The person who asked runs the change: click its name on Pending changes, then Run it now.';
     return el('button', { type: 'button', class: 'secondary', text: 'Record the ' + gw + ' write grant', title: 'Shows the command that gives the engine the right for this one change, and records the grant', onclick: function () {
       var dl = tgtDialog((ar ? 'Sign-in methods' : 'Intune') + ' write grant for: ' + textOf(x.title || ('change ' + x.id)));
       // 2.1.156 / 2.1.157: the engine holds none of these rights standing - the exact commands (this install's values) that give what
@@ -10736,14 +10806,14 @@ function schedPicker(current, job) {
           var rb = (j && j.rightsBefore) || {}, bef = (rb.rights || []).map(textOf), kept = need.filter(function (r) { return bef.indexOf(r) >= 0; });
           if (kept.length) cmds.appendChild(el('p', { text: 'The engine has this right already: ' + kept.join(', ') + ' (last read ' + fmtTime(rb.readUtc) + '). This installation had it before version 2.1.156, and it stays. It needs no command.' }));
           right = need.filter(function (r) { return bef.indexOf(r) < 0; }).join(',');
-          if (!right) { cmds.appendChild(el('p', { text: 'Record the grant below. Then the person who asked runs the change from this list.' })); return; }
+          if (!right) { cmds.appendChild(el('p', { text: 'Record the grant below. ' + runHow })); return; }
           if (!g) { cmds.appendChild(el('div', { class: 'smeta', text: 'The commands could not be built. Run Grant-EpsEnginePermissions.ps1 with -GraphPermission ' + right + '.' })); return; }
           if (makes) cmds.appendChild(el('div', { class: 'c-warning', text: 'This is a strong right: whoever holds it can make a pass for any user and sign in as that user. Give it only for this change, and take it away as soon as the passes are made.' }));
           cmds.appendChild(el('p', { text: '1. Give the engine the right. If the answer is "already there", the engine holds it already: go on with step 2.' }));
           cmds.appendChild(gsCmd(g.grantCommand ? Object.assign({}, g, { command: g.grantCommand }) : g, right));
           cmds.appendChild(el('p', { class: 'smeta', text: 'If the script answers that it does not know this right, download it again from the same address; the newest one is needed.' }));
           cmds.appendChild(el('p', { text: need.length > 1 ? '2. Record the grant below, once for each of the ' + need.length + ' rights: open this window again after the first.' : '2. Record the grant below.' }));
-          cmds.appendChild(el('p', { text: (makes ? '3. The person who asked makes the passes on the page where they were prepared.' : '3. The person who asked runs the change from this list.') + ' A new right can take about 30 minutes to reach the engine; until then the change goes on waiting and can be run again.' }));
+          cmds.appendChild(el('p', { text: (makes ? '3. The person who asked makes the passes on the page where they were prepared.' : '3. ' + runHow) + ' A new right can take about 30 minutes to reach the engine; until then the change goes on waiting and can be run again.' }));
           cmds.appendChild(el('p', { text: '4. When the change is done, take the right away again.' }));
           cmds.appendChild(gsCmd(Object.assign({}, g, { command: g.command + ' -Remove' }), right));
         }, function () { cmds.textContent = ''; cmds.appendChild(el('div', { class: 'smeta', text: 'The commands could not be read. Close this window and open it again, or run Grant-EpsEnginePermissions.ps1 with -GraphPermission ' + right + '.' })); });
@@ -10762,7 +10832,7 @@ function schedPicker(current, job) {
   // registration campaign, the custom strengths, the rollout per registration group, each person's passkeys, the checks. WRITE: pick
   // EPS settings, the preview (create / skip / blocked, the campaign before / after), then Apply - a prepared change that waits for its
   // write grant on Pending changes. Nothing here runs by itself.
-  var AR_WORDS = { create: 'Will be made', skip: 'Skipped: already there', blocked: 'Blocked', change: 'Will change', same: 'Already as the design sets it', created: 'Made', skipped: 'Skipped', failed: 'Failed', changed: 'Changed' };
+  var AR_WORDS = { create: 'Will be made', skip: 'Skipped: already there', blocked: 'Blocked', change: 'Will change', same: 'Already as the design sets it', created: 'Made', skipped: 'Skipped', failed: 'Failed', changed: 'Changed', accepted: 'Accepted, not shown yet' };
   var AR_STATUS = { matches: 'Matches', differs: 'Differs', missing: 'Missing', warning: 'Look at it' };
   var AR_STEPS = { 1: 'Step 1 - new Entra Policy Suite profiles and strength (new objects only)', 2: 'Step 2 - targets: the registration groups, Authenticator, the campaign, Temporary Access Pass', 3: 'Step 3 - the switch: synced profiles off All users (and the way back)' };
   function drawAuthReg(p) {
@@ -10869,7 +10939,8 @@ function schedPicker(current, job) {
   // Pending changes, then Make the passes (this browser's one-time key) and ONE CSV download. Usable once by default; 1 hour by default,
   // at most 8 hours; break-glass accounts never; an admin only when named.
   // 2.1.157: who may make passes must have used one of these in this sign-in (the engine checks the sign-in log: EPS-AuthRegTap.ps1)
-  var AR_MFA_HOW = 'To make a pass, sign in to this page with a passkey or security key, Windows Hello for Business or the Microsoft Authenticator app, at most 15 minutes before. If Microsoft does not ask for it again, sign in from a new private browser window: there it does. A text message, a phone call, a certificate or a Temporary Access Pass does not count. If you only have those, register a passkey or the Authenticator app for yourself first, on the Security info page of your Microsoft account (My Account).';
+  var AR_MFA_HOW = 'To make a pass, sign in to this page with a passkey or security key, Windows Hello for Business or the Microsoft Authenticator app, at most 15 minutes before. A one-time code from an authenticator app or a hardware token also counts, after your password. If Microsoft does not ask for it again, sign in from a new private browser window: there it does. A text message, a phone call, a certificate or a Temporary Access Pass does not count. If you only have those, register a passkey or the Authenticator app for yourself first, on the Security info page of your Microsoft account (My Account).';
+  var AR_PASS_STAYS = 'Entra Policy Suite deletes its encrypted copy of a pass that nobody opened about 30 minutes after it was made. The pass itself stays valid in Microsoft Entra until its own time ends. To end it earlier: Entra admin center > Users > the person > Authentication methods > delete the Temporary Access Pass.';
   // 2.1.157: everyone a pass is for, by name, admins marked - in the list and in the window that records the grant
   function arTapPeople(people) {
     return el('ul', { class: 'plain' }, (people || []).map(function (x) { return el('li', null, textOf(x.user), x.admin ? el('strong', { text: ' (admin)' }) : ''); }));
@@ -10879,7 +10950,9 @@ function schedPicker(current, job) {
     api('GET', '/api/authreg/tap').then(function (j) {
       sec.appendChild(el('h3', { text: 'Temporary Access Pass for the missing' }));
       sec.appendChild(el('p', { class: j.policyState === 'enabled' ? 'smeta' : 'c-warn', text: j.policyText }));
-      sec.appendChild(el('p', { class: 'smeta', text: 'A one-time sign-in pass lets a person register a passkey. Left out: people with a passkey or a pass already, break-glass accounts, and people with an Entra admin role unless you name them below. The passes are shown only in your browser, once.' }));
+      sec.appendChild(el('p', { class: 'smeta', text: 'A one-time sign-in pass lets a person register a passkey. Left out: people who have any passkey, also an old one that is not used; people with a pass that still works; break-glass accounts; and people with an Entra admin role unless you name them below.' }));
+      // 2.1.159: what happens to a pass, exactly: our encrypted copy goes, the pass in Microsoft Entra does not
+      sec.appendChild(el('p', { class: 'smeta', text: 'The passes open only in your browser, once: one pass is shown on the page, two or more are downloaded as one CSV file. ' + AR_PASS_STAYS }));
       sec.appendChild(el('p', { class: 'smeta', text: AR_MFA_HOW }));
       var wv = el('select', { 'aria-label': 'Wave' }); (wj.waves || []).forEach(function (w) { wv.appendChild(el('option', { value: w.waveId, text: 'Wave ' + w.number + ' (' + w.missing + ' missing)' })); }); if (wj.wave) wv.value = wj.wave;
       var mins = el('input', { type: 'number', min: String(j.minMinutes), max: String(j.maxMinutes), value: String(j.defaultMinutes), 'aria-label': 'Minutes', style: 'width:6em' });
@@ -11325,6 +11398,7 @@ function schedPicker(current, job) {
   // the complete list, one button for the missing ones, one line about the members, and the switch of the mode with its check. A group is a group
   var GRP_MODE = { EntraDynamic: ['Entra dynamic', 'Microsoft Entra fills them by a rule.'], EpsAssigned: ['EPS-assigned', 'Entra Policy Suite fills them from the tags.'] };
   var GRP_PKG = { CA: 'Conditional Access', Intune: 'Intune' };
+  var grpOnly = {};   // the quick filter shown (All / Need you), kept while the page refreshes itself
   function drawGroups(p, pkgId, j) {
     var have = ['CA', 'Intune'].filter(function (k) { return tgtPkg(j, k); });
     if (!have.length) { p.appendChild(el('div', { class: 'empty', text: j.ready === false ? 'The groups have not been read yet. They show after the first read.' : 'You are not named in a package.' })); return Promise.resolve(); }
@@ -11333,6 +11407,7 @@ function schedPicker(current, job) {
     p.appendChild(el('div', { id: 'bgDock', class: 'bg-dock' })); bgPaint();
     tgtFollowSync(j.sync, location.hash);
     return api('GET', '/api/targeting/groups?' + qs({ package: pkgId, view: 'type' })).then(function (g) {
+      p._what = 'the groups';   // REFRESH-IN-PLACE-1: what the line of a failed refresh calls it
       var t = g.type || {}, owner = isRole('SuperAdmin'), run = grpRunning(), mode = textOf(t.mode), need = owner ? '' : ' (needs: the SuperAdmin role)';
       if (t.problem) p.appendChild(el('div', { class: 'bar bar-warn', text: 'The state of the groups could not be worked out: ' + t.problem }));
       // 1. who fills them
@@ -11361,13 +11436,15 @@ function schedPicker(current, job) {
       if (t.fillsOff && mode === 'EpsAssigned') p.appendChild(grpFillsOff(rows, owner));
       var head = el('div', { class: 'toolbar grp-count' }, el('strong', { class: need3.length || busy ? null : 'c-good', text: 'Groups for people: ' + (!need3.length ? 'all ' + fmtNum(rows.length) + ' are right ✓' : fmtNum(rows.length - need3.length) + ' of ' + fmtNum(rows.length) + ' are right. ' + fmtNum(need3.length) + (need3.length === 1 ? ' needs you.' : ' need you.')) }));
       if (miss.length && !busy) head.appendChild(el('button', { type: 'button', text: 'Create the missing groups' + need, disabled: !owner, onclick: function () { grpCreateMissing(pkgId, mode, miss); } }));
-      if ((t.newGroups || []).length) head.appendChild(el('span', { class: 'smeta', text: fmtNum(t.newGroups.length) + ' new in this version: ' + t.newGroups.join(', ') }));
       p.appendChild(head);
+      // 2.1.159 (owner 2026-12-19 on a wall of names): the number, the names behind it
+      if ((t.newGroups || []).length) p.appendChild(el('details', { class: 'grp-new smeta' }, el('summary', { text: (t.newGroups.length === 1 ? '1 group is' : fmtNum(t.newGroups.length) + ' groups are') + ' new in this version. Show' }), el('ul', null, t.newGroups.map(function (n) { return el('li', { text: textOf(n) }); }))));
       var fillTx = mode === 'EpsAssigned' ? groupFillText(rows.map(function (r) { return r.definitionId; })) : '';
       if (fillTx) p.appendChild(el('p', { class: 'smeta', text: fillTx }));
       var prog = el('div', { class: 'grp-run', role: 'status' }); p.appendChild(prog); grpProgress(prog, pkgId, t, rows.length);
       var no = t.nameOrder || {};
-      if (no.todo) p.appendChild(el('div', { class: 'bar bar-info grp-order' }, el('span', { text: (no.todo === 1 ? '1 group of a policy has' : fmtNum(no.todo) + ' groups of policies have') + ' the policy number before who it is for in the name. ' }), el('button', { type: 'button', class: 'secondary', text: 'See the new names', onclick: function () { grpOrder(false); } })));
+      if (no.todo) p.appendChild(el('div', { class: 'bar bar-info grp-order' }, el('span', { text: (no.todo === 1 ? '1 group has an older order in its name. ' : fmtNum(no.todo) + ' groups have an older order in their name. ') }), el('button', { type: 'button', class: 'secondary', text: 'See the new names', onclick: function () { grpOrder(false); } }),
+        el('div', { class: 'smeta', text: 'You do not have to do anything. The groups and the policies work the same with either name.' })));
       var num = function (v) { return v === null || v === undefined || v === '' ? '?' : fmtNum(v); };
       var cols = [{ key: 'name', label: 'Group', render: function (r) { return el('span', null, r.objectId && !gone(r) ? grpNameLink(r, pkgId) : textOf(r.name), r.fillsFrom ? tgtBadge('filled from the break-glass list', '', r.fillsFrom) : null); } },
         { key: 'purpose', label: 'What it is for', wrap: true },
@@ -11375,14 +11452,14 @@ function schedPicker(current, job) {
         { key: 'actual', label: 'Members (now / expected)', type: 'num', render: function (r) { return gone(r) ? '-' : el('span', null, r.stale ? 'being counted' : Number(r.actual) > 0 && r.objectId ? grpMembersLink(r.actual, r.objectId, pkgId) : num(r.actual), ' / ' + (r.handFilled ? 'by hand' : num(r.expected)), !r.stale && grpCountAge(r.countedAtUtc) ? el('div', { class: 'smeta', text: grpCountAge(r.countedAtUtc) }) : null); } },
         { key: 'usedBy', label: 'Used by', nofilter: true, wrap: true, render: function (r) { return grpUsedByNode(r, 'not used'); } }];
       var tbl = el('div'), draw = function (only) {
-        clear(tbl);
+        clear(tbl); grpOnly[pkgId] = only;
         if (need3.length && need3.length < rows.length) tbl.appendChild(tgtQuickBar([['', 'All (' + fmtNum(rows.length) + ')'], ['need', 'Need you (' + fmtNum(need3.length) + ')']], only, draw));
         tbl.appendChild(table(only ? need3 : rows, cols, { id: 'groups-' + pkgId, sort: 'name', dir: 1, empty: 'The groups have not been read yet.' }));
       };
       // all right = the list folded under the count line; something to do = open
       if (!need3.length && !miss.length && !busy && rows.length) p.appendChild(el('details', { class: 'grp-fold' }, el('summary', { text: 'Show the ' + fmtNum(rows.length) + ' groups' }), tbl));
       else p.appendChild(tbl);
-      draw('');
+      draw(p._refresh && need3.length ? grpOnly[pkgId] || '' : '');
       // the rest of what is in the tenant: the groups of single policies, and groups from before
       var byId = {}; (g.rows || []).forEach(function (r) { byId[r.objectId] = r; });
       // 2.1.150 (owner 2026-12-17 "strange count" / "133/266 ready"): the groups of single policies are counted apart, each count honest
@@ -11398,9 +11475,10 @@ function schedPicker(current, job) {
         table(before, [cols[0], cols[1], mCol, cols[4]], { id: 'groups-other-' + pkgId, sort: 'name', dir: 1 })));
       p.appendChild(el('p', { class: 'smeta', text: j.sync && j.sync.syncing ? 'Checking the groups in your tenant now ...' : j.sync && j.sync.lastRunUtc ? 'Checked ' + fmtTime(j.sync.lastRunUtc) + '. Entra Policy Suite checks by itself.' : '' }));
       grpKeepFresh(pkgId, j, rows, busy);
-      // a switch that is not finished
+      // a switch that is not finished. 2.1.159 (owner 2026-12-19: "what is the consequence of this"): what it means, that nothing is wrong, and what the button does
       var left = grpLeft(t, mode);
-      if (left) p.insertBefore(el('div', { class: 'bar bar-warn' }, el('span', { text: fmtNum(left) + (pkgId === 'CA' ? (left === 1 ? ' policy still uses' : ' policies still use') : (left === 1 ? ' Intune object still uses' : ' Intune objects still use')) + ' a group of the other kind. ' }), owner ? el('button', { type: 'button', class: 'secondary', text: 'Finish the switch', onclick: function () { grpSwitch(pkgId, mode, mode); } }) : null), head.previousSibling);
+      if (left) p.insertBefore(el('div', { class: 'bar bar-info grp-left' }, el('span', { text: grpLeftText(pkgId, mode, left) + ' ' }), owner ? el('button', { type: 'button', class: 'secondary', text: 'Prepare the switch', onclick: function () { grpSwitch(pkgId, mode, mode); } }) : null,
+        owner ? el('div', { class: 'smeta', text: 'Nothing changes when you open this. You see each ' + (pkgId === 'CA' ? 'policy' : 'Intune object') + ' and who would get it or lose it' + (left === 1 ? '.' : ', and move one first.') }) : null), head.previousSibling);
     });
   }
   // what a group needs from a person, in one sentence with one button -> null when it is right. An empty group is right; people Entra is still adding need nobody
@@ -11450,9 +11528,15 @@ function schedPicker(current, job) {
     var now = r.what === 'create' ? have : full, words = r.what === 'create' ? 'Creating the groups: ' + fmtNum(have) + ' of ' + fmtNum(total) : 'Adding the members: ' + fmtNum(full) + ' of ' + fmtNum(total) + ' groups ready';
     box.appendChild(el('div', { class: 'bar bar-info' }, el('strong', { text: words }), ' ', el('progress', { max: String(total), value: String(now), 'aria-label': words }), el('span', { class: 'smeta', text: ' You can leave this page; it goes on by itself.' })));
     var here = location.hash;
-    grpTimer = setTimeout(function () { grpTimer = null; if (location.hash !== here || !document.body.contains(box) || document.querySelector('dialog[open]')) { if (location.hash === here) grpTimer = setTimeout(function () { if (location.hash === here) { TGT.at = 0; render(); } }, 4000); return; } TGT.at = 0; render(); }, 4000);
+    grpTimer = setTimeout(function () { grpTimer = null; if (location.hash !== here) return; TGT.at = 0; renderQuiet(); }, 4000);   // an open window is waited for (refreshLater)
   }
   function grpLeft(t, mode) { return t.usedOtherMode ? Number(t.usedOtherMode) || 0 : 0; }
+  // what is left of a switch, in words: they go on working (the groups they use are still there), and where they can go
+  function grpLeftText(pkgId, mode, n) {
+    var one = n === 1, eps = mode === 'EpsAssigned';
+    return fmtNum(n) + (pkgId === 'CA' ? (one ? ' policy' : ' policies') : (one ? ' Intune object' : ' Intune objects')) + (one ? ' still uses ' : ' still use ') + (eps ? 'the groups that Microsoft Entra fills' : 'the EPS-assigned groups') + '. ' +
+      (one ? 'It keeps' : 'They keep') + ' working. You can move ' + (one ? 'it' : 'them') + ' to the groups that ' + (eps ? 'Entra Policy Suite fills' : 'Microsoft Entra fills') + '.';
+  }
   function grpSetMode(pkgId, to, done) {
     api('PUT', '/api/settings/' + (pkgId === 'CA' ? 'CA' : 'Intune') + '.GroupType', { value: to, reason: '' }).then(function (r) { afterAction(r, GRP_PKG[pkgId] + ' groups: ' + GRP_MODE[to][0], function (q) { done(q.Status === 'Done' ? '' : 'Not saved: ' + textOf(q.StatusText || q.Status)); }); }, function (e) { done(friendlyError(e)); });
   }
@@ -11464,34 +11548,74 @@ function schedPicker(current, job) {
     var stale = rows.some(function (r) { return r.stale; });   // 2.1.150: a count older than the last write is read again at once
     if (busy || !isRole('Admin') || !j.sync || j.sync.syncing || (now - at < 600000 && !stale) || now - (grpFresh[pkgId] || 0) < 600000) return;
     grpFresh[pkgId] = now;
-    var here = location.hash, again = function () { setTimeout(function () { if (location.hash === here && !document.querySelector('dialog[open]')) { TGT.at = 0; render(); } }, 15000); };
+    var here = location.hash, again = function () { setTimeout(function () { if (location.hash === here) { TGT.at = 0; renderQuiet(); } }, 15000); };
     var sync = function () { return api('POST', '/api/targeting/sync', { groupObjectId: '', reason: 'kept up to date by the Groups page' }); };
     (pkgId === 'CA' ? api('POST', '/api/groups/check', { more: rows.map(function (r) { return r.name; }), reason: 'kept up to date by the Groups page' }).then(sync, sync) : sync()).then(again, function () { /* a read that runs already, or the next one by itself */ });
   }
   // the missing groups of a package in one go; Conditional Access makes their administrative units first, in the same click
   // the names old -> new, then one button; the engine renames them in parts of 25, one after the other, also when the page is left
   function grpOrder(back) {
-    var dl = tgtDialog(back ? 'Put the earlier names back' : 'New names'), owner = isRole('SuperAdmin'); dl.body.appendChild(el('p', { class: 'smeta', text: 'Reading ...' }));
+    var dl = tgtDialog(back ? 'Put the earlier names back' : 'New names'), owner = isRole('SuperAdmin'); dl.body.appendChild(el('p', null, el('strong', { text: 'Nothing is changed. ' }), 'We are preparing the list of names for you.'));
     api('GET', '/api/targeting/names/order?back=' + (back ? '1' : '0')).then(function (x) {
       clear(dl.body); var rows = x.rows || [], n = rows.length, err = el('span', { class: 'c-danger' });
+      if (n) dl.body.appendChild(el('p', null, el('strong', { text: 'Nothing is changed yet.' })));
       dl.body.appendChild(el('p', { text: (back ? 'The groups get the names they had before. ' : 'The name says first who the group is for, then the policy. ') + 'The groups keep their members, and the policies still work, because a policy uses the group\'s id and not its name.' }));
       dl.body.appendChild(table(rows, [{ key: 'name', label: 'Name now', wrap: true }, { key: 'newName', label: 'New name', wrap: true }], { sort: 'name', dir: 1, empty: 'No group to rename.' }));
       if ((x.left || []).length) dl.body.appendChild(el('details', null, el('summary', { text: planPlural(x.left.length, 'group') + (x.left.length === 1 ? ' keeps its name' : ' keep their names') }), table(x.left, [{ key: 'name', label: 'Group', wrap: true }, { key: 'reason', label: 'Why', wrap: true }], { sort: 'name', dir: 1 })));
       var go = el('button', { type: 'button', text: 'Rename ' + planPlural(n, 'group') + (owner ? '' : ' (needs: the SuperAdmin role)'), disabled: !owner || !n, onclick: function () {
-        go.disabled = true; var parts = x.batches || [], i = 0, done = 0, ended = 0, bad = '';
-        var end = function (q) { ended++; if (q.Status === 'Done') done++; else bad = bad || textOf(q.StatusText); if (ended < parts.length) return; notice(bad ? 'Not every group was renamed: ' + bad : 'Done. ' + planPlural(n, 'group') + (n === 1 ? ' has its new name.' : ' have their new names.'), bad ? 'warn' : 'good'); TGT.at = 0; if (location.hash.indexOf('#targeting/groups') === 0) render(); };
-        var send = function () {   // every part is asked for at once; the engine takes them in order
-          if (i >= parts.length) { dl.close(); notice('Renaming ' + planPlural(n, 'group') + '. You can leave this page; it goes on by itself.'); return; }
-          var b = parts[i++]; api('POST', '/api/targeting/names/order', { groupObjectIds: b.ids, expected: b.expected, back: back, reason: '' }).then(function (r) { afterAction(r, 'Rename groups: part ' + i + ' of ' + parts.length, end); send(); }).catch(function (e) { err.textContent = friendlyError(e); go.disabled = false; });
-        };
-        send();
+        go.disabled = true; dl.close(); grpOrderRun(x.batches || [], n, back);
       } });
       dl.body.appendChild(el('div', { class: 'toolbar' }, go, el('button', { type: 'button', class: 'secondary', text: 'Close', onclick: dl.close }), err));
     }).catch(function (e) { clear(dl.body).appendChild(el('p', { class: 'c-danger', text: friendlyError(e) })); });
   }
+  // 2.1.159 (owner 2026-12-19, live: "2 of 5 applied. 3 refused ..." while the groups were renamed): the renaming of many groups is ONE line in the tray that counts
+  // the groups, and at the end ONE sentence: what is done, what is left and why, and Go on. Every part is asked for at once; the engine takes them in order
+  function grpOrderText(total, left, back, why, lag) {
+    var names = back ? 'earlier' : 'new', done = Math.max(0, total - left);
+    return (left ? fmtNum(done) + ' of ' + planPlural(total, 'group') + (total === 1 ? ' has its ' : ' have their ') + names + (total === 1 ? ' name. ' : ' names. ') + fmtNum(left) + (left === 1 ? ' is left' : ' are left') + (why ? ': ' + why.replace(/\.$/, '') : '') + '.'
+      : lag ? 'Microsoft accepted the ' + names + ' names of ' + planPlural(total, 'group') + '.' : 'Done. ' + planPlural(total, 'group') + (total === 1 ? ' has its ' + names + ' name.' : ' have their ' + names + ' names.')) + (lag ? ' Microsoft has not shown every new name yet. Entra Policy Suite looks again at the next check.' : '');
+  }
+  function grpOrderRun(parts, total, back) {
+    var key = 'names-' + Date.now(), open = [], why = '', lag = false, done = 0, now = 0;
+    var say = function () { bgSet(key, 'apply', { label: 'Renaming ' + fmtNum(Math.min(total, Math.max(1, done + now))) + ' of ' + fmtNum(total) + ' ...' }); };
+    var end = function () {
+      apiForget(); TGT.at = 0;
+      return api('GET', '/api/targeting/names/order?back=' + (back ? '1' : '0')).then(function (y) { return (y.rows || []).length; }, function () { return total - done; }).then(function (left) {
+        left = Math.min(total, left); var text = grpOrderText(total, left, back, why, lag);
+        bgSet(key, left ? 'fail' : 'done', { label: 'Rename ' + planPlural(total, 'group'), text: text });
+        if (left) noticeGo(text, function () { grpOrder(back); }); else { noticeClosed = false; notice(text); }
+        loadAttention(); if (location.hash.indexOf('#targeting/groups') === 0) render();
+      });
+    };
+    // asked every 3 seconds, every 15 when nothing moved for 5 minutes; after an hour without a step, or 20 asks without an answer, it says so and ends
+    var misses = 0, mark = '', movedAt = Date.now();
+    var lost = function () { var t = 'We do not know yet how far the renaming is. It goes on by itself. Open the groups again to see.'; bgSet(key, 'fail', { label: 'Rename ' + planPlural(total, 'group'), text: t }); noticeClosed = false; notice(t, 'warn'); };
+    var follow = function () {
+      if (!open.length) return end();
+      if (misses >= 20 || Date.now() - movedAt > 3600000) return lost();
+      return new Promise(function (ok) { setTimeout(ok, Date.now() - movedAt > 300000 ? 15000 : 3000); }).then(function () {
+        var x = open[0];   // in order: the first one not ended is the one worked on
+        return api('GET', '/api/requests/' + encodeURIComponent(x.id)).then(function (q) {
+          var st = textOf(q && q.Status), t = plainRefusal(textOf(q && q.StatusText)); if (/has not shown every new name yet/.test(t)) lag = true;
+          if (st === 'Done' && !/Stopped: /.test(t)) { done += x.n; now = 0; open.shift(); }
+          else if (/^(Done|Refused|Failed|Cancelled)$/.test(st)) { var m = /(\d+) of \d+ groups have their new names/.exec(t); done += m ? Number(m[1]) : 0; now = 0; why = why || ((/Stopped: (.*)$/.exec(t) || [])[1] || t); open.shift(); }
+          else { var p = /: (\d+) of \d+$/.exec(t); now = p ? Number(p[1]) : 0; }
+          misses = 0; var m1 = open.length + '|' + now + '|' + st; if (m1 !== mark) { mark = m1; movedAt = Date.now(); }
+          say();
+        }, function () { misses++; });
+      }).then(follow);
+    };
+    say(); notice('Renaming ' + planPlural(total, 'group') + '. Keep this page open until every part is sent.');
+    var i = 0, send = function () {
+      if (i >= parts.length) { notice('Renaming ' + planPlural(total, 'group') + '. You can leave this page now; it goes on by itself.'); return follow(); }
+      var b = parts[i++];
+      return api('POST', '/api/targeting/names/order', { groupObjectIds: b.ids, expected: b.expected, back: back, reason: '' }).then(function (r) { if (r && r.requestId) open.push({ id: r.requestId, n: b.ids.length }); else done += b.ids.length; return send(); }, function (e) { why = friendlyError(e).replace(/^Not done: /, ''); return follow(); });
+    };
+    return send();
+  }
   function grpCreateMissing(pkgId, mode, miss, after) {
     if (pkgId === 'CA') { grpDialog('create', { names: miss.map(function (r) { return r.name; }), definitions: miss.map(function (r) { return r.definitionId; }), groupType: mode }, 'Create ' + fmtNum(miss.length) + ' groups', after); return; }
-    withReason('Create ' + fmtNum(miss.length) + ' groups', 'Creates: ' + miss.map(function (r) { return r.name; }).join(', ') + '. No assignment uses them yet.', function (reason) {
+    withReason('Create ' + fmtNum(miss.length) + ' groups', 'Nothing is created until you confirm. Creates: ' + miss.map(function (r) { return r.name; }).join(', ') + '. No assignment uses them yet.', function (reason) {
       return api('POST', '/api/targeting/groups/prepare', { package: pkgId, groups: miss.map(function (r) { return { definitionId: r.definitionId, type: r.groupType, name: r.name }; }), reason: reason }); }, { tenant: true, onResult: function () { TGT.at = 0; if (after) after(); } });
   }
   // the policies (or Intune objects) that use a group of the other kind, as the switch takes them
@@ -11506,76 +11630,148 @@ function schedPicker(current, job) {
   }
   // the switch: a check of everything first, then one policy a person picks, then the rest, one at a time; the first one that fails stops it.
   // Nothing is kept here: what still has to move is read from the tenant, so a closed window or an update goes on where it was
+  // a notice with a way to go on
+  function noticeGo(text, fn) {
+    noticeClosed = false; notice(text, 'warn'); var nt = document.getElementById('noticeText'); if (!nt) return;
+    nt.appendChild(document.createTextNode(' ')); nt.appendChild(el('button', { type: 'button', class: 'secondary', text: 'Go on', onclick: function () { document.getElementById('noticeBar').hidden = true; fn(); } }));
+  }
+  function grpWaitText(n) { return fmtNum(n) + (n === 1 ? ' is' : ' are') + ' accepted by Intune but not shown yet. Entra Policy Suite looks again at the next check.'; }
+  // PURE. Why nobody can say who gets or loses a policy, in plain words
+  function grpScopeWhy(s) {
+    if (!s || s.readFailed) return 'the lists of members could not be read just now';
+    var m = /a member list is not stored for (.*?) \(over 5,000/.exec(textOf(s.why));
+    return m ? 'the list of members of ' + m[1] + ' is not stored here: it has more than 5,000 members, or it was not read yet' : 'no list of members of its groups is stored here yet';
+  }
+  // PURE. A move that stopped half way, from the engine's answer (Get-EpsTgtMoveStopText: its parts have a label) and the plan (each group's line is in both): why,
+  // and what is moved, accepted, prepared, not moved
+  function grpPartText(x, t) {
+    var at = t.indexOf('Stopped at '), acc = t.indexOf('Accepted, not shown yet: '), pre = t.indexOf('Prepared: '), g = { m: [], a: [], w: [], d: [], u: [], n: [] };
+    ((x.pl && x.pl.objects) || []).forEach(function (o) {
+      var note = textOf(o.note), p = note ? t.indexOf(note) : -1, way = textOf(o.before) + ' → ' + textOf(o.after);
+      if (note && t.indexOf('Accepted, but different: ' + note, at) >= 0) g.d.push(way); else if (note && t.indexOf('Not certain: ' + note, at) >= 0) g.u.push(way); else if (p < 0 || p > at) g.n.push(way); else if (pre >= 0 && p > pre) g.w.push(way); else if (acc >= 0 && p > acc) g.a.push(way); else g.m.push(way);
+    });
+    var why = t.substring(at + 11).replace(/\. (?:Accepted, but different: |Not certain: |Not moved: |Roll back in ).*$/, ''); ((x.pl && x.pl.objects) || []).forEach(function (o) { var n = textOf(o.note); if (n && why.indexOf(n + ': ') === 0) why = why.substring(n.length + 2); });
+    return plainRefusal(why).replace(/\.$/, '') + '.' + (g.m.length ? ' Moved: ' + g.m.join('; ') + '.' : '') + (g.a.length ? ' Accepted by Intune, not shown yet: ' + g.a.join('; ') + '.' : '') + (g.w.length ? ' Prepared, not moved yet: ' + g.w.join('; ') + '.' : '') + (g.d.length ? ' Accepted by Intune, but different: ' + g.d.join('; ') + '.' : '') + (g.u.length ? ' Not certain: ' + g.u.join('; ') + '.' : '') + (g.n.length ? ' Not moved: ' + g.n.join('; ') + '.' : '');
+  }
   function grpSwitch(pkgId, to, from) {
-    var dl = tgtDialog((to === from ? 'Finish the switch to ' : 'Switch to ') + GRP_MODE[to][0] + ': ' + GRP_PKG[pkgId]), host = el('div'), eps = to === 'EpsAssigned', noun = pkgId === 'CA' ? 'policy' : 'Intune object', nouns = pkgId === 'CA' ? 'policies' : 'Intune objects', moved = 0, all = 0;
+    // 2.1.159 (owner 2026-12-19: "people get worried with this type of messages. basically it prepares the switch"): the window prepares. While it only
+    // reads, its first line says that nothing is changed; only the buttons that change something say Move
+    var dl = tgtDialog('Prepare the switch to ' + GRP_MODE[to][0] + ' groups: ' + GRP_PKG[pkgId]), host = el('div'), eps = to === 'EpsAssigned', noun = pkgId === 'CA' ? 'policy' : 'Intune object', nouns = pkgId === 'CA' ? 'policies' : 'Intune objects', moved = 0, all = 0, last = [];
     dl.body.appendChild(host);
-    var say = function (text) { clear(host).appendChild(el('p', { class: 'smeta', role: 'status', text: text })); };
+    var shut = function () { return !dl.d.isConnected; };   // closed: nothing more is asked
+    var say = function (text) { clear(host).appendChild(el('p', { role: 'status', text: text })); };
+    // the window while it reads: the same first line from the first second to the last, the progress under it, and Close
+    var waits = {}, waitN = function () { return Object.keys(waits).length; };   // accepted by Intune, not shown yet: id -> name; not moved, not failed
+    var unsure = false;   // a move was sent and did not end as a clean refusal: stopped half way, failed, or no answer
+    var begun = function () { return moved > 0 || waitN() > 0 || unsure; };   // something is changed in this window, or may be
+    var pr = null;
+    var prep = function (text, i, n) {
+      if (!pr || !host.contains(pr.box)) {
+        pr = { text: el('p'), bar: el('progress', { class: 'grp-prep', 'aria-label': 'The list is being prepared' }) };
+        pr.box = el('div', null, el('p', { role: 'status' }, el('strong', { text: begun() ? 'We are preparing the rest of the list for you.' : 'Nothing is changed. We are preparing a list for you.' })), pr.text, pr.bar, el('p', { class: 'smeta', text: 'You can close this window at any time.' }), el('div', { class: 'toolbar' }, el('button', { type: 'button', class: 'secondary', text: 'Close', onclick: dl.close })));
+        clear(host).appendChild(pr.box);
+      }
+      pr.text.textContent = text; if (n) { pr.bar.setAttribute('max', String(n)); pr.bar.setAttribute('value', String(i)); }
+    };
     var stopAt = function (text) { host.appendChild(el('p', { class: 'c-danger', text: text })); host.appendChild(el('div', { class: 'toolbar' }, el('button', { type: 'button', text: 'Go on', onclick: check }), el('button', { type: 'button', class: 'secondary', text: 'Close', onclick: dl.close }))); };
-    var finish = function () { var end = function () { TGT.at = 0; dl.close(); notice(GRP_PKG[pkgId] + ': every ' + noun + ' uses the ' + GRP_MODE[to][0] + ' groups now. The other groups stay as they are, so you can switch back the same way.'); render(); }; if (to === from) end(); else grpSetMode(pkgId, to, function (bad) { if (bad) { clear(host); stopAt(bad); } else { from = to; end(); } }); };
+    // closed while policies are moved: the one being moved ends, nothing after it is started, who fills the groups is not saved, and the page says how far it came
+    var stopped = function (why) {
+      TGT.at = 0; var rest = all - moved - waitN();
+      noticeGo('Stopped' + (why ? ' at ' + why.replace(/\.$/, '') : '') + '. ' + fmtNum(moved) + ' of ' + fmtNum(all) + ' ' + nouns + (moved === 1 ? ' is' : ' are') + ' moved.' + (waitN() ? ' ' + grpWaitText(waitN()) : '') + (rest > 0 ? ' The others are as they were.' : to === from || waitN() ? '' : ' Who fills the groups is not saved yet.'), function () { grpSwitch(pkgId, to, from); });
+      render();
+    };
+    var finish = function () { if (shut()) { stopped(); return; } if (waitN()) { check(); return; } var end = function () { TGT.at = 0; dl.close(); notice(GRP_PKG[pkgId] + ': every ' + noun + ' uses the ' + GRP_MODE[to][0] + ' groups now. The other groups stay as they are, so you can switch back the same way.'); render(); }; if (to === from) end(); else grpSetMode(pkgId, to, function (bad) { if (bad) { if (shut()) { noticeClosed = false; notice(bad, 'warn'); return; } clear(host); stopAt(bad); } else { from = to; end(); } }); };
     // one at a time: send, wait for the answer, stop at the first that fails
     var send = function (list, done) {
-      var i = 0;
+      var i = 0; last = [];
       var next = function () {
+        if (shut()) { stopped(); return; }
         if (i >= list.length) { done(); return; }
-        var x = list[i]; say('Moving ' + fmtNum(i + 1) + ' of ' + fmtNum(list.length) + ': ' + x.name + ' ...');
+        var x = list[i]; say('Moving ' + noun + ' ' + fmtNum(i + 1) + ' of ' + fmtNum(list.length) + ': ' + x.name + '. You can close this window: this one is finished, and no other is started.');
         api('POST', eps ? '/api/targeting/move/migrate' : '/api/targeting/move/back', { groupObjectIds: x.ids, expected: x.pl.expected, policyId: x.id, targetKind: pkgId, grant: pkgId === 'Intune', packageSwitch: true, reason: '' }).then(function (r) {
-          afterAction(r, 'Switch ' + x.name, function (q) { if (q.Status === 'Done') { moved++; i++; next(); } else { clear(host); stopAt('Stopped at ' + x.name + ': ' + textOf(q.StatusText || q.Status) + ' ' + fmtNum(moved) + ' of ' + fmtNum(all) + ' moved; the others are as they were.'); } });
-        }, function (e) { clear(host); stopAt('Stopped at ' + x.name + ': ' + friendlyError(e) + ' ' + fmtNum(moved) + ' of ' + fmtNum(all) + ' moved; the others are as they were.'); });
+          afterAction(r, 'Switch ' + x.name, function (q) {
+            // a change that stopped half way comes back as done too: it is a stop, and says which groups of the object are moved, accepted and not moved
+            var half = q.Status === 'Done' && /\bStopped at /.test(textOf(q.StatusText)) ? grpPartText(x, textOf(q.StatusText)) : '';
+            if (half || q.Status !== 'Done' && q.Status !== 'Refused') unsure = true;
+            if (half) { if (shut()) stopped(x.name + ': ' + half); else { clear(host); stopAt('Stopped at ' + x.name + ': ' + half + ' ' + fmtNum(moved) + ' of ' + fmtNum(all) + ' moved' + (waitN() ? '. ' + grpWaitText(waitN()) : '; the others are as they were.')); } return; }
+            if (q.Status === 'Done') { i++; if (/has not shown it yet/.test(textOf(q.StatusText))) waits[x.id] = x.name; else { moved++; last.push(x.name); } next(); return; }
+            if (shut()) stopped(x.name + ': ' + plainRefusal(textOf(q.StatusText || q.Status))); else { clear(host); stopAt('Stopped at ' + x.name + ': ' + textOf(q.StatusText || q.Status) + ' ' + fmtNum(moved) + ' of ' + fmtNum(all) + ' moved; the others are as they were.'); } });
+        }, function (e) { if (!e || !e.status || e.status >= 500) unsure = true; if (shut()) { stopped(x.name + ': ' + friendlyError(e)); return; } clear(host); stopAt('Stopped at ' + x.name + ': ' + friendlyError(e) + ' ' + fmtNum(moved) + ' of ' + fmtNum(all) + ' moved; the others are as they were.'); });
       };
       next();
     };
-    var show = function (miss, res, total, first) {
+    var show = function (miss, res, total, first, apart) {
+      if (shut()) return;
       clear(host);
-      var apart = res.filter(function (x) { return /not adopted/.test(x.why || ''); }); res = res.filter(function (x) { return apart.indexOf(x) < 0; });
-      var go = res.filter(function (x) { return !x.why; }), no = res.filter(function (x) { return x.why; }), line = function (ok, text, extra) { return el('li', null, el('span', { class: ok === null ? 'smeta' : ok ? 'c-good' : 'c-danger', text: ok === null ? '- ' : ok ? '✓ ' : '✗ ' }), text, extra || null); };
+      apart = apart.concat(res.filter(function (x) { return /not adopted/.test(x.why || ''); })); res = res.filter(function (x) { return apart.indexOf(x) < 0; });
+      var go = res.filter(function (x) { return !x.why; }), wait = res.filter(function (x) { return waits[x.id]; }), no = res.filter(function (x) { return x.why && !waits[x.id]; }), line = function (ok, text, extra) { return el('li', null, el('span', { class: ok === null ? 'smeta' : ok ? 'c-good' : 'c-warning', text: ok === null ? '- ' : ok ? '✓ ' : '! ' }), text, extra || null); };
       all = Math.max(all, moved + res.length);
+      // who the move reaches no longer, from what the plans say: information, nothing is held by it
+      var fewer = go.filter(function (x) { var s = x.pl && x.pl.scope; return s && s.known && Number(s.measure === 'excluded' ? s.more : s.fewer) > 0; }).length;
+      if (!first) host.appendChild(el('p', { role: 'status' }, el('strong', { text: (begun() ? 'The rest is prepared. ' : 'Ready. Nothing is changed yet. ') + (!res.length ? 'No ' + noun + ' uses the groups yet.' : fmtNum(go.length) + ' ' + (go.length === 1 ? noun : nouns) + ' can move' + (no.length ? ', ' + fmtNum(no.length) + (no.length === 1 ? ' needs' : ' need') + ' a look first.' : '.')) })));
+      else host.appendChild(el('p', { role: 'status' }, el('strong', { text: (begun() ? '' : 'Nothing is changed. ') + 'The groups come first.' })));
+      if (fewer && !first) host.appendChild(el('p', { text: fmtNum(fewer) + ' ' + (fewer === 1 ? noun : nouns) + ' would reach fewer ' + (pkgId === 'CA' ? 'people' : 'people or devices') + ' - see the names below.' }));
+      // said, never a stop: for these nobody can say who gets or loses them
+      var dark = res.filter(function (x) { return x.pl && !waits[x.id] && (x.pl.scope ? !x.pl.scope.known : !x.why); }), darkWhy = dark.map(function (x) { return grpScopeWhy(x.pl.scope); });
+      if (dark.length && !first) host.appendChild(el('p', { class: 'grp-dark' }, el('strong', { text: 'For ' + fmtNum(dark.length) + ' ' + (dark.length === 1 ? noun : nouns) + ' we cannot say who gets or loses ' + (dark.length === 1 ? 'it' : 'them') + ', because ' + (darkWhy.every(function (t) { return t === darkWhy[0]; }) ? darkWhy[0] : 'the lists of members of their groups are not complete. The reason is at each ' + noun + ' below') + '.' })));
+      if (wait.length && !first) host.appendChild(el('p', { text: grpWaitText(wait.length) + ' Open this window again then.' }));
       host.appendChild(el('ul', { class: 'plan-lines grp-check' },
         line(!miss.length ? true : first ? false : null, miss.length ? (miss.length === 1 ? '1 group is' : fmtNum(miss.length) + ' groups are') + ' not created yet. ' : 'All ' + fmtNum(total) + ' ' + GRP_MODE[to][0] + ' groups exist.',
           miss.length ? el('button', { type: 'button', class: 'secondary', text: 'Create the missing groups', onclick: function () { grpCreateMissing(pkgId, to, miss, check); } }) : null),
-        first ? line(null, fmtNum(res.length) + ' ' + (res.length === 1 ? noun : nouns) + ' will be checked when the groups are there.') : line(!no.length, !res.length ? 'No ' + noun + ' uses the groups yet.' : no.length ? fmtNum(no.length) + ' of ' + fmtNum(res.length) + ' ' + nouns + ' cannot move yet.' : (res.length === 1 ? 'The ' + noun + ' can' : 'All ' + fmtNum(res.length) + ' ' + nouns + ' can') + ' move. The break-glass accounts stay excluded.')));
+        first ? line(null, fmtNum(res.length) + ' ' + (res.length === 1 ? noun : nouns) + ' will be looked at when the groups are there.') : res.length ? line(!no.length, no.length ? fmtNum(no.length) + ' of ' + fmtNum(res.length) + ' ' + nouns + ' cannot move yet.' : wait.length ? fmtNum(go.length) + ' ' + (go.length === 1 ? noun : nouns) + ' can move. The break-glass accounts stay excluded.' : (res.length === 1 ? 'The ' + noun + ' can' : 'All ' + fmtNum(res.length) + ' ' + nouns + ' can') + ' move. The break-glass accounts stay excluded.') : null));
       if (apart.length) host.appendChild(el('p', { class: 'smeta', text: fmtNum(apart.length) + (apart.length === 1 ? ' policy that Entra Policy Suite does not manage keeps its groups: ' : ' policies that Entra Policy Suite does not manage keep their groups: ') + apart.slice(0, 5).map(function (x) { return x.name; }).join(', ') + (apart.length > 5 ? ' and ' + fmtNum(apart.length - 5) + ' more' : '') + '.' }));
       if (res.length && !first) host.appendChild(table(res, [{ key: 'name', label: pkgId === 'CA' ? 'Policy' : 'Intune object', wrap: true }, { key: 'state', label: 'State', type: 'cat', hide: pkgId !== 'CA' },
         { key: 'swap', label: 'Groups', wrap: true, render: function (x) { return el('span', null, ((x.pl && x.pl.objects) || []).map(function (o) { return el('div', { text: textOf(o.before) + ' → ' + textOf(o.after) }); })); } },
-        { key: 'people', label: 'People (now / then)', hide: !res.some(function (x) { return x.pl && x.pl.scope && x.pl.scope.known; }), render: function (x) { var s = x.pl && x.pl.scope; return s && s.known ? fmtNum(s.before) + ' / ' + fmtNum(s.after) : 'not counted'; } },
-        { key: 'why', label: 'Check', wrap: true, render: function (x) { var s = x.pl && x.pl.scope; return el('div', null, x.why ? el('span', { class: 'c-danger', text: '✗ ' + x.why }) : el('span', { class: 'c-good', text: '✓ can move' }),
-          s && s.known && !s.same ? el('div', { class: 'smeta', text: [(s.moreNames || []).length ? 'gets it: ' + s.moreNames.slice(0, 10).join(', ') : '', (s.fewerNames || []).length ? 'loses it: ' + s.fewerNames.slice(0, 10).join(', ') : ''].filter(Boolean).join('; ') }) : null); } }], { sort: null }));
+        { key: 'people', label: (pkgId === 'CA' ? 'People' : 'People and devices') + ' (now / after)', render: function (x) { var s = x.pl && x.pl.scope; return s && s.known ? fmtNum(s.before) + ' / ' + fmtNum(s.after) : x.pl ? 'not known' : '-'; } },
+        { key: 'why', label: 'Check', wrap: true, render: function (x) { var s = x.pl && x.pl.scope; var ex = s && s.measure === 'excluded', nm = function (l, n) { l = l || []; return l.slice(0, 10).join(', ') + (Number(n) > 10 ? ' and ' + fmtNum(Number(n) - 10) + ' more' : ''); };
+          return el('div', null, waits[x.id] ? el('span', { text: 'Waiting: ' + x.why }) : x.why ? el('span', { class: 'c-warning', text: '! Needs a look: ' + x.why }) : el('span', { class: 'c-good', text: '✓ can move' }),
+          dark.indexOf(x) >= 0 ? el('div', { class: 'smeta', text: 'We cannot say who gets or loses it: ' + grpScopeWhy(s) + '.' }) : null,
+          s && s.known && !s.same ? el('div', { class: 'smeta', text: [(s.moreNames || []).length ? (ex ? 'would be left out: ' : 'would get it: ') + nm(s.moreNames, s.more) : '', (s.fewerNames || []).length ? (ex ? 'would no longer be left out: ' : 'would lose it: ') + nm(s.fewerNames, s.fewer) : ''].filter(Boolean).join('; ') }) : null); } }], { sort: null }));
       var bar = el('div', { class: 'toolbar' });
       if (first) { /* the groups first */ }
       else if (!res.length) bar.appendChild(el('button', { type: 'button', text: 'Use ' + GRP_MODE[to][0] + ' groups', onclick: function () { say('Saving ...'); finish(); } }));
       else if (go.length) {
-        if (!moved && go.length > 1) {
+        if (!begun() && go.length > 1) {
           var one = el('select', { 'aria-label': 'Try with one ' + noun }, go.map(function (x, i) { return el('option', { value: String(i), text: x.name + (x.state ? ' (' + x.state + ')' : '') }); }));
           bar.appendChild(el('span', { text: 'Try one first: ' })); bar.appendChild(one);
-          bar.appendChild(el('button', { type: 'button', text: 'Move this one', onclick: function () { send([go[Number(one.value)]], check); } }));
-        } else bar.appendChild(el('button', { type: 'button', text: moved ? 'Move the other ' + fmtNum(go.length) : 'Move it', onclick: function () { send(go, function () { if (no.length) check(); else finish(); }); } }));
+          bar.appendChild(el('button', { type: 'button', text: 'Move this ' + noun + ' now', onclick: function () { send([go[Number(one.value)]], check); } }));
+        } else bar.appendChild(el('button', { type: 'button', text: go.length === 1 ? 'Move this ' + noun + ' now' : 'Move the other ' + fmtNum(go.length) + ' ' + nouns + ' now', onclick: function () { send(go, function () { if (no.length) check(); else finish(); }); } }));
       }
       bar.appendChild(el('button', { type: 'button', class: 'secondary', text: 'Close', onclick: dl.close }));
-      if (moved) host.insertBefore(el('p', null, el('strong', { text: fmtNum(moved) + ' of ' + fmtNum(all) + ' ' + nouns + ' moved.' })), host.firstChild);
+      // after a move: what was done, and the way back
+      if (moved) host.insertBefore(el('div', { class: 'bar bar-info' }, el('strong', { text: 'Done: ' + (last.length === 1 ? last[0] + ' uses' : fmtNum(moved) + ' ' + nouns + ' use') + ' the ' + GRP_MODE[to][0] + ' groups now. ' }), fmtNum(moved) + ' of ' + fmtNum(all) + ' moved. To go back: ' + (pkgId === 'CA' ? 'Conditional Access > Policies, the menu of the policy, Roll back to the groups before.' : 'Intune > Assignments, the menu of the object, Roll back the last change.')), host.firstChild);
       if (res.length && !first) host.appendChild(el('p', { class: 'smeta', text: 'Each ' + noun + ' is backed up, moved and read back, one at a time. The groups you leave stay filled, so you can switch back the same way.' +
         (pkgId === 'Intune' ? ' Moving allows one change of each object in this list, once, for at most an hour; an object that changed since you opened this is left out.' : '') }));
       host.appendChild(bar);
     };
     var check = function () {
-      say('Checking the groups and their members ...');
+      prep('Reading the groups ...');
       Promise.all([api('GET', '/api/targeting/groups?' + qs({ package: pkgId, view: 'type', type: to })), grpUsers(pkgId, to)]).then(function (x) {
         var t = x[0].type || {}, rows = (t.rows || []).filter(function (r) { return r.part !== 'policy'; }), miss = rows.filter(function (r) { return r.state === 'missing'; }), items = x[1], gone = {}; (t.rows || []).forEach(function (r) { if (r.state === 'missing') gone[r.definitionId] = r; });
-        // the groups these policies need come first: without them there is nothing to check
+        // the groups these policies need come first: without them there is nothing to check. A policy Entra Policy Suite does not manage keeps its groups: named apart, not looked at, not in the numbers
+        if (shut()) return;
+        // what Intune had not shown yet and is not in the list any more is moved now
+        Object.keys(waits).forEach(function (id) { if (items.some(function (it) { return it.id === id; })) return; last.push(waits[id]); delete waits[id]; moved++; });
+        var own = {}; (t.usedOtherApart || []).forEach(function (id) { own[String(id).toLowerCase()] = 1; });
+        var apart = items.filter(function (it) { return own[it.id.toLowerCase()]; }); items = items.filter(function (it) { return !own[it.id.toLowerCase()]; });
         var need = {}; items.forEach(function (it) { it.use.forEach(function (l) { var d = gone[textOf(l.definitionId)]; if (d) need[d.definitionId] = d; }); });
         Object.keys(need).forEach(function (k) { if (miss.indexOf(need[k]) < 0) miss.push(need[k]); });
-        if (Object.keys(need).length) { show(miss, items, rows.length + miss.filter(function (r) { return r.part === 'policy'; }).length, true); return; }
+        if (Object.keys(need).length) { show(miss, items, rows.length + miss.filter(function (r) { return r.part === 'policy'; }).length, true, apart); return; }
         // the groups of the package in the way the switch goes: a policy's group is found by what it is for
         var target = {}; (t.rows || []).forEach(function (r) { if (r.state !== 'missing' && r.objectId) target[r.definitionId] = String(r.objectId).toLowerCase(); });
         return Promise.resolve().then(function () {
           var res = items.map(function (it) { var ids = it.use.map(function (l) { return eps ? String(l.objectId || l.groupObjectId).toLowerCase() : target[textOf(l.definitionId)] || String(l.twinObjectId || '').toLowerCase(); }).filter(Boolean); return Object.assign({}, it, { ids: ids.length ? ids : null, why: ids.length ? '' : 'its group has no counterpart in the package', pl: null }); }), todo = res.filter(function (r) { return r.ids; }), i = 0;
           var next = function () {
-            if (i >= todo.length) return Promise.resolve();
-            var r = todo[i++]; say('Checking each ' + noun + ': ' + fmtNum(i) + ' of ' + fmtNum(todo.length) + ' ...');
-            return api('GET', '/api/targeting/plan?' + qs({ action: eps ? 'migrate' : 'moveback', groupObjectIds: r.ids.join(','), policyId: r.id, targetKind: pkgId, packageSwitch: '1' })).then(function (pl) {
-              r.pl = pl; var bad = (pl.checks || []).filter(function (c) { return /^fail$/i.test(textOf(c.state || c.State)); }); if (!pl.ok || bad.length) r.why = textOf(pl.reason || (bad[0] && (bad[0].text || bad[0].Text)) || 'the check does not allow it'); }, function (e) { r.why = friendlyError(e); }).then(next);
+            if (shut() || i >= todo.length) return Promise.resolve();
+            // up to ten in one request: what they read alike is read once. The address stays under 4,000 characters (a server takes 8,000)
+            var part = [], len = 0; while (i < todo.length && part.length < 10) { var add = encodeURIComponent(todo[i].id + ':' + todo[i].ids.join(',') + ';').length; if (part.length && len + add > 3700) break; len += add; part.push(todo[i++]); } prep('Looking at ' + noun + ' ' + fmtNum(i) + ' of ' + fmtNum(todo.length), i - part.length, todo.length);
+            return api('GET', '/api/targeting/plan?' + qs({ action: eps ? 'migrate' : 'moveback', targetKind: pkgId, packageSwitch: '1', plans: part.map(function (r) { return r.id + ':' + r.ids.join(','); }).join(';') })).then(function (a) {
+              part.forEach(function (r) { var pl = (a.plans || {})[String(r.id).toLowerCase()] || { ok: false, reason: textOf(a.reason) };
+                r.pl = pl; var bad = (pl.checks || []).filter(function (c) { return /^fail$/i.test(textOf(c.state || c.State)); }); if (!pl.ok || bad.length) r.why = textOf(pl.reason || (bad[0] && (bad[0].text || bad[0].Text)) || 'the check does not allow it'); }); }, function (e) { part.forEach(function (r) { r.why = friendlyError(e); }); }).then(function () { part.forEach(function (r) { if (waits[r.id]) r.why = 'Intune accepted the change but has not shown it yet. Entra Policy Suite looks again at the next check.'; }); return next(); });
           };
-          return next().then(function () { show(miss, res, rows.length); });
+          return next().then(function () { show(miss, res, rows.length, false, apart); });
         });
-      }).catch(function (e) { clear(host); stopAt(friendlyError(e)); });
+      }).catch(function (e) { if (shut()) return; clear(host); host.appendChild(el('p', null, el('strong', { text: (begun() ? '' : 'Nothing is changed. ') + 'The list could not be prepared.' }))); stopAt(friendlyError(e)); });
     };
     check();
   }
@@ -12062,7 +12258,7 @@ function schedPicker(current, job) {
           var on = el('select', { 'aria-label': jobName(r.Job) + ' on or off' }, el('option', { value: 'true', text: 'On' }), el('option', { value: 'false', text: 'Off' })); on.value = r.Enabled ? 'true' : 'false';
           return el('span', { class: 'schedpick' }, sp.node, ' ', on, ' ', el('button', { type: 'button', class: 'secondary', text: 'Save', onclick: function () {
             var s = sp.read(), en = on.value === 'true';
-            withReason(jobName(r.Job) + ': ' + schedText(s) + (en ? '' : ' (off)'), en ? 'The job starts on the new schedule.' : 'The schedule no longer starts it; Run now still works.', function (reason) {
+            withReason(jobName(r.Job) + ': ' + schedText(s) + (en ? '' : ' (off)'), en ? 'The job starts on the new schedule.' : 'The schedule no longer starts it; Run now still works.' + (r.SecurityNoteOff ? ' ' + textOf(r.SecurityNoteOff) : ''), function (reason) {
               return api('PUT', '/api/jobs/' + r.Job + '/schedule', { schedule: s, enabled: en, reason: reason }); },
               // SCHEDULE-SAVE-1: the PUT is a signed Config request (202); once the engine applied it the schedule is READ BACK
               // from the store and the row redrawn with the new value - or the bar says what the store holds instead
@@ -12176,7 +12372,7 @@ function schedPicker(current, job) {
         var nextCell = function (r) { return r.NextRunLocal ? el('span', { title: nextRunTip(r, tz), text: r.NextRunLocal }) : (r.Enabled ? (r.Progress && r.FinishBased ? 'after it finishes' : '') : 'off'); };   // 2.1.138 S-7: Next run says "off"; 2.1.147: "When needed" stands once, under Schedule
         // 2.1.147: a job whose feature is switched off is not in use - it says where to switch it on; one that runs or waits is always listed
         var offOf = function (r) {
-          if (!feats || r.Progress || r.PendingRequest) return null;
+          if (!feats || r.Progress || r.PendingRequest || r.SecurityNoteOff) return null;   // 2.1.159: the update job still installs security updates with its switch off - never 'Not in use'
           var x = feats.rows[r.Job + '.Enabled']; if (!x || String(x.isSet ? x.value : x.default) === 'true') return null;
           return { key: x.key, group: x.group, label: feats.groups[x.group] || x.label };
         };
@@ -12187,6 +12383,7 @@ function schedPicker(current, job) {
           var cells = off ? [el('span', { class: 'schedcell' }, el('span', { class: 'sched-text', text: 'Switched off' }), el('a', { href: '#settings/' + off.key, title: 'Settings > ' + off.label, text: 'Switch on...' })), '', lastCell(r, more), null]
             : [schedCell(r, more), nextCell(r), lastCell(r, more), runCell(r, more)];
           tr = el('tr', { class: 'jobs-row', 'data-job': r.Job }, el('td', null, el('div', { class: 'jobs-name', text: jobName(r.Job) }), JOB_WHAT[r.Job] ? el('div', { class: 'jobs-what', title: JOB_WHAT[r.Job], text: JOB_WHAT[r.Job] }) : null), cells.map(function (c, i) { return el('td', { class: i === 2 ? 'jobs-lastcell' : null }, c); }));
+          if (r.SecurityNote) more.add(el('span', { class: 'smeta', text: textOf(r.SecurityNote) }));   // 2.1.159: what an off switch means for security updates
           tb.appendChild(tr); tb.appendChild(under); sync();
         };
         p.appendChild(el('p', { class: 'smeta', text: (tzFmt ? 'Schedules, next runs and last runs' : 'Schedules and next runs') + ' are in ' + tz + ' time (Settings > General).' }));
@@ -12226,13 +12423,15 @@ function schedPicker(current, job) {
         var refreshSoon = function () { if (p._jobsTimer) return; p._jobsTimer = setTimeout(function () {
           if (current().id === 'jobs' && document.body.contains(p)) {
             p._jobsTimer = null;
-            if (document.visibilityState === 'visible' && !p.querySelector('.schedcell button.link[hidden]') && !Array.prototype.some.call(p.querySelectorAll('select.jobs-who'), function (s) { return s.value; }) && !(document.activeElement && p.contains(document.activeElement) && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName))) render(); else refreshSoon();
+            if (document.visibilityState === 'visible' && !p.querySelector('.schedcell button.link[hidden]') && !Array.prototype.some.call(p.querySelectorAll('select.jobs-who'), function (s) { return s.value; }) && !(document.activeElement && p.contains(document.activeElement) && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName))) renderQuiet(); else refreshSoon();
           }
         }, 15000); };
         if (rows.some(function (r) { return r.Progress || r.PendingRequest; })) refreshSoon();
         // 2.1.147: a start the app accepted shows on its row at once; the result comes when the request ends (followUp draws the page)
+        // (2.1.159: while this page is prepared beside the one shown, a start is marked on both)
+        var startedBefore = p._refresh ? jobsStarted : null;
         jobsStarted = function (job) {
-          if (!document.body.contains(p)) { jobsStarted = null; return; }
+          if (document.body.contains(p)) startedBefore = null; else if (startedBefore) startedBefore(job); else { jobsStarted = null; return; }
           var c = p.querySelector('.jobs-row[data-job="' + job + '"] .jobs-lastcell');
           if (c) clear(c).appendChild(el('span', { class: 'st-Running', text: 'Started, waiting' }));
           refreshSoon();
@@ -12413,7 +12612,7 @@ function schedPicker(current, job) {
         if (area !== ALL_AREAS) store.set('eps.settings.area', area);
         showArea();
         // #settings/<setting key>: go to that setting's card in its area
-        if (keyRow) { var tgt = document.getElementById('s-' + String(keyRow.key).replace(/[^A-Za-z0-9]/g, '-')); if (tgt) setTimeout(function () { tgt.scrollIntoView({ block: 'start' }); }, 0); }
+        if (keyRow) { var tgt = p._refresh ? null : document.getElementById('s-' + String(keyRow.key).replace(/[^A-Za-z0-9]/g, '-')); if (tgt) setTimeout(function () { tgt.scrollIntoView({ block: 'start' }); }, 0); }
       });
     } },
     { id: 'access', label: 'People & roles', role: 'Admin', draw: function (p, arg) {
@@ -12837,7 +13036,7 @@ function schedPicker(current, job) {
     return api('POST', '/api/authreg/tap/sealed', { requestId: handle }).then(function (j) {
       var rows = (j && j.rows) || [], miss = arTapCountWarning(rows.length, made, where);
       if (miss) node.appendChild(el('div', { class: 'bar bar-warn', role: 'alert', text: miss }));
-      if (!rows.length) { node.appendChild(el('p', { class: 'c-warn', text: 'No pass to open: they were read already, or more than 30 minutes passed. Make new ones.' })); return 0; }
+      if (!rows.length) { node.appendChild(el('p', { class: 'c-warn', text: 'No pass to open: they were read already, or more than 30 minutes passed. ' + AR_PASS_STAYS + ' Then prepare a new change.' })); return 0; }
       var dec = function (r) {
         var b = atob(r.ciphertext), a = new Uint8Array(b.length); for (var i = 0; i < b.length; i++) a[i] = b.charCodeAt(i);
         return crypto.subtle.decrypt({ name: 'RSA-OAEP' }, keyPair.privateKey, a).then(function (pt) { var o = JSON.parse(new TextDecoder().decode(pt)); return { user: o.u || r.user, pass: o.p, expiresUtc: r.expiresUtc || '' }; });
@@ -13268,6 +13467,8 @@ function schedPicker(current, job) {
     var slot = el('div', { class: 'off-bar-slot' }); main.appendChild(slot);
     if (!areas.length || !isRole('Reader')) return slot;
     offLoad().then(function (j) {
+      if (!(j && j.pending)) slot._answered = true;
+      clear(slot);   // REFRESH-IN-PLACE-1: the lines of the page before stay until this answer
       // 2.1.101 review: not prepared yet (just after an update) = say so, never an empty look that reads as "nothing is off"
       // 2.1.135 S-8 (simplify walk TOP 12): nothing while the list is being prepared - a page never shows a line about the list itself
       if (j && j.pending) return;
@@ -13294,21 +13495,129 @@ function schedPicker(current, job) {
     return slot;
   }
   var jobsFold = {};   // 2.1.147: the folds a person opened on the Jobs page (kept while the page reads itself again)
+  // ---- REFRESH-IN-PLACE-1 (2.1.159, owner 2026-12-19, live: "groups are not showing" - the list came, the page read itself again and was empty for
+  // 25-46 s): a page that is shown never vanishes because it is read again. render() on the page already shown prepares the new one BESIDE it and puts
+  // it in its place when every answer is there; a read that fails leaves the page shown, with one quiet line. One read of a page at a time; what is
+  // asked meanwhile is read once more afterwards; an answer for a page that was left, or older than another read, is never shown; never under an open window
+  var SHOWN = null;   // the page that stands: { key (its address), pg, main, at }
+  var DRAW = null;    // the one load under way: { key, pg, first, again, asked, waits }
+  var quietNow = false, refreshTimer = null, refreshFails = 0, dlgWait = null;
+  var OWN_STATE = /^(rules|start|setup)$/;   // these pages keep their open fields outside the page (GRID, WIZ): drawn from empty as before
+  function pageKey() { return location.hash || '#overview'; }
+  // a refresh nobody clicked: it never takes away what a person is doing on the page
+  function renderQuiet() { quietNow = true; try { return render(); } finally { quietNow = false; } }
+  // from empty (Try again): nothing of the earlier tries is waited for
+  function renderNew() { var L = LOAD; if (L) apiStop(Object.keys(L.pending).map(function (k) { return L.pending[k].replace(/^GET /, ''); })); SHOWN = null; drawDrop(); apiForget(); return render(); }
+  function drawDrop() { var d = DRAW; DRAW = null; if (d) d.waits.forEach(function (f) { f(); }); }
+  function refreshIn(ms) { clearTimeout(refreshTimer); var k = pageKey(); refreshTimer = setTimeout(function () { refreshTimer = null; if (pageKey() === k) renderQuiet(); }, ms); }
+  // an open window is never changed underneath: the refresh waits until it is closed
+  function refreshLater(quiet) {
+    var k = pageKey(); if (dlgWait) { dlgWait.quiet = dlgWait.quiet && quiet; return; }
+    var w = dlgWait = { quiet: quiet };
+    w.timer = setInterval(function () { if (document.querySelector('dialog[open]')) return; clearInterval(w.timer); dlgWait = null; if (pageKey() !== k) return; if (w.quiet) renderQuiet(); else render(); }, 500);
+  }
+  function filterField(t) { return t.type === 'search' || !!(t.closest && t.closest('.tbl-filters, details.msel, tr.filters')); }
+  // a page is being filled in while a field differs from the value it had first, or rows are ticked; a field that was touched and put back is not
+  function fieldVal(f) { return f.type === 'checkbox' || f.type === 'radio' ? !!f.checked : f.value; }
+  function fieldsOf(main) { return Array.prototype.filter.call(main.querySelectorAll('input, select, textarea'), function (f) { return !filterField(f) && !f.closest('.selcol'); }); }
+  function fieldsFirst(main) { fieldsOf(main).forEach(function (f) { if (f._first === undefined) f._first = fieldVal(f); }); }
+  function fieldsOpen(main) { return fieldsOf(main).filter(function (f) { return f._first !== undefined && fieldVal(f) !== f._first; }); }
+  function pageOpen(main) { return !!main.querySelector('td.selcol input[type=checkbox]:checked') || fieldsOpen(main).length > 0; }
+  // a list choice or a tick a person made and did not send: not from the click that asked for this refresh (t0), nor from before the last change or button
+  function choiceOpen(main, t0) { return fieldsOpen(main).some(function (f) { return (f.tagName === 'SELECT' || /^(checkbox|radio)$/.test(f.type)) && f._at > (main._acted || 0) && f._at < t0 - 50; }); }
+  function offerNewer(main) {
+    main._newer = true;
+    refreshLine(main, 'There is something newer to show.', el('button', { type: 'button', class: 'link', text: 'Show it', onclick: function () { main._newer = false; main._touched = 0; main._acted = Date.now(); render(); } }));
+  }
+  // what a person does on a page, seen before the field's own handler: a handler that draws the page again is never newer than its own click
+  function pageWatch(main) {
+    ['pointerdown', 'keydown', 'focusin'].forEach(function (n) { main.addEventListener(n, function () { fieldsFirst(main); }, true); });
+    main.addEventListener('click', function (ev) { if (ev.target && ev.target.closest && ev.target.closest('button')) main._acted = Date.now(); }, true);
+    var touched = function (ev) {
+      if (filterField(ev.target)) return; ev.target._at = main._touched = Date.now();
+      if (main._newer) setTimeout(function () { if (main._newer && SHOWN && SHOWN.main === main && !pageOpen(main)) { main._newer = false; renderQuiet(); } }, 0);
+    };
+    main.addEventListener('input', touched, true); main.addEventListener('change', touched, true);
+  }
+  // every request the new page made is answered (a list that fills itself after the page is drawn), 20 s at most
+  function drawSettled(L) {
+    var t0 = Date.now(), open = function () { return Object.keys(L.pending).length > 0 && Date.now() - t0 < 20000; };
+    return new Promise(function (ok) { var look = function () { if (open()) { setTimeout(look, 50); return; } setTimeout(function () { if (open()) look(); else ok(); }, 0); }; look(); });
+  }
+  // the name of a field, button or fold on the page, the same before and after a refresh: what it says without its numbers, the row it is in, and its place among the same
+  function nodeKeys(root, sel) {
+    var seen = {}, out = [];
+    Array.prototype.forEach.call(root.querySelectorAll(sel), function (n) {
+      var tr = n.closest('tbody tr'), cell = tr ? Array.prototype.filter.call(tr.children, function (x) { return !x.classList.contains('selcol'); })[0] : null;
+      var t = n.getAttribute('aria-label') || n.getAttribute('name') || (n.tagName === 'DETAILS' ? (n.querySelector('summary') || n).textContent : n.textContent) || n.id || '';
+      var k = [n.tagName, n.type || '', n.type === 'radio' ? n.value : '', t.replace(/[\d.,\s]+/g, ' ').substring(0, 80), cell ? cell.textContent.substring(0, 80) : ''].join('|');
+      seen[k] = (seen[k] || 0) + 1; out.push([k + '|' + seen[k], n]);
+    });
+    return out;
+  }
+  // the search, the filters, the order and the page of every list go over (also the plain search boxes of a page); only what differs is set
+  function keepFilters(from, to) {
+    var hosts = function (root) { var seen = {}, m = {}; Array.prototype.forEach.call(root.querySelectorAll('.tbl-host'), function (h) { if (!h._keep) return; var k = h._keep.id; seen[k] = (seen[k] || 0) + 1; m[k + '|' + seen[k]] = h._keep; }); return m; };
+    var a = hosts(from), b = hosts(to);
+    Object.keys(b).forEach(function (k) { if (a[k]) { var v = a[k].get(); if (v !== b[k].get()) b[k].set(v); } });
+    var boxes = function (root) { return nodeKeys(root, 'input[type=search]').filter(function (x) { return !x[1].closest('.tbl-host'); }); };
+    var old = {}; boxes(from).forEach(function (x) { old[x[0]] = x[1].value; });
+    boxes(to).forEach(function (x) { if (old[x[0]] && x[1].value !== old[x[0]]) { x[1].value = old[x[0]]; x[1].dispatchEvent(new Event('input', { bubbles: true })); } });
+  }
+  var FOCUSABLE = 'a, button, input, select, textarea, summary, [tabindex]';
+  // the new page takes the place of the one shown: folds, scroll positions and the focus stay where they were
+  function swapPage(from, main) {
+    var old = from.main, page = old.parentNode, act = document.activeElement, scr = document.scrollingElement || document.documentElement;
+    keepFilters(old, main);
+    // text typed and not sent yet goes over, where the page still has the value the person started from
+    fieldsFirst(main);
+    var typed = {}; nodeKeys(old, 'input, textarea').forEach(function (x) { var f = x[1]; if (f._first !== undefined && f._at > (old._acted || 0) && !/^(checkbox|radio|search|file)$/.test(f.type) && f.value !== f._first && !filterField(f)) typed[x[0]] = f; });
+    nodeKeys(main, 'input, textarea').forEach(function (x) { var f = typed[x[0]], n = x[1]; if (f && n.value === f._first) { n.value = f.value; n.dispatchEvent(new Event('input', { bubbles: true })); } });
+    var folds = {}; nodeKeys(old, 'details').forEach(function (x) { folds[x[0]] = x[1].open; });
+    nodeKeys(main, 'details').forEach(function (x) { if (Object.prototype.hasOwnProperty.call(folds, x[0]) && x[1].open !== folds[x[0]]) x[1].open = folds[x[0]]; });
+    var fkey = act && old.contains(act) ? (nodeKeys(old, FOCUSABLE).filter(function (x) { return x[1] === act; })[0] || [''])[0] : null, at = null;
+    try { if (fkey) at = [act.selectionStart, act.selectionEnd]; } catch (e) { /* not a text field */ }
+    var top = scr.scrollTop, left = scr.scrollLeft, wraps = Array.prototype.map.call(old.querySelectorAll('.twrap'), function (w) { return [w.scrollTop, w.scrollLeft]; });
+    var sa = old.querySelector('.off-bar-slot'), sb = main.querySelector('.off-bar-slot'); if (sa && sb && !sb._answered && !sb.firstChild) while (sa.firstChild) sb.appendChild(sa.firstChild);
+    page.replaceChild(main, old); bgPaint();
+    Array.prototype.forEach.call(main.querySelectorAll('.twrap'), function (w, i) { if (wraps[i]) { w.scrollTop = wraps[i][0]; w.scrollLeft = wraps[i][1]; } });
+    if (fkey !== null) {
+      var to = fkey ? (nodeKeys(main, FOCUSABLE).filter(function (x) { return x[0] === fkey; })[0] || [])[1] : null;
+      (to || page).focus({ preventScroll: true });
+      if (to && at && at[0] !== null && at[0] !== undefined) { try { to.setSelectionRange(at[0], at[1]); } catch (e) { /* not a text field */ } }
+    }
+    scr.scrollTop = top; scr.scrollLeft = left;
+  }
+  // the one quiet line over a page that stays as it was
+  function refreshLine(main, text, btn) {
+    var old = main.querySelector('.refresh-line'); if (old) old.parentNode.removeChild(old);
+    if (!text) return;
+    var h = main.firstChild && main.firstChild.tagName === 'H2' ? main.firstChild.nextSibling : main.firstChild;
+    main.insertBefore(el('p', { class: 'smeta refresh-line', role: 'status' }, text, btn ? ' ' : null, btn || null), h);
+  }
   function render() {
+    var quiet = quietNow, page = document.getElementById('page');
     // MENU-4: an old address is replaced by its new one (no second history entry)
     var raw = (location.hash || '#overview').substring(1), nh = newHash(raw);
     if (nh) { history.replaceState(null, '', '#' + nh); }
+    var c = current(), pg = PAGES.filter(function (x) { return x.id === c.id; })[0] || PAGES[0], key = pageKey();
+    var keep = SHOWN && SHOWN.key === key && SHOWN.pg === pg && page.contains(SHOWN.main) && !OWN_STATE.test(pg.id) && !SHOWN.main.querySelector('.wiz-card') ? SHOWN : null;
+    if (keep && quiet && pageOpen(keep.main)) { offerNewer(keep.main); return Promise.resolve(); }
+    if (keep && document.querySelector('dialog[open]')) { refreshLater(quiet); return Promise.resolve(); }
+    if (DRAW && DRAW.key === key && DRAW.pg === pg && !OWN_STATE.test(pg.id)) { var d0 = DRAW; d0.again = true; d0.asked = d0.asked || !quiet; return new Promise(function (ok) { d0.waits.push(ok); }); }
+    clearTimeout(refreshTimer); refreshTimer = null;
     drawTabs(); paintAttention(); loadAttention(); paintSetup(); loadSetup();
-    var c = current(), pg = PAGES.filter(function (x) { return x.id === c.id; })[0] || PAGES[0];
     // ADMIN-WALK Pro (2026-11-06): each render draws into its OWN container. A draw still loading from an earlier render
     // (on a Pro install every pro/*.js addPage renders again) then lands in a box no longer on the page - it appended
     // into the shared #page before and the License page came out twice.
-    var main = el('div'); clear(document.getElementById('page')).appendChild(main);
+    var main = el('div'); main._refresh = !!keep; drawDrop();
+    pageWatch(main);
+    if (!isRole(pg.role) || !keep) { SHOWN = null; keep = null; clear(page).appendChild(main); }
     bgPaint();   // 2.1.147: the tray goes with a page that kept a place for it (#bgDock) - back to the corner
     if (!isRole(pg.role)) { main.appendChild(el('div', { class: 'empty', text: 'This page needs the ' + pg.role + ' role.' })); return; }
     // D-1: a page of an area (CA / Intune) needs the page's role IN that area (the server refuses every call the same way)
     var pgArea = pg.area ? (typeof pg.area === 'function' ? pg.area(c.arg) : pg.area) : null;
-    if (pgArea && navRolesLoaded && !isAreaRole(pgArea, 'Reader')) { main.appendChild(el('div', { class: 'empty', text: 'You are not named in the ' + (pgArea === 'CA' ? 'Conditional Access' : pgArea) + ' package. A SuperAdmin names the people of a package (Administration > People & roles).' })); return; }
+    if (pgArea && navRolesLoaded && !isAreaRole(pgArea, 'Reader')) { SHOWN = null; clear(page).appendChild(main); main.appendChild(el('div', { class: 'empty', text: 'You are not named in the ' + (pgArea === 'CA' ? 'Conditional Access' : pgArea) + ' package. A SuperAdmin names the people of a package (Administration > People & roles).' })); return; }
     // D-2: the page title is the menu label (a page with parts names the item, its tabs name the part)
     var ttl = pg.title ? pg.title(c.arg) : (navLabelOf(pg.id) || pg.label);
     if (ttl) main.appendChild(el('h2', { text: ttl }));
@@ -13317,12 +13626,41 @@ function schedPicker(current, job) {
     offBar(main, offAreasOf(pg, c));
     // 2.1.119 BRAND-2.13 pt 2: the further pages of this tab as buttons (outside every view's own drawing)
     navMoreRow(main, c);
-    // LOADING-NOTE-1 / GETSTARTED-EMPTY-1 (2.1.99): "Loading ..." from the first request until the page is drawn, the slow
-    // request named past LOAD_SLOW_S, a failure named with its request and reason (loadBegin / loadEnd, above api())
+    // LOADING-NOTE-1 / GETSTARTED-EMPTY-1 (2.1.99): "Loading ..." from the first request until the page is drawn, what is slow
+    // and what failed in plain words, with Try again (loadBegin / loadEnd, above api())
     var ld = loadBegin(main, ttl || pg.label);
+    var mine = DRAW = { key: key, pg: pg, again: false, asked: false, waits: [] }, t0 = Infinity; setTimeout(function () { t0 = Date.now(); }, 0);   // (the click that asked for this is over then)
     var drawn; try { drawn = Promise.resolve(pg.draw(main, c.arg)); } catch (x) { drawn = Promise.reject(x); }
-    drawn.then(function () { loadEnd(ld); }, function (e) { loadEnd(ld, e); });
-    return drawn.catch(function () { });   // 2.1.135 BG-PROGRESS-1: the tray's "Checking" ends when the page is drawn again
+    // asked again meanwhile: read once more now that this read is over
+    var after = function () { if (!mine.again) return; var p = mine.asked ? render() : renderQuiet(); Promise.resolve(p).then(function () { mine.waits.forEach(function (f) { f(); }); }); };
+    if (!keep) {
+      drawn.then(function () { loadEnd(ld); }, function (e) { loadEnd(ld, e); });
+      var first = function (ok) { if (DRAW !== mine) return; DRAW = null; if (ok) { fieldsFirst(main); SHOWN = { key: key, pg: pg, main: main, at: Date.now() }; refreshFails = 0; } after(); };
+      return drawn.then(function () { first(true); }, function () { first(false); });   // 2.1.135 BG-PROGRESS-1: the tray's "Checking" ends when the page is drawn again
+    }
+    // a refresh a person asked for says so when it takes longer than a second
+    var h2 = keep.main.firstChild, say = quiet || !h2 || h2.tagName !== 'H2' ? null : el('span', { class: 'smeta refresh-note', 'aria-hidden': 'true', text: ' Refreshing ...' });
+    var sayT = setTimeout(function () { if (say) h2.appendChild(say); }, 1000);
+    return drawn.then(function () { return drawSettled(ld); }).then(function () { keepFilters(keep.main, main); return drawSettled(ld); })
+      .then(function () { loadEnd(ld); return !ld.listFailed; }, function (e) { ld.err = e; loadEnd(ld, e); return false; }).then(function (ok) {
+        clearTimeout(sayT); if (say && say.parentNode) say.parentNode.removeChild(say);
+        if (DRAW !== mine) return;   // another page was opened, or the page was read again from empty
+        DRAW = null;
+        if (SHOWN !== keep || pageKey() !== key || !page.contains(keep.main)) return;
+        if (!ok) {
+          var er = ld.err || (ld.listFailed && ld.listFailed !== true ? ld.listFailed : ld.failed && ld.failed.err);
+          // no access any more, or not there any more, said by the app itself (not by the platform in front of it): what was shown is not shown on
+          if (er && er.own && (er.status === 403 || er.status === 404)) { SHOWN = null; page.replaceChild(main, keep.main); after(); return; }
+          var tries = ++refreshFails <= 10;
+          refreshLine(keep.main, 'Could not refresh just now. ' + (er ? loadWhy(er) + ' ' : '') + 'You see ' + (keep.main._what || 'this page') + ' as of ' + fmtTime(new Date(keep.at).toISOString()) + '.' + (tries ? '' : ' This page does not try again by itself any more.') + loadRef(er),
+            el('button', { type: 'button', class: 'secondary load-again', text: 'Try again', onclick: function () { refreshFails = 0; render(); } }));
+          if (tries && !mine.again) refreshIn(30000);
+        }
+        else if (document.querySelector('dialog[open]')) { refreshLater(quiet); return; }
+        else if ((pageOpen(keep.main) && (quiet || (keep.main._touched || 0) > t0)) || choiceOpen(keep.main, t0)) offerNewer(keep.main);   // somebody is filling in something here: it stays
+        else { swapPage(keep, main); fieldsFirst(main); SHOWN = { key: key, pg: pg, main: main, at: Date.now() }; refreshFails = 0; }
+        after();
+      });
   }
   // ---- version (BRAND-2.11) --------------------------------------------------------------------------------------
   // 2.1.125 UPDATE-NOTICE-1 v3 (framework 2026-12-13): the bar also says WHAT kind of update ran, chosen by what changed against
@@ -13471,7 +13809,10 @@ function schedPicker(current, job) {
       navRolesCached();   // D-6: the last known roles first (this tab), so the menu does not change after the first paint
       render();
       resumeRequests(); loadTgtNavRoles();
-    }).catch(function (e) { status('Could not load: ' + e.message); });
+    }).catch(function (e) {
+      // who is signed in could not be read: no page can be drawn - said on the page, with Try again, never an empty one
+      clear(document.getElementById('page')).appendChild(el('div', { class: 'empty c-danger loading-note', role: 'alert' }, 'Entra Policy Suite could not be loaded. ' + loadWhy(e), el('button', { type: 'button', class: 'secondary load-again', text: 'Try again', onclick: function () { location.reload(); } })));
+    });
   });
 
   // ---- EPS PRO (2026-11-05): the API a Pro page uses ----------------------------------------------------------------
@@ -13489,7 +13830,7 @@ function schedPicker(current, job) {
     // on screen is drawn again (its own Pro page, or Backups when a Pro section is added to it); a Pro page's own refresh
     // after a change (addPage while it is shown) still draws it again
     // (review B H1: the menu shows an item only once its page exists - so the menu is ALWAYS drawn again, which asks nothing)
-    addPage: function (pg) { var old = pageOf(pg.id); if (old) PAGES.splice(PAGES.indexOf(old), 1, pg); else PAGES.push(pg); drawTabs(); if (current().id === pg.id) render(); },
+    addPage: function (pg) { var old = pageOf(pg.id); if (old && !old.stub && SHOWN && SHOWN.pg === old) SHOWN.pg = pg; if (old) PAGES.splice(PAGES.indexOf(old), 1, pg); else PAGES.push(pg); drawTabs(); if (current().id === pg.id) render(); },
     addBackupsSection: function (fn) { PRO_BACKUPS.push(fn); if (current().id === 'backups' && !current().arg) render(); } };
   function drawProBackups(p) { PRO_BACKUPS.forEach(function (f) { try { f(p); } catch (e) { /* a Pro section never breaks the page */ } }); }
   // the Pro pages' menu entries (names only - no Pro code here). The page itself comes from pro/<feature>.js, which
@@ -13511,7 +13852,7 @@ function schedPicker(current, job) {
       // 2.1.119 BRAND-2.13: a Pro page is a BUTTON on its tab (x.tab: Identity Gaps, Policies, Settings), so no area grows past 4 tabs
       var dest = x.tab && NAV_MORE[x.tab] ? NAV_MORE[x.tab] : grp.items;
       if (!dest.some(function (it) { return it.hash === x.hash; })) dest.push({ hash: x.hash, label: x.label + (on.indexOf(x.feature) < 0 ? ' (Pro)' : ''), area: x.area || null, desc: x.desc });
-      if (on.indexOf(x.feature) < 0 && !pageOf(x.hash)) PAGES.push({ id: x.hash, label: x.label, role: 'Reader', draw: function (p) {
+      if (on.indexOf(x.feature) < 0 && !pageOf(x.hash)) PAGES.push({ id: x.hash, label: x.label, role: 'Reader', stub: true, draw: function (p) {
         p.appendChild(el('div', { class: 'bar bar-info' }, 'A Pro feature - see ', el('a', { href: '#license', text: 'License' }), '. ' + x.desc)); return Promise.resolve(); } });
     });
   }

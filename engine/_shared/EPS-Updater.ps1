@@ -2281,8 +2281,9 @@ function Invoke-EpsUpdateCheck {
     if (Get-Command Invoke-EpsLicenceCycle -ErrorAction SilentlyContinue) {
         $licHttp = if ($Http) { $Http } else { { param($m, $u, $b, $hd) Invoke-EpsUpdateHttp -Method $m -Url $u -Body $b -Headers $hd } }
         $write = if ($CheckOnly -or -not $ApplyTokenProvider) { { param($n, $v) @{ Ok = $false; Reason = 'this run has no updater identity (id-eps-updater) to write the Key Vault' } } }
-                 else { { param($n, $v) $s0 = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $ApplyTokenProvider; try { Set-EpsInstallSecret -Name $n -Value $v } finally { $global:EPS_TokenProvider = $s0 } } }
-        # UPLINK-ENROL (2.1.92): an enrollment key the install handed this job as a job secret is claimed FIRST - the new
+                 else { { param($n, $v, $x) $s0 = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $ApplyTokenProvider; try { Set-EpsInstallSecret -Name $n -Value $v -ExpiresUtc $x } finally { $global:EPS_TokenProvider = $s0 } } }
+        # 2.1.159 SECRET-EXPIRY-1: the stored licence's expiry date, put right as the same identity
+        $fixExp = if ($CheckOnly -or -not $ApplyTokenProvider) { $null } else { { param($t, $x) $s0 = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $ApplyTokenProvider; try { Repair-EpsLicenceSecretExpiry -Text $t -ExpiresUtc $x } finally { $global:EPS_TokenProvider = $s0 } } }        # UPLINK-ENROL (2.1.92): an enrollment key the install handed this job as a job secret is claimed FIRST - the new
         # install key stored before anything uses it - and the job secret is removed (also when the claim failed)
         # 2.1.142 UPDATE-1.6 (g): "Request the licence from Invardia automatically" (on by default; a stored override only), read
         # FIRST (review 2.1.142): off = no contact with Invardia for the licence at all - also the enrollment key claim is only said
@@ -2291,7 +2292,7 @@ function Invoke-EpsUpdateCheck {
         $en = if ($licAuto) { Invoke-EpsEnrollmentFromJobSecret -Http $licHttp -WriteSecret $write -TokenProvider $ApplyTokenProvider -CheckOnly:$CheckOnly -Log $Log }
               else { & $Log 'Info' 'install key claim (enrollment): would claim an enrollment key this job was handed, if any; switched off (Request the license from Invardia automatically) - nothing sent, nothing changed'; @{ Key = '' } }
         if ($en.Key) { $InstallKey = "$($en.Key)" }
-        $lc = Invoke-EpsLicenceCycle -ConnectionString $ConnectionString -Version $Version -Http $licHttp -InstallKey "$InstallKey" -WriteSecret $write -Log $Log -AutoRequest $licAuto
+        $lc = Invoke-EpsLicenceCycle -ConnectionString $ConnectionString -Version $Version -Http $licHttp -InstallKey "$InstallKey" -WriteSecret $write -RepairExpiry $fixExp -Log $Log -AutoRequest $licAuto
         if ($lc.InstallKey) { $InstallKey = "$($lc.InstallKey)" }
         $proLicence = "$($lc.LicenceText)"; $proEdition = "$($lc.Edition)"
         # LICENCE-REFUSED-ALERT-1 (2.1.104): a licence refused here is said in the run and raised to Invardia at once (eps.licence.refused,

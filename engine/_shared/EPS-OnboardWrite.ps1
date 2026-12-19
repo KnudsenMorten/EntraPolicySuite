@@ -124,22 +124,26 @@ function Invoke-EpsOnboardChangeItems {
         try {
             switch ($Plan.action) {
                 'strengths' {
-                    [void](Invoke-EpsGraph -Method POST -Path 'policies/authenticationStrengthPolicies' -Body $it.body)
-                    $back = @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies?`$filter=policyType eq 'custom'" -All | Where-Object { "$($_.displayName)" -eq "$($it.body.displayName)" })
-                    if ($back.Count -ne 1) { throw "read back: $($back.Count) strengths with this name" }
-                    $sid = "$($back[0].id)"
-                    $have = @($back[0].allowedCombinations | ForEach-Object { "$_" } | Sort-Object); $want = @($it.body.allowedCombinations | Sort-Object)
-                    if (($have -join ',') -ne ($want -join ',')) { throw "read back: it allows $($have -join ' + ')" }
-                    $r.after = @{ id = $sid; allowedCombinations = $have }
+                    # SHOWN-LATER-1 (2.1.159): accepted = made (its id is in the answer); what Microsoft does not show at once is read again, then said as not shown yet
+                    $want = @($it.body.allowedCombinations | Sort-Object); $lagS = $false
+                    $mk0 = Invoke-EpsGraph -Method POST -Path 'policies/authenticationStrengthPolicies' -Body $it.body
+                    $ws = Wait-EpsWriteShows -Read { , @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies?`$filter=policyType eq 'custom'" -All | Where-Object { "$($_.displayName)" -eq "$($it.body.displayName)" }) } -Shown { param($x) @($x).Count -gt 1 -or (@($x).Count -eq 1 -and (@(@($x)[0].allowedCombinations | ForEach-Object { "$_" } | Sort-Object) -join ',') -eq ($want -join ',')) } -StillOld { param($x) -not @($x).Count }
+                    $back = @($ws.Value)
+                    if ($back.Count -gt 1) { throw "there are $($back.Count) strengths with this name now - keep one and delete the others in Microsoft Entra" }
+                    $sid = if ($back.Count) { "$($back[0].id)" } else { "$($mk0.id)" }; if (-not $ws.Shown) { $lagS = $true }
+                    if (-not $sid) { throw 'Microsoft took the new strength but did not say its id - check again in a few minutes' }
+                    $r.after = @{ id = $sid; allowedCombinations = $want }
+                    # it is there, but not as it was made: said, with what Microsoft shows
+                    if ($ws.Differs) { $fnd = @(@($back[0].allowedCombinations) | ForEach-Object { "$_" }); $r.after.allowedCombinations = $fnd; throw "it was made, but Microsoft shows other sign-in methods in it: $(if ($fnd.Count) { $fnd -join ', ' } else { 'none' }). Check it in Microsoft Entra" }
                     if ($it.extra) {
                         # v1's 11 FIDO2 key models (E-CM L276-293)
                         [void](Invoke-EpsGraph -Method POST -Path "policies/authenticationStrengthPolicies/$sid/combinationConfigurations" -Body $it.extra)
-                        $cc = @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies/$sid/combinationConfigurations" -All)
-                        $ag = @($cc | ForEach-Object { @($_.allowedAAGUIDs) } | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object -Unique)
-                        $miss = @($it.extra.allowedAAGUIDs | Where-Object { $ag -notcontains "$_".ToLowerInvariant() })
-                        if ($miss.Count) { throw "read back: $($miss.Count) of the recommended key models are not allowed" }
-                        $r.after.fido2KeyModels = $ag.Count
+                        $agOf = { param($x) @(@($x) | ForEach-Object { @($_.allowedAAGUIDs) } | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object -Unique) }
+                        $wk = Wait-EpsWriteShows -Read { , @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies/$sid/combinationConfigurations" -All) } -Shown { param($x) $ag0 = @(& $agOf $x); -not @($it.extra.allowedAAGUIDs | Where-Object { $ag0 -notcontains "$_".ToLowerInvariant() }).Count } -StillOld { param($x) -not @(& $agOf $x).Count }
+                        if ($wk.Shown -or $wk.Differs) { $r.after.fido2KeyModels = @(& $agOf $wk.Value).Count } else { $lagS = $true; $r.after.fido2KeyModels = @($it.extra.allowedAAGUIDs).Count }
+                        if ($wk.Differs) { throw "it was made, but Microsoft shows $($r.after.fido2KeyModels) of its $(@($it.extra.allowedAAGUIDs).Count) security key models. Check it in Microsoft Entra" }
                     }
+                    if ($lagS) { $r.unconfirmed = $true; $r.note = $script:EpsNotShownText; $r.after.shown = $false }
                     $r.result = 'done'
                 }
                 { $_ -in 'deniedcountries', 'trusted' } {
@@ -182,12 +186,18 @@ function Invoke-EpsOnboardChangeItems {
                     $body.passwordProfile = [ordered]@{ forceChangePasswordNextSignIn = $true; password = (New-EpsBreakGlassPassword) }
                     # SEC-02-GRAPH (2.0.99): User.ReadWrite.All is held only while a feature that writes users is on - a create
                     # refused for that says the right and the grant line, never a bare 403
-                    try { [void](Invoke-EpsGraph -Method POST -Path 'users' -Body $body) }
+                    $mkU = $null
+                    try { $mkU = Invoke-EpsGraph -Method POST -Path 'users' -Body $body }
                     catch { if ("$($_.Exception.Message)" -match '-> 403|Authorization_RequestDenied|Insufficient privileges') { throw 'the engine may not create users now - it holds User.ReadWrite.All only while user tagging, the tamper monitor or (Pro) the stale identity clean-up''s disable action is on. Grant it once with Grant-EpsEnginePermissions -GraphPermission User.ReadWrite.All (a Global Administrator), then run this again' }; throw }
                     $body.passwordProfile = $null; $body = $null
-                    $u = Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString("$($it.body.userPrincipalName)"))?`$select=id,userPrincipalName,accountEnabled"
-                    if (-not $u.id -or -not $u.accountEnabled) { throw 'read back: not there, or not enabled' }
-                    $r.after = @{ id = "$($u.id)"; accountEnabled = [bool]$u.accountEnabled }
+                    # SHOWN-LATER-1: the account was made (its id is in the answer); not shown at once = read again
+                    $ws = Wait-EpsWriteShows -Read { Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString("$($it.body.userPrincipalName)"))?`$select=id,userPrincipalName,accountEnabled" } -Shown { param($x) "$($x.id)" -and $x.accountEnabled } -StillOld { param($x) -not "$($x.id)" }
+                    $u = if ($ws.Shown -or $ws.Differs) { $ws.Value } else { $mkU }
+                    if (-not $u -or -not "$($u.id)") { throw 'Microsoft does not show the new account yet - check again in a few minutes' }
+                    $r.after = @{ id = "$($u.id)"; accountEnabled = -not $ws.Differs }
+                    # a break-glass account that cannot sign in is no break-glass account: never said as made
+                    if ($ws.Differs) { throw 'the account was made, but Microsoft shows it as disabled, so nobody can sign in with it. Enable it in Microsoft Entra and find out what disabled it' }
+                    if (-not $ws.Shown) { $r.unconfirmed = $true; $r.note = $script:EpsNotShownText; $r.after.shown = $false }
                     $r.result = 'done'
                 }
             }
@@ -228,20 +238,21 @@ function Invoke-EpsOnboardChange {
     # 2.1.131 BG-REUSE-1 (build (1) review A HIGH): a break-glass account Get started has just CREATED (and read back) has its id stored
     # at once, its last known id and any answer dropped - a legitimate creation is never taken for a reused sign-in name
     if ($Action -eq 'breakglass') {
-        foreach ($it in @($items | Where-Object { $_.result -eq 'done' -and $_.after -and "$($_.after.id)" })) {
+        foreach ($it in @($items | Where-Object { $_.result -in 'done', 'failed' -and $_.after -and "$($_.after.id)" })) {
             try { [void](Set-EpsBreakGlassCreatedId -ConnectionString $ConnectionString -UserPrincipalName "$($it.name)" -ObjectId "$($it.after.id)" -By $Actor) }
             catch { & $Log 'Warning' "  breakglass create $($it.name): the new account's id could not be stored ($((("$($_.Exception.Message)") -split "`n")[0])) - the next check asks whether it is the break-glass account" }
         }
     }
     $ent = switch ($Action) { 'strengths' { 'AuthenticationStrength' } 'breakglass' { 'User' } default { 'NamedLocation' } }
-    foreach ($it in @($items | Where-Object { $_.result -eq 'done' })) {
+    # (also one that was made and reads back differently: it is there, with what was found)
+    foreach ($it in @($items | Where-Object { $_.result -eq 'done' -or ($_.result -eq 'failed' -and $_.after) })) {
         $p = New-EpsJournalParameters -Actor $Actor -Entity $ent -Key "$($it.name)" -Action $(if ($it.do -eq 'create') { 'Create' } else { 'Update' }) -Before $null -After ([ordered]@{ do = $it.do; detail = $it.detail; after = $it.after; reason = $Reason } | ConvertTo-Json -Compress -Depth 5)
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query (Get-EpsJournalSql))
     }
     $failed = @($items | Where-Object { $_.result -eq 'failed' }); $ok = @($items | Where-Object { $_.result -eq 'done' })
     $res = if (-not $failed.Count) { 'ok' } elseif ($ok.Count) { 'partial' } else { 'failed' }
     @{ Result = $res; Reason = (@($failed | ForEach-Object { "$($_.name): $($_.error)" }) -join '; '); Items = @($items)
-       Text = "$($ok.Count) done$(if (@($ok | Where-Object { $_.unconfirmed }).Count) { " ($(@($ok | Where-Object { $_.unconfirmed } | ForEach-Object { "$($_.name) $($_.note)" }) -join '; '))" })$(if ($failed.Count) { ", $($failed.Count) failed: $(@($failed | ForEach-Object { "$($_.name) ($($_.error))" }) -join '; ')" })$(if (@($items | Where-Object { $_.do -eq 'skip' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'skip' }).Count) already there" })$(if ($Action -eq 'breakglass' -and $ok.Count) { '. Set each new account''s password or Temporary Access Pass in Entra, register its FIDO2 key and make it Global Administrator - Entra Policy Suite never shows its password' })." }
+       Text = "$(@($ok | Where-Object { -not $_.unconfirmed }).Count) done$(if (@($ok | Where-Object { $_.unconfirmed }).Count) { ", $(@($ok | Where-Object { $_.unconfirmed }).Count) accepted ($(@($ok | Where-Object { $_.unconfirmed } | ForEach-Object { "$($_.name) $($_.note)" }) -join '; '))" })$(if ($failed.Count) { ", $($failed.Count) failed: $(@($failed | ForEach-Object { "$($_.name) ($($_.error))" }) -join '; ')" })$(if (@($items | Where-Object { $_.do -eq 'skip' }).Count) { ", $(@($items | Where-Object { $_.do -eq 'skip' }).Count) already there" })$(if ($Action -eq 'breakglass' -and $ok.Count) { '. Set each new account''s password or Temporary Access Pass in Entra, register its FIDO2 key and make it Global Administrator - Entra Policy Suite never shows its password' })." }
 }
 
 # ---- UNDO-BACKUP left-over: named locations and authentication strengths put back from a backup ---------------------
@@ -272,15 +283,19 @@ function Restore-EpsCaObjectItems {
                 }
                 if (-not $w.Confirmed) { $r.unconfirmed = $true; $r.note = "could not be confirmed yet$(if ($w.Id) { " (id $($w.Id))" }) - Entra shows it within minutes" }
             } else {
+                $listS = { @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies?`$filter=policyType eq 'custom'" -All | Where-Object { "$($_.displayName)" -ceq "$($it.displayName)" }) }
+                $was = if ($it.action -ne 'create' -and $it.combinations) { try { @(& $listS)[0] } catch { $null } }   # the methods before the change
                 if ($it.action -eq 'create') { [void](Invoke-EpsGraph -Method POST -Path 'policies/authenticationStrengthPolicies' -Body $it.body) }
                 else {
                     if ($it.body) { [void](Invoke-EpsGraph -Method PATCH -Path "policies/authenticationStrengthPolicies/$($it.currentId)" -Body $it.body) }
                     if ($it.combinations) { [void](Invoke-EpsGraph -Method POST -Path "policies/authenticationStrengthPolicies/$($it.currentId)/updateAllowedCombinations" -Body @{ allowedCombinations = @($it.combinations) }) }
                 }
-                $back = @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies?`$filter=policyType eq 'custom'" -All | Where-Object { "$($_.displayName)" -ceq "$($it.displayName)" })
-                if ($back.Count -ne 1) { throw "read back: $($back.Count) strengths with this name" }
-                $want = @(if ($it.action -eq 'create') { $it.body.allowedCombinations } elseif ($it.combinations) { $it.combinations } else { $back[0].allowedCombinations })
-                if ((@($back[0].allowedCombinations | ForEach-Object { "$_" } | Sort-Object -Unique) -join ',') -ne (@($want | ForEach-Object { "$_" } | Sort-Object -Unique) -join ',')) { throw 'read back: its allowed combinations are not as in the backup' }
+                # SHOWN-LATER-1 (2.1.159): accepted = done; an old answer is read again, then said as not shown yet
+                $want = @(if ($it.action -eq 'create') { $it.body.allowedCombinations } elseif ($it.combinations) { $it.combinations }); $setOf = { param($l) (@($l | ForEach-Object { "$_" } | Sort-Object -Unique) -join ',') }
+                $ws = Wait-EpsWriteShows -Read { , @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies?`$filter=policyType eq 'custom'" -All | Where-Object { "$($_.displayName)" -ceq "$($it.displayName)" }) } -Shown { param($x) @($x).Count -gt 1 -or (@($x).Count -eq 1 -and (-not $want.Count -or (& $setOf @($x)[0].allowedCombinations) -eq (& $setOf $want))) } -StillOld { param($x) -not @($x).Count -or ($it.action -ne 'create' -and (-not $was -or (& $setOf @($x)[0].allowedCombinations) -eq (& $setOf $was.allowedCombinations))) }
+                if ($ws.Differs) { $r.found = $true; throw "it was $(if ($it.action -eq 'create') { 'made again' } else { 'put back' }), but Microsoft shows other sign-in methods in it: $(& $setOf @($ws.Value)[0].allowedCombinations). Check it in Microsoft Entra" }
+                if (@($ws.Value).Count -gt 1) { throw "there are $(@($ws.Value).Count) strengths with this name now - keep one and delete the others in Microsoft Entra" }
+                if (-not $ws.Shown) { $r.unconfirmed = $true; $r.note = $script:EpsNotShownText }
             }
             $r.result = 'done'; $r.text = $(if ($it.action -eq 'create') { 'made again' } else { 'put back: ' + (@($it.changes) -join '; ') }) + $(if ($r.note) { " - $($r.note)" })
         } catch {
@@ -316,7 +331,7 @@ function Invoke-EpsCaObjectRestore {
     catch { return @{ Result = 'refused'; Reason = "the backup before the change could not be written ($($_.Exception.Message)) - nothing was changed"; Items = @($plan.items) } }
     & $Log 'Info' "restore from backup $BackupId`: $($todo.Count) named location(s) / strength(s), requested by $Actor"
     $done = Restore-EpsCaObjectItems -Items $todo -Log $Log
-    foreach ($d in @($done | Where-Object { $_.result -eq 'done' })) {
+    foreach ($d in @($done | Where-Object { $_.result -eq 'done' -or $_.found })) {
         $p = New-EpsJournalParameters -Actor $Actor -Entity $(if ($d.kind -eq 'namedLocation') { 'NamedLocation' } else { 'AuthenticationStrength' }) -Key "$($d.displayName)" -Action $(if ($d.action -eq 'create') { 'Create' } else { 'Update' }) -Before $null -After ([ordered]@{ restoredFrom = $BackupId; do = $d.action; text = $d.text; reason = $Reason } | ConvertTo-Json -Compress)
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query (Get-EpsJournalSql))
     }
@@ -592,9 +607,8 @@ function Remove-EpsNamedLocationDuplicate {
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $bk -Query (Get-EpsJournalSql))
         & $Log 'Info' "remove the duplicate named location $($pl.Name) ($($it.id)), requested by $Actor"
         [void](Invoke-EpsGraph -Method DELETE -Path "identity/conditionalAccess/namedLocations/$($it.id)")
-        $gone = $false
-        try { [void](Invoke-EpsGraph -Path "identity/conditionalAccess/namedLocations/$($it.id)") } catch { if ("$_" -match '(?i)404|ResourceNotFound|not found') { $gone = $true } else { throw } }
-        if (-not $gone) { return @{ Result = 'failed'; Text = 'read back: the duplicate is still there'; Reason = 'read back: still there' } }
+        # SHOWN-LATER-1 (2.1.159): the delete was accepted; still shown = not shown yet, never a failure
+        $goneW = Wait-EpsWriteShows -Read { try { [void](Invoke-EpsGraph -Path "identity/conditionalAccess/namedLocations/$($it.id)"); 'there' } catch { if ("$_" -match '(?i)404|ResourceNotFound|not found') { 'gone' } else { throw } } } -Shown { param($x) $x -eq 'gone' }
         $rest = @(@(@(Get-EpsNamedLocationRows -ConnectionString $ConnectionString) | Where-Object { $_.tag -eq $pl.Tag })[0].duplicates | Where-Object { $_ -and "$($_.id)" -ine "$($it.id)" })
         $p = @{ t = "$($pl.Tag)"; d = $(if ($rest.Count) { ConvertTo-Json -InputObject @($rest) -Compress -Depth 4 } else { [DBNull]::Value }) } + (New-EpsJournalParameters -Actor $Actor -Entity 'NamedLocation' -Key "$($pl.Name)" -Action 'Delete' -Before (@{ id = "$($it.id)" } | ConvertTo-Json -Compress) -After ([ordered]@{ deleted = $true; kept = "$($pl.KeptId)"; reason = $Reason } | ConvertTo-Json -Compress))
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
@@ -603,6 +617,6 @@ UPDATE eps.NamedLocationId SET DuplicatesJson = @d WHERE Tag = @t;
 $(Get-EpsJournalSql)
 COMMIT;
 "@)
-        @{ Result = 'ok'; Text = "Removed and read back: the duplicate $($pl.Name) ($($it.id)). Entra Policy Suite keeps $($pl.KeptId). Its definition is kept in the change journal."; Before = @{ id = "$($it.id)" }; After = @{ deleted = $true } }
+        @{ Result = 'ok'; Text = "Removed: the duplicate $($pl.Name) ($($it.id)). Entra Policy Suite keeps $($pl.KeptId). Its definition is kept in the change journal.$(if (-not $goneW.Shown) { " $script:EpsNotShownText" })"; Before = @{ id = "$($it.id)" }; After = @{ deleted = $true } }
     } catch { $e = (("$($_.Exception.Message)") -split '->')[-1].Trim(); @{ Result = 'failed'; Text = "Not removed: $e"; Reason = $e } }
 }

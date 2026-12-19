@@ -635,6 +635,8 @@
               "Microsoft.ManagedIdentity/userAssignedIdentities/read - the identities' ids for the database setup job",
               "Microsoft.KeyVault/vaults/read - read the vault's settings",
               "Microsoft.KeyVault/vaults/write - put the vault's network setting back (the vault shape check)",
+              "Microsoft.KeyVault/vaults/secrets/write - store the license and the per-install key Invardia issued, and the license's expiry date (control plane; the value is never read back)",
+              "Microsoft.KeyVault/vaults/secrets/read - read the stored license's version and expiry date (Azure never returns the value here)",
               "Microsoft.Sql/servers/read - the database server for the database setup job",
               "Microsoft.Sql/servers/extendedAuditingSettings/read - read the SQL server's audit (SECURITY-BASELINE-1)",
               "Microsoft.Sql/servers/extendedAuditingSettings/write - set the SQL server's audit (on, to Log Analytics, the 10 groups, the ONE filter: only the engine's and the web app's batch / RPC completed events left out)",
@@ -672,7 +674,17 @@
           "approval": "owner 2026-11-09, Invardia rights review: approved",
           "recorded": "NO RECORDED APPROVAL"
         },
-
+        {
+          "id": "updater.6e8185418f",
+          "kind": "sql",
+          "right": "eps_imagereport",
+          "scope": "<sql>/eps",
+          "when": "always",
+          "condition": "only where the image update job is set up (Pro, trial, and Community installs that said yes to Invardia)",
+          "feature": "the image update job reads the customer's own switch for the Invardia support link at every run, so it reports its state only while that switch is on (read only: SELECT on ONE view, eps.ImageReportSwitch, that answers one word: on, off or unknown; nothing on the settings table or any other table; sql/eps-grants.json)",
+          "approval": "Invardia 2026-12-19, security decision: approved - the user id-eps-updater in the role eps_imagereport with ONE grant, SELECT on the one view",
+          "recorded": "IMAGE-STATUS-15MIN-1, Invardia 2026-12-19: the job reads the setting itself at each run"
+        },
         {
           "id": "updater.5f9b50deb1",
           "kind": "owner",

@@ -802,8 +802,31 @@ function ConvertTo-EpsRightsLiveFact {
     [ordered]@{ checkedUtc = $NowUtc.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'); identities = @(foreach ($r in @($Results | Where-Object { $_ })) { [ordered]@{ role = "$($r.Role)"; state = "$($r.State)"; missing = @("$(@($r.Missing).Count) missing"); extra = @("$(@($r.Extra).Count) extra"); unread = @("$(@($r.Unread).Count) not read") } }) }
 }
 
-function Get-EpsRightsLiveFact {
+$script:EpsRetiredSupportIdentity = 'id-eps-support'   # the earlier support read job's identity (its name is fixed: EPS-Install.ps1 LegacySupportReadIdentity)
+function Get-EpsRetiredIdentityFact {
     <#
+      2.1.159 (Invardia 2026-12-19): is the earlier support identity still used for anything? Only asked once the support query has proved
+      itself. READS ONLY, as the update job: its role assignments and every job and app in the group that runs as it. EPS never deletes the
+      identity or one of its roles. -> { name; state: unused (no role, no job, no app) | held | unknown; roles; usedBy } - what cannot be read is never "unused".
+    #>
+    param([Parameter(Mandatory)][string]$ResourceGroupPath, [AllowEmptyString()][string]$PrincipalId, [Parameter(Mandatory)][scriptblock]$RoleName, [string]$Name = $script:EpsRetiredSupportIdentity)
+    $o = [ordered]@{ name = $Name; state = 'unknown'; roles = @(); usedBy = @() }
+    if (-not "$PrincipalId".Trim()) { return $o }
+    try {
+        $o.roles = @(foreach ($a in @(Get-EpsArmAll -Path "$ResourceGroupPath/providers/Microsoft.Authorization/roleAssignments?`$filter=principalId eq '$PrincipalId'" -ApiVersion $script:EpsApi.rbac)) {
+            if ("$($a.properties.principalId)" -eq $PrincipalId) { $r = "$(& $RoleName "$($a.properties.roleDefinitionId)")"; if ($r) { $r } else { 'a role' } } }) | Select-Object -Unique -First 5
+        $o.usedBy = @(foreach ($t in @(@('jobs', $script:EpsApi.acajob), @('containerApps', $script:EpsApi.aca))) {
+            foreach ($x in @(Get-EpsArmAll -Path "$ResourceGroupPath/providers/Microsoft.App/$($t[0])" -ApiVersion $t[1])) {
+                $u = $x.identity.userAssignedIdentities
+                $ids = @(if ($u -is [System.Collections.IDictionary]) { $u.Keys } elseif ($u) { $u.PSObject.Properties.Name })
+                if (@($ids | Where-Object { "$_" -match "(?i)/userAssignedIdentities/$([regex]::Escape($Name))$" }).Count) { "$($x.name)" } } }) | Select-Object -First 5
+        $o.roles = @($o.roles | Where-Object { $_ }); $o.usedBy = @($o.usedBy | Where-Object { $_ })
+        $o.state = if ($o.roles.Count -or $o.usedBy.Count) { 'held' } else { 'unused' }
+    } catch { $o.state = 'unknown'; $o.roles = @(); $o.usedBy = @() }
+    $o
+}
+
+function Get-EpsRightsLiveFact {    <#
       RIGHTS-1.8 point 1: as the update job (id-eps-updater, the caller's token provider), READ ONLY: for every identity of
       eps-rights.json with Azure or Graph rows - its managed identity, its role assignments (ARM, filtered by its principal:
       at, above and below the group), its Microsoft Graph app role assignments - compared with its list. -Features =
@@ -829,6 +852,11 @@ function Get-EpsRightsLiveFact {
           # connection (the update job's) - no environment fallback; no connection given = judged (fail closed)
           [AllowNull()][object]$SupportQueryOff = $null, [string]$ConnectionString = '')
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    # 2.1.159: has the support query proved itself (the database setup job's record)? Then the earlier support identity's list is no longer
+    # expected of it: a role taken away is never "missing" again (nobody is asked to give it back) - what it still has is said on its own.
+    # No connection, or not readable = not proved: judged as before
+    $oldSupportDone = $false; $retired = $null
+    if ("$ConnectionString".Trim() -and (Get-Command Invoke-EpsSql -ErrorAction SilentlyContinue)) { try { $oldSupportDone = [bool]"$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = N'supportquery.proven'")".Trim() } catch { $oldSupportDone = $false } }
     if ($null -eq $SupportQueryOff) {
         $SupportQueryOff = $false
         if ("$ConnectionString".Trim() -and (Get-Command Invoke-EpsSql -ErrorAction SilentlyContinue)) {
@@ -901,6 +929,12 @@ function Get-EpsRightsLiveFact {
             # grant step creates and grants LATER ('dormantUntilGranted') and that does not exist yet = n/a "approved, waiting for
             # Invardia's grant step" - never unknown (identity-permissions is then derived from the other identities)
             $dormant = [bool]($idn.PSObject.Properties['dormantUntilGranted'] -and $idn.dormantUntilGranted -eq $true)
+            # 2.1.159: the earlier support identity - an installation that never had it, or where somebody removed it, has nothing to judge; after the
+            # support query proved itself it is looked at once, for what still uses it
+            if ("$($idn.identity)" -ceq $script:EpsRetiredSupportIdentity) {
+                if (-not $pid0 -and -not $miErr) { continue }
+                if ($oldSupportDone) { $retired = Get-EpsRetiredIdentityFact -ResourceGroupPath $rg -PrincipalId $pid0 -RoleName $roleName; continue }
+            }
             if (-not $pid0 -and $dormant -and -not $miErr) { [pscustomobject]@{ Role = "$($idn.role)"; State = 'n/a'; Missing = @(); Extra = @(); Unread = @($script:EpsDormantGrantText); Dormant = 'absent' }; continue }
             if (-not $pid0) { [pscustomobject]@{ Role = "$($idn.role)"; State = 'unknown'; Missing = @(); Extra = @(); Unread = @($(if ($miErr) { "the identity $($idn.identity) could not be read" } else { "the identity $($idn.identity) was not found in the group" })) }; continue }
             $azRead = $true; $held = @()
@@ -962,6 +996,7 @@ function Get-EpsRightsLiveFact {
             })
         } catch { $nm.oldRead = $false; $nm.old = @(); $namesWhy = " (the earlier identity id-eps-tick could not be read: $((("$($_.Exception.Message)") -split "`n")[0]))" }
         $fact.names = $nm
+        if ($retired) { $fact.retired = $retired }   # 2.1.159
         $sum = @($fact.identities | ForEach-Object { "$($_.role) $($_.state)" }) -join ', '
         @{ Fact = $fact; Reason = "the identities' live rights against eps-rights.json: $sum; names: $(@($nm.roles).Count) role(s) read$namesWhy" }
     } catch { @{ Fact = $null; Reason = "not read: $((("$($_.Exception.Message)") -split "`n")[0])" } }

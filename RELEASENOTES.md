@@ -2,6 +2,55 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.159 - Calmer pages, faster numbers, and groups renamed without a false stop
+- In short: most pages stay on the screen while they are read again, loading and faults are said in plain words, and the check that runs every few minutes always does its most important work first. You do not have to do anything.
+
+### Pages that stay
+- Changed: most pages do not disappear any more while they are read again. The new numbers take the place of the old ones when they are there. Filters, sorting and the place you scrolled to stay. If the page cannot be read again, it stays and one line says so. A single part of a page that could not be read says that in its own place.
+- The exceptions: Get Started, Set up and Rules, and pages that ask you to set something up first. They are still drawn from the start.
+- Changed: when a page takes long, it says in a plain sentence what it is doing, after 10 seconds and after a minute, with Try again. A fault says which page it is and why, without technical codes.
+- The Groups page is still slow. At about 300 groups, in our test of the whole app, the first opening right after the app has started took 19 to 25 seconds, and opening it again took 4 to 7 seconds. A faster page comes next.
+
+### Groups
+- Fixed: renaming groups could stop and say that it had failed although Microsoft Entra had accepted the new names. Microsoft shows a new name only after some seconds. Entra Policy Suite now waits for it, counts the groups while it works and tells you at the end what is done and what Microsoft does not show yet. Groups that were left in between are settled by the next read.
+- Changed: the same wait is used for pausing and resuming a group, its rule, its members, deleting a group, and for changes to sign-in methods and Intune assignments. A change that Microsoft accepted but still shows with the old value is called accepted, not failed and not done. For groups and Intune assignments the next read settles it. For sign-in methods the text says to look in Microsoft Entra after a few minutes. If Microsoft shows something else than what was set, that is said as a failure, with what is there.
+- Changed: many groups deleted or changed at once wait for Microsoft together, once, instead of one after the other.
+- Fixed: an Autopilot profile is changed one group at a time. When Intune showed a step in between, the change was taken back, and the profile could end without a group.
+- Changed: when Intune shows other assignments than the change made, Entra Policy Suite says which, and changes nothing more. Before, it put the earlier assignments back, and that could take away what somebody else had just added.
+- Changed: the same for the rule of a pilot group: a rule that somebody else changed meanwhile stays.
+- Fixed: a second change of the same Intune object, made before Intune shows the first one, is made on top of the first one. Before, it could take the first one away again. For an Autopilot profile it may ask you to try again in a few minutes.
+- Changed: when Intune does not show a change an hour after it was sent, the history says what Intune shows instead. It does not wait for ever.
+- Changed: a new break-glass account that Microsoft shows as disabled is said as a failure, not as made.
+- Changed: when you leave a user out of the policies until a date and Microsoft does not show the user in the groups yet, the list says so. Entra Policy Suite looks again at its next runs. After an hour the list says what to do.
+- Changed: Prepare the switch, the window that moves your policies to the new groups, says that nothing changes when you open it. The line on the Groups page says that everything keeps working. The window shows what can move now, who a policy would no longer reach, and how to go back. When you close it, no other policy is started. What is moved stays moved, and the rest is as it was.
+
+### The check that runs every few minutes
+- Changed: the check that runs every 5 minutes does its most important work first and needs less memory. Before, it could stop before its last steps. It works out the numbers for Home only when no other job has done it for an hour; that can still go over its limit. If the check is stopped then, only those numbers wait. The other jobs store the numbers for Home each time they end; with the usual schedules that is at least every 15 minutes or so. Home shows the time the numbers are from. Right after an update it shows the numbers from before the update until the first job has ended.
+- Faster: the numbers of the groups in Get Started. They are the same numbers as on the Groups page.
+- Fixed: a SuperAdmin can again let a held tagging run through once. Since 2.1.148 the Guards page did not offer it.
+
+### Temporary Access Pass
+- Changed: the texts say exactly what happens to a pass nobody opened. Entra Policy Suite deletes its own encrypted copy about 30 minutes after the pass was made. The pass itself stays valid in Microsoft Entra until its own time ends, and the text says where you can end it earlier.
+- Changed: the texts also say that one pass is shown on the page and that two or more come as one CSV file.
+
+### Rights given for one change
+- Changed: the answer about a right that is still there is used for 48 hours at most. An older answer is not used any more: until the engine has read it again, the check of the rights counts such a right as one that should not be there.
+
+### Image updates and the support link
+- New: the job that keeps the Microsoft base image up to date can tell Invardia how its last run went. It reads your own switch for the support link at the start of every run and sends nothing while the switch is off or cannot be read. For this it gets one new read-only right in the database: one word, whether that switch is on. Installations without this job do not get the right.
+- Changed: the Support reads page shows the support link as on, switched off by you, or could not be read.
+- Changed: the image job tries a failed build or a busy service again by itself. It asks for help only when it has given up. A long test of a new image is no longer reported as a fault while the job still answers.
+
+### License and support access
+- New: the license stored in your Key Vault carries its end date plus the extra days, so your own Key Vault overview shows when it ends. Nothing stops on that date because of it.
+- Changed: the earlier support identity is shown as "no longer used" only when nothing uses it any more. Then you can remove it.
+
+### Not finished or not tried yet
+- The end date on the license in the Key Vault, the image job's report and the new waiting after a rename have been tested without a customer tenant. They have not been seen working in one yet.
+- The check that could stop: we measured that the earlier version used more memory than its small job has, also at smaller installations, and that this version used less in every run we measured. That fits what we saw. We have not reproduced the stop itself. It works out the numbers for Home only when no other job has done it for an hour; that can still go over its limit. We work on that for the next version.
+- Prepare the switch can still take a while with very many policies.
+- The image job reports only after the update job has given it the new right. That happens at the first update run that has no new version to install.
+
 ## 2.1.158 - Security: a right given for one change is seen until it is taken away
 - In short: security only. The rights a Global Administrator gives the engine for one change are watched, shorter and narrower. No new right is needed.
 
@@ -32,7 +81,7 @@ v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 - Owner: yes to a bulk Temporary Access Pass for the passkey rollout. The security design is Invardia's.
 - New: Conditional Access > Registration, "Temporary Access Pass for the missing": pick a wave, the lifetime (1 hour by default, at most 8 hours) and usable once (on by default). The preview shows how many get a pass and every person left out with the reason: already has a passkey, already has a pass, a break-glass account, an Entra admin role (active or eligible, read live) unless you name that person, or not found.
 - The change waits for its write grant (UserAuthMethod-TAP.ReadWrite.All, for this one change) on Pending changes. Then the person who asked makes the passes on the page.
-- Your browser makes a one-time key; each pass is encrypted to it on its own and can be opened once, in that browser only, as one CSV download. Nothing readable is stored, logged or mailed; an unopened pass is deleted within 30 minutes. The audit keeps the people, the time, the lifetime, usable once, who asked and the count.
+- Your browser makes a one-time key; each pass is encrypted to it on its own and can be opened once, in that browser only, as one CSV download. Nothing readable is stored, logged or mailed; Entra Policy Suite deletes its encrypted copy of an unopened pass within 30 minutes; the pass itself stays valid in Microsoft Entra until its own time ends, and can be deleted there under the person's Authentication methods. The audit keeps the people, the time, the lifetime, usable once, who asked and the count.
 - If Temporary Access Pass is off in the tenant, the page says so and nothing is made.
 - The person who asks must have used a second factor within the last 15 minutes, and the tenant's sign-in log must show it (one taken over from an earlier sign-in does not count). Microsoft's log can be some minutes late: then no pass is made, the page says that the log is not ready yet, and you try again; the prepared change is kept. What counts as a second factor: a passkey or security key, Windows Hello for Business, or the Microsoft Authenticator app. A text message, a phone call, a certificate and a Temporary Access Pass do not count; the page says so.
 - If Microsoft does not ask for the second factor again, sign in from a new private browser window: there it does.

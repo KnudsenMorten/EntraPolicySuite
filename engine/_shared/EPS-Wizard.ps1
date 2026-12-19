@@ -314,13 +314,17 @@ function Get-EpsWizardSummary {
 }
 
 function Get-EpsWizardState {
-    # GET /api/getstarted and the daily mail: the steps, the counts, the support state (read only)
-    param([Parameter(Mandatory)][string]$ConnectionString)
+    # GET /api/getstarted: the steps, the counts, the support state (read only)
+    # -StepsOnly (2.1.159): the steps and what is open, for the daily mail and the list of mails. EVERY step's state comes from the facts
+    # (Get-EpsWizardSteps is pure and reads nothing else), so this is the state of now, for every step the mail can name; the numbers of the groups,
+    # the units and the notice, which belong to no step, are not worked out
+    param([Parameter(Mandatory)][string]$ConnectionString, [switch]$StepsOnly)
     $f = Get-EpsWizardFacts -ConnectionString $ConnectionString
     $all = @(Get-EpsWizardSteps -Facts $f)
     $steps = @($all | Where-Object { -not $_.module })
     $sum = Get-EpsWizardSummary -Steps $steps
     $sum.steps = $steps
+    if ($StepsOnly) { return $sum }
     $mods = Get-EpsWizardModuleState -Settings $f.Settings
     $sum.modules = @(foreach ($k in $script:EpsWizardModuleNames.Keys) {
         $ms = @($all | Where-Object { $_.module -eq $k }); $op = @($ms | Where-Object { $_.needed -and -not $_.done })
@@ -340,6 +344,7 @@ SELECT (SELECT COUNT(*) FROM eps.TgtGroupSnap WHERE LEFT(DisplayName, LEN(@c)) =
     foreach ($pk in @(@('ca', 'CA', [int]$c.CaGroups), @('intune', 'Intune', [int]$c.IntuneGroups))) {
         if (-not $mods[$pk[0]]) { continue }
         # the Groups page's own numbers (in the tenant = all but the missing ones); not there or not readable = the count alone
+        if (Get-Command Clear-EpsUnusedMemory -ErrorAction SilentlyContinue) { Clear-EpsUnusedMemory }   # the engine's small job: each package starts clean
         $rc = if (Get-Command Get-EpsTgtReadyCount -ErrorAction SilentlyContinue) { try { Get-EpsTgtReadyCount -ConnectionString $ConnectionString -Package $pk[1] } catch { $null } }
         if ($rc -and $pk[1] -eq 'CA') { $uReady = [int]$rc.unitsReady }
         if ($rc) { $have += [int]$rc.total - [int]$rc.missing; if ($known -ge 0) { $known += [int]$rc.total } } else { $have += $pk[2]; $known = -1 }
@@ -351,7 +356,9 @@ SELECT (SELECT COUNT(*) FROM eps.TgtGroupSnap WHERE LEFT(DisplayName, LEN(@c)) =
     $sum.checkedAtUtc = $(if ($f.CheckedAtUtc -is [datetime]) { [datetime]::SpecifyKind($f.CheckedAtUtc, 'Utc').ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") })
     $sum.access = [ordered]@{ superAdmins = $f.SuperAdmins; admins = $f.Admins; needed = 2 }
     $sum.support = [ordered]@{ level = $f.SupportLevel; levelAtUtc = $(if ($f.SupportLevelAtUtc -is [datetime]) { [datetime]::SpecifyKind($f.SupportLevelAtUtc, 'Utc').ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") })
-        session = $f.SupportSession; heartbeatUtc = $f.HeartbeatUtc; uplinkOn = ("$($f.Settings['Uplink.Enabled'])" -ne 'false') }
+        session = $f.SupportSession; heartbeatUtc = $f.HeartbeatUtc; uplinkOn = ("$($f.Settings['Uplink.Enabled'])" -ne 'false')
+        # 2.1.159: the three answers the image-update job's switch script gives: on (also never set) | off (switched off here) | unknown (a value nobody knows)
+        uplinkState = $(if (-not $f.Settings.ContainsKey('Uplink.Enabled') -or "$($f.Settings['Uplink.Enabled'])" -eq 'true') { 'on' } elseif ("$($f.Settings['Uplink.Enabled'])" -eq 'false') { 'off' } else { 'unknown' }) }
     # 2.1.135 owner decision e8f81315 A: the PRIVATE notice (Home reads this cached state) - $null when approved or nothing to correct
     $sum.nonManaged = $(if (Get-Command Get-EpsNonManagedNotice -ErrorAction SilentlyContinue) { Get-EpsNonManagedNotice -ConnectionString $ConnectionString })
     $sum

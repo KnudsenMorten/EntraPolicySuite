@@ -440,6 +440,16 @@ $script:EpsLicenceSecretName = 'eps-licence'   # the licence file in the install
 $script:EpsLicenceKvArmApi = '2023-07-01'
 $script:EpsLicenceWritableSecrets = @('uplink-key', 'eps-licence')   # the ONLY secrets this product's code ever writes
 
+function Get-EpsLicenceSecretExpiry {
+    <# PURE. 2.1.159 SECRET-EXPIRY-1 (Invardia 2026-12-19): the expiry date of the Key Vault secret eps-licence = the licence's end date plus its
+       grace days, the last second of that day (UTC). $null = the licence names no end date. The date is information for the people who look
+       after the vault: Key Vault hands a secret out after it too, and nothing in this product reads this secret - every component reads the
+       licence from eps.License and judges its dates itself. #>
+    param($License)
+    if (-not $License -or $null -eq $License.GraceUntil) { return $null }
+    try { [datetime]::SpecifyKind(([datetime]$License.GraceUntil).Date.AddDays(1).AddSeconds(-1), 'Utc') } catch { $null }
+}
+
 function Set-EpsInstallSecret {
     <#
       Framework §12.25 SECRETS-WRITE: the UPDATE JOB writes one of the two Invardia-issued values into the install's own Key
@@ -447,19 +457,63 @@ function Set-EpsInstallSecret {
       Microsoft.KeyVault/vaults/secrets/write), as its own identity id-eps-updater, which holds Contributor on the install's
       resource group and NO Key Vault data-plane right: it can write these values, never read one back. No person and no
       other component writes a secret. Never throws, never logs the value: @{ Ok; Reason }.
+      -ExpiresUtc (2.1.159): the secret's expiry date - for the licence only. The install key gets none, whatever is asked: Invardia can
+      revoke and issue it again at any time (Invardia's decision 2026-12-19). -Enabled / -NotBefore: the state the licence secret had, kept when only its
+      date is put right (Repair-EpsLicenceSecretExpiry).
     #>
-    param([Parameter(Mandatory)][ValidateSet('uplink-key', 'eps-licence')][string]$Name, [Parameter(Mandatory)][string]$Value,
+    param([Parameter(Mandatory)][ValidateSet('uplink-key', 'eps-licence')][string]$Name, [Parameter(Mandatory)][string]$Value, [AllowNull()][Nullable[datetime]]$ExpiresUtc = $null, [bool]$Enabled = $true, $NotBefore,
           [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [string]$ResourceGroup = $env:EPS_RESOURCE_GROUP, [string]$VaultName = (Get-EpsUplinkVaultName))
     if ($script:EpsLicenceWritableSecrets -notcontains $Name) { return @{ Ok = $false; Reason = "$Name is not a secret this job writes" } }
     if ($VaultName -notmatch '^[A-Za-z0-9-]{3,24}$' -or "$SubscriptionId" -notmatch '^[0-9a-fA-F-]{36}$' -or "$ResourceGroup" -notmatch '^[\w.()-]{1,90}$') { return @{ Ok = $false; Reason = 'the install''s Key Vault is not known to this job' } }
     $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.KeyVault/vaults/$VaultName/secrets/$Name"
     try {
-        [void](Invoke-EpsArm -Method PUT -Path $path -ApiVersion $script:EpsLicenceKvArmApi -Body @{ properties = @{ value = $Value; contentType = $(if ($Name -eq 'eps-licence') { 'application/json' } else { 'text/plain' }) } } -MaxRetry 2)
+        $sp = @{ value = $Value; contentType = $(if ($Name -eq 'eps-licence') { 'application/json' } else { 'text/plain' }) }
+        if ($Name -eq 'eps-licence' -and $null -ne $ExpiresUtc) { $sp.attributes = @{ enabled = $Enabled; exp = [DateTimeOffset]::new([datetime]::SpecifyKind($ExpiresUtc, 'Utc')).ToUnixTimeSeconds() }; if ($null -ne $NotBefore) { $sp.attributes.nbf = $NotBefore } }
+        [void](Invoke-EpsArm -Method PUT -Path $path -ApiVersion $script:EpsLicenceKvArmApi -Body @{ properties = $sp } -MaxRetry 2)
     } catch {
         $m = ((("$($_.Exception.Message)") -split "`n")[0]); if ($Value -and $m.Contains($Value)) { $m = 'the write was refused' }
         return @{ Ok = $false; Reason = "$Name could not be written to $VaultName ($m)$(if ($m -match '\b40[13]\b|AuthorizationFailed') { ' - the update job needs Contributor on the install''s resource group: run the install again' })" }
     }
     @{ Ok = $true; Reason = "stored as $Name in $VaultName" }
+}
+function Repair-EpsLicenceSecretExpiry {
+    <#
+      2.1.159 SECRET-EXPIRY-1: puts the expiry date of the stored secret eps-licence right when it has none or another one (a licence stored before
+      2.1.159) - as the update identity, through ARM, like the write above (Contributor holds both calls; no new right). Read first; equal =
+      nothing is written. The change names the date only, never the value: ARM's Secrets - Update changes the current version in place, and the
+      read back proves that - the same version, the new date. Should Azure refuse a change without the value (400 / 405), or make a new
+      version of it, the same licence this install holds (-Text, from eps.License) is written once more WITH the date. The value is never
+      logged. Never throws: @{ State (none | ok | set | written | error); Reason }.
+    #>
+    param([Parameter(Mandatory)][string]$Text, [Parameter(Mandatory)][datetime]$ExpiresUtc,
+          [string]$SubscriptionId = $env:EPS_SUBSCRIPTION_ID, [string]$ResourceGroup = $env:EPS_RESOURCE_GROUP, [string]$VaultName = (Get-EpsUplinkVaultName))
+    $n = $script:EpsLicenceSecretName; $day = $ExpiresUtc.ToString('yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture)
+    if ($VaultName -notmatch '^[A-Za-z0-9-]{3,24}$' -or "$SubscriptionId" -notmatch '^[0-9a-fA-F-]{36}$' -or "$ResourceGroup" -notmatch '^[\w.()-]{1,90}$') { return @{ State = 'error'; Reason = 'the install''s Key Vault is not known to this job' } }
+    $path = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.KeyVault/vaults/$VaultName/secrets/$n"
+    $want = [DateTimeOffset]::new([datetime]::SpecifyKind($ExpiresUtc, 'Utc')).ToUnixTimeSeconds()
+    $expOf = { param($s) $v = $s.properties.attributes.exp; $x = [long]0; if ($null -ne $v -and [long]::TryParse("$v", [ref]$x)) { $x } else { [long]0 } }
+    $say = { param($e) $m = (("$e") -split "`n")[0]; if ($Text -and $m.Contains($Text)) { 'the answer is not shown' } else { $m } }
+    try {
+        $cur = Invoke-EpsArm -Path $path -ApiVersion $script:EpsLicenceKvArmApi -AllowNotFound -MaxRetry 2
+        if (-not $cur) { return @{ State = 'none'; Reason = 'the license is not in the Key Vault yet' } }
+        if ((& $expOf $cur) -eq $want) { return @{ State = 'ok'; Reason = "the expiry date is $day" } }
+        $ver = "$($cur.properties.secretUriWithVersion)"; $asRead = @{ exp = $want }
+        # what is there stays: switched off by somebody, a start date
+        if ($null -ne $cur.properties.attributes.enabled) { $asRead.enabled = [bool]$cur.properties.attributes.enabled }
+        if ($null -ne $cur.properties.attributes.nbf) { $asRead.nbf = $cur.properties.attributes.nbf }
+        $whole = $false
+        try { [void](Invoke-EpsArm -Method PATCH -Path $path -ApiVersion $script:EpsLicenceKvArmApi -Body @{ properties = @{ attributes = $asRead } } -MaxRetry 2) }
+        catch { if ("$($_.Exception.Message)" -match '\b40[05]\b') { $whole = $true } else { throw } }
+        if (-not $whole) {
+            $back = Invoke-EpsArm -Path $path -ApiVersion $script:EpsLicenceKvArmApi -MaxRetry 2
+            if ("$($back.properties.secretUriWithVersion)" -ceq $ver) {
+                if ((& $expOf $back) -eq $want) { return @{ State = 'set'; Reason = "the expiry date is now $day (the license itself was not written)" } }
+                return @{ State = 'error'; Reason = 'the expiry date was set but does not read back - the next run tries again' }
+            }
+        }
+        $w = Set-EpsInstallSecret -Name $n -Value $Text -ExpiresUtc $ExpiresUtc -Enabled ($asRead.enabled -ne $false) -NotBefore $asRead.nbf -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -VaultName $VaultName
+        if ($w.Ok) { @{ State = 'written'; Reason = "the license was written again with the expiry date $day" } } else { @{ State = 'error'; Reason = "$($w.Reason)" } }
+    } catch { @{ State = 'error'; Reason = "the expiry date could not be set ($(& $say $_.Exception.Message)) - the next run tries again" } }
 }
 function Set-EpsUplinkKey { param([Parameter(Mandatory)][string]$Key) Set-EpsInstallSecret -Name 'uplink-key' -Value $Key }
 
@@ -749,12 +803,14 @@ function Invoke-EpsLicenceCycle {
           [AllowEmptyString()][string]$InstallKey, [scriptblock]$WriteSecret, [scriptblock]$Log = { param($l, $m) },
           [string]$TenantId = (Get-EpsLicenceTenantId), [string]$InstallEdition = $env:EPS_INSTALL_EDITION, [datetime]$NowUtc = [datetime]::UtcNow, [string]$Connect = $env:EPS_CONNECT_INVARDIA,
           [string[]]$TrustedCertsB64,
+          # 2.1.159 SECRET-EXPIRY-1: { param($text, $expiresUtc) } puts the stored secret's expiry date right (Repair-EpsLicenceSecretExpiry) -> its answer; $null = not done
+          [scriptblock]$RepairExpiry,
           # 2.1.142 UPDATE-1.6 (g): "Request the licence from Invardia automatically" (Update.LicenseAutoRequest, framework
           # licence.autoRequest, on by default). Off = the step REPORTS what it would do and sends nothing, changes nothing: no
           # knock, no pull, no install key claim; the licence this install already holds is still read
           [bool]$AutoRequest = $true)
     if (-not $Http) { $Http = { param($m, $u, $b, $h) Invoke-EpsUpdateHttp -Method $m -Url $u -Body $b -Headers $h } }
-    if (-not $WriteSecret) { $WriteSecret = { param($n, $v) Set-EpsInstallSecret -Name $n -Value $v } }
+    if (-not $WriteSecret) { $WriteSecret = { param($n, $v, $x) Set-EpsInstallSecret -Name $n -Value $v -ExpiresUtc $x } }
     $out = @{ InstallKey = "$InstallKey"; LicenceText = ''; Edition = 'community'; AutoRequest = $AutoRequest }
     $offWhy = 'switched off (Request the license from Invardia automatically) - nothing sent, nothing changed'
     $cs = $ConnectionString
@@ -768,7 +824,8 @@ function Invoke-EpsLicenceCycle {
             SetPull  = { param($t, $i) Set-EpsLicencePull -ConnectionString $cs -Token $t -InstallId $i }
             SetHint  = { param($id) Set-EpsLicenceSupersededBy -ConnectionString $cs -LicenceId $id }
             StoreLicence = { param($t)
-                $kv = & $WriteSecret 'eps-licence' $t
+                # 2.1.159: written with its expiry date (the verified licence's end + grace days)
+                $kv = & $WriteSecret 'eps-licence' $t (Get-EpsLicenceSecretExpiry -License (Resolve-EpsLicenceStatus -Document $t -TrustedCertsB64 $TrustedCertsB64 -Now $NowUtc))
                 if ($kv -and -not $kv.Ok) { return @{ Ok = $false; Reason = $kv.Reason } }
                 Save-EpsLicenceText -ConnectionString $cs -Text $t
                 @{ Ok = $true; Reason = 'stored' } }
@@ -781,8 +838,15 @@ function Invoke-EpsLicenceCycle {
         $out.Edition = Get-EpsLicenceEdition -License $lic -TenantId $TenantId
         $out.LicenceText = $(if ($out.Edition -ne 'community') { $text } else { '' })
         & $Log 'Info' "licence: $(Get-EpsLicenceEditionText $out.Edition)$(if ($out.Edition -ne 'community') { " for $($lic.Customer), $($lic.Reason)" } elseif ($text) { " ($($lic.Reason))" })"
+        # 2.1.159 SECRET-EXPIRY-1: a licence stored without its date (before 2.1.159), or with another one, is put right - for the licence held and
+        # verified here only, never right after it was written, and not while the licence step is switched off (that run changes nothing)
+        if ($RepairExpiry -and $AutoRequest -and -not $rq.stored -and $out.Edition -ne 'community') {
+            $xd = Get-EpsLicenceSecretExpiry -License $lic
+            if ($xd) { $xr = try { & $RepairExpiry $text $xd } catch { @{ State = 'error'; Reason = 'the expiry date could not be set - the next run tries again' } }
+                if ($xr -and "$($xr.State)" -notin 'ok', 'none') { & $Log $(if ("$($xr.State)" -eq 'error') { 'Warning' } else { 'Info' }) "license in the Key Vault: $($xr.Reason)" } }
+        }
         if ($out.Edition -ne 'community') {
-            $prev = Get-EpsStoredLicence -ConnectionString $cs
+            $prev =Get-EpsStoredLicence -ConnectionString $cs
             $hasKey = "$InstallKey".Trim() -match '^inv-[A-Za-z0-9_-]{20,100}$'
             # claim when there is no key yet, or the licence changed since the last claim (a renewal re-binds at Invardia)
             if ((-not $hasKey -or ($prev -and "$($prev.ClaimLicenceHash)" -and "$($prev.ClaimLicenceHash)" -ne (Get-EpsLicenceFileSha256 -LicenceText $text))) -and -not $AutoRequest) { & $Log 'Info' "install key claim: would claim the install key with the licence; $offWhy" }

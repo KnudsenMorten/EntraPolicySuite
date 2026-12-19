@@ -62,14 +62,14 @@ WORKDIR /src/EntraPolicySuite
 RUN rm -rf tests internal output docs CLAUDE.md \
  && rm -f engine/_shared/vendor/customer-trust/*.Tests.ps1 engine/_shared/vendor/support-query/*.Tests.ps1 \
  && test -f VERSION \
- && test -f tools/eps-engine/job-entry.ps1 \
+ && test -f tools/eps-engine/job-entry.ps1 && test -f tools/eps-engine/image-update-start.ps1 && test -f tools/eps-engine/image-update-report-switch.ps1 \
  && test -f tools/eps-web/Start-EpsWeb.ps1 \
  && test -f tools/eps-web/www/index.html \
  && { test -f "whats-new/$(tr -d '\r\n' < VERSION).json" || tr -d '\r\n' < VERSION | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; } \
  && test -f tools/eps-web/www/whatsnew/whats-new.js \
  && test -f sql/eps-schema.sql \
  && test -f engine/conditions/catalog.json \
- && test -f engine/settings/catalog.json \
+ && test -f engine/settings/catalog.json && test -f engine/settings/security-lane-texts.json \
  && test -f engine/ca/templates.json \
  && test -f engine/ca/graph-enums.json \
  && test -f engine/onboarding/defaults.json \

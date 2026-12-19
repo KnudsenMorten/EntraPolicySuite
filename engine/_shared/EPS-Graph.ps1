@@ -203,6 +203,15 @@ function Test-EpsGraphNotFound {
     [bool]($Fallback -and $m -match $Fallback)
 }
 
+function Test-EpsGraphRefused {
+    # PURE. 2.1.159: $true = Graph answered clearly that it did NOT do it (a 4xx, but not 408 = it gave up waiting). A 5xx or no answer at all is no refusal: the
+    # change may have been made
+    param($ErrorRecord)
+    $ex = if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $ErrorRecord.Exception } else { $ErrorRecord }; $st = 0
+    if ($ex -is [System.Exception] -and $ex.Data -and $ex.Data.Contains('GraphStatus')) { $st = [int]$ex.Data['GraphStatus'] } elseif ("$(if ($ex -is [System.Exception]) { $ex.Message } else { $ex })" -match '-> (\d{3})\b') { $st = [int]$Matches[1] }
+    $st -ge 400 -and $st -lt 500 -and $st -ne 408
+}
+
 function Test-EpsGraphPostRepeatable {
     <# PURE (2.1.96 review A-M2). A POST that may be sent again after a 503 / 504: it only reads (checkMemberGroups, getByIds,
        evaluateDynamicMembership, a $batch of GETs only) or it sets a whole list (Intune's /assign - the same list again is the
@@ -416,4 +425,30 @@ function Read-EpsGraphHeldRights {
     if (-not "$($sp.id)" -or -not @($sp.appRoles).Count) { throw 'the list of Microsoft Graph rights could not be read' }
     $byId = @{}; foreach ($r in @($sp.appRoles)) { $byId["$($r.id)"] = "$($r.value)" }
     @(Read-EpsGraphListStrict -Path "servicePrincipals/$ObjectId/appRoleAssignments" | Where-Object { "$($_.resourceId)" -eq "$($sp.id)" } | ForEach-Object { $byId["$($_.appRoleId)"] } | Where-Object { $_ })
+}
+
+# ---- 2.1.159 SHOWN-LATER-1 (owner 2026-12-19, live: 5 of 7 renamed groups were called a failure, because Microsoft still answered with the old name
+# some seconds after it had accepted the new one). A write Microsoft accepted is DONE. The read after it only says whether Microsoft shows it yet: an
+# old value is read again in short steps, and after the limit it is "not shown yet", never "failed". A check BEFORE a write stays strict ---------------
+$script:EpsGroupReadBackWaits = @(0.5, 1, 1, 2, 2, 3, 5, 5, 5, 8, 8, 8, 8, 10.5)   # sum 67 s = the old cap (2.1.135 D10)
+$script:EpsNotShownText = 'Microsoft accepted the change but has not shown it yet.'
+$script:EpsNextCheckText = 'Entra Policy Suite looks again at the next check.'   # said where the next read of the groups / of Intune settles it
+function Wait-EpsWriteShows {
+    # ENGINE (reads only). -Read: one read (a block; an error = not shown yet); -Shown { param($x) } -> is the new value there? -> @{ Shown; Value (the last read);
+    # Differs }. -StillOld { param($x) } -> is it the value from BEFORE the change? Only that is "not shown yet": after the limit anything else is a real
+    # difference (Differs), which the caller says as failed with what was found
+    param([Parameter(Mandatory)][scriptblock]$Read, [Parameter(Mandatory)][scriptblock]$Shown, [double[]]$Waits = @($script:EpsGroupReadBackWaits), [scriptblock]$StillOld)
+    $wsTry = 0; $wsLast = $null
+    while ($true) {
+        try { $wsLast = & $Read; if (& $Shown $wsLast) { return @{ Shown = $true; Value = $wsLast; Differs = $false } } } catch { }
+        if ($wsTry -ge @($Waits).Count) { $wsDiff = $false; if ($StillOld -and $null -ne $wsLast) { $wsDiff = try { -not (& $StillOld $wsLast) } catch { $false } }; return @{ Shown = $false; Value = $wsLast; Differs = [bool]$wsDiff } }
+        Invoke-EpsReadBackPause -Seconds @($Waits)[$wsTry]; $wsTry++
+    }
+}
+function Invoke-EpsReadBackPause {
+    # 2.1.135 D10: one read-back poll's pause, in fractions of a second ($script:EpsReadBackSleep = a test's own clock; the
+    # targeting jobs' whole-second $script:EpsTgtSleep is never used here - it would round 0.5 s down to nothing)
+    param([double]$Seconds)
+    if ($script:EpsReadBackSleep) { & $script:EpsReadBackSleep $Seconds; return }
+    Start-Sleep -Milliseconds ([int][math]::Round([math]::Max(0, $Seconds) * 1000))
 }
