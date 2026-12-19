@@ -1,0 +1,4 @@
+{
+  "_about": "The EPS authentication registration items proven by a live write in a test tenant (2.1.152 AUTHREG-1). A release changes this file; an item with verifyBeforeDeploy is offered only once its key is here. Default: none.",
+  "proven": []
+}

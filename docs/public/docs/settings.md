@@ -4,6 +4,16 @@ Every behavior of Entra Policy Suite is a setting on the **Settings** page (**Ad
 
 The settings you need to get started are also in the steps of **Get Started**, with the same fields and the same save. See [Get Started](get-started) and [What Entra Policy Suite does](overview).
 
+## What the page lists
+
+The page lists the settings that differ from one install to the next: on a new install, 46 settings (57 with every Pro feature). Every other setting keeps a good default and is not listed, but it is never hidden from you:
+
+- **A setting you changed** is always listed, in its group, marked **You changed this**, with **Use default** to go back to the default.
+- **Find a setting** finds every setting by its name or its key, listed or not. A match shows the setting with its field and its Save.
+- **A link that tells you to switch something on** (on a page, in a message or on the Jobs page) opens that setting itself, ready to change.
+- **The on and off switches of the jobs** (User tagging, Device tagging, Tamper monitor, CA Policy Analyzer, the Identity report, Named locations, Per-user sign-in methods, Backups, Updates, the Invardia support link and the jobs of the EPS-assigned groups) are reached from **Operations > Jobs**: a job that is switched off says so there, with **Switch on...** beside it, which opens its switch. To switch a job off, find its switch with **Find a setting** (for example "User tagging").
+- **What you choose in Get Started** is changed in **Get Started**: who fills the groups for Intune, the policies you plan to use, the start of new names, the break-glass accounts and the answers of its steps.
+
 ## Finding a setting
 
 The page shows one area at a time:
@@ -11,10 +21,10 @@ The page shows one area at a time:
 - A row of quick links, one per area (the groups below), each with the number of settings in it. Click one to show that area. The page remembers the last area you opened in this browser.
 - **Show all** shows every area on one page.
 - **Find a setting** searches every area at once - by a setting's name, its key or what it does - and shows only the settings that match. While you search, the quick links show only the areas with a match.
-- Each area has its own address, so a link such as **Settings > Alert mail** elsewhere in the app opens that area. A link to one setting opens the area it is in.
+- Each area has its own address, so a link such as **Settings > Alert mail** elsewhere in the app opens that area. A link to one setting opens the area it is in, with that setting shown. A link to an area none of whose settings is listed shows that area's settings.
 - Changing area keeps what you typed in a field of another area; nothing is saved until you press **Save**.
 
-The five **EPS-assigned groups** rows below are one area on the page, with a section for each.
+The five **EPS-assigned groups** rows below are one area on the page, with a section for each. Their settings are not listed on a new install; the search finds them.
 
 A SuperAdmin also sees **Export the configuration (JSON)** and **Import a configuration** at the top of the page: one file with the rules, tag types and values, condition types, saved scopes, settings (never a password) and the CA Policy Analyzer's personas and monitors, and an import that shows every change before anything is saved.
 
@@ -40,36 +50,32 @@ Where a setting is set by a script you run, the command is shown with **What doe
 
 ## The groups
 
-Each group is one area of the page, with its own quick link.
+Each group is one area of the page, with its own quick link while it lists a setting. "Not listed" below means: kept at a good default, shown when you changed it, when a link names it, or when you search for it.
 
 | Group | What it holds |
 |---|---|
-| General | The environment name in the header and in alert mails, the tenant name, the time zone the schedules are read in (picked from a searchable list), the master switch for the jobs, the web app on demand or 24x7, and raising job sizes by themselves (off by default) |
-| Get Started | The confirmations and answers of the steps: that there is nothing to import from the older scripts, that your own Conditional Access policy protects the sign-in to Entra Policy Suite, whether something else already writes the tags, and that its tagging is stopped |
-| Security | The protections for requests from applications and from Invardia's support (SuperAdmin only) |
-| Commit queue | Whether rule changes wait on the [Waiting for approval](commit-queue) page, and whether a second approver is required |
-| User tagging | On or off, the mode of scheduled runs (Preview or Apply), tagging a new or changed user within minutes (on by default), users that are never tagged, the mass-change guard |
+| General | Listed: the environment name in the header and in alert mails, the tenant name, the time zone the schedules are read in (picked from a searchable list), the master switch for the jobs, the number format. Not listed: the web app on demand or 24x7 (see below) and raising job sizes by themselves (off by default) |
+| Get Started | Not listed: the confirmations and answers of the steps (nothing to import from the older scripts, your own Conditional Access policy protects the sign-in to Entra Policy Suite, whether something else already writes the tags, that its tagging is stopped). They are answered in **Get Started** |
+| Security | Listed: the applications and Invardia's support application that may send requests (SuperAdmin only) |
+| Commit queue | Listed: whether a second approver is required. Not listed: whether rule changes wait on the [Waiting for approval](commit-queue) page (on) |
+| User tagging | Listed: users that are never tagged. Not listed: on or off (from **Operations > Jobs**), the mode of scheduled runs (Preview by default; Apply is chosen when you go live), tagging a new or changed user within minutes (on) |
 | Device tagging | The same for devices |
-| Guards | The mail when a guard holds a run, and releasing a held run from the Guards view (both on by default) |
-| Data quality | How far off a count must be to be unusual, the smallest difference that counts, and the daily Data quality alert mail |
-| Tamper monitor | On or off, automatic restore, known writers, the high-severity values |
-| CA Policy Analyzer | On or off |
-| Alert mail | How alerts are sent, the sender mailbox and the recipients |
-| Conditional Access | The group targeting method, the authentication strength names and the denied-countries location name the templates expect, and the monitor for adopted policies |
-| Identity report | On or off, the snapshots to keep, the mailed workbook, the inactive windows, the hire date attribute, the AD OU patterns, the users left out, sending the report to Log Analytics |
-| Logging | The log level per job, and how many days run logs are kept (90 by default) |
-| Named locations | On or off, and the Azure region whose service tags are read (the tags themselves come from the list you import) |
-| Per-user sign-in methods | On or off, whose methods are read, after how many days a user is read again, and the minutes each run may take |
-| Invardia support link | Sending the heartbeat and the run records to Invardia, and the records of security findings, held runs, setup state and data health, each with its own switch (all on by default; the support link sends nothing without the install's key) |
-| Updates | Installing new versions approved for the install's ring (on by default), and requesting the license from Invardia automatically (on by default; off, the update job only says what it would request) |
-| Backups | The nightly backup (on by default) and how long backups are kept: the newest 30 nightly backups by default, and the backups taken before a change or with Back up now for 30 days by default (one setting); a pinned backup until you unpin it |
-| Conditional Access options from Graph | The monthly read of the policy options (on by default) |
-| EPS-assigned groups: read | Reading the targeting groups, Conditional Access and Intune assignments (on by default) |
-| EPS-assigned groups: membership engine | Running the targeting membership engine |
-| EPS-assigned groups: switch and Intune links | Running the operators' switch, roll back and Intune link requests (off by default) |
-| EPS-assigned groups: reports | Making and mailing the targeting reports |
-| EPS-assigned groups: safety and packages | EPS fills groups, the kill switches, the safety stops, the accepted group name prefixes and the allowed group types - shown here, changed under **Administration > People & roles** (Package access) - and each targeting report's schedule |
-| Hybrid worker | After how many minutes a worker counts as late, and the Active Directory environments (one worker each, by UPN suffix) |
+| Guards | Listed: **Stop all writes**, the one emergency brake for group members (off), and the tag change and overwrite limits of user and device tagging (100 percent = off). Not listed: the mail when a guard holds a run (on) |
+| Data quality | Not listed: how far off a count must be to be unusual, the smallest difference that counts, and the daily Data quality alert mail |
+| Tamper monitor | Listed: known writers. Not listed: on or off (from **Operations > Jobs**), automatic restore (on), the high-severity values |
+| CA Policy Analyzer | Not listed: on or off, and the daily analysis of every policy (from **Operations > Jobs**: **Change...** beside its schedule opens it) |
+| Alert mail | Listed: how alerts are sent, the sender mailbox, the recipients, the alert level and the SMTP relay. Not listed: the hours before a throttled job alerts, SMTP with TLS (on) |
+| Conditional Access | Listed: who fills the groups (Entra Policy Suite or Microsoft Entra), the authentication strength names and the denied-countries location name the templates expect. Not listed: the policies you plan to use (chosen in **Get Started**), the monitor for adopted policies (on) |
+| Intune | Not listed: who fills the Intune groups (chosen in **Get Started** and on the Groups page) |
+| Identity report | Listed: the mailed workbook and who gets it, the Log Analytics target, the inactive windows, the hire date attribute, the AD OU patterns, the users left out. Not listed: on or off (from **Operations > Jobs**), the snapshots to keep, sending the report to Log Analytics, the device count window, long inactive, the new-hire grace period |
+| Logging | Not listed: the log level per job, and how many days run logs are kept (90 by default) |
+| Named locations | Listed: the Azure region whose service tags are read (the tags themselves come from the list you import). Not listed: on or off (from **Operations > Jobs**) |
+| Per-user sign-in methods | Not listed: on or off (from **Operations > Jobs**), whose methods are read, after how many days a user is read again, and the minutes each run may take |
+| Invardia support link | Not listed: sending the heartbeat and the run records to Invardia, and the records of security findings, held runs, setup state and data health, each with its own switch (all on by default; the support link sends nothing without the install's key) |
+| Updates | Not listed: installing new versions approved for the install's ring (on), and requesting the license from Invardia automatically (on; off, the update job only says what it would request) |
+| Backups | Not listed: the nightly backup (on, from **Operations > Jobs**) and how long backups are kept: the newest 30 nightly backups by default, and the backups taken before a change or with Back up now for 30 days by default (one setting); a pinned backup until you unpin it |
+| Conditional Access options from Graph | Not listed: the monthly read of the policy options (on, from **Operations > Jobs**) |
+| Hybrid worker | Listed: the Active Directory environments (one worker each, by UPN suffix). Not listed: after how many minutes a worker counts as late |
 | Pro: passkey rollout, stale identities, license optimization, policy as code | The settings of each Pro feature. The passkey rollout's daily summary goes only to owners whose address is in one of your tenant's verified domains. |
 
 **A setting that writes in your directory checks its permission first.** Switching **User tagging mode** or **Device tagging mode** to **Apply**, turning on **Restore foreign changes automatically**, or turning on the stale identity clean-up's disable action needs a Microsoft Graph write permission (User.ReadWrite.All, or Device.ReadWrite.All for devices). When Entra Policy Suite does not hold it, the setting is not saved: the page shows the permission, the command a Global Administrator runs to grant it (with Copy), and a button that checks the permissions again and then saves. The server refuses the same save too, so the switch is never on without the permission it needs.
@@ -86,7 +92,7 @@ How to store one in Key Vault, copy its address into the setting and give the en
 
 The web app (the pages you work in) runs **on demand** by default: it stops when nobody has used it for a while and starts again on the next visit. The first page after a quiet period can take up to about a minute to open; after that it is as fast as before. The jobs never depend on the web app - tagging, monitoring, reports and updates run on their own schedules either way.
 
-To keep the web app running around the clock (**24x7**), a SuperAdmin turns on **Web app runs around the clock (24x7)** in **Settings > General**. The next update check applies it, and turning it off again works the same way. 24x7 costs the web app's compute for every hour of the day; on demand costs only while it runs. Nothing in your directory changes either way. A new installation can start at 24x7 with the installer's `-WebAppAlwaysOn` switch.
+To keep the web app running around the clock (**24x7**), a SuperAdmin turns on **Web app runs around the clock (24x7)** in **Settings > General** (search for "24x7"; the setting is not listed until it is changed). The next update check applies it, and turning it off again works the same way. 24x7 costs the web app's compute for every hour of the day; on demand costs only while it runs. Nothing in your directory changes either way. A new installation can start at 24x7 with the installer's `-WebAppAlwaysOn` switch.
 
 ![The Identity report settings](images/docs-settings-identity-report.png)
 

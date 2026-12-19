@@ -1190,7 +1190,7 @@ function ConvertFrom-EpsUplinkImageUpdate {
       vocabulary / shape: a phase or result outside its list, a text with markup or over 200 characters = left out) } or $null.
     #>
     # 2.1.149 IU-STATE-HOURLY: -NowUtc given = a state whose imageUpdate* fields were last read more than
-    # $script:EpsUplinkIuStaleMinutes ago (stateUtc - a later read failed and kept them) says its age in imageUpdateWarning
+    # $script:EpsUplinkIuStaleMinutes ago (stateUtc - no newer read stored them: failed, found no fields or was not asked) says its age in imageUpdateWarning
     param([AllowEmptyString()][string]$Text, [Nullable[datetime]]$NowUtc = $null)
     if (-not "$Text".Trim()) { return $null }
     try { $o = "$Text" | ConvertFrom-Json -AsHashtable -Depth 6 -DateKind String } catch { return $null }
@@ -1224,7 +1224,7 @@ function Get-EpsUplinkIuStateAgeText {
     $min = ($NowUtc.ToUniversalTime() - $t).TotalMinutes
     if ($min -lt $script:EpsUplinkIuStaleMinutes) { return '' }
     $ago = if ($min -ge 2880) { "$([int][math]::Floor($min / 1440)) days" } else { "$([int][math]::Floor($min / 60)) h" }
-    "image update state as last read $($t.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) UTC ($ago ago) - the later reads failed"
+    "image update state as last read $($t.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) UTC ($ago ago) - no newer read of it is stored"   # 2.1.150 (review minor): never says why (a read that found no fields or was not asked is no failure)
 }
 
 function Get-EpsUplinkIuFingerprint {
@@ -1279,7 +1279,8 @@ function Request-EpsUplinkIuRefresh {
         $w = Test-EpsUplinkIuRefreshWanted -Stored $Stored -NowUtc $NowUtc
         if (-not $w.Ask) { return "image update state: not asked ($($w.Why))" }
         $aca = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT TOP (1) AcaJobName FROM eps.JobSchedule WHERE Job = N'Update'")" } catch { '' }
-        if ($aca -notmatch '^caj-eps-[a-z0-9-]{1,40}$') { $aca = 'caj-eps-update' }
+        # 2.1.150 (review minor): only the update job is ever asked here (its key, or its Azure name on a new install), whatever the row says
+        if ($aca -cnotin 'caj-eps-update', 'caj-eps-updater') { $aca = 'caj-eps-update' }
         $r = & $script:EpsUplinkImageStateSender $aca
         if ($r -and $r.Ok) { "image update state: a fresh read asked of the update job ($aca) - its state goes at once when it changed" }
         else { "image update state: the fresh read could not be asked ($(if ($r) { $r.Reason } else { 'no answer' })) - the state read $(if ($Stored.AtUtc) { ConvertTo-EpsUplinkIso $Stored.AtUtc } else { 'last' }) is sent" }
@@ -1754,6 +1755,9 @@ function New-EpsUplinkHeartbeat {
             # 2.1.145 (Invardia 2026-12-17): a job switched off is left out (Invardia's lastResult has no 'off') - never its last
             # real run's 'failed'; a run that still runs is said as it is
             if ($j.Off -and "$($j.Status)" -ne 'Running') { continue }
+            # 2.1.151 JOB-NOWORK-1: a job with nothing to do (no rules) and no run in the last 24 h is left out too - its last run's
+            # 'failed' of days ago says nothing about now, and would show the install as failing for nothing
+            if ($j.NoWork -and "$($j.Status)" -ne 'Running') { $ls0 = $j.LastStart -as [datetime]; if (-not $ls0 -or $ls0 -lt $NowUtc.AddHours(-24)) { continue } }
             $res = Select-EpsUplinkEnum (ConvertTo-EpsUplinkJobResult $j.Status) 'JobResult'
             if (-not $res) { continue }   # its result is not in the closed list: the item is left out
             $it = [ordered]@{ name = (Get-EpsUplinkJobId $j.Job) }
@@ -2412,6 +2416,14 @@ FROM eps.Setting s WHERE s.Name = N'Platform.WebAppAlwaysOn'
     try { ConvertTo-EpsUplinkSizing -App $app -AlwaysOn $ao -Name $WebApp -NowUtc $NowUtc -Measured $extra -AlwaysOnSource "$(Get-EpsUplinkAlwaysOnSource -Row $srcRow)" -IdleHours $idle } catch { $null }
 }
 
+function Get-EpsUplinkJobsNoWork {
+    <# PURE. 2.1.151 JOB-NOWORK-1: the jobs that have nothing to do - UserTagging with no user tagging rule switched on, DeviceTagging
+       with no device tagging rule switched on. A count that could not be read ($null) marks nothing. #>
+    param($UserRules, $DeviceRules)
+    $n = { param($v) $null -ne $v -and $v -isnot [DBNull] -and "$v" -match '^\d+$' -and [int64]"$v" -eq 0 }
+    @($(if (& $n $UserRules) { 'UserTagging' }), $(if (& $n $DeviceRules) { 'DeviceTagging' }) | Where-Object { $_ })
+}
+
 function Get-EpsUplinkJobsOff {
     <# 2.1.145 (Invardia 2026-12-17): the jobs switched off at this install - the Jobs page switch (eps.JobSchedule.Enabled = 0)
        or the feature's own switch <Job>.Enabled (as the scheduler reads it, with the job's default). 'Update' is never off here:
@@ -2423,7 +2435,7 @@ function Get-EpsUplinkJobsOff {
         $def = @{}; $always = @{}; if (Get-Command Get-EpsDefaultJobSchedule -ErrorAction SilentlyContinue) { foreach ($d in @(Get-EpsDefaultJobSchedule)) { $def["$($d.Job)"] = [bool]$d.EnabledDefault; $always["$($d.Job)"] = [bool]$d.AlwaysOn } }
         @(foreach ($r in $rows) {
             $jn = "$($r.Job)"
-            if (-not $jn -or $jn -eq 'Update' -or $always[$jn]) { continue }
+            if (-not $jn -or $jn -in 'Update', 'TargetingSwitch' -or $always[$jn]) { continue }
             if ($r.Enabled -isnot [DBNull] -and -not [bool]$r.Enabled) { $jn; continue }
             if (-not $def.ContainsKey($jn)) { continue }   # a row the product does not schedule (a marker row): only its own switch counts
             $v = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$jn.Enabled" -Default $(if ($def[$jn]) { 'true' } else { 'false' }))".Trim() } catch { 'true' }
@@ -2473,6 +2485,9 @@ function Get-EpsUplinkHeartbeatFacts {
         # tagging off) is marked Off - the heartbeat leaves it out, never its last real run's 'failed'. A read that fails marks nothing
         $offJobs = @(Get-EpsUplinkJobsOff -ConnectionString $ConnectionString)
         foreach ($j in $jobs) { if ($offJobs -contains "$($j.Job)") { $j.Off = $true } }
+        # 2.1.151 JOB-NOWORK-1: a tagging job with no rule switched on has nothing to do (the heartbeat leaves it out after 24 h without a run)
+        $noWork = @(Get-EpsUplinkJobsNoWork -UserRules $ur -DeviceRules $dr)
+        foreach ($j in $jobs) { if ($noWork -contains "$($j.Job)") { $j.NoWork = $true } }
     } catch { }
     $mailMode = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Mail.Mode' -Default 'none')" } catch { $null }
     # 2.1.74: the last send of ANY mail (Save-EpsMailOutcome), else - an install before 2.1.74's first send - the last alert
@@ -2555,7 +2570,7 @@ function Get-EpsUplinkHeartbeatFacts {
             } } catch { $null })
         # 2.1.103 UPLINK-CAUSES: the tenant's licences (Graph subscribedSkus, the engine's Organization.Read.All); a failed read =
         # $null (Capabilities / Licences left out, never guessed)
-        Skus = $(if (Get-Command Invoke-EpsGraph -ErrorAction SilentlyContinue) { try { , @(Invoke-EpsGraph -Path 'v1.0/subscribedSkus?$select=skuPartNumber,capabilityStatus,servicePlans' -All) } catch { $null } })
+        Skus = $(if (Get-Command Invoke-EpsGraph -ErrorAction SilentlyContinue) { try { , @(Invoke-EpsGraph -Path 'subscribedSkus?$select=skuPartNumber,capabilityStatus,servicePlans' -All) } catch { $null } })
         # 2.1.103 ALERT-MAIL-1 point 4: the open alerts as the app and the mails see them (Get-EpsReportMailAlerts), the alert
         # subscriptions' levels and what they mailed, and the last heartbeat's track (eps.UplinkState alerts.track, kept here)
         Alerts = $(try {
@@ -2625,7 +2640,7 @@ function Get-EpsUplinkHeartbeatFacts {
             $uqr = try { $ut = "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'update.queueRead'")"; if ($ut.Trim()) { $ut | ConvertFrom-Json } } catch { $null }
             # 2.1.122 (PRIVATE-SUPPORT-READ-1 v3 point 13): the support query identity's registration, as the update job last wrote it
             $sqi = try { $sqiT = "$(& $q "SELECT Value FROM eps.UplinkState WHERE Name = N'supportquery.identity'")"; if ($sqiT.Trim()) { $sqiT | ConvertFrom-Json } } catch { $null }
-            @(Get-EpsSetupSteps -Rights (Get-EpsEngineRightsState) -MailMode $mailMode -ExchangeNeed $xn -DbJob $dbj -UpdateRun $upd -GraphWriteNeed $gwn -AdDelegation $adCheck -KeyVault $kvs -LiveRights $lrs -JobsConverge $jcs -SupportQueryProven $sqp -SupportQueryIdentity $sqi -UpdateQueueRead $uqr) } catch { @() } })
+            @(Get-EpsSetupSteps -Rights (Get-EpsEngineRightsState) -MailMode $mailMode -ExchangeNeed $xn -DbJob $dbj -UpdateRun $upd -GraphWriteNeed $gwn -AdDelegation $adCheck -KeyVault $kvs -LiveRights $lrs -JobsConverge $jcs -SupportQueryProven $sqp -SupportQueryIdentity $sqi -PerChangeKept @(if (Get-Command Get-EpsTgtPerChangeKept -ErrorAction SilentlyContinue) { Get-EpsTgtPerChangeKept -ConnectionString $ConnectionString }) -UpdateQueueRead $uqr) } catch { @() } })
     }
 }
 
@@ -3279,7 +3294,9 @@ function Get-EpsUpdateStopAlert {
     $rx = "update to ([0-9A-Za-z.+-]{1,40}) on ring \d stopped at '(download|verify|build|migrate)'"
     # review: a run that only WAITED or could not ask (a give-up, a stale read, Invardia not reached, available but not
     # installed) changes nothing - it neither closes the alert nor breaks the count (no close / reopen flap)
-    $neutral = "waited \d{1,4} min for running jobs|not installed: the release read again after the hold|the check did not complete|is available on ring \d \(running [^)]*\); not installed"
+    # (Invardia ruling 2026-12-18: a stop that WAITS for the database setup identity is eps.update.blocked, sent at once by the
+    # update job - never also eps.update.stopped; it neither opens nor closes this alert)
+    $neutral = "waited \d{1,4} min for running jobs|not installed: the release read again after the hold|the check did not complete|is available on ring \d \(running [^)]*\); not installed|update waits for the database setup identity: "
     $real = @($runs | Where-Object { "$($_.HeldReason)" -notmatch $neutral })
     if (-not $real.Count) { return $null }
     $m = [regex]::Match("$($real[0].HeldReason)", $rx)
@@ -3303,8 +3320,8 @@ function Send-EpsUpdateStopAlertNow {
     try {
         # review: the uplink switch first (an owner who turned the uplink off sends NOTHING, key or not), then the alerts switch
         $set = { param($nm) if (Get-Command Get-EpsSetting -ErrorAction SilentlyContinue) { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $nm -Default 'true')" } else { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $nm } -Query "SELECT ISNULL((SELECT Value FROM eps.Setting WHERE Name = @n), N'true')")" } }
-        if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install (Uplink.Enabled)' } }
-        if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install (Uplink.Alerts.Enabled)' } }
+        if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install' } }
+        if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install' } }
         if (-not "$Key".Trim()) { return @{ Sent = $false; Reason = 'no install key - nothing is sent to Invardia' } }
         $prev = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (10) Status, HeldReason, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND Status <> 'Running' AND EndedAtUtc IS NOT NULL AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY EndedAtUtc DESC")
         $a = Get-EpsUpdateStopAlert -Rows (@($Stop) + $prev)
@@ -3314,7 +3331,7 @@ function Send-EpsUpdateStopAlertNow {
         $last = if ($ep) { ConvertFrom-EpsUplinkTime "$($ep.sentUtc)" }
         # review: a real update that did NOT stop, finished after that send, ended the episode even if no uplink run closed it -
         # this stop is a NEW episode and goes now (never silent for the rest of the repeat window)
-        $rxStop = "stopped at '(download|verify|build|migrate)'"; $rxNeutral = "waited \d{1,4} min for running jobs|not installed: the release read again after the hold|the check did not complete|is available on ring \d \(running [^)]*\); not installed"
+        $rxStop = "stopped at '(download|verify|build|migrate)'"; $rxNeutral = "waited \d{1,4} min for running jobs|not installed: the release read again after the hold|the check did not complete|is available on ring \d \(running [^)]*\); not installed|update waits for the database setup identity: "
         $healed = $last -and @($prev | Where-Object { $_.EndedAtUtc -and $_.EndedAtUtc -isnot [DBNull] -and [datetime]::SpecifyKind([datetime]$_.EndedAtUtc, 'Utc') -gt $last -and "$($_.HeldReason)" -notmatch $rxStop -and "$($_.HeldReason)" -notmatch $rxNeutral }).Count
         if ($last -and -not $healed -and ($NowUtc - $last).TotalHours -lt $script:EpsUplinkAlertRepeatHours) { return @{ Sent = $false; Reason = "already sent at $($ep.sentUtc) - the uplink keeps the episode" } }
         $rec = New-EpsUplinkAlertRecord -Alert $a -Count 1 -Version $Version -TenantId $TenantId -Key $Key -NowUtc $NowUtc
@@ -3356,8 +3373,8 @@ function Send-EpsUpdateBlockedAlertNow {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$GaveUp, [string]$Version, [string]$Key, [string]$TenantId = "$env:EPS_TENANT_ID", [datetime]$NowUtc = [datetime]::UtcNow)
     try {
         $set = { param($nm) if (Get-Command Get-EpsSetting -ErrorAction SilentlyContinue) { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $nm -Default 'true')" } else { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $nm } -Query "SELECT ISNULL((SELECT Value FROM eps.Setting WHERE Name = @n), N'true')")" } }
-        if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install (Uplink.Enabled)' } }
-        if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install (Uplink.Alerts.Enabled)' } }
+        if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install' } }
+        if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install' } }
         if (-not "$Key".Trim()) { return @{ Sent = $false; Reason = 'no install key - nothing is sent to Invardia' } }
         $prev = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (10) Status, HeldReason, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND Status <> 'Running' AND EndedAtUtc IS NOT NULL ORDER BY EndedAtUtc DESC")
         $a = Get-EpsUpdateBlockedAlert -Rows (@($GaveUp) + $prev)
@@ -3389,7 +3406,75 @@ function Get-EpsRightsHoldAlert {
     $mins = [int][math]::Max(0, [math]::Floor(($NowUtc.ToUniversalTime() - $since).TotalMinutes))
     $rl = @($Roles | Where-Object { "$_" -match '^[a-z][a-zA-Z-]{0,30}$' } | Sort-Object -Unique)
     @{ AlertId = 'eps.update.blocked'; Severity = 'warning'; Area = 'update'; Job = 'update'; Measured = [ordered]@{ minutesWaited = $mins }; FirstSeenUtc = $since; Page = 'runs'
-       ActionText = "The update to $(if ("$ToVersion" -match '^\d+\.\d+\.\d+$') { $ToVersion } else { 'the new version' }) has not been installed for $([int][math]::Floor($mins / 60)) hours: a right the new version needs is missing or could not be read$(if ($rl.Count) { " (setup step$(if ($rl.Count -gt 1) { 's' }) $(@($rl | ForEach-Object { "live-rights-$_" }) -join ', '))" }) (CHANGE-PREREQ-1). Invardia support grants it with the Support-app step; the update installs by itself once the rights read back complete." }
+       # RIGHTS-WARN-1 (owner 2026-12-18): a warning - the update was NOT stopped; the alert id stays (Invardia's closed catalogue)
+       ActionText = "A right that version $(if ("$ToVersion" -match '^\d+\.\d+\.\d+$') { $ToVersion } else { 'the new version' }) needs has been missing or could not be read for $([int][math]::Floor($mins / 60)) hours$(if ($rl.Count) { " (setup step$(if ($rl.Count -gt 1) { 's' }) $(@($rl | ForEach-Object { "live-rights-$_" }) -join ', '))" }). Updates were not stopped; a step that needs the right waits for it. Invardia support grants it with the Support app." }
+}
+$script:EpsUpdateDbWaitRx = '^update waits for the database setup identity: '
+function Get-EpsUpdateDbWaitAlert {
+    <# PURE. Invardia ruling 2026-12-18 (RIGHTS-WARN-1 follow-up; the alert id eps.update.blocked kept, its text says what really
+       happened): a CODE update that stops because the database setup identity is missing or not in the SQL admin group -> ONE
+       eps.update.blocked (warning) with the plain reason: "Update to X waits: <reason>". -Reason = the apply's own reason (it
+       starts with "update waits for the database setup identity: "); anything else -> $null. #>
+    param([string]$ToVersion, [string]$Reason, [datetime]$NowUtc = [datetime]::UtcNow)
+    if ("$Reason" -notmatch $script:EpsUpdateDbWaitRx) { return $null }
+    $why = ("$Reason" -replace $script:EpsUpdateDbWaitRx, 'the database setup identity ').Trim()
+    if ($why.Length -gt 600) { $why = $why.Substring(0, 597) + '...' }
+    @{ AlertId = 'eps.update.blocked'; Severity = 'warning'; Area = 'update'; Job = 'update'; Measured = [ordered]@{ minutesWaited = 0 }; FirstSeenUtc = $NowUtc.ToUniversalTime(); Page = 'runs'
+       ActionText = "Update to $(if ("$ToVersion" -match '^\d+\.\d+\.\d+$') { $ToVersion } else { 'the new version' }) waits: $why. The installation keeps running its current version; image updates are not stopped by this. The update installs by itself at its next run once this is fixed." }
+}
+function Send-EpsUpdateDbWaitAlertNow {
+    <#
+      Invardia ruling 2026-12-18: the database-setup stop of a code update is sent AT ONCE (never after 24 h, never silent) by the
+      update job, through the uplink path (the same record, key and closed lists) as eps.update.blocked with the plain reason. Sent
+      again only when the version or the reason changed, or after the uplink's repeat window (24 h) - never on every hourly run.
+      Off with Uplink.Enabled / Uplink.Alerts.Enabled = false; no install key = nothing sent. Never throws: @{ Sent; Reason }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version, [string]$ToVersion, [string]$Reason, [string]$Key, [string]$TenantId = "$env:EPS_TENANT_ID", [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        $a = Get-EpsUpdateDbWaitAlert -ToVersion $ToVersion -Reason $Reason -NowUtc $NowUtc
+        if (-not $a) { return @{ Sent = $false; Reason = 'not a database-setup wait' } }
+        $set = { param($nm) if (Get-Command Get-EpsSetting -ErrorAction SilentlyContinue) { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $nm -Default 'true')" } else { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $nm } -Query "SELECT ISNULL((SELECT Value FROM eps.Setting WHERE Name = @n), N'true')")" } }
+        if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install' } }
+        if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install' } }
+        if (-not "$Key".Trim()) { return @{ Sent = $false; Reason = 'no install key - nothing is sent to Invardia' } }
+        $stName = 'alert:eps.update.blocked:dbsetup'; $what = "$ToVersion|$($a.ActionText)"
+        $ep = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $stName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')" | ConvertFrom-Json } catch { $null }
+        $last = if ($ep) { ConvertFrom-EpsUplinkTime "$($ep.sentUtc)" }
+        if ($last -and "$($ep.what)" -ceq $what -and ($NowUtc - $last).TotalHours -lt $script:EpsUplinkAlertRepeatHours) { return @{ Sent = $false; Reason = "already sent at $($ep.sentUtc) for this version and reason" } }
+        $rec = New-EpsUplinkAlertRecord -Alert $a -Count 1 -Version $Version -TenantId $TenantId -Key $Key -NowUtc $NowUtc
+        if (-not $rec) { return @{ Sent = $false; Reason = 'the alert is not in the closed lists' } }
+        $r = Send-EpsUplinkRecord -Record $rec -Key $Key
+        if (-not $r.Ok) { return @{ Sent = $false; Reason = "not sent ($($r.Reason)) - the next update run tries again" } }
+        Set-EpsUplinkState -ConnectionString $ConnectionString -Name $stName -Value (@{ sentUtc = (ConvertTo-EpsUplinkIso $NowUtc); what = $what } | ConvertTo-Json -Compress)
+        @{ Sent = $true; Reason = "eps.update.blocked (database setup identity) sent to Invardia at once ($($r.Reason))" }
+    } catch { @{ Sent = $false; Reason = "not sent ($((("$($_.Exception.Message)") -split "`n")[0])) - the next update run tries again" } }
+}
+function Send-EpsImageFallbackStopAlertNow {
+    <#
+      2.1.155 review A (2): the updater put the released image back on caj-eps-image-patch twice and the job broke again - the
+      converge stopped (no third write, FallbackStopped). ONE alert per released image through the uplink path (the same record,
+      key and closed lists): eps.job.repeat-failure, warning, the plain reason. Never sent again for the same image. Off with
+      Uplink.Enabled / Uplink.Alerts.Enabled = false; no install key = nothing sent. Never throws: @{ Sent; Reason }.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version, [string]$Reason, [string]$Image, [string]$Key, [string]$TenantId = "$env:EPS_TENANT_ID", [datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        if (-not "$Reason".Trim()) { return @{ Sent = $false; Reason = 'nothing stopped' } }
+        $set = { param($nm) if (Get-Command Get-EpsSetting -ErrorAction SilentlyContinue) { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $nm -Default 'true')" } else { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $nm } -Query "SELECT ISNULL((SELECT Value FROM eps.Setting WHERE Name = @n), N'true')")" } }
+        if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install' } }
+        if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install' } }
+        if (-not "$Key".Trim()) { return @{ Sent = $false; Reason = 'no install key - nothing is sent to Invardia' } }
+        $stName = 'alert:eps.job.repeat-failure:image-fallback'
+        $ep = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $stName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')" | ConvertFrom-Json } catch { $null }
+        if ($ep -and "$($ep.what)" -ceq "$Image") { return @{ Sent = $false; Reason = "already sent at $($ep.sentUtc) for this image" } }
+        $txt = "$Reason".Trim(); if ($txt.Length -gt 600) { $txt = $txt.Substring(0, 597) + '...' }
+        $a = @{ AlertId = 'eps.job.repeat-failure'; Severity = 'warning'; Area = 'update'; Job = 'update'; Measured = [ordered]@{ runs = 2 }; FirstSeenUtc = $NowUtc.ToUniversalTime(); Page = 'runs'; ActionText = $txt }
+        $rec = New-EpsUplinkAlertRecord -Alert $a -Count 1 -Version $Version -TenantId $TenantId -Key $Key -NowUtc $NowUtc
+        if (-not $rec) { return @{ Sent = $false; Reason = 'the alert is not in the closed lists' } }
+        $r = Send-EpsUplinkRecord -Record $rec -Key $Key
+        if (-not $r.Ok) { return @{ Sent = $false; Reason = "not sent ($($r.Reason)) - the next update run tries again" } }
+        Set-EpsUplinkState -ConnectionString $ConnectionString -Name $stName -Value (@{ sentUtc = (ConvertTo-EpsUplinkIso $NowUtc); what = "$Image" } | ConvertTo-Json -Compress)
+        @{ Sent = $true; Reason = "eps.job.repeat-failure (the image update job's fallback stopped) sent to Invardia ($($r.Reason))" }
+    } catch { @{ Sent = $false; Reason = "not sent ($((("$($_.Exception.Message)") -split "`n")[0])) - the next update run tries again" } }
 }
 function Send-EpsRightsHoldAlertNow {
     <#
@@ -3401,8 +3486,8 @@ function Send-EpsRightsHoldAlertNow {
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version, [string]$ToVersion, $HeldSinceUtc, [string[]]$Roles = @(), [string]$Key, [string]$TenantId = "$env:EPS_TENANT_ID", [datetime]$NowUtc = [datetime]::UtcNow)
     try {
         $set = { param($nm) if (Get-Command Get-EpsSetting -ErrorAction SilentlyContinue) { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $nm -Default 'true')" } else { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $nm } -Query "SELECT ISNULL((SELECT Value FROM eps.Setting WHERE Name = @n), N'true')")" } }
-        if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install (Uplink.Enabled)' } }
-        if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install (Uplink.Alerts.Enabled)' } }
+        if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install' } }
+        if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install' } }
         if (-not "$Key".Trim()) { return @{ Sent = $false; Reason = 'no install key - nothing is sent to Invardia' } }
         $a = Get-EpsRightsHoldAlert -ToVersion $ToVersion -HeldSinceUtc $HeldSinceUtc -Roles $Roles -NowUtc $NowUtc
         $rec = New-EpsUplinkAlertRecord -Alert $a -Count 1 -Version $Version -TenantId $TenantId -Key $Key -NowUtc $NowUtc
@@ -3426,8 +3511,8 @@ function Send-EpsLicenceRefusedAlertNow {
         if (-not $a) { return @{ Sent = $false; Reason = 'no licence was refused' } }
         if ($script:EpsUplinkLists.AlertId -notcontains $a.AlertId) { return @{ Sent = $false; Reason = "$($a.AlertId) is proposed to Invardia and not in its alert catalogue yet - not sent (the License page shows it)" } }
         $set = { param($nm) if (Get-Command Get-EpsSetting -ErrorAction SilentlyContinue) { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $nm -Default 'true')" } else { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $nm } -Query "SELECT ISNULL((SELECT Value FROM eps.Setting WHERE Name = @n), N'true')")" } }
-        if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install (Uplink.Enabled)' } }
-        if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install (Uplink.Alerts.Enabled)' } }
+        if ((& $set 'Uplink.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'the uplink is off on this install' } }
+        if ((& $set 'Uplink.Alerts.Enabled') -ne 'true') { return @{ Sent = $false; Reason = 'alerts are off on this install' } }
         if (-not "$Key".Trim()) { return @{ Sent = $false; Reason = 'no install key - nothing is sent to Invardia' } }
         $stName = "alert:$($a.AlertId)"
         $ep = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $stName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')" | ConvertFrom-Json } catch { $null }
@@ -4027,13 +4112,13 @@ function Invoke-EpsUplinkCycle {
         # SECIMG-1: an image-only update asked for ONE read of the security image releases - taken (cleared) first, so a
         # run that stops early (switched off, no key) never leaves it for the next start
         $secMark = Read-EpsSecImgRefreshMark -ConnectionString $ConnectionString
-        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Enabled' -Default 'true')" -ne 'true') { & $say 'Info' 'uplink: switched off (Uplink.Enabled)'
+        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Enabled' -Default 'true')" -ne 'true') { & $say 'Info' 'uplink: switched off'
             # 2.1.125 HEARTBEAT-FIELDS Telemetry: ONE last report after the switch-off (Telemetry enabled false), then nothing
             $ob = Send-EpsUplinkOptOutBeat -ConnectionString $ConnectionString -Version $Version -TenantId $TenantId -NowUtc $NowUtc -Endpoint $Endpoint
             $res.Posts += [int]$ob.Posts
             if ($ob.Line) { & $say $ob.Level $ob.Line }
-            if ($ob.Sent) { $res.Heartbeat = 'ok (the last report after the switch-off)'; return (& $finish 'disabled: switched off (Uplink.Enabled) - the last report sent') }
-            & $say 'Info' 'uplink: nothing sent while it is off'; return (& $finish 'disabled: switched off (Uplink.Enabled)')
+            if ($ob.Sent) { $res.Heartbeat = 'ok (the last report after the switch-off)'; return (& $finish 'disabled: switched off - the last report sent') }
+            & $say 'Info' 'uplink: nothing sent while it is off'; return (& $finish 'disabled: switched off')
         }
         $k = Get-EpsUplinkKey
         if (-not $k.Key) { & $say 'Info' "Invardia support link: disabled - $($k.Reason); nothing sent (identified only, never anonymous)"; return (& $finish "disabled: $($k.Reason)") }

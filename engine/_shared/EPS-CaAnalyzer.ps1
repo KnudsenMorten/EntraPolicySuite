@@ -634,7 +634,7 @@ function Get-EpsCaScopedUsersCached {
     param([Parameter(Mandatory)]$Targeting, [hashtable]$Notes)
     $c = $script:EpsCaScopeCache
     if ($null -eq $c.Users) {
-        $q = "v1.0/users?`$select=id,userPrincipalName,displayName,userType,accountEnabled&`$top=$(Get-EpsGraphPageSize)&`$filter=" + [uri]::EscapeDataString("userType eq 'Member' and accountEnabled eq true")
+        $q = "users?`$select=id,userPrincipalName,displayName,userType,accountEnabled&`$top=$(Get-EpsGraphPageSize)&`$filter=" + [uri]::EscapeDataString("userType eq 'Member' and accountEnabled eq true")
         $h = [System.Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($u in @(Invoke-EpsGraph -Path $q -All -Eventual)) { if ($u.id -and "$($u.userType)" -eq 'Member' -and $u.accountEnabled -ne $false) { $h["$($u.id)"] = $u } }
         $c.Users = $h
@@ -653,13 +653,13 @@ function Get-EpsCaScopedUsersCached {
     foreach ($r in $Targeting.IncludeRoles) { foreach ($i in (Get-EpsCaCachedIds "r:$r" { Get-EpsCaRoleUserIds $r })) { [void]$inc.Add($i) } }
     @(foreach ($i in $inc) { if (-not $ex.Contains($i) -and $c.Users.ContainsKey($i)) { $c.Users[$i] } })
 }
-function Get-EpsCaGroupUserIds { param([string]$GroupId) @(Invoke-EpsGraph -Path "v1.0/groups/$GroupId/transitiveMembers/microsoft.graph.user?`$select=id&`$top=999" -All | ForEach-Object { $_.id } | Where-Object { $_ }) }
+function Get-EpsCaGroupUserIds { param([string]$GroupId) @(Invoke-EpsGraph -Path "groups/$GroupId/transitiveMembers/microsoft.graph.user?`$select=id&`$top=999" -All | ForEach-Object { $_.id } | Where-Object { $_ }) }
 function Get-EpsCaRoleUserIds {
     # a CA policy names a role by its template id; members of the ACTIVE directoryRole (a role never activated has none)
     param([string]$RoleTemplateId)
-    $r = try { Invoke-EpsGraph -Path "v1.0/directoryRoles(roleTemplateId='$RoleTemplateId')?`$select=id" } catch { $null }
+    $r = try { Invoke-EpsGraph -Path "directoryRoles(roleTemplateId='$RoleTemplateId')?`$select=id" } catch { $null }
     if (-not $r) { return @() }
-    @(Invoke-EpsGraph -Path "v1.0/directoryRoles/$($r.id)/members/microsoft.graph.user?`$select=id&`$top=999" -All | ForEach-Object { $_.id } | Where-Object { $_ })
+    @(Invoke-EpsGraph -Path "directoryRoles/$($r.id)/members/microsoft.graph.user?`$select=id&`$top=999" -All | ForEach-Object { $_.id } | Where-Object { $_ })
 }
 
 function Get-EpsCaScopedUsers {
@@ -671,7 +671,7 @@ function Get-EpsCaScopedUsers {
     $keep = { param($u) ($IncludeGuests -or "$($u.userType)" -eq 'Member') -and ($IncludeDisabled -or $u.accountEnabled -ne $false) }
     if ($Targeting.All -or (-not @($Targeting.IncludeUsers | Where-Object { $_ -ne 'None' }).Count -and -not $Targeting.IncludeGroups.Count -and -not $Targeting.IncludeRoles.Count)) {
         $f = @(); if (-not $IncludeGuests) { $f += "userType eq 'Member'" }; if (-not $IncludeDisabled) { $f += 'accountEnabled eq true' }
-        $q = "v1.0/users?`$select=$sel&`$top=$(Get-EpsGraphPageSize)" + $(if ($f) { '&$filter=' + [uri]::EscapeDataString($f -join ' and ') })
+        $q = "users?`$select=$sel&`$top=$(Get-EpsGraphPageSize)" + $(if ($f) { '&$filter=' + [uri]::EscapeDataString($f -join ' and ') })
         $all = @(Invoke-EpsGraph -Path $q -All -Eventual)
         $ex = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($u in $Targeting.ExcludeUsers) { if ($u -match $script:EpsCaGuid) { [void]$ex.Add($u) } }
@@ -692,7 +692,7 @@ function Get-EpsCaScopedUsers {
     for ($i = 0; $i -lt $ids.Count; $i += 20) {
         $slice = $ids[$i..([Math]::Min($i + 19, $ids.Count - 1))]
         $reqs = @(for ($j = 0; $j -lt $slice.Count; $j++) { @{ id = "$j"; method = 'GET'; url = "/users/$($slice[$j])?`$select=$sel" } })
-        $resp = Invoke-EpsGraph -Method POST -Path 'v1.0/$batch' -Body @{ requests = $reqs }
+        $resp = Invoke-EpsGraph -Method POST -Path '$batch' -Body @{ requests = $reqs }
         foreach ($r in @($resp.responses)) { if ([int]$r.status -eq 200 -and $r.body -and (& $keep $r.body)) { $out.Add($r.body) } }
     }
     @($out)
@@ -756,7 +756,7 @@ function Get-EpsCaUserRisk {
     # users at risk NOW (riskState atRisk, a level): id (lower) -> level. Needs IdentityRiskyUser.Read.All + Entra P2;
     # without them it throws with the remedy (v1: silently assuming everyone at risk inflated the impact).
     $map = @{}
-    try { foreach ($ru in @(Invoke-EpsGraph -Path 'v1.0/identityProtection/riskyUsers?$select=id,riskLevel,riskState&$top=500' -All)) {
+    try { foreach ($ru in @(Invoke-EpsGraph -Path 'identityProtection/riskyUsers?$select=id,riskLevel,riskState&$top=500' -All)) {
         if ($ru.riskState -eq 'atRisk' -and $ru.riskLevel -and $ru.riskLevel -notin 'none', 'hidden') { $map[([string]$ru.id).ToLowerInvariant()] = [string]$ru.riskLevel } } }
     catch { throw "cannot read the risky users (Identity Protection): needs IdentityRiskyUser.Read.All and an Entra ID P2 licence - $($_.Exception.Message)" }
     $map
@@ -772,7 +772,7 @@ function Get-EpsCaDeviceCompliance {
     for ($i = 0; $i -lt $Users.Count; $i += 20) {
         $slice = @($Users[$i..([Math]::Min($i + 19, $Users.Count - 1))])
         $reqs = @(for ($j = 0; $j -lt $slice.Count; $j++) { @{ id = "$j"; method = 'GET'; url = "/users/$($slice[$j].id)/managedDevices?`$select=id,operatingSystem,complianceState&`$top=100" } })
-        $resp = Invoke-EpsGraph -Method POST -Path 'v1.0/$batch' -Body @{ requests = $reqs }
+        $resp = Invoke-EpsGraph -Method POST -Path '$batch' -Body @{ requests = $reqs }
         foreach ($r in @($resp.responses)) {
             $u = $slice[[int]$r.id]; $key = ([string]$u.id).ToLowerInvariant()
             $devs = if ([int]$r.status -eq 200) { @($r.body.value) } else { @() }
@@ -829,7 +829,7 @@ function Invoke-EpsCaWhatIf {
                 if ($null -ne $Compliance -and $Compliance[$key] -in 'compliant', 'noncompliant') { $cond.deviceInfo = @{ isCompliant = ($Compliance[$key] -eq 'compliant') } }
                 @{ id = "$j"; method = 'POST'; url = '/identity/conditionalAccess/evaluate'; headers = @{ 'Content-Type' = 'application/json' }
                    body = @{ signInIdentity = @{ '@odata.type' = '#microsoft.graph.userSignIn'; userId = [string]$u.id }; signInContext = $ctx; signInConditions = $cond; appliedPoliciesOnly = $false } } })
-            $resp = try { Invoke-EpsGraph -Method POST -Path 'v1.0/$batch' -Body @{ requests = $reqs } } catch { $e = "$($_.Exception.Message)"; foreach ($u in $pending) { $records.Add([pscustomobject]@{ UserId = [string]$u.id; UserPrincipalName = [string]$u.userPrincipalName; DisplayName = [string]$u.displayName; IsSpn = $false; Classification = 'ERROR'; Impacted = $false; Reason = $e }) }; $pending.Clear(); break }
+            $resp = try { Invoke-EpsGraph -Method POST -Path '$batch' -Body @{ requests = $reqs } } catch { $e = "$($_.Exception.Message)"; foreach ($u in $pending) { $records.Add([pscustomobject]@{ UserId = [string]$u.id; UserPrincipalName = [string]$u.userPrincipalName; DisplayName = [string]$u.displayName; IsSpn = $false; Classification = 'ERROR'; Impacted = $false; Reason = $e }) }; $pending.Clear(); break }
             $still = [System.Collections.Generic.List[object]]::new(); $ra = 0
             foreach ($r in @($resp.responses)) {
                 $u = $pending[[int]$r.id]; $st = [int]$r.status
@@ -877,7 +877,7 @@ function Get-EpsCaSignIns {
             if ($MaxSignIns -gt 0 -and $scanned -ge $MaxSignIns) { $capped = $true; break }
             $op = if ($sl.IsLast) { 'le' } else { 'lt' }
             $f = "createdDateTime ge $($sl.Start.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')) and createdDateTime $op $($sl.End.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')) and signInEventTypes/any(t:t eq '$($types[$k][0])')"
-            $q = "beta/auditLogs/signIns?`$filter=$([uri]::EscapeDataString($f))&`$top=1000" + $(if ($types[$k][1]) { "&`$select=$($types[$k][1])" })
+            $q = "auditLogs/signIns?`$filter=$([uri]::EscapeDataString($f))&`$top=1000" + $(if ($types[$k][1]) { "&`$select=$($types[$k][1])" })
             $room = if ($MaxSignIns -gt 0) { $MaxSignIns - $scanned } else { 0 }
             foreach ($si in @(Invoke-EpsGraph -Path $q -All -MaxItems $room)) {
                 if ($si.id -and -not $seen.Add([string]$si.id)) { continue }
@@ -1025,7 +1025,7 @@ function Invoke-EpsCaPolicyAnalyzer {
     # the WHOLE body of every policy (one paged GET): the analyzer needs id / name / state, Conditional Access management's
     # read-only review (EPS-CaManage: template, stage, diff, break-glass, the monitor) needs the rest
     $readAt = [datetime]::UtcNow   # 2.1.138: the monitor's own-change rule
-    $policies = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies' -All)
+    $policies = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/policies' -All)
     & $Log 'Info' "read $($policies.Count) Conditional Access policies (read only - nothing is changed)"
     # LISTONLY-1 (2.1.88, owner at a customer: "why does read the policy list not work" - the list was read, the review
     # written, then the run hung for an hour and the list was never stored): the list is STORED AT ONCE, before any longer
@@ -1063,7 +1063,7 @@ function Invoke-EpsCaPolicyAnalyzer {
     if (-not $sel.Ids.Count) { throw "no policy to analyse ($(@($sel.Errors + $sel.Unmatched) -join '; '))" }
     $mode = if ("$($Request.Mode)" -eq 'WhatIf') { 'WhatIf' } else { 'SignInLogs' }   # SignInLogs is the default (owner 2026-10-30)
     $full = @{}; if ($daily) { foreach ($p0 in @($dl.Policies)) { $full[[string]$p0.id] = $p0 } }   # (the list read above holds every whole body)
-    else { foreach ($id in $sel.Ids) { $full[$id] = Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/policies/$id" } }
+    else { foreach ($id in $sel.Ids) { $full[$id] = Invoke-EpsGraph -Path "identity/conditionalAccess/policies/$id" } }
     $shared = $null; $winStart = $null; $winEnd = [datetime]::UtcNow
     if ($mode -eq 'SignInLogs') {
         $hours = if ([int]$Request.LookbackHours -gt 0) { [int]$Request.LookbackHours } else { 24 }
@@ -1135,7 +1135,7 @@ function Invoke-EpsCaPolicyAnalyzer {
         if ($mail.Sent -and -not $mail.Skipped) { try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $RunId } -Query 'UPDATE eps.Run SET AlertedAtUtc = SYSUTCDATETIME() WHERE RunId = @r') } catch { & $Log 'Warning' "the alert was mailed but could not be marked (it may be sent once more): $($_.Exception.Message)" } }
         # review B: mail is OFF (Mail.Mode none) = the alert is never queued - the run is marked handled at once (a log line says so)
         $off = (-not $mail.Sent) -and $(try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.Setting WHERE Name = N'Mail.Mode'")" -in '', 'none' } catch { $false })
-        if ($off) { try { [void](Set-EpsCaAlertHandled -ConnectionString $ConnectionString -RunId $RunId -Message 'alert handled: mail is off (Mail.Mode none) - this run''s mail is not sent') } catch { } }
+        if ($off) { try { [void](Set-EpsCaAlertHandled -ConnectionString $ConnectionString -RunId $RunId -Message 'alert handled: mail is off - this run''s mail is not sent') } catch { } }
         & $Log 'Info' "alert: $(if ($mail.Skipped) { $mail.Reason } elseif ($mail.Sent) { 'mailed' } elseif ($off) { 'NOT mailed - mail is off; not queued' } else { 'NOT mailed - ' + $mail.Reason + '; tried again next cycle' })"
     }
     @{ Daily = $(if ($daily) { [ordered]@{ policies = $analyses.Count; failed = $bad.Count; off = $dl.Off; covered = $dl.Covered; signIns = [int]$shared.Scanned; readSeconds = $readSec; seconds = [int]$watch.Elapsed.TotalSeconds; impacted = $impactedTotal } })
@@ -1353,7 +1353,7 @@ ORDER BY r.StartedAtUtc
     if (-not $live.Count) { return $out }
     $mode = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.Setting WHERE Name = N'Mail.Mode'")" } catch { '?' }
     if ($mode -in '', 'none') {   # not set = none (Get-EpsMailConfig's default); an unreadable setting is NOT taken as off
-        foreach ($x in $live) { & $mark $x 'alert handled: mail is off (Mail.Mode none) - this run''s mail is not sent' 'Handled' 'mail is off - handled, not sent' }
+        foreach ($x in $live) { & $mark $x 'alert handled: mail is off - this run''s mail is not sent' 'Handled' 'mail is off - handled, not sent' }
         return $out
     }
     foreach ($x in $live) {
@@ -1393,7 +1393,13 @@ function Save-EpsCaPolicyList {
     # the tenant's policies as last read (the GUI picks from it - the web app never calls Graph)
     # + the whole body and the engine's read-only review of it (-Reviews: "<id>" -> Get-EpsCaReview), schema v12
     param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Policies = @(), [hashtable]$Reviews = @{})
-    $nowIso = [datetime]::UtcNow.ToString('o')   # TRUST-1 point 2: each review carries WHEN it was made (a kept one shows its date)
+    # GRAPH-BETA-1 (2.1.150): before the first read on beta replaces the bodies read on v1.0, the stored records are taken over ONCE
+    # (Invoke-EpsCaBetaTakeover) - it never stops the read
+    if (@($Policies).Count -and (Get-Command Invoke-EpsCaBetaTakeover -ErrorAction SilentlyContinue)) {
+        try { [void](Invoke-EpsCaBetaTakeover -ConnectionString $ConnectionString -Policies @($Policies) -Log { param($l, $m) Write-Host "[$l] $m" }) }
+        catch { Write-Warning "the stored Conditional Access records could not be taken over to Graph beta this run (tried again at the next read): $((("$($_.Exception.Message)") -split "`n")[0])" }
+    }
+    $nowIso =[datetime]::UtcNow.ToString('o')   # TRUST-1 point 2: each review carries WHEN it was made (a kept one shows its date)
     $iso = { param($d) if ($d -is [datetime]) { $d.ToUniversalTime().ToString('o') } elseif ($d -is [datetimeoffset]) { $d.UtcDateTime.ToString('o') } else { [string]$d } }
     $json = ConvertTo-Json -InputObject @($Policies | ForEach-Object { $rv = $Reviews["$($_.id)".ToLowerInvariant()]
         @{ id = [string]$_.id; name = [string]$_.displayName; state = [string]$_.state; modified = (& $iso $(if ($_.modifiedDateTime) { $_.modifiedDateTime } else { $_.createdDateTime }))

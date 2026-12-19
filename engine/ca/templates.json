@@ -32,23 +32,79 @@
   },
   "authStrengthDefaults": {
     "FIDO": "FIDO Security Key & TAP",
-    "WHfB": "WHfB + TAP"
+    "WHfB": "WHfB + TAP",
+    "PasskeySynced": "Phishing-resistant MFA",
+    "PasskeyDeviceBound": "Passkey (device-bound only) & TAP",
+    "PasskeyRegister": "Passkey & TAP (registration)",
+    "BreakGlassTap": "Break-glass registration - TAP only",
+    "BreakGlassPhone": "Break-glass - passkey in Microsoft Authenticator only"
   },
   "namedLocationDefaults": {
     "DeniedCountries": "Denied Countries sign-ins"
   },
   "breakGlassGroupRole": "BreakGlassAccounts_All",
   "refs": {
+    "{authStrength:BreakGlassTap}": "the custom strength CA091 asks for: a one-time Temporary Access Pass only - the phone passkey of a break-glass account is registered with a TAP",
+    "{authStrength:BreakGlassPhone}": "the custom strength CA092 asks for: a passkey in Microsoft Authenticator only (the phone break-glass account, one per trusted admin's phone, iOS / Android)",
     "{policyPilotGroup}": "the policy's own pilot group (its name per group-targeting method is in the template's groups.pilot)",
     "{policyExcludeGroup}": "the policy's own exclude group (groups.exclude)",
     "{breakGlassGroup}": "the break-glass group (target group BreakGlassAccounts_All)",
     "{breakGlassAccounts}": "every break-glass account (eps.BreakGlassAccount); :FIDO / :MFA = those with that authentication method",
     "{group:<VariableName>}": "a v1 target group (eps.TargetGroup, Dynamic or Assigned by the group-targeting method)",
+    "{groupIfExists:<Persona>_<Kind>_Registered}": "a registration-based group (Conditional Access > Registration), excluded only when it exists - not made yet = the exclusion is left out",
+    "{registeredGroup:<Persona>_<Kind>_Registered}": "a registration-based group (Conditional Access > Registration) the policy targets - it must be made first",
     "{namedLocation:DeniedCountries}": "the named location of setting CA.DeniedCountriesLocationName",
     "{authStrength:FIDO}": "the authentication strength of setting CA.AuthStrengthFidoName",
-    "{authStrength:WHfB}": "the authentication strength of setting CA.AuthStrengthWhfbName"
+    "{authStrength:WHfB}": "the authentication strength of setting CA.AuthStrengthWhfbName",
+    "{authStrength:PasskeySynced}": "Microsoft's built-in Phishing-resistant MFA strength (passkeys, device-bound and synced, and Windows Hello for Business)",
+    "{authStrength:PasskeyDeviceBound}": "the custom strength for admins, break-glass and service accounts: device-bound passkeys (security key, passkey in Microsoft Authenticator) and a one-time Temporary Access Pass",
+    "{authStrength:PasskeyRegister}": "the custom strength the shared personas register with: any phishing-resistant method or a one-time Temporary Access Pass"
   },
   "groupRoles": {
+    "Registration_MFA_All": {
+      "Dynamic": "EPS_Entra_Registration_MFA_Dynamic",
+      "Assigned": "EPS_Entra_Registration_MFA_Assigned"
+    },
+    "Registration_PasskeySynced_All": {
+      "Dynamic": "EPS_Entra_Registration_PasskeySynced_Dynamic",
+      "Assigned": "EPS_Entra_Registration_PasskeySynced_Assigned"
+    },
+    "Registration_PasskeyDeviceBound_All": {
+      "Dynamic": "EPS_Entra_Registration_PasskeyDeviceBound_Dynamic",
+      "Assigned": "EPS_Entra_Registration_PasskeyDeviceBound_Assigned"
+    },
+    "BreakGlassAccounts_Mobile_All": {
+      "Dynamic": "Entra-CA-BreakGlassAccounts-Req-Mobile-All-Dynamic",
+      "Assigned": "Entra-CA-BreakGlassAccounts-Req-Mobile-All-Assigned"
+    },
+    "Teams_Rooms_PasskeySynced_All": {
+      "Dynamic": "Entra-CA-Teams-Rooms-Req-PasskeySynced-All-Dynamic",
+      "Assigned": "Entra-CA-Teams-Rooms-Req-PasskeySynced-All-Assigned"
+    },
+    "Shared_Mail_Users_PasskeySynced_All": {
+      "Dynamic": "Entra-CA-Shared-Mail-Users-Req-PasskeySynced-All-Dynamic",
+      "Assigned": "Entra-CA-Shared-Mail-Users-Req-PasskeySynced-All-Assigned"
+    },
+    "Shared_Device_Users_PasskeySynced_All": {
+      "Dynamic": "Entra-CA-Shared-Device-Users-Req-PasskeySynced-All-Dynamic",
+      "Assigned": "Entra-CA-Shared-Device-Users-Req-PasskeySynced-All-Assigned"
+    },
+    "ServiceAccounts_PasskeyDeviceBound_All": {
+      "Dynamic": "Entra-CA-ServiceAccounts-Req-PasskeyDeviceBound-All-Dynamic",
+      "Assigned": "Entra-CA-ServiceAccounts-Req-PasskeyDeviceBound-All-Assigned"
+    },
+    "AppSystem_Test_Users_PasskeyDeviceBound_All": {
+      "Dynamic": "Entra-CA-AppSystem-Test-Users-Req-PasskeyDeviceBound-All-Dynamic",
+      "Assigned": "Entra-CA-AppSystem-Test-Users-Req-PasskeyDeviceBound-All-Assigned"
+    },
+    "Admins_Internal_PasskeyDeviceBound_All": {
+      "Dynamic": "Entra-CA-Admins-Internal-Req-PasskeyDeviceBound-All-Dynamic",
+      "Assigned": "Entra-CA-Admins-Internal-Req-PasskeyDeviceBound-All-Assigned"
+    },
+    "Admins_External_PasskeyDeviceBound_All": {
+      "Dynamic": "Entra-CA-Admins-External-Req-PasskeyDeviceBound-All-Dynamic",
+      "Assigned": "Entra-CA-Admins-External-Req-PasskeyDeviceBound-All-Assigned"
+    },
     "ADConnect_All": {
       "Dynamic": "Entra-CA-ADConnect-Accounts-All-Dynamic",
       "Assigned": "Entra-CA-ADConnect-Accounts-All-Assigned"
@@ -260,7 +316,7 @@
       "confirmed": true
     },
     "c08f52c9-8f03-4558-a0ea-9a4c878cf343": {
-      "name": "Global Secure Access client (ZTNA Network Access Client)",
+      "name": "Microsoft apps with Global Secure Access",
       "usedBy": [
         "CA210",
         "CA260"
@@ -268,7 +324,7 @@
       "confirmed": false
     },
     "5dc48733-b5df-475c-a49b-fa307ef00853": {
-      "name": "Global Secure Access client (ZTNA Network Access Client - M365)",
+      "name": "Internet resources with Global Secure Access",
       "usedBy": [
         "CA210",
         "CA260"
@@ -810,8 +866,151 @@
       "gaps": []
     },
     {
+      "id": "CA091",
+      "version": "v1.0",
+      "moveLabel": "register the phone passkey with a TAP (the phone break-glass account)",
+      "name": "CA091-BreakGlassAccounts-RegisterSecurityInfo-AnyPlatform-TAP-Allow",
+      "persona": "BreakGlassAccounts",
+      "breakGlassPolicy": true,
+      "incomplete": false,
+      "allowedPasskeys": "boundOnly",
+      "replaces": [
+        "CA096"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA091-BreakGlassAccounts-RegisterSecurityInfo-AnyPlatform-TAP-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA091-BreakGlassAccounts-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA091-BreakGlassAccounts-Pilot1-Assigned",
+            "Entra-CA-CA091-BreakGlassAccounts-Pilot2-Assigned",
+            "Entra-CA-CA091-BreakGlassAccounts-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-BreakGlassAccounts-Pilot1-Assigned",
+            "Entra-CA-BreakGlassAccounts-Pilot2-Assigned",
+            "Entra-CA-BreakGlassAccounts-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:BreakGlassTap}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [
+          "{breakGlassAccounts:MFA}"
+        ],
+        "conditions.users.includeGroups": [
+          "{group:BreakGlassAccounts_Mobile_All}"
+        ],
+        "conditions.users.excludeUsers": [],
+        "conditions.users.excludeGroups": []
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA092",
+      "version": "v1.0",
+      "moveLabel": "phone passkey, quick access (the phone break-glass account)",
+      "name": "CA092-BreakGlassAccounts-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce",
+      "persona": "BreakGlassAccounts",
+      "breakGlassPolicy": true,
+      "incomplete": false,
+      "allowedPasskeys": "boundOnly",
+      "replaces": [
+        "CA097"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA092-BreakGlassAccounts-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA092-BreakGlassAccounts-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA092-BreakGlassAccounts-Pilot1-Assigned",
+            "Entra-CA-CA092-BreakGlassAccounts-Pilot2-Assigned",
+            "Entra-CA-CA092-BreakGlassAccounts-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-BreakGlassAccounts-Pilot1-Assigned",
+            "Entra-CA-BreakGlassAccounts-Pilot2-Assigned",
+            "Entra-CA-BreakGlassAccounts-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:BreakGlassPhone}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [
+          "{breakGlassAccounts:MFA}"
+        ],
+        "conditions.users.includeGroups": [
+          "{group:BreakGlassAccounts_Mobile_All}"
+        ],
+        "conditions.users.excludeUsers": [],
+        "conditions.users.excludeGroups": []
+      },
+      "gaps": []
+    },
+    {
       "id": "CA095",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA092", "CA099"], "to": "CA092", "text": "Recommended to retire - move to CA092 / CA099 (phishing-resistant; the location block is no longer needed). The block protected the MFA break-glass account by allowing it only from trusted locations; a passkey cannot be phished, so it is not needed any more. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
       "name": "CA095-BreakGlassAccounts-MFA-AllApps-AnyPlatform-NonTrustedLocations-Block",
       "persona": "BreakGlassAccounts",
       "breakGlassPolicy": true,
@@ -880,6 +1079,8 @@
     {
       "id": "CA096",
       "version": "v1.0",
+      "replacedBy": "CA091",
+      "retireRecommended": { "by": ["CA091"], "to": "CA091", "text": "Recommended to retire - move to CA091 (register the phone passkey of the phone break-glass account with a Temporary Access Pass). Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
       "name": "CA096-BreakGlassAccounts-RegisterSecurityInfo-AnyPlatform-TrustedLocations-MFA-Allow",
       "persona": "BreakGlassAccounts",
       "breakGlassPolicy": true,
@@ -953,6 +1154,8 @@
     {
       "id": "CA097",
       "version": "v1.0",
+      "replacedBy": "CA092",
+      "retireRecommended": { "by": ["CA092"], "to": "CA092", "text": "Recommended to retire - move to CA092 (the phone break-glass account's phone passkey, quick access). An MFA push can be approved by mistake and can be phished; a passkey in Microsoft Authenticator on each trusted admin's phone is as fast and phishing-resistant. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
       "name": "CA097-BreakGlassAccounts-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "BreakGlassAccounts",
       "breakGlassPolicy": true,
@@ -1018,7 +1221,7 @@
     {
       "id": "CA098",
       "version": "v1.0",
-      "name": "CA098-BreakGlassAccounts-RegisterSecurityInfo-AnyPlatform-TrustedLocations-FIDO-Allow",
+      "name": "CA098-BreakGlassAccounts-RegisterSecurityInfo-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Allow",
       "persona": "BreakGlassAccounts",
       "breakGlassPolicy": true,
       "incomplete": false,
@@ -1092,7 +1295,7 @@
     {
       "id": "CA099",
       "version": "v1.0",
-      "name": "CA099-BreakGlassAccounts-AllApps-AnyPlatform-FIDO-Enforce",
+      "name": "CA099-BreakGlassAccounts-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce",
       "persona": "BreakGlassAccounts",
       "breakGlassPolicy": true,
       "incomplete": false,
@@ -1409,6 +1612,8 @@
     {
       "id": "CA104",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA106"], "text": "Recommended to retire - Replaced by CA106 (passkeys, device-bound only): the new policy asks for a passkey by Microsoft's own words, with a key-model list, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA106",
       "name": "CA104-Admins-Internal-RegisterSecurityInfo-AnyPlatform-FIDO-Allow",
       "persona": "Admins",
       "breakGlassPolicy": false,
@@ -1476,6 +1681,8 @@
     {
       "id": "CA105",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA107"], "text": "Recommended to retire - Replaced by CA107 (passkeys, device-bound only): the new policy asks for a passkey by Microsoft's own words, with a key-model list, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA107",
       "name": "CA105-Admins-Internal-AllApps-AnyPlatform-FIDO-Enforce",
       "persona": "Admins",
       "breakGlassPolicy": false,
@@ -1531,6 +1738,145 @@
         "conditions.users.includeUsers": [],
         "conditions.users.includeGroups": [
           "{group:Admins_Internal_FIDO_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA106",
+      "version": "v1.0",
+      "moveLabel": "passkeys, device-bound only",
+      "name": "CA106-Admins-Internal-RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow",
+      "persona": "Admins",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundOnly",
+      "replaces": [
+        "CA104"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA106-Admins-Internal-RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA106-Admins-Internal-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA106-Admins-Internal-Pilot1-Assigned",
+            "Entra-CA-CA106-Admins-Internal-Pilot2-Assigned",
+            "Entra-CA-CA106-Admins-Internal-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Admins-Internal-Pilot1-Assigned",
+            "Entra-CA-Admins-Internal-Pilot2-Assigned",
+            "Entra-CA-Admins-Internal-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyDeviceBound}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:Admins_Internal_PasskeyDeviceBound_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA107",
+      "version": "v1.0",
+      "moveLabel": "passkeys, device-bound only",
+      "name": "CA107-Admins-Internal-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce",
+      "persona": "Admins",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundOnly",
+      "replaces": [
+        "CA105"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA107-Admins-Internal-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA107-Admins-Internal-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA107-Admins-Internal-Pilot1-Assigned",
+            "Entra-CA-CA107-Admins-Internal-Pilot2-Assigned",
+            "Entra-CA-CA107-Admins-Internal-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Admins-Internal-Pilot1-Assigned",
+            "Entra-CA-Admins-Internal-Pilot2-Assigned",
+            "Entra-CA-Admins-Internal-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyDeviceBound}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:Admins_Internal_PasskeyDeviceBound_All}"
         ]
       },
       "gaps": []
@@ -1789,6 +2135,8 @@
     {
       "id": "CA154",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA156"], "text": "Recommended to retire - Replaced by CA156 (passkeys, device-bound only): the new policy asks for a passkey by Microsoft's own words, with a key-model list, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA156",
       "name": "CA154-Admins-External-RegisterSecurityInfo-AnyPlatform-FIDO-Allow",
       "persona": "Admins",
       "breakGlassPolicy": false,
@@ -1856,6 +2204,8 @@
     {
       "id": "CA155",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA157"], "text": "Recommended to retire - Replaced by CA157 (passkeys, device-bound only): the new policy asks for a passkey by Microsoft's own words, with a key-model list, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA157",
       "name": "CA155-Admins-External-AllApps-AnyPlatform-FIDO-Enforce",
       "persona": "Admins",
       "breakGlassPolicy": false,
@@ -1916,8 +2266,147 @@
       "gaps": []
     },
     {
+      "id": "CA156",
+      "version": "v1.0",
+      "moveLabel": "passkeys, device-bound only",
+      "name": "CA156-Admins-External-RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow",
+      "persona": "Admins",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundOnly",
+      "replaces": [
+        "CA154"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA156-Admins-External-RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA156-Admins-External-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA156-Admins-External-Pilot1-Assigned",
+            "Entra-CA-CA156-Admins-External-Pilot2-Assigned",
+            "Entra-CA-CA156-Admins-External-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Admins-External-Pilot1-Assigned",
+            "Entra-CA-Admins-External-Pilot2-Assigned",
+            "Entra-CA-Admins-External-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyDeviceBound}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:Admins_External_PasskeyDeviceBound_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA157",
+      "version": "v1.0",
+      "moveLabel": "passkeys, device-bound only",
+      "name": "CA157-Admins-External-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce",
+      "persona": "Admins",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundOnly",
+      "replaces": [
+        "CA155"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA157-Admins-External-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA157-Admins-External-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA157-Admins-External-Pilot1-Assigned",
+            "Entra-CA-CA157-Admins-External-Pilot2-Assigned",
+            "Entra-CA-CA157-Admins-External-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Admins-External-Pilot1-Assigned",
+            "Entra-CA-Admins-External-Pilot2-Assigned",
+            "Entra-CA-Admins-External-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyDeviceBound}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:Admins_External_PasskeyDeviceBound_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
       "id": "CA200",
-      "version": "v1.1",
+      "version": "v1.2",
       "name": "CA200-Users-Internal-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "Users-Internal",
       "breakGlassPolicy": false,
@@ -1949,6 +2438,7 @@
             ],
             "excludeGroups": [
               "{breakGlassGroup}",
+              "{groupIfExists:Users_Internal_PasskeySynced_Registered}",
               "{policyExcludeGroup}"
             ],
             "excludeUsers": [
@@ -2869,8 +3359,146 @@
       ]
     },
     {
-      "id": "CA250",
+      "id": "CA214",
       "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA214-Users-Internal-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "persona": "Users-Internal",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [],
+      "groups": {
+        "exclude": "Entra-CA-CA214-Users-Internal-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA214-Users-Internal-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA214-Users-Internal-Pilot1-Assigned",
+            "Entra-CA-CA214-Users-Internal-Pilot2-Assigned",
+            "Entra-CA-CA214-Users-Internal-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Users-Internal-Pilot1-Assigned",
+            "Entra-CA-Users-Internal-Pilot2-Assigned",
+            "Entra-CA-Users-Internal-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyRegister}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{registeredGroup:Users_Internal_PasskeySynced_Registered}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA215",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA215-Users-Internal-AllApps-AnyPlatform-PasskeySynced-Enforce",
+      "persona": "Users-Internal",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [],
+      "groups": {
+        "exclude": "Entra-CA-CA215-Users-Internal-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA215-Users-Internal-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA215-Users-Internal-Pilot1-Assigned",
+            "Entra-CA-CA215-Users-Internal-Pilot2-Assigned",
+            "Entra-CA-CA215-Users-Internal-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Users-Internal-Pilot1-Assigned",
+            "Entra-CA-Users-Internal-Pilot2-Assigned",
+            "Entra-CA-Users-Internal-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeySynced}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{registeredGroup:Users_Internal_PasskeySynced_Registered}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA250",
+      "version": "v1.1",
       "name": "CA250-Users-Internal-Developers-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "Users-Internal-Developers",
       "breakGlassPolicy": false,
@@ -2902,6 +3530,7 @@
             ],
             "excludeGroups": [
               "{breakGlassGroup}",
+              "{groupIfExists:Users_Internal_Developers_PasskeySynced_Registered}",
               "{policyExcludeGroup}"
             ],
             "excludeUsers": [
@@ -3728,8 +4357,146 @@
       ]
     },
     {
+      "id": "CA263",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA263-Users-Internal-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "persona": "Users-Internal-Developers",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [],
+      "groups": {
+        "exclude": "Entra-CA-CA263-Users-Internal-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA263-Users-Internal-Developers-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA263-Users-Internal-Developers-Pilot1-Assigned",
+            "Entra-CA-CA263-Users-Internal-Developers-Pilot2-Assigned",
+            "Entra-CA-CA263-Users-Internal-Developers-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Users-Internal-Developers-Pilot1-Assigned",
+            "Entra-CA-Users-Internal-Developers-Pilot2-Assigned",
+            "Entra-CA-Users-Internal-Developers-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyRegister}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{registeredGroup:Users_Internal_Developers_PasskeySynced_Registered}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA264",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA264-Users-Internal-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce",
+      "persona": "Users-Internal-Developers",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [],
+      "groups": {
+        "exclude": "Entra-CA-CA264-Users-Internal-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA264-Users-Internal-Developers-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA264-Users-Internal-Developers-Pilot1-Assigned",
+            "Entra-CA-CA264-Users-Internal-Developers-Pilot2-Assigned",
+            "Entra-CA-CA264-Users-Internal-Developers-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Users-Internal-Developers-Pilot1-Assigned",
+            "Entra-CA-Users-Internal-Developers-Pilot2-Assigned",
+            "Entra-CA-Users-Internal-Developers-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeySynced}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{registeredGroup:Users_Internal_Developers_PasskeySynced_Registered}"
+        ]
+      },
+      "gaps": []
+    },
+    {
       "id": "CA300",
-      "version": "v1.1",
+      "version": "v1.2",
       "name": "CA300-Users-External-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "Users-External",
       "breakGlassPolicy": false,
@@ -3761,6 +4528,7 @@
             ],
             "excludeGroups": [
               "{breakGlassGroup}",
+              "{groupIfExists:Users_External_PasskeySynced_Registered}",
               "{policyExcludeGroup}"
             ],
             "excludeUsers": [
@@ -4050,8 +4818,146 @@
       ]
     },
     {
+      "id": "CA305",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA305-Users-External-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "persona": "Users-External",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [],
+      "groups": {
+        "exclude": "Entra-CA-CA305-Users-External-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA305-Users-External-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA305-Users-External-Pilot1-Assigned",
+            "Entra-CA-CA305-Users-External-Pilot2-Assigned",
+            "Entra-CA-CA305-Users-External-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Users-External-Pilot1-Assigned",
+            "Entra-CA-Users-External-Pilot2-Assigned",
+            "Entra-CA-Users-External-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyRegister}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{registeredGroup:Users_External_PasskeySynced_Registered}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA306",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA306-Users-External-AllApps-AnyPlatform-PasskeySynced-Enforce",
+      "persona": "Users-External",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [],
+      "groups": {
+        "exclude": "Entra-CA-CA306-Users-External-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA306-Users-External-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA306-Users-External-Pilot1-Assigned",
+            "Entra-CA-CA306-Users-External-Pilot2-Assigned",
+            "Entra-CA-CA306-Users-External-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Users-External-Pilot1-Assigned",
+            "Entra-CA-Users-External-Pilot2-Assigned",
+            "Entra-CA-Users-External-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeySynced}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{registeredGroup:Users_External_PasskeySynced_Registered}"
+        ]
+      },
+      "gaps": []
+    },
+    {
       "id": "CA350",
-      "version": "v1.1",
+      "version": "v1.2",
       "name": "CA350-Users-External-Developers-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "Users-External-Developers",
       "breakGlassPolicy": false,
@@ -4083,6 +4989,7 @@
             ],
             "excludeGroups": [
               "{breakGlassGroup}",
+              "{groupIfExists:Users_External_Developers_PasskeySynced_Registered}",
               "{policyExcludeGroup}"
             ],
             "excludeUsers": [
@@ -4370,6 +5277,144 @@
       "gaps": [
         "persona: 'Users-External-Developers' from the policy name (the source said 'Users-Externals')"
       ]
+    },
+    {
+      "id": "CA355",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA355-Users-External-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "persona": "Users-External-Developers",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [],
+      "groups": {
+        "exclude": "Entra-CA-CA355-Users-External-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA355-Users-External-Developers-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA355-Users-External-Developers-Pilot1-Assigned",
+            "Entra-CA-CA355-Users-External-Developers-Pilot2-Assigned",
+            "Entra-CA-CA355-Users-External-Developers-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Users-External-Developers-Pilot1-Assigned",
+            "Entra-CA-Users-External-Developers-Pilot2-Assigned",
+            "Entra-CA-Users-External-Developers-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyRegister}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{registeredGroup:Users_External_Developers_PasskeySynced_Registered}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA356",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA356-Users-External-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce",
+      "persona": "Users-External-Developers",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [],
+      "groups": {
+        "exclude": "Entra-CA-CA356-Users-External-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA356-Users-External-Developers-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA356-Users-External-Developers-Pilot1-Assigned",
+            "Entra-CA-CA356-Users-External-Developers-Pilot2-Assigned",
+            "Entra-CA-CA356-Users-External-Developers-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Users-External-Developers-Pilot1-Assigned",
+            "Entra-CA-Users-External-Developers-Pilot2-Assigned",
+            "Entra-CA-Users-External-Developers-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeySynced}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{registeredGroup:Users_External_Developers_PasskeySynced_Registered}"
+        ]
+      },
+      "gaps": []
     },
     {
       "id": "CA400",
@@ -5018,6 +6063,8 @@
     {
       "id": "CA505",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA511"], "text": "Recommended to retire - Replaced by CA511 (passkeys, synced allowed): the new policy asks for a passkey by Microsoft's own words, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA511",
       "name": "CA505-Shared-Device-Users-RegisterSecurityInfo-TrustedLocations-FIDO-Allow",
       "persona": "Shared-Device-Users",
       "breakGlassPolicy": false,
@@ -5088,6 +6135,8 @@
     {
       "id": "CA506",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA512"], "text": "Recommended to retire - Replaced by CA512 (passkeys, synced allowed): the new policy asks for a passkey by Microsoft's own words, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA512",
       "name": "CA506-Shared-Device-Users-AllApps-TrustedLocations-FIDO-Enforce",
       "persona": "Shared-Device-Users",
       "breakGlassPolicy": false,
@@ -5158,6 +6207,8 @@
     {
       "id": "CA507",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA511"], "text": "Recommended to retire - Replaced by CA511 (passkeys, synced allowed): Windows Hello for Business is one of the passkey methods, so it and the FIDO2 policy are one policy now. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA511",
       "name": "CA507-Shared-Device-Users-RegisterSecurityInfo-TrustedLocations-WHfB-Allow",
       "persona": "Shared-Device-Users",
       "breakGlassPolicy": false,
@@ -5228,6 +6279,8 @@
     {
       "id": "CA508",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA512"], "text": "Recommended to retire - Replaced by CA512 (passkeys, synced allowed): Windows Hello for Business is one of the passkey methods, so it and the FIDO2 policy are one policy now. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA512",
       "name": "CA508-Shared-Device-Users-AllApps-TrustedLocations-WHfB-Enforce",
       "persona": "Shared-Device-Users",
       "breakGlassPolicy": false,
@@ -5429,6 +6482,310 @@
         "conditions.users.includeUsers": [],
         "conditions.users.includeGroups": [
           "{group:Shared_Device_Users_MFA_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA511",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA511-Shared-Device-Users-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "persona": "Shared-Device-Users",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [
+        "CA505",
+        "CA507"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA511-Shared-Device-Users-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA511-Shared-Device-Users-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA511-Shared-Device-Users-Pilot1-Assigned",
+            "Entra-CA-CA511-Shared-Device-Users-Pilot2-Assigned",
+            "Entra-CA-CA511-Shared-Device-Users-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Shared-Device-Users-Pilot1-Assigned",
+            "Entra-CA-Shared-Device-Users-Pilot2-Assigned",
+            "Entra-CA-Shared-Device-Users-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyRegister}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:Shared_Device_Users_PasskeySynced_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA512",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA512-Shared-Device-Users-AllApps-TrustedLocations-PasskeySynced-Enforce",
+      "persona": "Shared-Device-Users",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [
+        "CA506",
+        "CA508"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA512-Shared-Device-Users-AllApps-TrustedLocations-PasskeySynced-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA512-Shared-Device-Users-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA512-Shared-Device-Users-Pilot1-Assigned",
+            "Entra-CA-CA512-Shared-Device-Users-Pilot2-Assigned",
+            "Entra-CA-CA512-Shared-Device-Users-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Shared-Device-Users-Pilot1-Assigned",
+            "Entra-CA-Shared-Device-Users-Pilot2-Assigned",
+            "Entra-CA-Shared-Device-Users-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeySynced}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:Shared_Device_Users_PasskeySynced_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA538",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA538-Teams-Rooms-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "persona": "Teams-Rooms",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [
+        "CA544",
+        "CA546"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA538-Teams-Rooms-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA538-Teams-Rooms-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA538-Teams-Rooms-Pilot1-Assigned",
+            "Entra-CA-CA538-Teams-Rooms-Pilot2-Assigned",
+            "Entra-CA-CA538-Teams-Rooms-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Teams-Rooms-Pilot1-Assigned",
+            "Entra-CA-Teams-Rooms-Pilot2-Assigned",
+            "Entra-CA-Teams-Rooms-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyRegister}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:Teams_Rooms_PasskeySynced_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA539",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA539-Teams-Rooms-AllApps-TrustedLocations-PasskeySynced-Enforce",
+      "persona": "Teams-Rooms",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [
+        "CA545",
+        "CA547"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA539-Teams-Rooms-AllApps-TrustedLocations-PasskeySynced-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA539-Teams-Rooms-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA539-Teams-Rooms-Pilot1-Assigned",
+            "Entra-CA-CA539-Teams-Rooms-Pilot2-Assigned",
+            "Entra-CA-CA539-Teams-Rooms-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Teams-Rooms-Pilot1-Assigned",
+            "Entra-CA-Teams-Rooms-Pilot2-Assigned",
+            "Entra-CA-Teams-Rooms-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeySynced}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:Teams_Rooms_PasskeySynced_All}"
         ]
       },
       "gaps": []
@@ -5643,6 +7000,8 @@
     {
       "id": "CA544",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA538"], "text": "Recommended to retire - Replaced by CA538 (passkeys, synced allowed): the new policy asks for a passkey by Microsoft's own words, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA538",
       "name": "CA544-Teams-Rooms-RegisterSecurityInfo-TrustedLocations-FIDO-Allow",
       "persona": "Teams-Rooms",
       "breakGlassPolicy": false,
@@ -5713,6 +7072,8 @@
     {
       "id": "CA545",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA539"], "text": "Recommended to retire - Replaced by CA539 (passkeys, synced allowed): the new policy asks for a passkey by Microsoft's own words, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA539",
       "name": "CA545-Teams-Rooms-AllApps-TrustedLocations-FIDO-Enforce",
       "persona": "Teams-Rooms",
       "breakGlassPolicy": false,
@@ -5783,6 +7144,8 @@
     {
       "id": "CA546",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA538"], "text": "Recommended to retire - Replaced by CA538 (passkeys, synced allowed): Windows Hello for Business is one of the passkey methods, so it and the FIDO2 policy are one policy now. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA538",
       "name": "CA546-Teams-Rooms-RegisterSecurityInfo-TrustedLocations-WHfB-Allow",
       "persona": "Teams-Rooms",
       "breakGlassPolicy": false,
@@ -5853,6 +7216,8 @@
     {
       "id": "CA547",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA539"], "text": "Recommended to retire - Replaced by CA539 (passkeys, synced allowed): Windows Hello for Business is one of the passkey methods, so it and the FIDO2 policy are one policy now. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA539",
       "name": "CA547-Teams-Rooms-AllApps-TrustedLocations-WHfB-Enforce",
       "persona": "Teams-Rooms",
       "breakGlassPolicy": false,
@@ -6406,6 +7771,8 @@
     {
       "id": "CA555",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA559"], "text": "Recommended to retire - Replaced by CA559 (passkeys, synced allowed): the new policy asks for a passkey by Microsoft's own words, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA559",
       "name": "CA555-Shared-Mail-Users-RegisterSecurityInfo-TrustedLocations-FIDO-Allow",
       "persona": "Shared-Mail-Users",
       "breakGlassPolicy": false,
@@ -6476,6 +7843,8 @@
     {
       "id": "CA556",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA560"], "text": "Recommended to retire - Replaced by CA560 (passkeys, synced allowed): the new policy asks for a passkey by Microsoft's own words, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA560",
       "name": "CA556-Shared-Mail-Users-AllApps-TrustedLocations-FIDO-Enforce",
       "persona": "Shared-Mail-Users",
       "breakGlassPolicy": false,
@@ -6546,6 +7915,8 @@
     {
       "id": "CA557",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA559"], "text": "Recommended to retire - Replaced by CA559 (passkeys, synced allowed): Windows Hello for Business is one of the passkey methods, so it and the FIDO2 policy are one policy now. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA559",
       "name": "CA557-Shared-Mail-Users-RegisterSecurityInfo-TrustedLocations-WHfB-Allow",
       "persona": "Shared-Mail-Users",
       "breakGlassPolicy": false,
@@ -6616,6 +7987,8 @@
     {
       "id": "CA558",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA560"], "text": "Recommended to retire - Replaced by CA560 (passkeys, synced allowed): Windows Hello for Business is one of the passkey methods, so it and the FIDO2 policy are one policy now. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA560",
       "name": "CA558-Shared-Mail-Users-AllApps-TrustedLocations-WHfB-Enforce",
       "persona": "Shared-Mail-Users",
       "breakGlassPolicy": false,
@@ -6679,6 +8052,158 @@
         "conditions.users.includeUsers": [],
         "conditions.users.includeGroups": [
           "{group:Shared_Mail_Users_WHfB_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA559",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA559-Shared-Mail-Users-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "persona": "Shared-Mail-Users",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [
+        "CA555",
+        "CA557"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA559-Shared-Mail-Users-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA559-Shared-Mail-Users-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA559-Shared-Mail-Users-Pilot1-Assigned",
+            "Entra-CA-CA559-Shared-Mail-Users-Pilot2-Assigned",
+            "Entra-CA-CA559-Shared-Mail-Users-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Shared-Mail-Users-Pilot1-Assigned",
+            "Entra-CA-Shared-Mail-Users-Pilot2-Assigned",
+            "Entra-CA-Shared-Mail-Users-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyRegister}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:Shared_Mail_Users_PasskeySynced_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA560",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA560-Shared-Mail-Users-AllApps-TrustedLocations-PasskeySynced-Enforce",
+      "persona": "Shared-Mail-Users",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [
+        "CA556",
+        "CA558"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA560-Shared-Mail-Users-AllApps-TrustedLocations-PasskeySynced-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA560-Shared-Mail-Users-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA560-Shared-Mail-Users-Pilot1-Assigned",
+            "Entra-CA-CA560-Shared-Mail-Users-Pilot2-Assigned",
+            "Entra-CA-CA560-Shared-Mail-Users-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Shared-Mail-Users-Pilot1-Assigned",
+            "Entra-CA-Shared-Mail-Users-Pilot2-Assigned",
+            "Entra-CA-Shared-Mail-Users-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeySynced}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:Shared_Mail_Users_PasskeySynced_All}"
         ]
       },
       "gaps": []
@@ -6893,6 +8418,8 @@
     {
       "id": "CA603",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA607"], "text": "Recommended to retire - Replaced by CA607 (passkeys, device-bound only): the new policy asks for a passkey by Microsoft's own words, with a key-model list, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA607",
       "name": "CA603-ServiceAccounts-RegisterSecurityInfo-AnyPlatform-TrustedLocations-FIDO-Allow",
       "persona": "ServiceAccounts",
       "breakGlassPolicy": false,
@@ -6963,6 +8490,8 @@
     {
       "id": "CA604",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA608"], "text": "Recommended to retire - Replaced by CA608 (passkeys, device-bound only): the new policy asks for a passkey by Microsoft's own words, with a key-model list, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA608",
       "name": "CA604-ServiceAccounts-AllApps-AnyPlatform-TrustedLocations-FIDO-Enforce",
       "persona": "ServiceAccounts",
       "breakGlassPolicy": false,
@@ -7165,6 +8694,156 @@
         "conditions.users.includeUsers": [],
         "conditions.users.includeGroups": [
           "{group:ServiceAccounts_MFA_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA607",
+      "version": "v1.0",
+      "moveLabel": "passkeys, device-bound only",
+      "name": "CA607-ServiceAccounts-RegisterSecurityInfo-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Allow",
+      "persona": "ServiceAccounts",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundOnly",
+      "replaces": [
+        "CA603"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA607-ServiceAccounts-RegisterSecurityInfo-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA607-ServiceAccounts-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA607-ServiceAccounts-Pilot1-Assigned",
+            "Entra-CA-CA607-ServiceAccounts-Pilot2-Assigned",
+            "Entra-CA-CA607-ServiceAccounts-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-ServiceAccounts-Pilot1-Assigned",
+            "Entra-CA-ServiceAccounts-Pilot2-Assigned",
+            "Entra-CA-ServiceAccounts-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyDeviceBound}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:ServiceAccounts_PasskeyDeviceBound_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA608",
+      "version": "v1.0",
+      "moveLabel": "passkeys, device-bound only",
+      "name": "CA608-ServiceAccounts-AllApps-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Enforce",
+      "persona": "ServiceAccounts",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundOnly",
+      "replaces": [
+        "CA604"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA608-ServiceAccounts-AllApps-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA608-ServiceAccounts-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA608-ServiceAccounts-Pilot1-Assigned",
+            "Entra-CA-CA608-ServiceAccounts-Pilot2-Assigned",
+            "Entra-CA-CA608-ServiceAccounts-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-ServiceAccounts-Pilot1-Assigned",
+            "Entra-CA-ServiceAccounts-Pilot2-Assigned",
+            "Entra-CA-ServiceAccounts-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyDeviceBound}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:ServiceAccounts_PasskeyDeviceBound_All}"
         ]
       },
       "gaps": []
@@ -7517,6 +9196,8 @@
     {
       "id": "CA755",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA757"], "text": "Recommended to retire - Replaced by CA757 (passkeys, device-bound only): the new policy asks for a passkey by Microsoft's own words, with a key-model list, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA757",
       "name": "CA755-AppSystem-Test-Users-RegisterSecurityInfo-TrustedLocations-FIDO-Allow",
       "persona": "AppSystem-Test-Users",
       "breakGlassPolicy": false,
@@ -7587,6 +9268,8 @@
     {
       "id": "CA756",
       "version": "v1.0",
+      "retireRecommended": { "by": ["CA758"], "text": "Recommended to retire - Replaced by CA758 (passkeys, device-bound only): the new policy asks for a passkey by Microsoft's own words, with a key-model list, and is registered with a Temporary Access Pass or a phishing-resistant sign-in. Entra Policy Suite never turns it off or removes it: use Test a new version (or Deploy), Promote and Remove the old version when you are ready." },
+      "replacedBy": "CA758",
       "name": "CA756-AppSystem-Test-Users-AllApps-TrustedLocations-FIDO-Enforce",
       "persona": "AppSystem-Test-Users",
       "breakGlassPolicy": false,
@@ -7655,8 +9338,158 @@
       "gaps": []
     },
     {
-      "id": "CA800",
+      "id": "CA757",
       "version": "v1.0",
+      "moveLabel": "passkeys, device-bound only",
+      "name": "CA757-AppSystem-Test-Users-RegisterSecurityInfo-TrustedLocations-PasskeyDeviceBound-Allow",
+      "persona": "AppSystem-Test-Users",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundOnly",
+      "replaces": [
+        "CA755"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA757-AppSystem-Test-Users-RegisterSecurityInfo-TrustedLocations-PasskeyDeviceBound-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA757-AppSystem-Test-Users-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA757-AppSystem-Test-Users-Pilot1-Assigned",
+            "Entra-CA-CA757-AppSystem-Test-Users-Pilot2-Assigned",
+            "Entra-CA-CA757-AppSystem-Test-Users-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-AppSystem-Test-Users-Pilot1-Assigned",
+            "Entra-CA-AppSystem-Test-Users-Pilot2-Assigned",
+            "Entra-CA-AppSystem-Test-Users-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyDeviceBound}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:AppSystem_Test_Users_PasskeyDeviceBound_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA758",
+      "version": "v1.0",
+      "moveLabel": "passkeys, device-bound only",
+      "name": "CA758-AppSystem-Test-Users-AllApps-TrustedLocations-PasskeyDeviceBound-Enforce",
+      "persona": "AppSystem-Test-Users",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundOnly",
+      "replaces": [
+        "CA756"
+      ],
+      "groups": {
+        "exclude": "Entra-CA-CA758-AppSystem-Test-Users-AllApps-TrustedLocations-PasskeyDeviceBound-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA758-AppSystem-Test-Users-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA758-AppSystem-Test-Users-Pilot1-Assigned",
+            "Entra-CA-CA758-AppSystem-Test-Users-Pilot2-Assigned",
+            "Entra-CA-CA758-AppSystem-Test-Users-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-AppSystem-Test-Users-Pilot1-Assigned",
+            "Entra-CA-AppSystem-Test-Users-Pilot2-Assigned",
+            "Entra-CA-AppSystem-Test-Users-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyDeviceBound}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{group:AppSystem_Test_Users_PasskeyDeviceBound_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA800",
+      "version": "v1.1",
       "name": "CA800-Users-NonManaged-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "Users-NonManaged",
       "breakGlassPolicy": false,
@@ -7688,6 +9521,7 @@
             ],
             "excludeGroups": [
               "{breakGlassGroup}",
+              "{groupIfExists:Users_NonManaged_PasskeySynced_Registered}",
               "{policyExcludeGroup}"
             ],
             "excludeUsers": [
@@ -7711,6 +9545,144 @@
         "conditions.users.includeUsers": [],
         "conditions.users.includeGroups": [
           "{group:Users_NonManaged_All}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA801",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA801-Users-NonManaged-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "persona": "Users-NonManaged",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [],
+      "groups": {
+        "exclude": "Entra-CA-CA801-Users-NonManaged-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA801-Users-NonManaged-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA801-Users-NonManaged-Pilot1-Assigned",
+            "Entra-CA-CA801-Users-NonManaged-Pilot2-Assigned",
+            "Entra-CA-CA801-Users-NonManaged-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Users-NonManaged-Pilot1-Assigned",
+            "Entra-CA-Users-NonManaged-Pilot2-Assigned",
+            "Entra-CA-Users-NonManaged-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeUserActions": [
+              "urn:user:registersecurityinfo"
+            ]
+          },
+          "locations": {
+            "includeLocations": [
+              "All"
+            ],
+            "excludeLocations": [
+              "AllTrusted"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeyRegister}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{registeredGroup:Users_NonManaged_PasskeySynced_Registered}"
+        ]
+      },
+      "gaps": []
+    },
+    {
+      "id": "CA802",
+      "version": "v1.0",
+      "moveLabel": "passkeys, synced allowed",
+      "name": "CA802-Users-NonManaged-AllApps-AnyPlatform-PasskeySynced-Enforce",
+      "persona": "Users-NonManaged",
+      "breakGlassPolicy": false,
+      "incomplete": false,
+      "allowedPasskeys": "boundAndSynced",
+      "replaces": [],
+      "groups": {
+        "exclude": "Entra-CA-CA802-Users-NonManaged-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned",
+        "pilot": {
+          "Dynamic_Using_Tags": [
+            "Entra-CA-CA802-Users-NonManaged-Pilot-Dynamic"
+          ],
+          "Manual_Assignment_Advanced": [
+            "Entra-CA-CA802-Users-NonManaged-Pilot1-Assigned",
+            "Entra-CA-CA802-Users-NonManaged-Pilot2-Assigned",
+            "Entra-CA-CA802-Users-NonManaged-Pilot3-Assigned"
+          ],
+          "Manual_Assignment_Simple": [
+            "Entra-CA-Users-NonManaged-Pilot1-Assigned",
+            "Entra-CA-Users-NonManaged-Pilot2-Assigned",
+            "Entra-CA-Users-NonManaged-Pilot3-Assigned"
+          ]
+        }
+      },
+      "body": {
+        "conditions": {
+          "users": {
+            "includeUsers": [],
+            "includeGroups": [
+              "{policyPilotGroup}"
+            ],
+            "excludeGroups": [
+              "{breakGlassGroup}",
+              "{policyExcludeGroup}"
+            ],
+            "excludeUsers": [
+              "{breakGlassAccounts}"
+            ]
+          },
+          "applications": {
+            "includeApplications": [
+              "All"
+            ]
+          }
+        },
+        "grantControls": {
+          "operator": "OR",
+          "builtInControls": [],
+          "authenticationStrength": {
+            "displayName": "{authStrength:PasskeySynced}"
+          }
+        }
+      },
+      "prod": {
+        "conditions.users.includeUsers": [],
+        "conditions.users.includeGroups": [
+          "{registeredGroup:Users_NonManaged_PasskeySynced_Registered}"
         ]
       },
       "gaps": []

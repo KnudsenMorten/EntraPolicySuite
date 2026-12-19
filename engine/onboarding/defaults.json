@@ -1,10 +1,10 @@
 {
   "_": "GET-STARTED (DESIGN §5.10): what v1's scripts set up before anything ran (Entra-ConditionalAccess-Management.ps1), as data the wizard checks the tenant against. The engine's Graph roles are the install's list (tests/Test-EpsOnboarding.ps1 keeps them equal to EPS-Install.ps1).",
-  "engineGraphRoles": ["User.Read.All", "Device.Read.All", "GroupMember.Read.All", "Organization.Read.All", "AuditLog.Read.All", "Policy.Read.All", "RoleManagement.Read.Directory", "DeviceManagementManagedDevices.Read.All", "Application.Read.All", "Policy.ReadWrite.ConditionalAccess", "Group.ReadWrite.All", "AdministrativeUnit.ReadWrite.All", "Policy.ReadWrite.AuthenticationMethod", "PrivilegedEligibilitySchedule.Read.AzureADGroup", "PrivilegedAssignmentSchedule.Read.AzureADGroup", "UserAuthenticationMethod.Read.All", "DeviceManagementConfiguration.Read.All", "DeviceManagementApps.Read.All", "DeviceManagementServiceConfig.Read.All", "DeviceManagementScripts.Read.All"],
+  "engineGraphRoles": ["User.Read.All", "Device.Read.All", "GroupMember.Read.All", "Organization.Read.All", "AuditLog.Read.All", "Policy.Read.All", "RoleManagement.Read.Directory", "DeviceManagementManagedDevices.Read.All", "Application.Read.All", "Policy.ReadWrite.ConditionalAccess", "Group.ReadWrite.All", "AdministrativeUnit.ReadWrite.All", "PrivilegedEligibilitySchedule.Read.AzureADGroup", "PrivilegedAssignmentSchedule.Read.AzureADGroup", "UserAuthenticationMethod.Read.All", "DeviceManagementConfiguration.Read.All", "DeviceManagementApps.Read.All", "DeviceManagementServiceConfig.Read.All", "DeviceManagementScripts.Read.All"],
   "engineGraphWriteRoles": ["User.ReadWrite.All", "Device.ReadWrite.All"],
   "roleSince": {
     "User.Read.All": "2.0.99", "Device.Read.All": "2.0.99", "User.ReadWrite.All": "2.0.0", "Device.ReadWrite.All": "2.0.0", "GroupMember.Read.All": "2.0.0", "Organization.Read.All": "2.0.0", "AuditLog.Read.All": "2.0.0",
-    "RoleManagement.Read.Directory": "2.0.1", "Policy.Read.All": "2.0.1", "DeviceManagementManagedDevices.Read.All": "2.0.6", "Application.Read.All": "2.0.14", "Policy.ReadWrite.ConditionalAccess": "2.0.27", "Group.ReadWrite.All": "2.0.81", "AdministrativeUnit.ReadWrite.All": "2.0.81", "Policy.ReadWrite.AuthenticationMethod": "2.0.82", "PrivilegedEligibilitySchedule.Read.AzureADGroup": "2.0.114", "PrivilegedAssignmentSchedule.Read.AzureADGroup": "2.0.114", "UserAuthenticationMethod.Read.All": "2.0.114", "DeviceManagementConfiguration.Read.All": "2.1.94", "DeviceManagementApps.Read.All": "2.1.94", "DeviceManagementServiceConfig.Read.All": "2.1.94", "DeviceManagementScripts.Read.All": "2.1.94"
+    "RoleManagement.Read.Directory": "2.0.1", "Policy.Read.All": "2.0.1", "DeviceManagementManagedDevices.Read.All": "2.0.6", "Application.Read.All": "2.0.14", "Policy.ReadWrite.ConditionalAccess": "2.0.27", "Group.ReadWrite.All": "2.0.81", "AdministrativeUnit.ReadWrite.All": "2.0.81", "PrivilegedEligibilitySchedule.Read.AzureADGroup": "2.0.114", "PrivilegedAssignmentSchedule.Read.AzureADGroup": "2.0.114", "UserAuthenticationMethod.Read.All": "2.0.114", "DeviceManagementConfiguration.Read.All": "2.1.94", "DeviceManagementApps.Read.All": "2.1.94", "DeviceManagementServiceConfig.Read.All": "2.1.94", "DeviceManagementScripts.Read.All": "2.1.94"
   },
   "roleFor": {
     "User.Read.All": "reading users (the identity report, the CA Policy Analyzer, the tamper monitor, the checks)", "Device.Read.All": "reading devices (the identity report, the checks)",
@@ -14,13 +14,12 @@
     "DeviceManagementManagedDevices.Read.All": "the identity report's Intune devices", "DeviceManagementConfiguration.Read.All": "the EPS-assigned groups' Intune view: configuration, compliance and endpoint security policies, their assignments and filters (read only)", "DeviceManagementApps.Read.All": "the EPS-assigned groups' Intune view: app assignments (read only)", "DeviceManagementServiceConfig.Read.All": "the EPS-assigned groups' Intune view: Autopilot and enrollment profiles (read only)", "DeviceManagementScripts.Read.All": "the EPS-assigned groups' Intune view: scripts and remediations (read only)", "Application.Read.All": "application names in the CA documentation, this check of the engine's own rights",
     "Policy.ReadWrite.ConditionalAccess": "the stage buttons (CA-LIFECYCLE)",
     "Group.ReadWrite.All": "the groups the policies use: create them, the pilot rule per stage, the pilot and exclude members (CA-GROUPS)", "AdministrativeUnit.ReadWrite.All": "the administrative units of the Conditional Access groups (CA-GROUPS)",
-    "Policy.ReadWrite.AuthenticationMethod": "the two authentication strengths the templates use (Conditional Access, Set up)",
     "PrivilegedEligibilitySchedule.Read.AzureADGroup": "the identity report: users eligible for a role group through PIM for Groups count as admins (read only)",
     "PrivilegedAssignmentSchedule.Read.AzureADGroup": "the identity report: users active in a role group through PIM for Groups count as admins (read only)",
     "UserAuthenticationMethod.Read.All": "the per-user sign-in methods, read in the background and cached per user (read only)"
   },
   "rightModule": {
-    "graph:Policy.Read.All": "ca", "graph:Policy.ReadWrite.ConditionalAccess": "ca", "graph:Policy.ReadWrite.AuthenticationMethod": "ca", "graph:Group.ReadWrite.All": "ca", "graph:AdministrativeUnit.ReadWrite.All": "ca",
+    "graph:Policy.Read.All": "ca", "graph:Policy.ReadWrite.ConditionalAccess": "ca", "graph:Group.ReadWrite.All": "ca", "graph:AdministrativeUnit.ReadWrite.All": "ca",
     "licence:AAD_PREMIUM_P2": "ca", "licence:ADALLOM_S_STANDALONE": "ca", "licence:INTUNE_A": "ca",
     "graph:User.ReadWrite.All": "tagging", "graph:Device.ReadWrite.All": "tagging",
     "exchange": "reports", "graph:DeviceManagementManagedDevices.Read.All": "reports", "graph:PrivilegedEligibilitySchedule.Read.AzureADGroup": "reports", "graph:PrivilegedAssignmentSchedule.Read.AzureADGroup": "reports", "graph:UserAuthenticationMethod.Read.All": "reports",
@@ -35,11 +34,26 @@
                                       "b6ede29c-3772-412c-8a78-539c1f4c62d2", "12ded745-4bed-47d4-abaa-e713f51d6393", "3e22415d-7fdf-4ea4-8a0c-dd60c4249b9d", "2c0df832-92de-4be1-8412-88a8f074df4a",
                                       "8c97a730-3f7b-41a6-87d6-1e9b62bda6f0", "c5ef55ff-ad9a-4b9f-b580-adebafe026d0", "ee882879-721c-4913-9775-3dfcce97072a"] },
     "WHfB": { "setting": "CA.AuthStrengthWhfbName", "allowedCombinations": ["windowsHelloForBusiness", "temporaryAccessPassOneTime"],
-              "description": "Allow Windows Hello for Business (WHfB) + Temporary Access Password (one-time)" }
+              "description": "Allow Windows Hello for Business (WHfB) + Temporary Access Password (one-time)" },
+    "PasskeySynced": { "builtIn": true, "builtInId": "00000000-0000-0000-0000-000000000004",
+                 "description": "Microsoft's built-in Phishing-resistant MFA strength: passkeys (device-bound and synced) and Windows Hello for Business. Used by the normal users' Passkey policies." },
+    "PasskeyDeviceBound": { "allowedCombinations": ["fido2", "temporaryAccessPassOneTime"],
+                       "description": "Passkeys (FIDO2) limited to named key models (security keys, Microsoft Authenticator) + Temporary Access Pass (one-time), for admins, break-glass and service accounts",
+                       "fido2AllowedAAGUIDs": ["90a3ccdf-635c-4729-a248-9b709135078f", "de1e552d-db1d-4423-a619-566b625cdc84", "833b721a-ff5f-4d00-bb2e-bdda3ec01e29", "ee041bce-25e5-4cdb-8f86-897fd6418464", "310b2830-bd4a-4da5-832e-9a0dfc90abf2", "77010bd7-212a-4fc9-b236-d2ca5e9d4084", "b6ede29c-3772-412c-8a78-539c1f4c62d2", "12ded745-4bed-47d4-abaa-e713f51d6393", "3e22415d-7fdf-4ea4-8a0c-dd60c4249b9d", "2c0df832-92de-4be1-8412-88a8f074df4a", "8c97a730-3f7b-41a6-87d6-1e9b62bda6f0", "c5ef55ff-ad9a-4b9f-b580-adebafe026d0", "ee882879-721c-4913-9775-3dfcce97072a"],
+                       "attestation": "a strength has no device-bound-only option: device-bound only is enforced by the passkey PROFILE (types Device-bound, attestation on) that targets these people, together with this key-model list (checked at registration and sign-in; attestation only at registration). The first two ids are Microsoft Authenticator (iOS, Android). Add the models the tenant's device-bound profile allows.",
+                       "optionalManagedDeviceAdmins": { "default": false, "allowedCombinations": ["windowsHelloForBusiness", "x509CertificateMultiFactor"], "note": "an option: Windows Hello for Business and certificate-based sign-in for admins on managed devices only" } },
+    "BreakGlassTap": { "allowedCombinations": ["temporaryAccessPassOneTime"],
+                       "description": "Break-glass registration (CA091): a one-time Temporary Access Pass only - the phone passkey of a break-glass account is registered with a TAP" },
+    "BreakGlassPhone": { "allowedCombinations": ["fido2"],
+                         "description": "Break-glass sign-in (CA092, the phone break-glass account): a passkey in Microsoft Authenticator only (iOS, Android) - one per trusted admin's phone",
+                         "fido2AllowedAAGUIDs": ["90a3ccdf-635c-4729-a248-9b709135078f", "de1e552d-db1d-4423-a619-566b625cdc84"] },
+    "PasskeyRegister": { "allowedCombinations": ["fido2", "windowsHelloForBusiness", "x509CertificateMultiFactor", "temporaryAccessPassOneTime"],
+                         "description": "Registration for the Passkey level: any phishing-resistant method or a Temporary Access Pass (one-time) - a phishable sign-in cannot register a passkey" }
   },
   "authMethods": ["fido2", "temporaryAccessPass", "microsoftAuthenticator"],
   "deniedCountries": { "setting": "CA.DeniedCountriesLocationName", "countries": ["AF", "BY", "CN", "CU", "IR", "KP", "RU", "SY", "UA", "VE"], "includeUnknownCountriesAndRegions": true, "countryLookupMethod": "clientIpAddress" },
   "syncAccountName": "On-Premises Directory Synchronization Service Account",
   "templatesNeedingInput": { "CA209": "the applications to block", "CA259": "the applications to block", "CA304": "the applications to block", "CA354": "the applications to block", "CA404": "the applications to block" },
+  "templatesComingLater": { "CA213": "the applications" },
   "pilotGroupSizes": "Pilot1 1-2 users, Pilot2 5-10, Pilot3 30-50"
 }

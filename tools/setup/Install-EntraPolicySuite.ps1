@@ -76,6 +76,16 @@
     group only when its members have been in it for 24 hours (a managed identity's token keeps its old groups that long)
     - run the install with this switch again after the time it names. Right after the move the database setup job runs;
     if it cannot sign in, the admin is moved back and read back. Plan it first with -WhatIf.
+.PARAMETER CheckVault
+    Only checks whether the install's Key Vault can be proven to be its own, prints the proof point by point, and ends. Nothing is
+    created or changed. Exit code 0: proven, or every point holds. 2: a point is missing or could not be read.
+.PARAMETER AcceptOwnVault
+    Only for an install that stopped before its first job and was started by a setup before 2.1.139. The name of the install's
+    Key Vault. Setup takes the vault as its own only when every point of the proof holds (see -CheckVault). Your name, the time and
+    the proof go into the setup log, and setup does not ask again. Network rules you put on the vault stay.
+.PARAMETER VaultConfirmationTicket
+    Only with -AcceptOwnVault or -CheckVault, when Azure can no longer say who made the Key Vault: the number of the Invardia
+    support ticket (SUP-2026-00000) that holds the written confirmation Invardia accepted. It is written to the setup log.
 .PARAMETER SqlAdminGroupName
     The display name of that group (shown as the SQL admin).
 .PARAMETER EnrollmentKey
@@ -279,7 +289,12 @@ param(
     [ValidatePattern('^$|^[A-Za-z0-9._-]{1,64}$')][string]$MailboxName = '',
     [ValidatePattern('^$|^[A-Za-z0-9.-]{3,255}$')][string]$MailboxDomain = '',
     [string[]]$AlertRecipients = @(),
-    [switch]$SkipMailSender
+    [switch]$SkipMailSender,
+    # DELIVERY-CONTRACT-1 rule 11 (2.1.148): a Key Vault an older setup made before its record existed - read-only check, a person's explicit
+    # yes that names the vault, and the ticket of the written confirmation Invardia accepted (only where Azure cannot say who made it)
+    [switch]$CheckVault,
+    [ValidatePattern('^$|^[A-Za-z0-9-]{3,24}$')][string]$AcceptOwnVault = '',
+    [ValidatePattern('^$|^SUP-\d{4}-\d{3,6}$')][string]$VaultConfirmationTicket = ''
 )
 #Requires -Version 7.2
 
@@ -290,7 +305,7 @@ Write-Host "Documentation: $docUrl"
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 foreach ($f in 'EPS-SqlStore', 'EPS-Graph', 'EPS-Arm', 'EPS-SignIn', 'EPS-Scheduler', 'EPS-Install', 'EPS-Onboarding', 'EPS-EnginePermissions', 'EPS-Exchange', 'EPS-ExchangeTagRole') { . (Join-Path $sol "engine\_shared\$f.ps1") }
 $version = (Get-Content -LiteralPath (Join-Path $sol 'VERSION') -Raw).Trim()
-$what = [bool]$WhatIfPreference
+$what = [bool]$WhatIfPreference -or [bool]$CheckVault   # -CheckVault reads only: every write of this script is behind $what
 $WhatIfPreference = $false   # the install decides what -WhatIf means: read, plan, change nothing (its own calls stay real reads)
 $script:EpsInstallStartUtc = [datetime]::UtcNow   # DEPLOY-REPORT-1 (b): the start the report's command names
 # UPLINK-FIX (2.1.92): the step reporter - a failing reporter never stops the install; a plan (-WhatIf) reports nothing
@@ -435,7 +450,7 @@ if (-not $netPlan.Private) {
     # a private install stays private: a run without -PrivateNetwork would put a public environment next to it
     $privEnv = (Get-EpsInstallNames -TenantId "$TenantId" -SubscriptionId "$SubscriptionId" -ResourceGroup $rgName -Private -Legacy:([bool]$names.Legacy)).Environment
     $pe = try { Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$rgName/providers/Microsoft.App/managedEnvironments/$privEnv" -ApiVersion '2025-01-01' -AllowNotFound } catch { $null }
-    if ($pe -and "$($pe.name)" -eq $privEnv) { Finish 2 "$rgName holds a PRIVATE install ($privEnv): run the same command with -PrivateNetwork (and its network parameters)." }
+    if ($pe -and "$($pe.name)" -eq $privEnv -and -not $CheckVault) { Finish 2 "$rgName holds a PRIVATE install ($privEnv): run the same command with -PrivateNetwork (and its network parameters)." }
 }
 $ctx = @{ TenantId = "$TenantId"; SubscriptionId = "$SubscriptionId"; Location = $Location; Names = $names; Version = $version; SolutionRoot = $sol; Person = $person; Identities = @{}; ExcludeGraphRoles = @($ExcludeGraphRole); RenameJobs = [bool]$RenameJobs; Ring = $UpdateRing;SqlLocation = $SqlLocation
     SqlAdminGroup = $(if ($SqlAdminGroupId) { @{ ObjectId = $SqlAdminGroupId.ToLowerInvariant(); Name = $(if ($SqlAdminGroupName) { $SqlAdminGroupName } else { "group $SqlAdminGroupId" }) } })
@@ -508,6 +523,18 @@ if (Test-Path -LiteralPath $stateFile) {
     }
     if ($st.resourceGroup -eq $rgName -and $st.version -eq $version) { $completed = @($st.completed) ; if ($completed) { Write-Host "Resuming: $($completed.Count) step(s) already done ($stateFile)" -ForegroundColor Cyan } }
 }
+# DELIVERY-CONTRACT-1 rule 11 (2.1.148): the Key Vault of an install an older setup left without jobs
+$ctx.AcceptOwnVault = $AcceptOwnVault; $ctx.VaultConfirmationTicket = $VaultConfirmationTicket
+$ctx.ProveVaultFirst = $true   # 2.1.148: the Key Vault that is already there is proven BEFORE the first step - an unproven one stops setup with nothing made
+if ($CheckVault) {
+    $vf = try { Get-EpsInstallVaultFacts -Ctx $ctx } catch { Finish 2 "The Key Vault $($names.KeyVault) could not be read: $((("$($_.Exception.Message)") -split "`n")[0]). Nothing was changed." }
+    $vp = Get-EpsOwnProof -Resource $vf.Vault -ExpectedId $vf.Id -InstallKey "$($names.Suffix)" -UsedBy $vf.UsedBy -Made @($ctx.Made) -UsedByUnread:([bool]$vf.Unread)
+    if ($vp.Own) { Finish 0 "The Key Vault $($names.KeyVault) is proven to be this install's own: $($vp.Why). Nothing was changed." }
+    $op = Get-EpsOldVaultProof -Ctx $ctx
+    foreach ($l in @(Format-EpsOldVaultProof -Proof $op)) { Write-Host $l -ForegroundColor $(if ($l -like '  missing*') { 'Yellow' } else { 'Cyan' }) }
+    if ($op.Ok) { Finish 0 "`nEvery point holds. Nothing was changed. To go on with the install, run setup with -AcceptOwnVault $($names.KeyVault)." }
+    Finish 2 "`nThe Key Vault is not proven to be this install's own. Nothing was changed. Setup stops at this vault until every point holds."
+}
 # -Resume (as SI / PIM): only when an interrupted install of THIS version and resource group is there to continue
 if ($Resume -and -not $completed.Count) { Write-Host "Nothing to resume: no interrupted install of $version in $rgName ($stateFile). Run the same command without -Resume to install." -ForegroundColor Red; exit 2 }
 # the Invardia Support app's starting level (the database setup job writes it once, only when no level is there yet)
@@ -548,6 +575,11 @@ if ($netPlan.Private) {
     Write-Host "Private network: every prerequisite is there (network, subnets, hub, DNS zones)$(if (@($ctx.Network.Warnings).Count) { ' - except the tasks above, which the install does not need to go on' })." -ForegroundColor Green
 }
 if ($what) {
+    # 2.1.148: a Key Vault that only the six points can prove - the plan shows them (reads only)
+    try {
+        $vf = Get-EpsInstallVaultFacts -Ctx $ctx
+        if ((Get-EpsOwnProof -Resource $vf.Vault -ExpectedId $vf.Id -InstallKey "$($names.Suffix)" -UsedBy $vf.UsedBy -Made @($ctx.Made) -UsedByUnread:([bool]$vf.Unread)).Case -eq 'unused') { foreach ($l in @(Format-EpsOldVaultProof -Proof (Get-EpsOldVaultProof -Ctx $ctx))) { Write-Host $l -ForegroundColor $(if ($l -like '  missing*') { 'Yellow' } else { 'Cyan' }) } }
+    } catch { Write-Host "Note: the Key Vault $($names.KeyVault) could not be read: $((("$($_.Exception.Message)") -split "`n")[0])" -ForegroundColor DarkYellow }
     [void](Invoke-EpsInstall -Ctx $ctx -WhatIf -Completed $completed -OnStep $print)
     if (-not $Quiet) { Write-Host "  plan     $(Invoke-EpsInstallMailSender -Ctx $ctx -ResourceGroup $rgName -Plan)" -ForegroundColor Gray }   # 2.1.110 MAIL-1
     Finish 0 "`nWhatIf: nothing was changed. Run again without -WhatIf to install."

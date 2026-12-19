@@ -239,7 +239,7 @@ function Send-EpsGraphBatches {
     try {
         $tasks = foreach ($b in $Bodies) {
             try {
-                $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "$($script:EpsGraphRoot.TrimEnd('/'))/v1.0/`$batch")
+                $req = [System.Net.Http.HttpRequestMessage]::new([System.Net.Http.HttpMethod]::Post, "$($script:EpsGraphBase.TrimEnd('/'))/`$batch")
                 $req.Headers.Authorization = [System.Net.Http.Headers.AuthenticationHeaderValue]::new('Bearer', $token)
                 $req.Content = [System.Net.Http.StringContent]::new([string]$b, [Text.Encoding]::UTF8, 'application/json')
                 $client.SendAsync($req)
@@ -361,7 +361,7 @@ function Invoke-EpsSignInMethodsFill {
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) }, [scriptblock]$Read, [datetime]$NowUtc = [datetime]::UtcNow, $RunId = $null)
     if (-not $Read) { $Read = { param([string[]]$Ids) Read-EpsUserSignInMethods -UserIds $Ids } }
-    $scope = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'SignInMethods.Scope' -Default 'all')" } catch { 'all' }; if ($scope -notin 'all', 'privileged') { & $Log 'Warn' "SignInMethods.Scope '$scope' is not all or privileged - all is used"; $scope = 'all' }
+    $scope = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'SignInMethods.Scope' -Default 'all')" } catch { 'all' }; if ($scope -notin 'all', 'privileged') { & $Log 'Warn' "the setting of whose sign-in methods are read ('$scope') is not all or privileged - all is used"; $scope = 'all' }
     $maxAge = 90; [void][int]::TryParse($(try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'SignInMethods.MaxAgeDays' -Default '90')" } catch { '90' }), [ref]$maxAge); $maxAge = [math]::Min(365, [math]::Max(1, $maxAge))
     $mins = 8; [void][int]::TryParse($(try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'SignInMethods.FillMinutes' -Default '8')" } catch { '8' }), [ref]$mins); $mins = [math]::Min(25, [math]::Max(1, $mins))
     # AUTHMETHODS-1 P4 + P2 (2.1.104): the backlog decides the budget; the tenant size and the persisted ramp the start

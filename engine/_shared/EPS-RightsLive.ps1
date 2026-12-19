@@ -209,6 +209,16 @@ function Select-EpsRightsKeptUntilQueueRead {
     @($Extra | Where-Object { $want -contains "$_" })
 }
 
+function Select-EpsRightsKeptPerChange {
+    <# PURE (2.1.158). Which of the ENGINE's EXTRA lines are a right of the per-change list that is held from before 2.1.156 or granted for a change
+       that goes on (-Names, Get-EpsTgtPerChangeKept: the answer the pages show) - information, never counted as an extra right. A right left behind,
+       and any other right, stays extra #>
+    param([Parameter(Mandatory)]$Identity, [string[]]$Extra = @(), [string[]]$Names = @())
+    if ("$($Identity.role)" -cne 'engine') { return @() }
+    $want = @($Names | Where-Object { "$_" } | ForEach-Object { "Graph $_" })
+    @($Extra | Where-Object { $want -ccontains "$_" })
+}
+
 function Compare-EpsLiveRights {    <#
       PURE. One identity: the judged rows (Get-EpsRightsLiveExpected) against what it HOLDS -> @{ Missing; Extra; Unread }
       (lists of short texts). -HeldAzure = @(@{ RoleName; Scope }), -HeldGraph = Graph app role values; -AzureRead /
@@ -301,6 +311,9 @@ function Test-EpsChangeRightsGate {
     <#
       PURE. CHANGE-PREREQ-1 point 6 (framework, owner 2026-11-09 "so dont do any chg where we have not controlled these
       delegations are in place"; EPS 2.1.121): may a CHANGE (the update job's install of a new version) run at this install?
+      RIGHTS-WARN-1 (owner 2026-12-18, relayed by Invardia: "it is blocking rollouts more than it protects"; SUPERSEDES the
+      "stops" / "holds" below): the answer is now a WARNING only - Ok = $false comes with Warn = $true and a text that says the
+      update goes on; the update job logs it, names it in the update run and keeps the 24 h alert, and installs anyway.
       -Fact = this run's live rights read (Get-EpsRightsLiveFact .Fact, the same read the live-rights-<role> setup steps show).
       An identity whose state is 'missing' stops the change - the plain reason names each such identity and what it lacks, and
       that Invardia's Support-app step grants it; the change runs by itself once the rights read back complete. 'unknown' /
@@ -364,9 +377,17 @@ function Test-EpsChangeRightsGate {
         if ($missR.Count) { "a right this install needs reads back MISSING ($($what -join ' | '))" }
         if ($unkR.Count) { "a right this install needs could not be read for $RunsToHold runs in a row ($($unkWhat -join ' | '))" }
         if ($readWhy) { $readWhy })
-    $txt = "CHANGE-PREREQ-1: $(if ($Version) { "update to $Version not installed" } else { 'no change made' }) - $($parts -join '; '). Invardia's Support-app step grants it$(if ($roles.Count) { " (setup step$(if ($roles.Count -gt 1) { 's' }) $(@($roles | ForEach-Object { "live-rights-$_" }) -join ', '))" }); nothing changes at this install until the rights read back complete, then the update installs by itself"
+    # RIGHTS-WARN-1 (owner 2026-12-18, relayed by Invardia: "it is blocking rollouts more than it protects"): Ok = $false is now a
+    # WARNING (Warn = $true) - the caller never holds the update on it; the text says the update goes on
+    $head = if ($Version -and $Version -ne $InstalledVersion) { "update to $Version installs anyway" } elseif ($Version) { "version $Version runs on" } else { 'nothing is stopped' }
+    $txt = "CHANGE-PREREQ-1 warning: $head - $($parts -join '; '). Invardia's Support-app step grants it$(if ($roles.Count) { " (setup step$(if ($roles.Count -gt 1) { 's' }) $(@($roles | ForEach-Object { "live-rights-$_" }) -join ', '))" }); a step that needs the missing right waits for the grant and says so, every other step goes on (a rights check warns, it never blocks)"
     if ($txt.Length -gt 900) { $txt = $txt.Substring(0, 897) + '...' }
-    @{ Ok = $false; Reason = $txt; Missing = @($missR); Unknown = @($unkR) }
+    # 2.1.155 reviewer B: the Runs page shows Reason - plain words for an admin; the rule id and the setup step names stay in LogText
+    # (the internal log line only)
+    $plain = @(@($what) + @($unkWhat) + @(if ($readWhy) { $readWhy }) | Where-Object { $_ })
+    $say = "A permission this version needs is missing or could not be read: $($plain -join '; '). The update installs anyway; a step that needs it waits for the grant. Invardia support grants it with the Support app."
+    if ($say.Length -gt 900) { $say = $say.Substring(0, 897) + '...' }
+    @{ Ok = $false; Warn = $true; Reason = $say; LogText = $txt; Missing = @($missR); Unknown = @($unkR) }
 }
 
 # ---- CHANGE-PREREQ-1 point 6, NARROWED (Invardia rulings 2026-12-11; 2.1.121): the helpers of Test-EpsChangeRightsGate ----------
@@ -769,6 +790,8 @@ function ConvertTo-EpsRightsLiveFact {
             if (@($r.NotNeeded | Where-Object { $_ }).Count) { $one.notNeeded = @(& $cut @($r.NotNeeded | Where-Object { $_ }) $n) }
             # 2.1.120: the rights kept until the update job reads its own queue (info, never an extra-right gap)
             if (@($r.Kept | Where-Object { $_ }).Count) { $one.kept = @($r.Kept | Where-Object { $_ }) }
+            # 2.1.158: the rights held from before 2.1.156 or granted for a change that goes on (info, never extra)
+            if (@($r.PerChange | Where-Object { $_ }).Count) { $one.perChange = @($r.PerChange | Where-Object { $_ }) }
             # 2.1.103 SECURITY-BASELINE-1 pt 4: the SECURITY findings are never cut away (at most 5, always kept)
             if (@($r.Security | Where-Object { $_ }).Count) { $one.security = @(@($r.Security | Where-Object { $_ }) | Select-Object -First 5) }
             $one
@@ -798,6 +821,8 @@ function Get-EpsRightsLiveFact {
           # updater | engine | none | ''). Until it is 'updater', a role an identity still holds on a queue its row EXCEPTS (the engine's
           # Processor + Reader on eps-update) is KEPT - info, never counted as an extra right; once it is 'updater' it is plain extra
           [string]$UpdateQueueReader = '',
+          # 2.1.158: the engine's rights of the per-change list that are no extra right now (Get-EpsTgtPerChangeKept); none = every one counts as extra
+          [string[]]$PerChangeKept = @(),
           # 2.1.140 review B3 (SUPPORT-NONE-QUEUE-1): $true = the update job deleted eps-support-query because the support level
           # is none (its stored state 'update.supportQuery' reads job 'off'). $null = read that state with -ConnectionString;
           # not readable = $false (the rows are judged, never hidden on doubt). Review B round 2: the caller passes its own
@@ -816,7 +841,7 @@ function Get-EpsRightsLiveFact {
         $rg = "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup"
         $graphSp = $null; $graphRoles = @{}
         try {
-            $graphSp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'&`$select=id,appRoles" -All)[0]
+            $graphSp = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'&`$select=id,appRoles" -All)[0]
             foreach ($a in @($graphSp.appRoles)) { $graphRoles["$($a.id)"] = "$($a.value)" }
         } catch { $graphSp = $null }
         $defs = @{}
@@ -888,12 +913,14 @@ function Get-EpsRightsLiveFact {
             $gSkip = $GraphCheckedElsewhere -contains "$($idn.role)"
             $gRead = [bool]$graphSp -and -not $gSkip; $hg = @()
             if ($gRead) {
-                try { $hg = @(@(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$pid0/appRoleAssignments" -All) | Where-Object { "$($_.resourceId)" -eq "$($graphSp.id)" } | ForEach-Object { $graphRoles["$($_.appRoleId)"] } | Where-Object { $_ }) }
+                try { $hg = @(@(Invoke-EpsGraph -Path "servicePrincipals/$pid0/appRoleAssignments" -All) | Where-Object { "$($_.resourceId)" -eq "$($graphSp.id)" } | ForEach-Object { $graphRoles["$($_.appRoleId)"] } | Where-Object { $_ }) }
                 catch { $gRead = $false }
             }
             $c = Compare-EpsLiveRights -Expected $exp -HeldAzure $held -HeldGraph $hg -AzureRead $azRead -GraphRead $gRead
             $keptQ = @(Select-EpsRightsKeptUntilQueueRead -Identity $idn -Extra @($c.Extra) -UpdateQueueReader $UpdateQueueReader)
             if ($keptQ.Count) { $c.Extra = @(@($c.Extra) | Where-Object { $keptQ -notcontains $_ }) }
+            $keptP = @(Select-EpsRightsKeptPerChange -Identity $idn -Extra @($c.Extra) -Names $PerChangeKept)
+            if ($keptP.Count) { $c.Extra = @(@($c.Extra) | Where-Object { $keptP -notcontains $_ }) }
             $absentHere = [bool]$absNames.Count
             # first in the detail (review B L4: the step text is cut at 200 characters - the remedy must survive the cut)
             if ($absentHere) { $c.Unread = @(@($absNames | ForEach-Object { "the job queue $_ does not exist in this install - re-run the install to create it" }) + @($c.Unread)) }
@@ -911,7 +938,7 @@ function Get-EpsRightsLiveFact {
                 [pscustomobject]@{ Role = "$($idn.role)"; State = 'n/a'; Missing = @(); Extra = $c.Extra; Unread = @($script:EpsDormantGrantText); NotNeeded = $c.NotNeeded; Security = $sec; Dormant = 'ungranted' }
                 continue
             }
-            [pscustomobject]@{ Role = "$($idn.role)"; State = $st; Missing = $c.Missing; Extra = $c.Extra; Unread = $c.Unread; NotNeeded = $c.NotNeeded; Security = $sec; Kept = $keptQ }
+            [pscustomobject]@{ Role = "$($idn.role)"; State = $st; Missing = $c.Missing; Extra = $c.Extra; Unread = $c.Unread; NotNeeded = $c.NotNeeded; PerChange = $keptP; Security = $sec; Kept = $keptQ }
         }
         # 2.1.103: room for the names block below (eps.UplinkState keeps 4000 characters)
         $fact = ConvertTo-EpsRightsLiveFact -Results @($results) -NowUtc $NowUtc -MaxChars 3400

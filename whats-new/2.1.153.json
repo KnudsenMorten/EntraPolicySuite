@@ -1,0 +1,29 @@
+{
+  "version": "2.1.153",
+  "date": "2026-12-18",
+  "type": "feature",
+  "summary": "An optional Intune baseline, passkey Conditional Access policies, a Registration page for passkeys and a Break-glass page.",
+  "new": [
+    {
+      "title": "Intune > Baseline",
+      "text": "An optional starting set of 30 Intune policies, all named [INV]. Check the tenant shows per policy what will be created, is there or is blocked. A SuperAdmin deploys only new [INV] policies, after their Intune write grant."
+    },
+    {
+      "title": "Passkey policies",
+      "text": "New Conditional Access templates use passkeys: device-bound only for admins, break-glass and service accounts; synced allowed for shared-device users, shared-mailbox users and Teams rooms. Test a new version creates the passkey successor in report-only; Promote switches over."
+    },
+    {
+      "title": "Conditional Access > Registration",
+      "text": "Your passkey settings, profiles, campaign and strengths, who has a device-bound, synced or no passkey, and each item against the best-practice design. Apply the design step by step; each step waits for its write grant."
+    },
+    {
+      "title": "Security > Break-glass",
+      "text": "Each break-glass account's kind, sign-in methods, Global Administrator role and last sign-in, the break-glass policies and the Azure Monitor alarm's trusted admins. Weekly, it checks every account is enabled, left out of other policies and has its sign-in methods."
+    },
+    {
+      "title": "Passkey strengths and checks",
+      "text": "Get started can create the four passkey strengths, after a write grant for that one change. Warnings show when device-bound people can register synced passkeys, or a device-bound strength has no key list. Nothing changes by itself."
+    }
+  ],
+  "fixes": []
+}

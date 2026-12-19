@@ -318,7 +318,9 @@ function Get-EpsNonManagedNotice {
 
 function Get-EpsGroupDefaults {
     if ($script:EpsGroupDefaultsCache) { return $script:EpsGroupDefaultsCache }
-    $script:EpsGroupDefaultsCache = Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'onboarding\groups.json') -Raw | ConvertFrom-Json -AsHashtable
+    $readDefaults = { Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'onboarding\groups.json') -Raw | ConvertFrom-Json -AsHashtable }
+    # 2.1.150: in the web app ONE copy for all its workers (EPS-SqlStore.ps1 Get-EpsSharedRead)
+    $script:EpsGroupDefaultsCache = if ($global:EpsWebShared -is [System.Collections.IDictionary]) { Get-EpsSharedRead -SharedKey 'groups.defaults' -SharedBuild $readDefaults } else { & $readDefaults }
     $script:EpsGroupDefaultsCache
 }
 
@@ -394,9 +396,10 @@ function Get-EpsManagedGroups {
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$Templates = @(), [string]$Method, [switch]$NoNonManaged,
           # 2.1.146: -Names = the groups asked for by name; under the new names a definition's group asked for so is managed too, also before it is made
-          [string[]]$Names = @())
+          [string[]]$Names = @(),
+          [string]$GroupType)   # 2.1.148: the groups of THIS mode (prepared before a switch), else the one chosen
     $d = Get-EpsGroupDefaults; $cat = Get-EpsCaTemplateCatalog
-    $gt = Get-EpsGroupType -ConnectionString $ConnectionString
+    $gt = if (ConvertTo-EpsGroupType $GroupType) { ConvertTo-EpsGroupType $GroupType } else { Get-EpsGroupType -ConnectionString $ConnectionString }
     if (-not $PSBoundParameters.ContainsKey('Method')) { $Method = Get-EpsGroupMethodFor -Method "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.GroupTargetingMethod' -Default '')" -GroupType $gt }
     $epsFilled = ($gt -eq 'EpsAssigned' -and $Method -eq 'Dynamic_Using_Tags')
     $st0 = if ($gt) { Get-EpsManagedGroupState -ConnectionString $ConnectionString } else { @{} }
@@ -407,6 +410,9 @@ function Get-EpsManagedGroups {
     $newNames = [bool]($gt -and (Get-Command Get-EpsNameRoot -ErrorAction SilentlyContinue) -and (Get-EpsNameRoot -ConnectionString $ConnectionString).Chosen)
     $newRows = @(); $askedT = @($Templates | Where-Object { $_ })
     if ($newNames) { $newRows = @($adRows | Where-Object { (Split-EpsCaPolicyName "$($_.DisplayName)").Prefix }); $adRows = @($adRows | Where-Object { -not (Split-EpsCaPolicyName "$($_.DisplayName)").Prefix }); $Templates = @() }
+    # 2.1.150 (owner 2026-12-17: "also missing lots of group in the view"): EPS_ counts as chosen from day one, so the policies a person ticked in
+    # Get Started (CA.ManagedTemplates) keep their groups in the list, as before 2.1.148
+    if ($newNames) { $askedT = @(@($askedT) + @((Get-EpsCaManagedTemplates -ConnectionString $ConnectionString).Chosen) | Where-Object { $_ } | Select-Object -Unique) }
     # GROUP-SAME-NAME-1: several groups with the name = not "missing" (else a new EPS_ group would be made next to them)
     $foundOf = { param($n) $s = $st0[$n]; if (-not $s -or $s.Found -is [DBNull] -or $null -eq $s.Found -or (Get-EpsSameNameWhy $s)) { $null } else { [bool]$s.Found } }
     $need = $null; $notNeeded = [System.Collections.Generic.List[object]]::new()
@@ -452,11 +458,11 @@ function Get-EpsManagedGroups {
                 if ($epsIn) { & $add @{ name = $x.Eps; kind = 'target'; assignment = 'Assigned'; description = $g.description; au = 'Target'; templates = @(); role = $g.role; eps = $true; definitionId = "$($g.role)"; newName = $false } }
                 continue
             }
-            if ($kind -eq 'target' -and $x -and $x.Eps -and $epsFilled) {
-                # EPS-assigned: the definition's EPS-filled group (the EPS: tag makes it EPS's; the membership engine fills it)
-                & $add @{ name = $x.Eps; kind = 'target'; assignment = 'Assigned'; description = $(if ($x.EpsExists) { $g.description } else { "EPS:$($g.role) - $(if ($x.Purpose) { $x.Purpose } else { $g.description })" }); au = 'Target'; templates = @(); role = $g.role; eps = $true; definitionId = "$($g.role)"; newName = (-not $x.EpsExists) }
+            if (($kind -eq 'target' -or ($kind -eq 'breakglass' -and $k -eq 'Dynamic')) -and $x -and $x.Eps -and $epsFilled) {
+                # EPS-assigned: the definition's EPS-filled group (the EPS: tag makes it EPS's; the membership engine fills it) - 2.1.150 BG-LIST-FILL-1: the break-glass group too (filled from the break-glass list)
+                & $add @{ name = $x.Eps; kind = $kind; assignment = 'Assigned'; description = $(if ($x.EpsExists) { $g.description } else { "EPS:$($g.role) - $(if ($x.Purpose) { $x.Purpose } else { $g.description })" }); au = 'Target'; templates = @(); role = $g.role; eps = $true; definitionId = "$($g.role)"; newName = (-not $x.EpsExists) }
                 # its Entra dynamic group stays managed while it is in the tenant (an existing install moving over keeps it until a person moves the policies)
-                if ($k -eq 'Dynamic' -and ((& $foundOf $v1n) -eq $true -or $x.DynamicObjectId)) { & $add @{ name = $x.Dynamic; kind = 'target'; assignment = 'Dynamic'; description = (& $nv $i.Description $g.description); rule = (& $nv $i.GroupQuery $g.rule); processing = 'On'; au = 'Target'; templates = @(); role = $g.role } }
+                if ($k -eq 'Dynamic' -and ((& $foundOf $v1n) -eq $true -or $x.DynamicObjectId)) { & $add @{ name = $x.Dynamic; kind = $kind; assignment = 'Dynamic'; description = (& $nv $i.Description $g.description); rule = (& $nv $i.GroupQuery $g.rule); processing = 'On'; au = 'Target'; templates = @(); role = $g.role } }
                 continue
             }
             $nm = if ($kind -eq 'target' -and $x -and $x.Dynamic) { $x.Dynamic } else { $v1n }
@@ -601,7 +607,7 @@ function Get-EpsSameNameWhy {
     # administrative units) have. Read from the row's Error (Get-EpsSameNameText) - so a row an older version stored as "missing"
     # counts too. The web app loads this file, not EPS-Graph.ps1: the sentence is written out here
     param($State)
-    if ($State -and $State.Error -is [string] -and $State.Error -match '^\d+ (groups|administrative units) have this name') { "$($Matches[0]): keep one, delete the others in Microsoft Entra, then press Check the tenant again" } else { '' }
+    if ($State -and $State.Error -is [string] -and $State.Error -match '^\d+ (groups|administrative units) have this name') { "$($Matches[0]): keep one, delete the others in Microsoft Entra" } else { '' }
 }
 
 function Get-EpsManagedGroupState {
@@ -637,7 +643,7 @@ function Read-EpsManagedGroupState {
         $read = @{}
         if ($chunk.Count -eq 1 -and $chunk[0].Length -gt $script:EpsGraphNameFilterMax) { $read[$chunk[0]] = & $one $chunk[0] }
         else {
-            $r0 = try { @{ Ok = $true; Value = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=displayName in ($((@($chunk) | ForEach-Object { "'$($_.Replace("'", "''"))'" }) -join ','))&`$select=$sel" -All) } } catch { @{ Ok = $false; Bad = ([int]$_.Exception.Data['GraphStatus'] -eq 400); Error = (("$($_.Exception.Message)" -split '->')[-1]).Trim() } }
+            $r0 = try { @{ Ok = $true; Value = @(Invoke-EpsGraph -Path "groups?`$filter=displayName in ($((@($chunk) | ForEach-Object { "'$($_.Replace("'", "''"))'" }) -join ','))&`$select=$sel" -All) } } catch { @{ Ok = $false; Bad = ([int]$_.Exception.Data['GraphStatus'] -eq 400); Error = (("$($_.Exception.Message)" -split '->')[-1]).Trim() } }
             foreach ($n in $chunk) { $read[$n] = if (-not $r0.Ok -and $r0.Bad) { & $one $n } else { $r0 } }
         }
         $marks = & $marksOf 'group' @($chunk | Where-Object { $n0 = $_; $read[$n0].Ok -and -not @($read[$n0].Value | Where-Object { "$($_.displayName)" -ceq $n0 }).Count })
@@ -646,30 +652,30 @@ function Read-EpsManagedGroupState {
             if (-not $r.Ok) { $rows[$n] = @{ Name = $n; Found = $null; Error = $r.Error }; continue }
             $hit = @($r.Value | Where-Object { "$($_.displayName)" -ceq $n })
             $mk = $marks[$n]
-            if (-not $hit.Count -and $mk.Id -and $mk.AgeSeconds -lt 86400) { $hit = @($(try { Invoke-EpsGraph -Path "v1.0/groups/$($mk.Id)?`$select=$sel" } catch { }) | Where-Object { "$($_.displayName)" -ceq $n }) }
+            if (-not $hit.Count -and $mk.Id -and $mk.AgeSeconds -lt 86400) { $hit = @($(try { Invoke-EpsGraph -Path "groups/$($mk.Id)?`$select=$sel" } catch { }) | Where-Object { "$($_.displayName)" -ceq $n }) }
             if ($hit.Count -gt 1) {
-                $same = @(foreach ($g in @($hit | Sort-Object { $_.createdDateTime } | Select-Object -First 20)) { $c = try { [int]"$(Invoke-EpsGraph -Path "v1.0/groups/$($g.id)/members/`$count" -Eventual)" } catch { $null }; ConvertTo-EpsSameNameRow -Object $g -Members $c })
+                $same = @(foreach ($g in @($hit | Sort-Object { $_.createdDateTime } | Select-Object -First 20)) { $c = try { [int]"$(Invoke-EpsGraph -Path "groups/$($g.id)/members/`$count" -Eventual)" } catch { $null }; ConvertTo-EpsSameNameRow -Object $g -Members $c })
                 $rows[$n] = @{ Name = $n; Found = $null; Error = (Get-EpsSameNameText -Count $hit.Count); RuleInTenant = (ConvertTo-Json -InputObject $same -Compress) }; continue
             }
             if (-not $hit.Count) { $rows[$n] = @{ Name = $n; Found = $false }; continue }
             $g = $hit[0]
-            $c = try { [int]"$(Invoke-EpsGraph -Path "v1.0/groups/$($g.id)/members/`$count" -Eventual)" } catch { $null }
+            $c = try { [int]"$(Invoke-EpsGraph -Path "groups/$($g.id)/members/`$count" -Eventual)" } catch { $null }
             $rows[$n] = @{ Name = $n; ObjectId = "$($g.id)"; Found = $true; Dynamic = (@($g.groupTypes) -contains 'DynamicMembership'); RuleInTenant = "$($g.membershipRule)"; Processing = "$($g.membershipRuleProcessingState)"; Members = $c }
         }
     }
     # the administrative units and their group members (AdministrativeUnit.ReadWrite.All; a refusal leaves AdminUnit unknown)
     if (-not @($AdminUnits.Keys).Count) { return @($rows.Values) }
-    $auRead = try { @{ Ok = $true; Value = @(Invoke-EpsGraph -Path 'v1.0/directory/administrativeUnits?$select=id,displayName' -All) } } catch { @{ Ok = $false; Error = (("$($_.Exception.Message)" -split '->')[-1]).Trim() } }
+    $auRead = try { @{ Ok = $true; Value = @(Invoke-EpsGraph -Path 'directory/administrativeUnits?$select=id,displayName' -All) } } catch { @{ Ok = $false; Error = (("$($_.Exception.Message)" -split '->')[-1]).Trim() } }
     $auMarks = if ($auRead.Ok) { & $marksOf 'au' @($AdminUnits.Values | ForEach-Object { "$($_.name)" } | Where-Object { $n0 = $_; $n0 -and -not @($auRead.Value | Where-Object { "$($_.displayName)" -ceq $n0 }).Count }) } else { @{} }
     foreach ($k in @($AdminUnits.Keys)) {
         $an = "$($AdminUnits[$k].name)"; if (-not $an) { continue }
         if (-not $auRead.Ok) { $rows["au:$an"] = @{ Name = "au:$an"; Found = $null; Error = $auRead.Error }; continue }
         $au = @($auRead.Value | Where-Object { "$($_.displayName)" -ceq $an })
         $mk = $auMarks[$an]
-        if (-not $au.Count -and $mk.Id -and $mk.AgeSeconds -lt 86400) { $au = @($(try { Invoke-EpsGraph -Path "v1.0/directory/administrativeUnits/$($mk.Id)?`$select=id,displayName" } catch { }) | Where-Object { "$($_.displayName)" -ceq $an }) }
+        if (-not $au.Count -and $mk.Id -and $mk.AgeSeconds -lt 86400) { $au = @($(try { Invoke-EpsGraph -Path "directory/administrativeUnits/$($mk.Id)?`$select=id,displayName" } catch { }) | Where-Object { "$($_.displayName)" -ceq $an }) }
         if ($au.Count -gt 1) { $rows["au:$an"] = @{ Name = "au:$an"; Found = $null; Error = (Get-EpsSameNameText -Count $au.Count -Kind 'au'); RuleInTenant = (ConvertTo-Json -InputObject @($au | Select-Object -First 20 | ForEach-Object { ConvertTo-EpsSameNameRow -Object $_ }) -Compress) }; continue }
         if (-not $au.Count) { $rows["au:$an"] = @{ Name = "au:$an"; Found = $false }; continue }
-        $mem = try { @(Invoke-EpsGraph -Path "v1.0/directory/administrativeUnits/$($au[0].id)/members?`$select=id" -All | ForEach-Object { "$($_.id)".ToLowerInvariant() }) } catch { $null }
+        $mem = try { @(Invoke-EpsGraph -Path "directory/administrativeUnits/$($au[0].id)/members?`$select=id" -All | ForEach-Object { "$($_.id)".ToLowerInvariant() }) } catch { $null }
         $rows["au:$an"] = @{ Name = "au:$an"; ObjectId = "$($au[0].id)"; Found = $true; Members = $(if ($null -ne $mem) { $mem.Count }) }
         if ($null -ne $mem) { foreach ($x in $rows.Values) { if ($x.ObjectId -and $mem -contains "$($x.ObjectId)".ToLowerInvariant() -and "$($x.Name)" -notlike 'au:*') { $x.AdminUnit = $an } } }
     }
@@ -701,8 +707,8 @@ function Get-EpsManagedUnits {
 
 function Get-EpsGroupOverview {
     <# The Groups page: every managed group with what the engine last read, and what may be done with it (no Graph). #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$Names = @())
-    $m = Get-EpsManagedGroups -ConnectionString $ConnectionString -Names $Names
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$Names = @(), [string]$GroupType)
+    $m = Get-EpsManagedGroups -ConnectionString $ConnectionString -Names $Names -GroupType $GroupType
     $st = Get-EpsManagedGroupState -ConnectionString $ConnectionString
     $nv = { param($v) if ($v -is [DBNull]) { $null } else { $v } }
     # GROUP-SAME-NAME-1: several with one name = 'check' (never 'missing'): no Create, no rule or member change; the list to choose from

@@ -71,6 +71,35 @@ function ConvertTo-EpsBackupPolicyBody {
     ConvertTo-EpsCaEditBody $src
 }
 
+function Add-EpsCaLiveOnlyFields {
+    <# PURE (GRAPH-BETA-1, 2.1.150). -Body (a policy body to write: name, state, conditions, grant, session) with every field it does
+       not hold at all taken from -Live, at each level where both are objects. A field the body HOLDS (also empty or null) stays as
+       the body says. So a body read on Graph v1.0 puts back only the fields v1.0 knows and keeps the rest of the live policy. #>
+    param([Parameter(Mandatory)]$Body, $Live)
+    if ($null -eq $Live) { return $Body }
+    $h = { param($o) if ($null -eq $o) { return $null }; if ($o -is [System.Collections.IDictionary]) { return $o }; ConvertTo-Json -InputObject $o -Depth 30 -Compress | ConvertFrom-Json -AsHashtable -Depth 30 }
+    $lv = & $h $Live
+    $fill = $null
+    $fill = {
+        param($b, $l)
+        $o = [ordered]@{}
+        foreach ($k in @($b.Keys)) {
+            $v = $b[$k]
+            if ($v -is [System.Collections.IDictionary] -and $l -is [System.Collections.IDictionary] -and $l[$k] -is [System.Collections.IDictionary] -and "$k" -ne 'authenticationStrength') { $v = & $fill $v $l[$k] }
+            $o["$k"] = $v
+        }
+        foreach ($k in @($l.Keys)) { if (-not $b.Contains($k) -and "$k" -notlike '*@odata*' -and $null -ne $l[$k]) { $o["$k"] = $l[$k] } }
+        $o
+    }
+    $out = [ordered]@{}
+    foreach ($k in @($Body.Keys)) {
+        $v = $Body[$k]
+        if ($k -in 'conditions', 'grantControls', 'sessionControls' -and $v -is [System.Collections.IDictionary] -and $lv[$k] -is [System.Collections.IDictionary]) { $v = & $fill $v $lv[$k] }
+        $out[$k] = $v
+    }
+    $out
+}
+
 function Get-EpsCaRestorePlan {
     <#
       The plan of a restore, pure, ONE policy at a time:
@@ -104,6 +133,9 @@ function Get-EpsCaRestorePlan {
     $want = $b.Body
     $plan.displayName = "$($want.displayName)"
     if ($null -ne $Current) {
+        # GRAPH-BETA-1 (2.1.150): a stored body put back only sets the fields it HAS - a field it does not hold at all (a body read on
+        # Graph v1.0, which never showed beta's fields; a field Microsoft added later) keeps the live policy's value, never emptied
+        $want = Add-EpsCaLiveOnlyFields -Body $want -Live $Current
         $e = Get-EpsCaEditPlan -Live $Current -Edit $want -Mode Edit -BreakGlass $BreakGlass -IsBreakGlassPolicy $IsBreakGlassPolicy -Names $Names
         $plan.stateBefore = $e.stateBefore; $plan.stateAfter = $e.stateAfter; $plan.changes = @($e.changes); $plan.breakGlass = $e.breakGlass
         if (-not $e.ok) {
@@ -251,6 +283,12 @@ function Get-EpsCaUndoPlanFromStore {
     $rv = if ($u.Body) { Get-EpsCaReview -Policy $u.Body -Names $x.Names -Ctx $x.Ctx -Catalog $x.Catalog } elseif ($cur) { Get-EpsCaReview -Policy $cur -Names $x.Names -Ctx $x.Ctx -Catalog $x.Catalog }
     $t = if ($rv -and $rv.templateId) { $x.Catalog.ById["$($rv.templateId)"] }
     $p = Get-EpsCaRestorePlan -Backup $u.Body -Current $cur -Mode $u.Mode -BreakGlass $x.Ctx.BreakGlass -IsBreakGlassPolicy ([bool]($t -and $t.breakGlassPolicy)) -Names $x.Names -ExistingNames $x.Existing -PolicyId "$PolicyId"
+    # 2.1.155 (the 2.1.154 security review's guard gap): the Undo preview says the passkey guard's refusal (the engine checks it again live)
+    if ($p.ok -and $p.action -eq 'patch' -and $cur) {
+        $rc = Get-EpsCaReview -Policy $cur -Names $x.Names -Ctx $x.Ctx -Catalog $x.Catalog
+        $g0 = Get-EpsCaPasskeyChangeGuardReason -TemplateId "$($rc.templateId)" -Before $cur -Patch $p.patch -Ctx $x.Ctx -Names $x.Names -Catalog $x.Catalog
+        if ($g0) { $p.ok = $false; $p.reason = $g0 }
+    }
     $p.expected = $x.Hashes[$k]; $p.moveId = $MoveId; $p.label = $u.Label; $p.mode = $u.Mode
     $p
 }
@@ -737,10 +775,10 @@ function Test-EpsTagRunUndoable {
 
 function Read-EpsCaBackupContent {
     # every Conditional Access policy (adopted or not), named location and authentication strength, as Graph returns them
-    # (v1's export read beta/conditionalAccess/policies; v1.0 holds the same policy parts the product writes)
-    $pol = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies' -All)
-    $loc = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All)
-    $str = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/authenticationStrength/policies' -All)
+    # (v1's export read beta/conditionalAccess/policies; since 2.1.150 EPS reads beta too - GRAPH-BETA-1)
+    $pol = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/policies' -All)
+    $loc = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/namedLocations' -All)
+    $str = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/authenticationStrength/policies' -All)
     @{ Policies = $pol; NamedLocations = $loc; AuthStrengths = $str }
 }
 
@@ -867,6 +905,10 @@ function Get-EpsConfigExport {
     }
     $want = @($Sections | Where-Object { "$_".Trim() } | ForEach-Object { "$_".Trim() })
     if ($want.Count) { $items = @(@($items) | Where-Object { $want -contains $_.entity }) }
+    # 2.1.147 (owner 2026-12-17): the older scripts' group method is no choice any more once who fills the groups is chosen - it is left out of the
+    # file then (an import that does not name it changes nothing); a Manual_* value still counts, so it stays in
+    $gt = @($items | Where-Object { $_.entity -eq 'Setting' -and $_.key -eq 'CA.GroupType' })[0]
+    if ($gt -and "$($gt.body.Value)".Trim()) { $items = @($items | Where-Object { -not ($_.entity -eq 'Setting' -and $_.key -eq 'CA.GroupTargetingMethod' -and "$($_.body | ConvertTo-Json -Compress -Depth 5)" -notmatch 'Manual|Advanced|Simple|Assigned') }) }
     $counts = [ordered]@{}; foreach ($g in @($items | Group-Object { $_.entity })) { $counts[$g.Name] = $g.Count }
     if ($s.Counts.SecretsLeftOut) { $counts.SecretsLeftOut = $s.Counts.SecretsLeftOut }
     $secrets = if (-not $want.Count -or $want -contains 'Setting') { @(Get-EpsConfigSecretRows -Rows @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Name, Value FROM eps.Setting')) } else { @() }
@@ -879,7 +921,7 @@ function Get-EpsConfigExport {
         product = $script:EpsConfigProduct; version = $Version; schemaVersion = $schema; tenantId = "$TenantId".ToLowerInvariant(); environment = $envName; exportedUtc = $now; exportedBy = $ExportedBy
         sections = @(@($items | ForEach-Object { $_.entity }) | Select-Object -Unique)
         productVersion = $Version; exportedAtUtc = $now
-        note = 'Entra Policy Suite configuration (CONFIG-IO-1). Secrets, approvals, records and the audit trail are never in it - a secret is listed as set / not set with its Key Vault secret name only. Import it on Administration > Settings: every change is shown first.'
+        note = 'Entra Policy Suite configuration. Secrets, approvals, records and the audit trail are never in it - a secret is listed as set / not set with its Key Vault secret name only. Import it on Administration > Settings: every change is shown first.'
         counts = $counts; secrets = @($secrets); idNames = @($names); items = @($items) }
 }
 

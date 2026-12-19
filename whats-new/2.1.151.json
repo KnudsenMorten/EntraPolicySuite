@@ -1,0 +1,34 @@
+{
+  "version": "2.1.151",
+  "date": "2026-12-18",
+  "type": "feature",
+  "summary": "One Pending changes page for every change that waits, every kind of Intune policy and app with groups to link, and new groups named for who they are for first.",
+  "new": [
+    {
+      "title": "Operations > Jobs > Pending changes",
+      "text": "Every change that waits, who asked, why it waits and the result. Approve or refuse rule changes, cancel or try again here; Intune changes are approved on their own page. It replaces the two old waiting lists."
+    },
+    {
+      "title": "Held changes go on by themselves",
+      "text": "A change that a safety limit holds stays held, not done. When it is let through, approved or a setting changes, it goes on by itself."
+    },
+    {
+      "title": "Every kind of Intune policy and app",
+      "text": "Intune shows every kind of policy and app, also apps not assigned yet, app protection, Windows updates and Autopilot, and you can link groups to each. Each suggests the group it should have; nothing is linked by itself."
+    },
+    {
+      "title": "Filter Intune and see the gap",
+      "text": "Filter Intune by assigned, not assigned, EPS groups or Entra dynamic groups - every tile is a filter. The Gap column is green only at 0, and you can sort and filter on it."
+    },
+    {
+      "title": "Group names, and the password reset group",
+      "text": "New groups are named for who they are for first, then the policy number. Groups you have keep their names; a SuperAdmin can rename them with a way back. The password reset group can be EPS-assigned too."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Jobs with nothing to do are not failing",
+      "text": "A job that has nothing to do no longer shows as failing in the status Entra Policy Suite reports. For example, user tagging with no rules and no run in the last day."
+    }
+  ]
+}

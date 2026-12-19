@@ -31,12 +31,16 @@ function Read-EpsAlarmInputFile {
         } else {
             $g = [guid]::Empty
             if ("$($a.UserPrincipalName)" -notmatch '^[^@\s''"]+@[^@\s''"]+\.[^@\s''"]+$' -or -not [guid]::TryParse("$($a.ObjectId)", [ref]$g)) { return (& $no "an Entra account in $Path is not a UPN + object id") }
-            $acc.Add(@{ Directory = 'Entra'; UserPrincipalName = "$($a.UserPrincipalName)"; ObjectId = $g.ToString() })
+            $kd = "$($a.Kind)"; if ($kd -and $kd -notin 'Phone', 'SecurityKey') { return (& $no "an Entra account in $Path has kind '$kd' (Phone or SecurityKey)") }   # 2.1.152 BREAKGLASS-PAGE-1
+            $acc.Add(@{ Directory = 'Entra'; UserPrincipalName = "$($a.UserPrincipalName)"; ObjectId = $g.ToString(); Kind = $kd })
         }
     }
     $att = @(foreach ($x in @($j.watchedAttributes)) { if ("$x" -notmatch '^[A-Za-z][A-Za-z0-9]{1,63}$') { return (& $no "attribute '$x' in $Path is not an attribute name") }; "$x" })
     $al = @(foreach ($x in @($j.allowList)) { if ("$x" -notmatch '^[^\x00-\x1f''"<>]{1,320}$') { return (& $no "an allow-list entry in $Path is not plain text") }; "$x" })
-    @{ Ok = $true; Reason = ''; Accounts = @($acc); WatchedAttributes = @($att); AllowList = @($al); CreatedUtc = "$($j.createdUtc)" }
+    # 2.1.152 BREAKGLASS-PAGE-1: the trusted admins the action group sends to (settings BreakGlass.AlarmMail / BreakGlass.AlarmSms)
+    $rm = @(foreach ($x in @($j.recipients.email | Where-Object { $_ })) { if ("$x" -notmatch '^[^@\s''"<>]+@[^@\s''"<>]+\.[^@\s''"<>]+$') { return (& $no "a recipient in $Path is not a mail address") }; "$x" })
+    $rs = @(foreach ($x in @($j.recipients.sms | Where-Object { $_ })) { if ("$x" -notmatch '^\+\d{1,3}\s+[\d ]{4,20}$') { return (& $no "an SMS number in $Path is not '+<country code> <number>'") }; "$x" })
+    @{ Ok = $true; Reason = ''; Accounts = @($acc); WatchedAttributes = @($att); AllowList = @($al); CreatedUtc = "$($j.createdUtc)"; Email = @($rm); Sms = @($rs) }
 }
 $script:EpsSqrApi = '2023-03-15-preview'; $script:EpsAgApi = '2023-01-01'; $script:EpsDiagApi = '2017-04-01'
 
@@ -83,6 +87,21 @@ function Get-EpsAzureMonitorRules {
         $iw = @(); if ($upns) { $iw += "InitiatorUpn in~ ($($upns -join ', '))" }; if ($ids) { $iw += "InitiatorId in ($($ids -join ', '))" }
         & $add 'bga-acted' 'Break-glass account acted in Entra' 'A break-glass account made a change in Entra (it is meant to sign in only in an emergency).' 0 'PT5M' 'PT5M' `
             ("AuditLogs | extend InitiatorUpn = tostring(InitiatedBy.user.userPrincipalName), InitiatorId = tostring(InitiatedBy.user.id) | where " + ($iw -join ' or ')) 'GreaterThan' 0
+        # 2.1.152 BREAKGLASS-PAGE-1 (owner 2026-12-18, the break-glass design): the method each kind must sign in with. The sign-in
+        # logs name the method ("Passkey (Microsoft Authenticator)", "Passkey (device-bound)" / "FIDO2 security key") but do NOT carry
+        # the key's AAGUID - so the rules alert on any other method; WHICH key is checked by the product (the page's methods read).
+        $kf = { param($set) $u = @($set | Where-Object { $_.UserPrincipalName } | ForEach-Object { ConvertTo-EpsKqlString $_.UserPrincipalName Upn }); $g = @($set | Where-Object { $_.ObjectId } | ForEach-Object { ConvertTo-EpsKqlString ([string]$_.ObjectId) Guid })
+            $w = @(); if ($u) { $w += "UserPrincipalName in~ ($($u -join ', '))" }; if ($g) { $w += "UserId in ($($g -join ', '))" }; '(' + ($w -join ' or ') + ')' }
+        $phone = @($entra | Where-Object { "$($_.Kind)" -eq 'Phone' }); $keys = @($entra | Where-Object { "$($_.Kind)" -eq 'SecurityKey' })
+        $sl = 'union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs | where ResultType == "0" | extend M = tostring(AuthenticationDetails)'
+        if ($phone.Count) { & $add 'bga-phone-not-passkey' 'Break-glass account (phone) signed in without an Authenticator passkey' 'The phone break-glass account signed in with another method than a passkey in Microsoft Authenticator.' 0 'PT5M' 'PT5M' `
+            "$sl | where $(& $kf $phone) | where not(M has `"Passkey (Microsoft Authenticator)`")" 'GreaterThan' 0 }
+        if ($keys.Count) { & $add 'bga-key-not-securitykey' 'Break-glass account (security key) signed in without a security key' 'A security-key break-glass account signed in with another method than a FIDO2 security key. The logs do not carry the key''s AAGUID: any other method alerts.' 0 'PT5M' 'PT5M' `
+            "$sl | where $(& $kf $keys) | where not(M has `"FIDO2 security key`" or M has `"Passkey (device-bound)`") or M has `"Microsoft Authenticator`"" 'GreaterThan' 0 }
+        # a method added to or removed from a break-glass account (by the user, an admin or an app)
+        $tw = @(); if ($upns) { $tw += "tostring(T.userPrincipalName) in~ ($($upns -join ', '))" }; if ($ids) { $tw += "tostring(T.id) in ($($ids -join ', '))" }
+        & $add 'bga-method-changed' 'Break-glass account sign-in method added or removed' 'A sign-in method (a passkey, a security key, the Authenticator app, a Temporary Access Pass) was registered on or deleted from a break-glass account.' 0 'PT5M' 'PT5M' `
+            ('AuditLogs | where LoggedByService == "Authentication Methods" or OperationName has "security info" or OperationName has "authentication method" | mv-expand T = TargetResources | where ' + ($tw -join ' or ')) 'GreaterThan' 0
     }
     if ($ad.Count) {
         $names = @($ad | Where-Object { $_.Name } | ForEach-Object { ConvertTo-EpsKqlString $_.Name Name })

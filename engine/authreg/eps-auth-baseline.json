@@ -1,0 +1,110 @@
+{
+  "_about": "Entra Policy Suite - the BEST-PRACTICE TARGET DESIGN for authentication registration, deployed SIDE BY SIDE (2.1.152 AUTHREG-1, owner 2026-12-18: \"i popose we add a menu item for Authentication Registration, where we can add our settings\" / \"like a baseline new policies\" / \"include a best practice side by side design so we can baseline it for customers via eps\"). Steps, each its own item with its own preview and click: 1 create the EPS profiles and strength (new objects only); 2 add targets (registration groups to the EPS profiles, the Authenticator method, the registration campaign, the Temporary Access Pass defaults); 3 the switch (synced profiles taken off broad targets like All users, with the people who would lose a synced passkey listed first, and a way back); 4 old profiles that are not EPS's: shown as legacy - recommendation: retire them in Entra; Entra Policy Suite never deletes them. The page shows the tenant against this design item by item (matches / differs / missing). Nothing here runs by itself. Graph beta only. 'verifyBeforeDeploy': offered once a release lists the key in proven.json (a live write proven in a test tenant). '{{aaguids}}' = the key models of the ONE device-bound passkey strength: setting CA.PasskeyDeviceBoundAaguids, else engine/onboarding/defaults.json authStrengths.PasskeyDeviceBound.fido2AllowedAAGUIDs (2.1.152 merge: one definition, shared with Conditional Access). The registration groups are not listed here: they are engine/onboarding/groups.json's roles Registration_<Level>_All (the same groups Conditional Access makes).",
+  "version": "2",
+  "prefix": "EPS ",
+  "breakGlassPrefix": "Entra-CA-BreakGlassAccounts",
+  "waveTagAttribute": "extensionAttribute7",
+  "aaGuids": [],
+  "items": [
+    {
+      "key": "profile-devicebound",
+      "step": 1,
+      "kind": "passkeyProfile",
+      "name": "EPS PasskeyDeviceBound",
+      "level": "PasskeyDeviceBound",
+      "description": "Step 1. A new passkey profile: device-bound passkeys only, attestation checked at registration, only the AAGUIDs on the list.",
+      "passkeyTypes": "deviceBound",
+      "attestationEnforcement": "registrationOnly",
+      "keyRestrictions": { "isEnforced": true, "enforcementType": "allow", "aaGuids": "{{aaguids}}" },
+      "verifyBeforeDeploy": true
+    },
+    {
+      "key": "profile-synced",
+      "step": 1,
+      "kind": "passkeyProfile",
+      "name": "EPS PasskeySynced",
+      "level": "PasskeySynced",
+      "description": "Step 1. A new passkey profile: synced and device-bound passkeys (iOS and Android), no attestation.",
+      "passkeyTypes": "deviceBound,synced",
+      "attestationEnforcement": "disabled",
+      "keyRestrictions": { "isEnforced": false, "enforcementType": "block", "aaGuids": [] },
+      "verifyBeforeDeploy": true
+    },
+    {
+      "key": "strength-devicebound",
+      "step": 1,
+      "kind": "authenticationStrength",
+      "name": "Passkey (device-bound only) & TAP",
+      "shared": "PasskeyDeviceBound",
+      "level": "PasskeyDeviceBound",
+      "description": "Step 1. The device-bound passkey strength Conditional Access uses (the same one Get started creates): passkeys (FIDO2) of the allowed key models + a one-time Temporary Access Pass. Microsoft has no device-bound choice in a strength; the key-model list makes it device-bound. Its name, combinations and key models come from the shared definition.",
+      "allowedCombinations": [ "fido2", "temporaryAccessPassOneTime" ],
+      "aaGuids": "{{aaguids}}",
+      "verifyBeforeDeploy": false
+    },
+    {
+      "key": "targets-profiles",
+      "step": 2,
+      "kind": "profileTargets",
+      "name": "Targets of the EPS passkey profiles",
+      "description": "Step 2. The PasskeyDeviceBound registration groups and the break-glass group get EPS PasskeyDeviceBound; the PasskeySynced groups get EPS PasskeySynced. Targets that are there stay as they are.",
+      "targets": [
+        { "level": "PasskeyDeviceBound", "profile": "EPS PasskeyDeviceBound", "breakGlass": true },
+        { "level": "PasskeySynced", "profile": "EPS PasskeySynced", "breakGlass": false }
+      ],
+      "verifyBeforeDeploy": true
+    },
+    {
+      "key": "authenticator",
+      "step": 2,
+      "kind": "authenticatorTargets",
+      "name": "Microsoft Authenticator: the registration groups",
+      "description": "Step 2. The three registration groups are added to the Microsoft Authenticator method (passkeys in Authenticator, and MFA for the MFA group). Targets that are there stay as they are.",
+      "levels": [ "PasskeyDeviceBound", "PasskeySynced", "MFA" ],
+      "verifyBeforeDeploy": true
+    },
+    {
+      "key": "campaign",
+      "step": 2,
+      "kind": "registrationCampaign",
+      "name": "Registration campaign: passkeys",
+      "description": "Step 2. The registration campaign (one per tenant) asks the PasskeyDeviceBound and PasskeySynced groups to register a passkey; snooze 3 days, then registration is required. Break-glass accounts are never asked. Who is left out stays as it is.",
+      "state": "enabled",
+      "snoozeDurationInDays": 3,
+      "enforceRegistrationAfterAllowedSnoozes": true,
+      "targets": [
+        { "level": "PasskeyDeviceBound", "targetedAuthenticationMethod": "FIDO2" },
+        { "level": "PasskeySynced", "targetedAuthenticationMethod": "FIDO2" }
+      ],
+      "verifyBeforeDeploy": true
+    },
+    {
+      "key": "tap",
+      "step": 2,
+      "kind": "tapPolicy",
+      "name": "Temporary Access Pass: usable once, 1 hour",
+      "description": "Step 2. The Temporary Access Pass defaults (one per tenant): usable once, 1 hour by default. Who may use it is not changed.",
+      "isUsableOnce": true,
+      "defaultLifetimeInMinutes": 60,
+      "verifyBeforeDeploy": true
+    },
+    {
+      "key": "switch-broad",
+      "step": 3,
+      "kind": "switchBroad",
+      "name": "The switch: synced profiles off All users",
+      "description": "Step 3. Profiles that allow synced passkeys are taken off broad targets (All users); All users keeps only device-bound profiles, else EPS PasskeyDeviceBound. People with a synced passkey who are not in a PasskeySynced group can no longer sign in with it - they are listed first. The targets before are kept for the way back.",
+      "broadTargets": [ "all_users" ],
+      "replaceWith": "EPS PasskeyDeviceBound",
+      "verifyBeforeDeploy": true
+    },
+    {
+      "key": "switch-undo",
+      "step": 3,
+      "kind": "switchUndo",
+      "name": "The way back: put the broad targets back",
+      "description": "Step 3, the way back. Puts the targets the switch changed back as they were, only where they still hold what the switch wrote.",
+      "verifyBeforeDeploy": true
+    }
+  ]
+}

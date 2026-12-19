@@ -145,7 +145,7 @@ function Invoke-EpsUplinkHealthSend {
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Post, [string]$Version, [string]$TenantId = $env:EPS_TENANT_ID, [hashtable]$State = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
     try {
-        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Health.Enabled' -Default 'true')" -ne 'true') { return @{ Sent = $false; Reason = 'health report off (Uplink.Health.Enabled)' } }
+        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Health.Enabled' -Default 'true')" -ne 'true') { return @{ Sent = $false; Reason = 'the health report is switched off' } }
         # 2.1.107: a kind Invardia refused waits a day (no error, no ticket)
         $kw = Test-EpsUplinkKindWaiting -State $State -Kind 'health' -NowUtc $NowUtc
         if ($kw.Waiting) { return @{ Sent = $false; Reason = "health report not sent - Invardia did not take it at $($kw.Since); tried again once a day" } }

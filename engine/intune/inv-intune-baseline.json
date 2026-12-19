@@ -1,0 +1,2351 @@
+{
+  "schema": "invardia-intune-baseline/1",
+  "name": "Invardia Intune baseline",
+  "version": "1",
+  "generated": "2026-12-18",
+  "source": "Authored from Microsoft guidance (Microsoft security baselines, Defender ASR standard protection, the Microsoft data protection framework for app protection, Windows Update for Business guidance). NOT derived from a tenant export: the read of both tenants was refused (403) because the Support app has no Intune read permission. Refine after the reads work.",
+  "graphVersion": "beta",
+  "namingScheme": {
+    "pattern": "[INV] <PLATFORM> - <AREA> - <Name>",
+    "platform": {
+      "ALL": "all platforms",
+      "WIN": "Windows 10/11",
+      "MAC": "macOS",
+      "IOS": "iOS/iPadOS",
+      "AND": "Android Enterprise"
+    },
+    "area": {
+      "Compliance": "device compliance policy",
+      "Baseline": "Microsoft security baseline (template defaults)",
+      "ES": "endpoint security control (AV, firewall, encryption, ASR, LAPS, account protection, EDR)",
+      "CFG": "device configuration / restrictions",
+      "UPD": "OS updates",
+      "APP": "app protection (MAM)",
+      "ENR": "enrollment (Autopilot, restrictions)",
+      "Notify": "compliance notification template"
+    },
+    "name": "Title Case, 1-4 words, what it does; no customer, version or date in the name",
+    "description": "<purpose>. Invardia baseline v1."
+  },
+  "placeholders": {
+    "{{ref:<displayName>}}": "The id of the [INV] object with that displayName, created earlier in deployOrder (e.g. the notification template id in compliance actions)",
+    "{{resolve}}": "Resolved at deploy time as described in the policy's resolveAtDeploy",
+    "{tenantid}": "Part of Microsoft's own Windows Hello for Business setting definition ids - sent as-is, Intune fills it in"
+  },
+  "deployRules": [
+    "Operator-controlled and optional: nothing is deployed unless the operator picks it. Core = recommended for everyone, optional = operator decides.",
+    "Preview first: list each picked policy as create / skip (an [INV] policy with that name exists) / blocked (a non-[INV] policy in the same area exists - report only, never overwrite or change it).",
+    "Create in deployOrder; resolve {{ref:}} and {{resolve}} before POST; followUp calls after the parent POST with {id} replaced.",
+    "For a templateReference policy, map each settingInstance to its settingInstanceTemplateReference from GET /beta/deviceManagement/configurationPolicyTemplates('<templateId>')/settingTemplates by settingDefinitionId; a definition the template does not know = stop that policy and report.",
+    "verifyBeforeDeploy = true: the setting definition ids / values were not proven in a tenant yet; validate each against GET /beta/deviceManagement/configurationSettings('<id>') (or the template) in a test tenant before the first customer deploy.",
+    "assignments are always empty in the concept: deploy unassigned, or to the groups the operator picks at deploy time. Never \"All users\"/\"All devices\" without the operator choosing it.",
+    "Tenant-wide settings (Entra LAPS switch, \"mark devices with no compliance policy as noncompliant\", MDE connector, default enrollment restrictions) are never changed by the baseline: they are listed in the preview as prerequisites for the operator."
+  ],
+  "policies": [
+    {
+      "key": "all-notify",
+      "deployOrder": 10,
+      "displayName": "[INV] ALL - Notify - Noncompliance",
+      "description": "Mail sent to the device user when a device is not compliant. Invardia baseline v1.",
+      "platform": "all",
+      "area": "Notify",
+      "deployment": "core",
+      "risk": "None by itself; users get this mail when a device falls out of compliance.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/notificationMessageTemplates",
+        "odataType": "#microsoft.graph.notificationMessageTemplate"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "",
+      "body": {
+        "displayName": "[INV] ALL - Notify - Noncompliance",
+        "description": "Mail sent to the device user when a device is not compliant. Invardia baseline v1.",
+        "brandingOptions": "includeCompanyLogo,includeCompanyName,includeContactInformation,includeCompanyPortalLink",
+        "roleScopeTagIds": [
+          "0"
+        ]
+      },
+      "followUp": [
+        {
+          "method": "POST",
+          "endpoint": "https://graph.microsoft.com/beta/deviceManagement/notificationMessageTemplates/{id}/localizedNotificationMessages",
+          "body": {
+            "locale": "en-us",
+            "isDefault": true,
+            "subject": "Action needed: your device does not meet company security requirements",
+            "messageTemplate": "Your device does not meet one or more of the company's security requirements, so access to company email and files will be blocked after the grace period.\n\nOpen the Company Portal app (or https://portal.manage.microsoft.com), select the device and follow 'Check status' to see what to fix.\n\nIf you need help, contact your IT support."
+          }
+        }
+      ],
+      "assignments": []
+    },
+    {
+      "key": "and-cmp-wp",
+      "deployOrder": 20,
+      "displayName": "[INV] AND - Compliance - Work Profile",
+      "description": "Android Enterprise personally owned work profile: security state required for access to company data. Invardia baseline v1.",
+      "platform": "androidWorkProfile",
+      "area": "Compliance",
+      "deployment": "core",
+      "risk": "Personal Android devices with a work profile need a 6+ digit complex PIN, encryption, Android 12+, Play Integrity basic + certified, and no root; otherwise a mail at once and blocked after 3 days.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceCompliancePolicies",
+        "odataType": "#microsoft.graph.androidWorkProfileCompliancePolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.androidWorkProfileCompliancePolicy",
+        "displayName": "[INV] AND - Compliance - Work Profile",
+        "description": "Android Enterprise personally owned work profile: security state required for access to company data. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "passwordRequired": true,
+        "passwordRequiredType": "numericComplex",
+        "passwordMinimumLength": 6,
+        "passwordMinutesOfInactivityBeforeLock": 5,
+        "securityBlockJailbrokenDevices": true,
+        "osMinimumVersion": "12.0",
+        "storageRequireEncryption": true,
+        "securityRequireGooglePlayServices": true,
+        "securityRequireUpToDateSecurityProviders": true,
+        "securityRequireSafetyNetAttestationBasicIntegrity": true,
+        "securityRequireSafetyNetAttestationCertifiedDevice": true,
+        "scheduledActionsForRule": {
+          "ruleName": "PasswordRequired",
+          "scheduledActionConfigurations": [
+            {
+              "actionType": "block",
+              "gracePeriodHours": 72,
+              "notificationTemplateId": "",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 0,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 48,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            }
+          ]
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "ios-cmp",
+      "deployOrder": 20,
+      "displayName": "[INV] IOS - Compliance - Baseline",
+      "description": "iOS/iPadOS security state required for access to company data (enrolled devices). Invardia baseline v1.",
+      "platform": "iOS",
+      "area": "Compliance",
+      "deployment": "core",
+      "risk": "Corporate iPhones/iPads need a 6-digit non-simple passcode, auto-lock 5 min, iOS 17+, and no jailbreak; otherwise a mail at once and blocked after 3 days.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceCompliancePolicies",
+        "odataType": "#microsoft.graph.iosCompliancePolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.iosCompliancePolicy",
+        "displayName": "[INV] IOS - Compliance - Baseline",
+        "description": "iOS/iPadOS security state required for access to company data (enrolled devices). Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "passcodeRequired": true,
+        "passcodeBlockSimple": true,
+        "passcodeMinimumLength": 6,
+        "passcodeMinutesOfInactivityBeforeLock": 0,
+        "passcodeMinutesOfInactivityBeforeScreenTimeout": 5,
+        "passcodeRequiredType": "numeric",
+        "securityBlockJailbrokenDevices": true,
+        "osMinimumVersion": "17.0",
+        "managedEmailProfileRequired": false,
+        "scheduledActionsForRule": {
+          "ruleName": "PasswordRequired",
+          "scheduledActionConfigurations": [
+            {
+              "actionType": "block",
+              "gracePeriodHours": 72,
+              "notificationTemplateId": "",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 0,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 48,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            }
+          ]
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "mac-cmp",
+      "deployOrder": 20,
+      "displayName": "[INV] MAC - Compliance - Baseline",
+      "description": "macOS security state required for access to company data. Invardia baseline v1.",
+      "platform": "macOS",
+      "area": "Compliance",
+      "deployment": "core",
+      "risk": "Macs without FileVault, firewall or System Integrity Protection, or below macOS 14, get a mail at once and lose access after 3 days.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceCompliancePolicies",
+        "odataType": "#microsoft.graph.macOSCompliancePolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.macOSCompliancePolicy",
+        "displayName": "[INV] MAC - Compliance - Baseline",
+        "description": "macOS security state required for access to company data. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "osMinimumVersion": "14.0",
+        "systemIntegrityProtectionEnabled": true,
+        "storageRequireEncryption": true,
+        "firewallEnabled": true,
+        "firewallBlockAllIncoming": false,
+        "firewallEnableStealthMode": true,
+        "gatekeeperAllowedAppSource": "macAppStoreAndIdentifiedDevelopers",
+        "passwordRequired": true,
+        "passwordBlockSimple": true,
+        "passwordMinimumLength": 8,
+        "passwordMinutesOfInactivityBeforeLock": 15,
+        "passwordRequiredType": "deviceDefault",
+        "scheduledActionsForRule": {
+          "ruleName": "PasswordRequired",
+          "scheduledActionConfigurations": [
+            {
+              "actionType": "block",
+              "gracePeriodHours": 72,
+              "notificationTemplateId": "",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 0,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 48,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            }
+          ]
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-cmp",
+      "deployOrder": 20,
+      "displayName": "[INV] WIN - Compliance - Baseline",
+      "description": "Device health and security state required for access to company data (Conditional Access). Invardia baseline v1.",
+      "platform": "windows",
+      "area": "Compliance",
+      "deployment": "core",
+      "risk": "Devices without BitLocker, Secure Boot, TPM, Defender real-time protection or firewall, or below the minimum OS, get a mail at once and lose access to company data after 3 days.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceCompliancePolicies",
+        "odataType": "#microsoft.graph.windows10CompliancePolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.windows10CompliancePolicy",
+        "displayName": "[INV] WIN - Compliance - Baseline",
+        "description": "Device health and security state required for access to company data (Conditional Access). Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "bitLockerEnabled": true,
+        "secureBootEnabled": true,
+        "codeIntegrityEnabled": true,
+        "tpmRequired": true,
+        "osMinimumVersion": "10.0.19045",
+        "activeFirewallRequired": true,
+        "defenderEnabled": true,
+        "rtpEnabled": true,
+        "antivirusRequired": true,
+        "antiSpywareRequired": true,
+        "signatureOutOfDate": false,
+        "storageRequireEncryption": true,
+        "passwordRequired": false,
+        "scheduledActionsForRule": {
+          "ruleName": "PasswordRequired",
+          "scheduledActionConfigurations": [
+            {
+              "actionType": "block",
+              "gracePeriodHours": 72,
+              "notificationTemplateId": "",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 0,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 48,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            }
+          ]
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "and-cmp-do",
+      "deployOrder": 21,
+      "displayName": "[INV] AND - Compliance - Fully Managed",
+      "description": "Android Enterprise corporate-owned fully managed: security state required for access to company data. Invardia baseline v1.",
+      "platform": "androidEnterprise",
+      "area": "Compliance",
+      "deployment": "optional",
+      "risk": "Only for company-owned fully managed Android devices: 6+ digit complex PIN, encryption, Android 12+, Play Integrity strong where hardware allows, no root.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceCompliancePolicies",
+        "odataType": "#microsoft.graph.androidDeviceOwnerCompliancePolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.androidDeviceOwnerCompliancePolicy",
+        "displayName": "[INV] AND - Compliance - Fully Managed",
+        "description": "Android Enterprise corporate-owned fully managed: security state required for access to company data. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "passwordRequired": true,
+        "passwordRequiredType": "numericComplex",
+        "passwordMinimumLength": 6,
+        "passwordMinutesOfInactivityBeforeLock": 5,
+        "osMinimumVersion": "12.0",
+        "storageRequireEncryption": true,
+        "securityRequireSafetyNetAttestationBasicIntegrity": true,
+        "securityRequireSafetyNetAttestationCertifiedDevice": true,
+        "securityRequireIntuneAppIntegrity": true,
+        "scheduledActionsForRule": {
+          "ruleName": "PasswordRequired",
+          "scheduledActionConfigurations": [
+            {
+              "actionType": "block",
+              "gracePeriodHours": 72,
+              "notificationTemplateId": "",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 0,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 48,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            }
+          ]
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-cmp-mde",
+      "deployOrder": 21,
+      "displayName": "[INV] WIN - Compliance - Defender Risk",
+      "description": "Device threat level from Microsoft Defender for Endpoint must be Low or better. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "Compliance",
+      "deployment": "optional",
+      "risk": "Needs Microsoft Defender for Endpoint / Defender for Business with the Intune connector on. A device with an active medium or higher threat is blocked until it is clean.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceCompliancePolicies",
+        "odataType": "#microsoft.graph.windows10CompliancePolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.windows10CompliancePolicy",
+        "displayName": "[INV] WIN - Compliance - Defender Risk",
+        "description": "Device threat level from Microsoft Defender for Endpoint must be Low or better. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "deviceThreatProtectionEnabled": true,
+        "deviceThreatProtectionRequiredSecurityLevel": "low",
+        "scheduledActionsForRule": {
+          "ruleName": "PasswordRequired",
+          "scheduledActionConfigurations": [
+            {
+              "actionType": "block",
+              "gracePeriodHours": 24,
+              "notificationTemplateId": "",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 0,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            },
+            {
+              "actionType": "notification",
+              "gracePeriodHours": 48,
+              "notificationTemplateId": "{{ref:[INV] ALL - Notify - Noncompliance}}",
+              "notificationMessageCCList": []
+            }
+          ]
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-baseline",
+      "deployOrder": 30,
+      "displayName": "[INV] WIN - Baseline - Windows",
+      "description": "Microsoft security baseline for Windows at Microsoft defaults, minus the areas the [INV] ES policies own. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "Baseline",
+      "deployment": "core",
+      "risk": "The Microsoft security baseline hardens many Windows settings (legacy protocols, NTLM, SMB, PowerShell, credential handling). Old line-of-business apps or file shares can break. Deploy to a pilot group first.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": {
+        "templateId": "{{resolve}}",
+        "templateFamily": "baseline"
+      },
+      "settingsSource": "templateDefaults",
+      "resolveAtDeploy": {
+        "template": "Newest configurationPolicyTemplates entry with templateFamily eq baseline whose displayName starts with \"Security Baseline for Windows 10 and later\"",
+        "settings": "The template defaults (GET .../configurationPolicyTemplates('{id}')/settingTemplates?$expand=settingDefinitions), each default value as the setting value",
+        "excludeDefinitionPrefixes": [
+          "device_vendor_msft_policy_config_defender_",
+          "vendor_msft_firewall_",
+          "device_vendor_msft_bitlocker_",
+          "device_vendor_msft_laps_"
+        ]
+      },
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - Baseline - Windows",
+        "description": "Microsoft security baseline for Windows at Microsoft defaults, minus the areas the [INV] ES policies own. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [],
+        "templateReference": {
+          "templateId": "{{resolve}}",
+          "templateFamily": "baseline"
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "mac-es-filevault",
+      "deployOrder": 40,
+      "displayName": "[INV] MAC - ES - FileVault",
+      "description": "FileVault disk encryption with the personal recovery key escrowed to Intune. Invardia baseline v1.",
+      "platform": "macOS",
+      "area": "ES",
+      "deployment": "core",
+      "risk": "FileVault is turned on at the next sign-in (the user is asked once); the personal recovery key is escrowed to Intune and hidden from the user.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] MAC - ES - FileVault",
+        "description": "FileVault disk encryption with the personal recovery key escrowed to Intune. Invardia baseline v1.",
+        "platforms": "macOS",
+        "technologies": "mdm,appleRemoteManagement",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.mcx.filevault2_enable",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.mcx.filevault2_enable_0",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.mcx.filevault2_defer",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.mcx.filevault2_defer_true",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationSimpleSettingInstance",
+              "settingDefinitionId": "com.apple.mcx.filevault2_deferforceatuserloginmaxbypassattempts",
+              "simpleSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationIntegerSettingValue",
+                "value": 0
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.mcx.filevault2_showrecoverykey",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.mcx.filevault2_showrecoverykey_false",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.mcx.filevault2_userecoverykey",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.mcx.filevault2_userecoverykey_true",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationSimpleSettingInstance",
+              "settingDefinitionId": "com.apple.security.fderecoverykeyescrow_location",
+              "simpleSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationStringSettingValue",
+                "value": "Your IT department (Company Portal)"
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.mcx_dontallowfdedisable",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.mcx_dontallowfdedisable_true",
+                "children": []
+              }
+            }
+          }
+        ]
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-es-av",
+      "deployOrder": 40,
+      "displayName": "[INV] WIN - ES - Antivirus",
+      "description": "Microsoft Defender Antivirus: real-time, cloud-delivered (high), network protection, PUA blocking, scanning of scripts, archives, mail and removable drives. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "ES",
+      "deployment": "core",
+      "risk": "Real-time, cloud and network protection on; potentially unwanted apps blocked. Users rarely notice; some unsigned tools can be blocked as PUA.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": {
+        "templateId": "804339ad-1553-4478-a742-138fb5807418_1",
+        "templateFamily": "endpointSecurityAntivirus"
+      },
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - ES - Antivirus",
+        "description": "Microsoft Defender Antivirus: real-time, cloud-delivered (high), network protection, PUA blocking, scanning of scripts, archives, mail and removable drives. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm,microsoftSense",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_allowrealtimemonitoring",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_allowrealtimemonitoring_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_allowbehaviormonitoring",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_allowbehaviormonitoring_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_allowioavprotection",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_allowioavprotection_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_allowscriptscanning",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_allowscriptscanning_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_allowarchivescanning",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_allowarchivescanning_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_allowemailscanning",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_allowemailscanning_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_allowfullscanremovabledrivescanning",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_allowfullscanremovabledrivescanning_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_allowcloudprotection",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_allowcloudprotection_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_cloudblocklevel",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_cloudblocklevel_2",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationSimpleSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_cloudextendedtimeout",
+              "simpleSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationIntegerSettingValue",
+                "value": 50
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_submitsamplesconsent",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_submitsamplesconsent_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_puaprotection",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_puaprotection_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_enablenetworkprotection",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_defender_enablenetworkprotection_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationSimpleSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_defender_signatureupdateinterval",
+              "simpleSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationIntegerSettingValue",
+                "value": 4
+              }
+            }
+          }
+        ],
+        "templateReference": {
+          "templateId": "804339ad-1553-4478-a742-138fb5807418_1",
+          "templateFamily": "endpointSecurityAntivirus"
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "mac-es-fw",
+      "deployOrder": 41,
+      "displayName": "[INV] MAC - ES - Firewall",
+      "description": "macOS application firewall on, stealth mode on. Invardia baseline v1.",
+      "platform": "macOS",
+      "area": "ES",
+      "deployment": "core",
+      "risk": "macOS firewall on in stealth mode. Users rarely notice.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] MAC - ES - Firewall",
+        "description": "macOS application firewall on, stealth mode on. Invardia baseline v1.",
+        "platforms": "macOS",
+        "technologies": "mdm,appleRemoteManagement",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.security.firewall_enablefirewall",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.security.firewall_enablefirewall_true",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.security.firewall_blockallincoming",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.security.firewall_blockallincoming_false",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.security.firewall_enablestealthmode",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.security.firewall_enablestealthmode_true",
+                "children": []
+              }
+            }
+          }
+        ]
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-es-fw",
+      "deployOrder": 41,
+      "displayName": "[INV] WIN - ES - Firewall",
+      "description": "Windows Defender Firewall on for domain, private and public profiles; inbound blocked, outbound allowed. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "ES",
+      "deployment": "core",
+      "risk": "Windows Firewall on for all three profiles, inbound blocked by default. Apps that listen for inbound traffic need an explicit rule (a separate, operator-made rules policy).",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": {
+        "templateId": "6078910e-d808-4a9f-a51d-1b8a7bacb7c0_1",
+        "templateFamily": "endpointSecurityFirewall"
+      },
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - ES - Firewall",
+        "description": "Windows Defender Firewall on for domain, private and public profiles; inbound blocked, outbound allowed. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm,microsoftSense",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "vendor_msft_firewall_mdmstore_domainprofile_enablefirewall",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "vendor_msft_firewall_mdmstore_domainprofile_enablefirewall_true",
+                "children": [
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "vendor_msft_firewall_mdmstore_domainprofile_defaultinboundaction",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "vendor_msft_firewall_mdmstore_domainprofile_defaultinboundaction_1",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "vendor_msft_firewall_mdmstore_domainprofile_defaultoutboundaction",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "vendor_msft_firewall_mdmstore_domainprofile_defaultoutboundaction_0",
+                      "children": []
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "vendor_msft_firewall_mdmstore_privateprofile_enablefirewall",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "vendor_msft_firewall_mdmstore_privateprofile_enablefirewall_true",
+                "children": [
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "vendor_msft_firewall_mdmstore_privateprofile_defaultinboundaction",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "vendor_msft_firewall_mdmstore_privateprofile_defaultinboundaction_1",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "vendor_msft_firewall_mdmstore_privateprofile_defaultoutboundaction",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "vendor_msft_firewall_mdmstore_privateprofile_defaultoutboundaction_0",
+                      "children": []
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "vendor_msft_firewall_mdmstore_publicprofile_enablefirewall",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "vendor_msft_firewall_mdmstore_publicprofile_enablefirewall_true",
+                "children": [
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "vendor_msft_firewall_mdmstore_publicprofile_defaultinboundaction",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "vendor_msft_firewall_mdmstore_publicprofile_defaultinboundaction_1",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "vendor_msft_firewall_mdmstore_publicprofile_defaultoutboundaction",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "vendor_msft_firewall_mdmstore_publicprofile_defaultoutboundaction_0",
+                      "children": []
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "templateReference": {
+          "templateId": "6078910e-d808-4a9f-a51d-1b8a7bacb7c0_1",
+          "templateFamily": "endpointSecurityFirewall"
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-es-bitlocker",
+      "deployOrder": 42,
+      "displayName": "[INV] WIN - ES - BitLocker",
+      "description": "BitLocker silent encryption of the OS drive, recovery key backed up to Entra ID and rotated. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "ES",
+      "deployment": "core",
+      "risk": "The OS drive is encrypted silently (XTS-AES 128); the recovery key is escrowed to Entra ID before encryption starts and rotated after use. No user prompt on Entra-joined devices.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": {
+        "templateId": "46ddfc50-d10f-4867-b852-9434254b3bff_1",
+        "templateFamily": "endpointSecurityDiskEncryption"
+      },
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - ES - BitLocker",
+        "description": "BitLocker silent encryption of the OS drive, recovery key backed up to Entra ID and rotated. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_bitlocker_requiredeviceencryption",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_bitlocker_requiredeviceencryption_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_bitlocker_allowwarningforotherdiskencryption",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_bitlocker_allowwarningforotherdiskencryption_0",
+                "children": [
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_bitlocker_allowstandarduserencryption",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_bitlocker_allowstandarduserencryption_1",
+                      "children": []
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_bitlocker_configurerecoverypasswordrotation",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_bitlocker_configurerecoverypasswordrotation_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_bitlocker_encryptionmethodbydrivetype",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_bitlocker_encryptionmethodbydrivetype_1",
+                "children": [
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_bitlocker_encryptionmethodbydrivetype_encryptionmethodwithxtsosdropdown_name",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_bitlocker_encryptionmethodbydrivetype_encryptionmethodwithxtsosdropdown_name_6",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_bitlocker_encryptionmethodbydrivetype_encryptionmethodwithxtsfdvdropdown_name",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_bitlocker_encryptionmethodbydrivetype_encryptionmethodwithxtsfdvdropdown_name_6",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_bitlocker_encryptionmethodbydrivetype_encryptionmethodwithxtsrdvdropdown_name",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_bitlocker_encryptionmethodbydrivetype_encryptionmethodwithxtsrdvdropdown_name_4",
+                      "children": []
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_1",
+                "children": [
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_osactivedirectorybackup_name",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_osactivedirectorybackup_name_1",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_osrequireactivedirectorybackup_name",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_osrequireactivedirectorybackup_name_1",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_osactivedirectorybackupdropdown_name",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_osactivedirectorybackupdropdown_name_1",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_oshiderecoverypage_name",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_oshiderecoverypage_name_1",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_osrecoverypasswordusagedropdown_name",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_osrecoverypasswordusagedropdown_name_2",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_osrecoverykeyusagedropdown_name",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_bitlocker_systemdrivesrecoveryoptions_osrecoverykeyusagedropdown_name_2",
+                      "children": []
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "templateReference": {
+          "templateId": "46ddfc50-d10f-4867-b852-9434254b3bff_1",
+          "templateFamily": "endpointSecurityDiskEncryption"
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-es-asr",
+      "deployOrder": 43,
+      "displayName": "[INV] WIN - ES - Attack Surface Reduction",
+      "description": "Attack surface reduction rules: standard-protection rules in block, the rest in audit. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "ES",
+      "deployment": "core",
+      "risk": "Microsoft \"standard protection\" rules (vulnerable drivers, LSASS credential theft, WMI persistence) block at once - users do not notice. All other rules run in AUDIT only; the operator moves them to block after reviewing the audit events (Office macros and PsExec/WMI tools are the usual hits).",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": {
+        "templateId": "e8c053d6-9f95-42b1-a7f1-ebfd71c67a4b_1",
+        "templateFamily": "endpointSecurityAttackSurfaceReduction"
+      },
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - ES - Attack Surface Reduction",
+        "description": "Attack surface reduction rules: standard-protection rules in block, the rest in audit. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm,microsoftSense",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": {
+          "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+          "settingInstance": {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationGroupSettingCollectionInstance",
+            "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules",
+            "groupSettingCollectionValue": [
+              {
+                "children": [
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockabuseofexploitedvulnerablesigneddrivers",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockabuseofexploitedvulnerablesigneddrivers_block",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockcredentialstealingfromwindowslocalsecurityauthoritysubsystem",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockcredentialstealingfromwindowslocalsecurityauthoritysubsystem_block",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockpersistencethroughwmieventsubscription",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockpersistencethroughwmieventsubscription_block",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockadobereaderfromcreatingchildprocesses",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockadobereaderfromcreatingchildprocesses_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockallofficeapplicationsfromcreatingchildprocesses",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockallofficeapplicationsfromcreatingchildprocesses_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockexecutablecontentfromemailclientandwebmail",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockexecutablecontentfromemailclientandwebmail_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockexecutablefilesrunningunlesstheymeetprevalenceagetrustedlistcriterion",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockexecutablefilesrunningunlesstheymeetprevalenceagetrustedlistcriterion_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockexecutionofpotentiallyobfuscatedscripts",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockexecutionofpotentiallyobfuscatedscripts_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockjavascriptorvbscriptfromlaunchingdownloadedexecutablecontent",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockjavascriptorvbscriptfromlaunchingdownloadedexecutablecontent_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockofficeapplicationsfromcreatingexecutablecontent",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockofficeapplicationsfromcreatingexecutablecontent_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockofficeapplicationsfrominjectingcodeintootherprocesses",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockofficeapplicationsfrominjectingcodeintootherprocesses_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockofficecommunicationappfromcreatingchildprocesses",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockofficecommunicationappfromcreatingchildprocesses_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockprocesscreationsfrompsexecandwmicommands",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockprocesscreationsfrompsexecandwmicommands_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockuntrustedunsignedprocessesthatrunfromusb",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockuntrustedunsignedprocessesthatrunfromusb_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockwin32apicallsfromofficemacros",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_blockwin32apicallsfromofficemacros_audit",
+                      "children": []
+                    }
+                  },
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_useadvancedprotectionagainstransomware",
+                    "choiceSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                      "value": "device_vendor_msft_policy_config_defender_attacksurfacereductionrules_useadvancedprotectionagainstransomware_audit",
+                      "children": []
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        "templateReference": {
+          "templateId": "e8c053d6-9f95-42b1-a7f1-ebfd71c67a4b_1",
+          "templateFamily": "endpointSecurityAttackSurfaceReduction"
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-es-laps",
+      "deployOrder": 44,
+      "displayName": "[INV] WIN - ES - LAPS",
+      "description": "Windows LAPS: local admin password backed up to Entra ID, 14+ characters, rotated every 30 days and after use. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "ES",
+      "deployment": "core",
+      "risk": "The built-in local administrator password is managed by Windows LAPS and backed up to Entra ID, rotated every 30 days and after use. Needs \"Enable Microsoft Entra LAPS\" on in Entra device settings (a tenant setting the operator turns on; EPS must not change it silently).",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": {
+        "templateId": "adc46e5a-f4aa-4ff6-aeff-4f27bc525796_1",
+        "templateFamily": "endpointSecurityAccountProtection"
+      },
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - ES - LAPS",
+        "description": "Windows LAPS: local admin password backed up to Entra ID, 14+ characters, rotated every 30 days and after use. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_laps_policies_backupdirectory",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_laps_policies_backupdirectory_1",
+                "children": [
+                  {
+                    "@odata.type": "#microsoft.graph.deviceManagementConfigurationSimpleSettingInstance",
+                    "settingDefinitionId": "device_vendor_msft_laps_policies_passwordagedays_aad",
+                    "simpleSettingValue": {
+                      "@odata.type": "#microsoft.graph.deviceManagementConfigurationIntegerSettingValue",
+                      "value": 30
+                    }
+                  }
+                ]
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_laps_policies_passwordcomplexity",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_laps_policies_passwordcomplexity_4",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationSimpleSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_laps_policies_passwordlength",
+              "simpleSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationIntegerSettingValue",
+                "value": 16
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_laps_policies_postauthenticationactions",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_laps_policies_postauthenticationactions_3",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationSimpleSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_laps_policies_postauthenticationresetdelay",
+              "simpleSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationIntegerSettingValue",
+                "value": 8
+              }
+            }
+          }
+        ],
+        "templateReference": {
+          "templateId": "adc46e5a-f4aa-4ff6-aeff-4f27bc525796_1",
+          "templateFamily": "endpointSecurityAccountProtection"
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-es-edr",
+      "deployOrder": 45,
+      "displayName": "[INV] WIN - ES - EDR Onboarding",
+      "description": "Onboards Windows devices to Microsoft Defender for Endpoint from the Intune connector. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "ES",
+      "deployment": "optional",
+      "risk": "Needs Defender for Endpoint / Defender for Business and the Intune connector. Onboards devices with the connector package (no customer file in the concept). No user impact.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": {
+        "templateId": "0385b795-0f2f-44ac-8602-9f65bf6adede_1",
+        "templateFamily": "endpointSecurityEndpointDetectionAndResponse"
+      },
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - ES - EDR Onboarding",
+        "description": "Onboards Windows devices to Microsoft Defender for Endpoint from the Intune connector. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm,microsoftSense",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_windowsadvancedthreatprotection_configurationtype",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_windowsadvancedthreatprotection_configurationtype_autofromconnector",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_windowsadvancedthreatprotection_configuration_samplesharing",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_windowsadvancedthreatprotection_configuration_samplesharing_1",
+                "children": []
+              }
+            }
+          }
+        ],
+        "templateReference": {
+          "templateId": "0385b795-0f2f-44ac-8602-9f65bf6adede_1",
+          "templateFamily": "endpointSecurityEndpointDetectionAndResponse"
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-acct",
+      "deployOrder": 46,
+      "displayName": "[INV] WIN - ES - Account Protection",
+      "description": "Windows Hello for Business (PIN 6+, TPM required) and Credential Guard with virtualization-based security. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "ES",
+      "deployment": "core",
+      "risk": "Windows Hello for Business is offered at sign-in (PIN + biometrics); Credential Guard with VBS is turned on (needs a restart; very old drivers or VPN clients that rely on NTLMv1/MSCHAPv2 stop working).",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - ES - Account Protection",
+        "description": "Windows Hello for Business (PIN 6+, TPM required) and Credential Guard with virtualization-based security. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_passportforwork_{tenantid}_policies_usepassportforwork",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_passportforwork_{tenantid}_policies_usepassportforwork_true",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_passportforwork_{tenantid}_policies_requiresecuritydevice",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_passportforwork_{tenantid}_policies_requiresecuritydevice_true",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationSimpleSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_passportforwork_{tenantid}_policies_pincomplexity_minimumpinlength",
+              "simpleSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationIntegerSettingValue",
+                "value": 6
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_passportforwork_biometrics_usebiometrics",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_passportforwork_biometrics_usebiometrics_true",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_deviceguard_enablevirtualizationbasedsecurity",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_deviceguard_enablevirtualizationbasedsecurity_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_deviceguard_requireplatformsecurityfeatures",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_deviceguard_requireplatformsecurityfeatures_1",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_deviceguard_lsacfgflags",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_deviceguard_lsacfgflags_1",
+                "children": []
+              }
+            }
+          }
+        ]
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "and-cfg-wp",
+      "deployOrder": 50,
+      "displayName": "[INV] AND - CFG - Work Profile Restrictions",
+      "description": "Android work profile data separation: no work-to-personal sharing or copy/paste. Invardia baseline v1.",
+      "platform": "androidWorkProfile",
+      "area": "CFG",
+      "deployment": "optional",
+      "risk": "Work profile cannot share data to the personal side (personal to work is allowed); copy/paste from work to personal is blocked. Users notice they cannot paste work text into personal apps.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceConfigurations",
+        "odataType": "#microsoft.graph.androidWorkProfileGeneralDeviceConfiguration"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "Android Enterprise device restrictions have no settings-catalog equivalent in Intune; the device restrictions profile is the only Microsoft object for them.",
+      "body": {
+        "@odata.type": "#microsoft.graph.androidWorkProfileGeneralDeviceConfiguration",
+        "displayName": "[INV] AND - CFG - Work Profile Restrictions",
+        "description": "Android work profile data separation: no work-to-personal sharing or copy/paste. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "workProfileDataSharingType": "allowPersonalToWork",
+        "workProfileBlockCrossProfileCopyPaste": true,
+        "workProfileBlockScreenCapture": false,
+        "workProfileBlockAddingAccounts": false,
+        "securityRequireVerifyApps": true
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-cfg-restr",
+      "deployOrder": 50,
+      "displayName": "[INV] WIN - CFG - Device Restrictions",
+      "description": "Business-only Windows experience: no consumer features or suggested apps. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "CFG",
+      "deployment": "optional",
+      "risk": "Turns off consumer experiences (suggested apps, Store promotions) and Windows Spotlight tips. Low impact.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - CFG - Device Restrictions",
+        "description": "Business-only Windows experience: no consumer features or suggested apps. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "device_vendor_msft_policy_config_experience_allowwindowsconsumerfeatures",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "device_vendor_msft_policy_config_experience_allowwindowsconsumerfeatures_0",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "user_vendor_msft_policy_config_experience_allowwindowsspotlight",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "user_vendor_msft_policy_config_experience_allowwindowsspotlight_0",
+                "children": []
+              }
+            }
+          }
+        ]
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-edge",
+      "deployOrder": 51,
+      "displayName": "[INV] WIN - Baseline - Edge",
+      "description": "Microsoft Edge security baseline at Microsoft defaults. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "Baseline",
+      "deployment": "optional",
+      "risk": "Microsoft Edge security baseline at Microsoft defaults (SmartScreen enforced, legacy TLS and insecure features off). Some old intranet sites may need IE mode or an exception.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": {
+        "templateId": "{{resolve}}",
+        "templateFamily": "baseline"
+      },
+      "settingsSource": "templateDefaults",
+      "resolveAtDeploy": {
+        "template": "Newest configurationPolicyTemplates entry with templateFamily eq baseline whose displayName starts with \"Security Baseline for Microsoft Edge\"",
+        "settings": "Template defaults",
+        "excludeDefinitionPrefixes": []
+      },
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - Baseline - Edge",
+        "description": "Microsoft Edge security baseline at Microsoft defaults. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [],
+        "templateReference": {
+          "templateId": "{{resolve}}",
+          "templateFamily": "baseline"
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-m365",
+      "deployOrder": 52,
+      "displayName": "[INV] WIN - Baseline - Microsoft 365 Apps",
+      "description": "Microsoft 365 Apps for enterprise security baseline at Microsoft defaults. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "Baseline",
+      "deployment": "optional",
+      "risk": "Microsoft 365 Apps security baseline at Microsoft defaults (macros from the internet blocked, legacy file formats restricted, add-ins signed). Users with macro-heavy Excel files will notice. Pilot first.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": {
+        "templateId": "{{resolve}}",
+        "templateFamily": "baseline"
+      },
+      "settingsSource": "templateDefaults",
+      "resolveAtDeploy": {
+        "template": "Newest configurationPolicyTemplates entry with templateFamily eq baseline whose displayName starts with \"Microsoft 365 Apps for Enterprise Security Baseline\"",
+        "settings": "Template defaults",
+        "excludeDefinitionPrefixes": []
+      },
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] WIN - Baseline - Microsoft 365 Apps",
+        "description": "Microsoft 365 Apps for enterprise security baseline at Microsoft defaults. Invardia baseline v1.",
+        "platforms": "windows10",
+        "technologies": "mdm",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [],
+        "templateReference": {
+          "templateId": "{{resolve}}",
+          "templateFamily": "baseline"
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "mac-upd",
+      "deployOrder": 60,
+      "displayName": "[INV] MAC - UPD - Automatic Updates",
+      "description": "macOS automatic download and install of security updates and Rapid Security Responses. Invardia baseline v1.",
+      "platform": "macOS",
+      "area": "UPD",
+      "deployment": "core",
+      "risk": "Security updates and responses download and install automatically; macOS shows its own restart notices.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/configurationPolicies",
+        "odataType": "#microsoft.graph.deviceManagementConfigurationPolicy"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "name": "[INV] MAC - UPD - Automatic Updates",
+        "description": "macOS automatic download and install of security updates and Rapid Security Responses. Invardia baseline v1.",
+        "platforms": "macOS",
+        "technologies": "mdm,appleRemoteManagement",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "settings": [
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.softwareupdate_automaticcheckenabled",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.softwareupdate_automaticcheckenabled_true",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.softwareupdate_automaticdownload",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.softwareupdate_automaticdownload_true",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.softwareupdate_criticalupdateinstall",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.softwareupdate_criticalupdateinstall_true",
+                "children": []
+              }
+            }
+          },
+          {
+            "@odata.type": "#microsoft.graph.deviceManagementConfigurationSetting",
+            "settingInstance": {
+              "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingInstance",
+              "settingDefinitionId": "com.apple.softwareupdate_automaticallyinstallmacosupdates",
+              "choiceSettingValue": {
+                "@odata.type": "#microsoft.graph.deviceManagementConfigurationChoiceSettingValue",
+                "value": "com.apple.softwareupdate_automaticallyinstallmacosupdates_true",
+                "children": []
+              }
+            }
+          }
+        ]
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-upd-broad",
+      "deployOrder": 60,
+      "displayName": "[INV] WIN - UPD - Ring Broad",
+      "description": "Windows Update ring for all devices: quality updates deferred 3 days, deadline 2 days. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "UPD",
+      "deployment": "core",
+      "risk": "Monthly security updates install 3 days after release, outside 08-17; a restart is forced 2 days after the deadline. Users see restart prompts.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceConfigurations",
+        "odataType": "#microsoft.graph.windowsUpdateForBusinessConfiguration"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "Update rings have no settings-catalog equivalent with the same reporting and pause/uninstall controls; Microsoft still documents the ring object (windowsUpdateForBusinessConfiguration) as the way to manage Windows Update for Business.",
+      "body": {
+        "@odata.type": "#microsoft.graph.windowsUpdateForBusinessConfiguration",
+        "displayName": "[INV] WIN - UPD - Ring Broad",
+        "description": "Windows Update ring for all devices: quality updates deferred 3 days, deadline 2 days. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "deliveryOptimizationMode": "userDefined",
+        "prereleaseFeatures": "userDefined",
+        "automaticUpdateMode": "autoInstallAtMaintenanceTime",
+        "microsoftUpdateServiceAllowed": true,
+        "driversExcluded": false,
+        "qualityUpdatesDeferralPeriodInDays": 3,
+        "featureUpdatesDeferralPeriodInDays": 0,
+        "qualityUpdatesPaused": false,
+        "featureUpdatesPaused": false,
+        "businessReadyUpdatesOnly": "userDefined",
+        "skipChecksBeforeRestart": false,
+        "updateNotificationLevel": "defaultNotifications",
+        "allowWindows11Upgrade": true,
+        "installationSchedule": {
+          "@odata.type": "#microsoft.graph.windowsUpdateActiveHoursInstall",
+          "activeHoursStart": "08:00:00.0000000",
+          "activeHoursEnd": "17:00:00.0000000"
+        },
+        "deadlineForQualityUpdatesInDays": 2,
+        "deadlineForFeatureUpdatesInDays": 7,
+        "deadlineGracePeriodInDays": 2,
+        "postponeRebootUntilAfterDeadline": false,
+        "featureUpdatesRollbackWindowInDays": 10,
+        "userPauseAccess": "disabled",
+        "userWindowsUpdateScanAccess": "enabled"
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-upd-pilot",
+      "deployOrder": 61,
+      "displayName": "[INV] WIN - UPD - Ring Pilot",
+      "description": "Windows Update ring for the IT pilot group: no deferral, deadline 1 day. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "UPD",
+      "deployment": "optional",
+      "risk": "Pilot devices (IT) get monthly updates on release day; a restart is forced 1 day after the deadline. Assign to a small IT group and exclude it from Ring Broad.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceConfigurations",
+        "odataType": "#microsoft.graph.windowsUpdateForBusinessConfiguration"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "Update rings have no settings-catalog equivalent with the same reporting and pause/uninstall controls; Microsoft still documents the ring object (windowsUpdateForBusinessConfiguration) as the way to manage Windows Update for Business.",
+      "body": {
+        "@odata.type": "#microsoft.graph.windowsUpdateForBusinessConfiguration",
+        "displayName": "[INV] WIN - UPD - Ring Pilot",
+        "description": "Windows Update ring for the IT pilot group: no deferral, deadline 1 day. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "deliveryOptimizationMode": "userDefined",
+        "prereleaseFeatures": "userDefined",
+        "automaticUpdateMode": "autoInstallAtMaintenanceTime",
+        "microsoftUpdateServiceAllowed": true,
+        "driversExcluded": false,
+        "qualityUpdatesDeferralPeriodInDays": 0,
+        "featureUpdatesDeferralPeriodInDays": 0,
+        "qualityUpdatesPaused": false,
+        "featureUpdatesPaused": false,
+        "businessReadyUpdatesOnly": "userDefined",
+        "skipChecksBeforeRestart": false,
+        "updateNotificationLevel": "defaultNotifications",
+        "allowWindows11Upgrade": true,
+        "installationSchedule": {
+          "@odata.type": "#microsoft.graph.windowsUpdateActiveHoursInstall",
+          "activeHoursStart": "08:00:00.0000000",
+          "activeHoursEnd": "17:00:00.0000000"
+        },
+        "deadlineForQualityUpdatesInDays": 1,
+        "deadlineForFeatureUpdatesInDays": 2,
+        "deadlineGracePeriodInDays": 2,
+        "postponeRebootUntilAfterDeadline": false,
+        "featureUpdatesRollbackWindowInDays": 10,
+        "userPauseAccess": "disabled",
+        "userWindowsUpdateScanAccess": "enabled"
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-upd-feature",
+      "deployOrder": 62,
+      "displayName": "[INV] WIN - UPD - Feature Windows 11",
+      "description": "Windows feature update target: the current Windows 11 release. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "UPD",
+      "deployment": "core",
+      "risk": "Holds devices on the chosen Windows 11 release and moves Windows 10 devices that can run it to Windows 11. The upgrade takes about an hour and one restart.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/windowsFeatureUpdateProfiles",
+        "odataType": "#microsoft.graph.windowsFeatureUpdateProfile"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": {
+        "featureUpdateVersion": "The newest generally available \"Windows 11, version <YYHn>\" that GET /beta/deviceManagement/windowsUpdateCatalogItems lists as a feature update; the operator confirms it in the preview"
+      },
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "displayName": "[INV] WIN - UPD - Feature Windows 11",
+        "description": "Windows feature update target: the current Windows 11 release. Invardia baseline v1.",
+        "featureUpdateVersion": "{{resolve}}",
+        "installLatestWindows10OnWindows11IneligibleDevice": true,
+        "roleScopeTagIds": [
+          "0"
+        ]
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-autopilot",
+      "deployOrder": 70,
+      "displayName": "[INV] WIN - ENR - Autopilot User Driven",
+      "description": "Windows Autopilot user-driven, Entra joined, standard user, pre-provisioning allowed. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "ENR",
+      "deployment": "optional",
+      "risk": "Only for customers that buy or register devices with Windows Autopilot. Users get a short, company-branded setup with a standard (non-admin) account. Device names stay Windows defaults unless the operator sets a template.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/windowsAutopilotDeploymentProfiles",
+        "odataType": "#microsoft.graph.azureADWindowsAutopilotDeploymentProfile"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.azureADWindowsAutopilotDeploymentProfile",
+        "displayName": "[INV] WIN - ENR - Autopilot User Driven",
+        "description": "Windows Autopilot user-driven, Entra joined, standard user, pre-provisioning allowed. Invardia baseline v1.",
+        "language": "os-default",
+        "extractHardwareHash": false,
+        "deviceType": "windowsPc",
+        "enableWhiteGlove": true,
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "outOfBoxExperienceSetting": {
+          "privacySettingsHidden": true,
+          "eulaHidden": true,
+          "userType": "standard",
+          "deviceUsageType": "singleUser",
+          "keyboardSelectionPageSkipped": true,
+          "escapeLinkHidden": true
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "and-enr-da",
+      "deployOrder": 71,
+      "displayName": "[INV] AND - ENR - Block Device Administrator",
+      "description": "Enrollment restriction: Android device administrator enrollment blocked. Invardia baseline v1.",
+      "platform": "android",
+      "area": "ENR",
+      "deployment": "optional",
+      "risk": "Blocks enrollment with the deprecated Android device administrator mode (Microsoft ended support). Only devices enrolling that way are affected; work profile and fully managed are not.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceEnrollmentConfigurations",
+        "odataType": "#microsoft.graph.deviceEnrollmentPlatformRestrictionConfiguration"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.deviceEnrollmentPlatformRestrictionConfiguration",
+        "displayName": "[INV] AND - ENR - Block Device Administrator",
+        "description": "Enrollment restriction: Android device administrator enrollment blocked. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "platformType": "android",
+        "platformRestriction": {
+          "platformBlocked": true,
+          "personalDeviceEnrollmentBlocked": true
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "win-enr-personal",
+      "deployOrder": 72,
+      "displayName": "[INV] WIN - ENR - Block Personal Devices",
+      "description": "Enrollment restriction: personally owned Windows devices cannot enroll. Invardia baseline v1.",
+      "platform": "windows",
+      "area": "ENR",
+      "deployment": "optional",
+      "risk": "Blocks enrollment of personally owned Windows devices (Autopilot, corporate identifiers and bulk enrollment still work). A user who adds a work account on a private PC is no longer enrolled.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceManagement/deviceEnrollmentConfigurations",
+        "odataType": "#microsoft.graph.deviceEnrollmentPlatformRestrictionConfiguration"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": true,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.deviceEnrollmentPlatformRestrictionConfiguration",
+        "displayName": "[INV] WIN - ENR - Block Personal Devices",
+        "description": "Enrollment restriction: personally owned Windows devices cannot enroll. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "platformType": "windows",
+        "platformRestriction": {
+          "platformBlocked": false,
+          "personalDeviceEnrollmentBlocked": true
+        }
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "and-app",
+      "deployOrder": 80,
+      "displayName": "[INV] AND - APP - Protection",
+      "description": "App protection (Microsoft data protection framework level 2) for Microsoft core apps on any Android device, enrolled or personal. Invardia baseline v1.",
+      "platform": "android",
+      "area": "APP",
+      "deployment": "core",
+      "risk": "In Outlook, Teams, OneDrive, Office and Edge: a 6-digit app PIN (or biometrics), no copy/save of company data to personal apps, no screenshots or printing, links open in Edge; blocked on rooted or uncertified devices; data wiped from the apps after 90 days offline.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceAppManagement/androidManagedAppProtections",
+        "odataType": "#microsoft.graph.androidManagedAppProtection"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.androidManagedAppProtection",
+        "displayName": "[INV] AND - APP - Protection",
+        "description": "App protection (Microsoft data protection framework level 2) for Microsoft core apps on any Android device, enrolled or personal. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "periodOfflineBeforeAccessCheck": "PT12H",
+        "periodOnlineBeforeAccessCheck": "PT30M",
+        "allowedInboundDataTransferSources": "managedApps",
+        "allowedOutboundDataTransferDestinations": "managedApps",
+        "organizationalCredentialsRequired": false,
+        "allowedOutboundClipboardSharingLevel": "managedAppsWithPasteIn",
+        "dataBackupBlocked": true,
+        "deviceComplianceRequired": true,
+        "managedBrowserToOpenLinksRequired": true,
+        "saveAsBlocked": true,
+        "periodOfflineBeforeWipeIsEnforced": "P90D",
+        "pinRequired": true,
+        "maximumPinRetries": 5,
+        "simplePinBlocked": true,
+        "minimumPinLength": 6,
+        "pinCharacterSet": "numeric",
+        "periodBeforePinReset": "PT0S",
+        "allowedDataStorageLocations": [
+          "oneDriveForBusiness",
+          "sharePoint"
+        ],
+        "contactSyncBlocked": false,
+        "printBlocked": true,
+        "fingerprintBlocked": false,
+        "disableAppPinIfDevicePinIsSet": false,
+        "managedBrowser": "microsoftEdge",
+        "appActionIfDeviceComplianceRequired": "block",
+        "appActionIfMaximumPinRetriesExceeded": "block",
+        "pinRequiredInsteadOfBiometricTimeout": "PT30M",
+        "appGroupType": "allCoreMicrosoftApps",
+        "targetedAppManagementLevels": "unspecified",
+        "minimumWarningOsVersion": "12.0",
+        "screenCaptureBlocked": true,
+        "encryptAppData": true,
+        "requiredAndroidSafetyNetDeviceAttestationType": "basicIntegrityAndDeviceCertification",
+        "appActionIfAndroidSafetyNetDeviceAttestationFailed": "block"
+      },
+      "followUp": [],
+      "assignments": []
+    },
+    {
+      "key": "ios-app",
+      "deployOrder": 80,
+      "displayName": "[INV] IOS - APP - Protection",
+      "description": "App protection (Microsoft data protection framework level 2) for Microsoft core apps on any iPhone/iPad, enrolled or personal. Invardia baseline v1.",
+      "platform": "iOS",
+      "area": "APP",
+      "deployment": "core",
+      "risk": "In Outlook, Teams, OneDrive, Office and Edge: a 6-digit app PIN (or Face ID), no copy/save of company data to personal apps or locations, no printing, links open in Edge; company data is wiped from the apps after 90 days offline. Personal data is untouched.",
+      "graph": {
+        "method": "POST",
+        "endpoint": "https://graph.microsoft.com/beta/deviceAppManagement/iosManagedAppProtections",
+        "odataType": "#microsoft.graph.iosManagedAppProtection"
+      },
+      "templateReference": null,
+      "settingsSource": "explicit",
+      "resolveAtDeploy": null,
+      "verifyBeforeDeploy": false,
+      "legacyReason": "",
+      "body": {
+        "@odata.type": "#microsoft.graph.iosManagedAppProtection",
+        "displayName": "[INV] IOS - APP - Protection",
+        "description": "App protection (Microsoft data protection framework level 2) for Microsoft core apps on any iPhone/iPad, enrolled or personal. Invardia baseline v1.",
+        "roleScopeTagIds": [
+          "0"
+        ],
+        "periodOfflineBeforeAccessCheck": "PT12H",
+        "periodOnlineBeforeAccessCheck": "PT30M",
+        "allowedInboundDataTransferSources": "managedApps",
+        "allowedOutboundDataTransferDestinations": "managedApps",
+        "organizationalCredentialsRequired": false,
+        "allowedOutboundClipboardSharingLevel": "managedAppsWithPasteIn",
+        "dataBackupBlocked": true,
+        "deviceComplianceRequired": true,
+        "managedBrowserToOpenLinksRequired": true,
+        "saveAsBlocked": true,
+        "periodOfflineBeforeWipeIsEnforced": "P90D",
+        "pinRequired": true,
+        "maximumPinRetries": 5,
+        "simplePinBlocked": true,
+        "minimumPinLength": 6,
+        "pinCharacterSet": "numeric",
+        "periodBeforePinReset": "PT0S",
+        "allowedDataStorageLocations": [
+          "oneDriveForBusiness",
+          "sharePoint"
+        ],
+        "contactSyncBlocked": false,
+        "printBlocked": true,
+        "fingerprintBlocked": false,
+        "disableAppPinIfDevicePinIsSet": false,
+        "managedBrowser": "microsoftEdge",
+        "appActionIfDeviceComplianceRequired": "block",
+        "appActionIfMaximumPinRetriesExceeded": "block",
+        "pinRequiredInsteadOfBiometricTimeout": "PT30M",
+        "appGroupType": "allCoreMicrosoftApps",
+        "targetedAppManagementLevels": "unspecified",
+        "minimumWarningOsVersion": "17.0",
+        "faceIdBlocked": false,
+        "appDataEncryptionType": "whenDeviceLocked"
+      },
+      "followUp": [],
+      "assignments": []
+    }
+  ]
+}

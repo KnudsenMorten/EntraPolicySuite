@@ -1,0 +1,29 @@
+{
+  "version": "2.1.154",
+  "date": "2026-12-18",
+  "type": "feature",
+  "summary": "Registration waves for passkeys, registration-based groups, and passkey Conditional Access templates for internal, external and non-managed users.",
+  "new": [
+    {
+      "title": "Passkey policies for users",
+      "text": "New Conditional Access templates let internal, external and non-managed users register and sign in with a passkey. The MFA templates leave those users out only once their passkey policy is on at Prod, so nobody is left without MFA."
+    },
+    {
+      "title": "Registration waves",
+      "text": "Ask people to register a passkey wave by wave. Automatic fills a nudge group by tag, group, department or a list and takes each person out once registered; Manual adds your own groups; Pilot adds a Pilot group."
+    },
+    {
+      "title": "See each wave's progress",
+      "text": "Per wave: its people, who registered, who is missing and for how many days it has run. A deadline only lists who is missing. A running wave is read every 15 minutes."
+    },
+    {
+      "title": "Registration-based groups",
+      "text": "A new group category, EPS-assigned (by registration), badge Registration-based: people with a passkey used or registered in the last 30 days. The passkey policy includes it; the MFA policy leaves it out once that policy is on at Prod."
+    },
+    {
+      "title": "A passkey not used for a long time",
+      "text": "A passkey (device-bound or synced) that has not been used or registered in 30 days takes the person out of the registration-based group, back under the MFA policy, with a hint to give that person a Temporary Access Pass."
+    }
+  ],
+  "fixes": []
+}

@@ -1183,7 +1183,7 @@ function Invoke-EpsSupportQueryConverge {
         # 2.1.127 (2.1.126 review follow-up b): a FAILED Graph lookup of the consent's app id is counted ($appRead) - with a valid app
         # id that was not read, the Support app is NOT identified this run (the SUP-02 holder is never taken for it then)
         $appRead = $true
-        if ($Consent -and "$($Consent.AppId)" -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $appSp = try { "$(@(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($Consent.AppId)'&`$select=id" -All)[0].id)" } catch { $appRead = $false; '' } }
+        if ($Consent -and "$($Consent.AppId)" -match '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $appSp = try { "$(@(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$($Consent.AppId)'&`$select=id" -All)[0].id)" } catch { $appRead = $false; '' } }
         if (-not $appSp -and $appRead) { $appSp = "$sapp" }
         $senderFor = if ($sendWant -eq $true -and $appRead) { $appSp } else { '' }
         # 2.1.126 review A (fail-open present): the level allows reads but the Support app cannot be found (Graph failed, no app id,
@@ -1215,7 +1215,7 @@ function Invoke-EpsSupportQueryConverge {
             # queue read back gone is what confirms "none". Only the Support app's (the consent's app, the app tagged
             # InvardiaSupport, or SUP-02's holder; never another principal).
             if ($qHave -and (Test-EpsArmActionAllowed -Permissions $perm -Action 'Microsoft.Authorization/roleAssignments/delete')) {
-                $offIds = @(@($appSp) + @(try { @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=id" -All) | ForEach-Object { "$($_.id)" } } catch { @() }) | Where-Object { "$_" } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+                $offIds = @(@($appSp) + @(try { @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=id" -All) | ForEach-Object { "$($_.id)" } } catch { @() }) | Where-Object { "$_" } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
                 $heldBy = @(try { @(& $raOf $qp | Where-Object { $_ -like "*|$($script:EpsRole.QueueSender)".ToLowerInvariant() } | ForEach-Object { ($_ -split '\|')[0] }) } catch { @() })
                 $offIds = @($offIds | Where-Object { $heldBy -contains $_ })
                 if ($offIds.Count) {
@@ -1555,7 +1555,7 @@ function Invoke-EpsDbInitDefinitionConverge {
         # BEFORE the job starts; refused, or a membership drift (G5a) = the job is NOT started
         $cv = try { & $SqlAdmin } catch { $lines.Add("WARNING database setup job: not started - the SQL admin group could not be converged ($((("$($_.Exception.Message)") -split "`n")[0])); the next run tries again"); return @{ State = 'waiting'; Changed = $diff; Lines = @($lines) } }
         foreach ($l in @($cv.Lines)) { $lines.Add("SQL admin group: $l") }
-        if ($cv -and $cv.Drift) { $lines.Add('WARNING database setup job: not started - the database setup identity is not in the SQL admin group (membership drift, framework G5a); Invardia support puts it back'); return @{ State = 'waiting'; Changed = $diff; Lines = @($lines) } }
+        if ($cv -and $cv.Drift) { $lines.Add('WARNING database setup job: not started - the database setup identity is no longer in the SQL admin group - Invardia support puts it back with the Support app'); return @{ State = 'waiting'; Changed = $diff; Lines = @($lines) } }
         if ($pend) { [void](& $setMk $M.Pending "$($pp[0])|$($pp[1])|$($pp[2])|$($tries + 1)|") }
         $r = try { if ($StartDbInit) { & $StartDbInit $ctx $plan.Steps } else { Invoke-EpsDbInitJob -Ctx $ctx -UseExisting -Steps $plan.Steps -Log $Log } } catch {
             $lines.Add("WARNING database setup job: the run on the new definition did not succeed ($((("$($_.Exception.Message)") -split "`n")[0])) - start $($tries + 1) of $($M.MaxTries); the next run starts it again"); return @{ State = 'error'; Changed = $diff; Lines = @($lines) } }
@@ -2226,7 +2226,7 @@ function Sync-EpsWebRegistrationAsOwner {
         # (CLOSED, §12.35: not a to-do while the API for applications is off)
         if ($script:EpsAppApiOpen -eq $true) { foreach ($x in @((Get-EpsWebApiAuthPatch -App $a).Missing)) { $todo.Add($x) } }
         if ($fic) {
-            $fics = @(Invoke-EpsGraph -Path "v1.0/applications/$($a.id)/federatedIdentityCredentials" -All)
+            $fics = @(Invoke-EpsGraph -Path "applications/$($a.id)/federatedIdentityCredentials" -All)
             if (-not @($fics | Where-Object { $_.issuer -eq $fic.issuer -and $_.subject -eq $fic.subject }).Count) { $todo.Add("the web identity's federated credential") }
         }
         if (-not $todo.Count) { return @{ State = 'ok'; Lines = @('web registration: read; as the built-in sign-in needs it - nothing to change (the updater no longer writes it)') } }
@@ -2267,10 +2267,10 @@ function Sync-EpsSupportAppEnrolment {
     if ($script:EpsAppApiOpen -ne $true) { return @{ State = 'closed'; Lines = @('API for applications: closed in this release (support fixes and settings by code are off)') } }
     try {
         $sel = '$select=id,appId,displayName,tags'
-        $tagged = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&$sel" -All)
+        $tagged = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&$sel" -All)
         if (-not $tagged.Count) {
-            foreach ($a in @(Invoke-EpsGraph -Path "v1.0/applications?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=appId" -All)) {
-                $tagged += @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($a.appId)'&$sel" -All)
+            foreach ($a in @(Invoke-EpsGraph -Path "applications?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=appId" -All)) {
+                $tagged += @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$($a.appId)'&$sel" -All)
             }
         }
         $assigned = $null
@@ -2279,8 +2279,8 @@ function Sync-EpsSupportAppEnrolment {
             $web = Find-EpsWebAppRegistration -Tag "eps-install-$($n.Suffix)"
             $roleId = "$(@(@($web.appRoles) | Where-Object { "$($_.value)" -eq $script:EpsApiAppRoleValue })[0].id)"
             if ($web -and $roleId) {
-                $sp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($web.appId)'&`$select=id" -All)[0]
-                $assigned = [bool]@(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$($sp.id)/appRoleAssignedTo" -All | Where-Object { "$($_.principalId)" -eq "$($tagged[0].id)" -and "$($_.appRoleId)" -eq $roleId }).Count
+                $sp = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$($web.appId)'&`$select=id" -All)[0]
+                $assigned = [bool]@(Invoke-EpsGraph -Path "servicePrincipals/$($sp.id)/appRoleAssignedTo" -All | Where-Object { "$($_.principalId)" -eq "$($tagged[0].id)" -and "$($_.appRoleId)" -eq $roleId }).Count
             } elseif ($web) { $assigned = $false }
         }
         $cur = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Security.SupportApp' -Default '')"
@@ -2524,7 +2524,7 @@ function Invoke-EpsUpdateApply {
           [hashtable]$VendorPull = $null)
     # -Prune (IMAGE-PRUNE CONTRACT, 2.1.12): @{ Switch = <EPS_Updater_ImagePrune>; SaveRecord = { param($record) } } - the
     # clean-up after 'health' and before 'done' (its totals go to Invardia with the run); $null = no clean-up
-    $step = 'download'
+    $step = 'download'; $script:EpsApplyJobsWaitingGrant = @()   # 2.1.155 review A (4): set by the new-job grant check below
     $guardHeld = $false; $ulProofStarted = $false; $iuRolling = ''
     $startedUtc = [datetime]::UtcNow
     $fail = { param($s, $why) & $Emit $s 'failed' $why; & $Log 'Warning' "update to $($Target.Version) stopped at '$s': $why"; @{ Ok = $false; Step = $s; Reason = $why; Rolled = @(); Resent = @($resent) } }
@@ -2543,7 +2543,10 @@ function Invoke-EpsUpdateApply {
         $step = 'build'
         $f = Get-EpsUpdateFacts -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SelfKey $SelfKey
         $n = $f.Names
-        if (-not $f.Identities.DbInitIdentity) { return (& $fail 'migrate' "the database setup identity $($n.DbInitIdentity) is not there yet - this install needs one install run with 2.0.59 or later first (a setup step); nothing was changed") }
+        # Invardia ruling 2026-12-18 (RIGHTS-WARN-1 follow-up): the two database-setup stops stay for a CODE update only (this apply;
+        # the shared image-update job never comes here - an image changes no schema). Each says "update waits for the database setup
+        # identity: ..." - the update job sends eps.update.blocked AT ONCE with that plain reason (Send-EpsUpdateDbWaitAlertNow)
+        if (-not $f.Identities.DbInitIdentity) { return (& $fail 'migrate' "update waits for the database setup identity: $($n.DbInitIdentity) is not there yet - run setup once with 2.0.59 or later (Invardia support can run it with the Support app); nothing was changed") }
         # INSTALL-PROVIDERS-1 point 4 (2.1.92): the updater runs the install's provider check before its own creates (a release
         # that adds a resource type never 409s on an existing install) - registered and waited for where the updater may;
         # one it may not register stops HERE, named, before anything is built or moved. A state the updater cannot read is
@@ -2633,7 +2636,15 @@ function Invoke-EpsUpdateApply {
             $sf = Join-Path $a.Root 'SOLUTIONS/EntraPolicySuite/engine/_shared/EPS-Scheduler.ps1'
             $ng = Test-EpsNewJobGrants -Facts $f -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup -SchedulerText $(if (Test-Path -LiteralPath $sf) { Get-Content -LiteralPath $sf -Raw } else { '' })
             foreach ($l in $ng.Lines) { & $Log $(if ($l -like 'WARNING*') { 'Warning' } else { 'Info' }) $l }
-            if (-not $ng.Ok) { return (& $fail 'migrate' "waiting for a one-time permission grant: $($ng.Waiting -join ', ') - nothing was migrated or moved; the update goes on at its next run after the grant (Grant-EpsEnginePermissions -JobQueues)") }
+            # RIGHTS-WARN-1 (owner 2026-12-18, relayed by Invardia: "it is blocking rollouts more than it protects"): ~~a missing grant
+            # stopped the update here~~ - a rights check WARNS and never blocks: the version installs; only the named new job(s) wait
+            # for their one-time grant (the converge after the roll makes / reports them, Invoke-EpsMissingJobsConverge)
+            if (-not $ng.Ok) {
+                $ngW = "WARNING work jobs: $($ng.Waiting -join ', ') wait(s) for a one-time permission grant (Grant-EpsEnginePermissions -JobQueues) - the update goes on; only that job waits for the grant"
+                & $Log 'Warning' $ngW; & $Emit 'migrate' 'running' $ngW
+                # 2.1.155 review A (4): the jobs that wait go on the heartbeat (the caller writes health.jobs-converge from this)
+                $script:EpsApplyJobsWaitingGrant = @($ng.Waiting | Where-Object { $_ })
+            }
         }
         # SHARED-IMAGE-JOB-MERGE-1 (b) (2.1.123): the roll marker - the shared image-update job builds and swaps nothing while the
         # update job says 'rolling' (from before the database step to the end of this apply; the finally below says 'idle')
@@ -2652,7 +2663,7 @@ function Invoke-EpsUpdateApply {
         try { $cv = Invoke-EpsSqlAdminGroupConverge -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup; foreach ($l in $cv.Lines) { & $Log $(if ($l -match '^(WARNING|FINDING)|WARNING:') { 'Warning' } else { 'Info' }) "SQL admin group: $l" } }
         catch { return (& $fail 'migrate' "$((("$($_.Exception.Message)") -split "`n")[0]) - nothing was moved") }
         # 2.1.38 G5a: the updater no longer adds the member - a membership drift stops the update BEFORE anything moves
-        if ($cv -and $cv.Drift) { return (& $fail 'migrate' "the database setup identity is not in the SQL admin group (membership drift, framework G5a) - Invardia support puts it back; nothing was moved") }
+        if ($cv -and $cv.Drift) { return (& $fail 'migrate' "update waits for the database setup identity: $($n.DbInitIdentity) is no longer in the SQL admin group - Invardia support puts it back with the Support app; nothing was moved") }
         & $Emit 'migrate' 'running' "the database setup job $($n.DbInitJob) on $($Target.Version)"
         $ctx = @{ TenantId = $TenantId; SubscriptionId = $SubscriptionId; Location = $f.Location; Names = $n; Version = $Target.Version; SolutionRoot = $a.Root; Identities = $f.Identities; PollSeconds = $PollSeconds }
         # 2.1.40: the web app runs no sign-in front (Microsoft's built-in sign-in) = its old schema signin is dropped
@@ -2717,7 +2728,9 @@ function Invoke-EpsUpdateApply {
         # 2.1.17: a component whose call fails is NAMED in the stop (found live 2026-11-13: "stopped at 'apply': The request
         # was canceled ..." named no job; only the activity log showed which)
         $rollAt = ''
-        $others = @($f.Jobs | Where-Object { "$($_.name)" -notin $f.SelfName, $n.DbInitJob, $n.InsideCheckJob })
+        # 2.1.158 (DEPLOY-3 as clarified 2026-12-19): the image-update job is NOT in this list. It carries the product's tag, so this loop moved it too:
+        # under a running execution, without its version tag, and a failed write on it alone stopped the whole update. Its own converge (below) moves it
+        $others = @($f.Jobs | Where-Object { "$($_.name)" -notin $f.SelfName, $n.DbInitJob, $n.InsideCheckJob, $(if ($script:EpsIu) { "$($script:EpsIu.Job)" }) })
         $allLabels = @(@($others | ForEach-Object { "$($_.name)" }) + @(if ($f.Web) { $n.WebApp }) + @($f.SelfName))
         foreach ($x in $others) { $rollAt = "$($x.name)"; & $roll "$rg/providers/Microsoft.App/jobs/$($x.name)" $script:EpsApi.acajob $x.properties.template $x.name (Get-EpsJobTimeoutPatch -Job $x -Key "$($x.name)") }
         if ($f.Web) { $rollAt = "$($n.WebApp)"; & $roll "$rg/providers/Microsoft.App/containerApps/$($n.WebApp)" $script:EpsApi.aca $f.Web.properties.template $n.WebApp $null }
@@ -2795,11 +2808,12 @@ function Invoke-EpsUpdateApply {
         # 2.1.145 DEPLOY-3 (Invardia ruling 2026-12-17): the shared image-update job runs the release image, so it is a component of
         # the release - its converge (image = THIS release's image, settings, the tags it groups by) and its read-back run HERE,
         # before the update job's own move; the update job stays last. Its own ring (no -Stage), the roll marker left to the
-        # finally below (-NoPhase). Not proven on this release - busy (an execution runs, its image is never moved under it), an error,
-        # a throw - = a component left behind like any other: the update job does NOT move itself, the run stops at 'health' and
-        # ROLL-RETRY-1 runs the roll again (minutes, then hourly, at most 24 h, then the nightly); a retry finds the build and the
-        # database step done. Proven on the image (ImageOk) but something beside it failed (a tag, a setting) = said in the result, the
-        # roll goes on: that alone never holds every later update - the fix included - for good.
+        # finally below (-NoPhase).
+        # 2.1.158 (DEPLOY-3 as clarified 2026-12-19; REPLACES the 2.1.145 stop at 'health'): the image-update job ALONE not moved - busy (an
+        # execution runs, its image is never moved under it), unreadable executions, a write that does not read back, a throw - does NOT
+        # hold the update job's own move. The run names the job and never says that everything was moved; the updater's next run that
+        # installs nothing moves it (Invoke-EpsImageUpdateConverge: Test-EpsIuJobBehind, with its limits). Every OTHER component left
+        # behind holds the update as before (above).
         $iuWhy = ''; $iuLeft = $false
         if (Get-Command Invoke-EpsImageUpdateConverge -ErrorAction SilentlyContinue) {
             try {
@@ -2812,12 +2826,9 @@ function Invoke-EpsUpdateApply {
                              else { "the image-update job is on this release, but a setting beside its image is not right: $(@(@($iuDone.Lines) | Where-Object { "$_" -like 'WARNING*' })[0])" }
                 }
             } catch { $iuLeft = $true; $iuWhy = "the image-update job's converge could not run ($((("$($_.Exception.Message)") -split "`n")[0]))" }
-            if ($iuLeft) {
-                $iuName = "$($script:EpsIu.Job)"; [void]$rolled.Remove($iuName)
-                $r = & $fail 'health' "not on $($Target.Version): $iuName ($iuWhy) - the update job did not move itself (DEPLOY-3); $(Get-EpsMixedRollText -Rolled @($rolled) -All @(@($iuName) + $allLabels | Select-Object -Unique) -Version $Target.Version -From $RunningVersion)"
-                $r.Rolled = @($rolled); $r.Patched = @($patched); $r.Image = $image; $r.Mixed = $true; $r.ImageUpdateJob = $iuWhy; return $r
-            }
-            if ($iuWhy) { $iuWhy = "$iuWhy - the update job's next run tries again (DEPLOY-3)"; try { & $Log 'Warning' $iuWhy } catch { } }
+            if (-not $iuLeft -and $iuDone.ImageOk -and "$($iuDone.State)" -ne 'off' -and -not $rolled.Contains("$($script:EpsIu.Job)")) { $rolled.Add("$($script:EpsIu.Job)") }
+            if ($iuLeft) { $iuWhy = "$($script:EpsIu.Job) is not on $($Target.Version) yet ($iuWhy)" }
+            if ($iuWhy) { $iuWhy = "$iuWhy - the update job's next run $(if ($iuLeft) { 'moves it' } else { 'tries again' }) (DEPLOY-3)"; try { & $Log 'Warning' $iuWhy } catch { } }
         }
         # DEPLOY-3 v2 (2.1.142; framework DEPLOY-3 "never rolls itself"): the update job's OWN image is set for its NEXT execution as
         # the LAST step - only now, after every other component was rolled, read back and its start proof passed. This execution
@@ -2842,7 +2853,7 @@ function Invoke-EpsUpdateApply {
         }
         $rollAt = ''
         if ($selfWhy) { $selfWhy = "the update job stays on its previous image $selfBefore - its own move to $($Target.Version) did not take: $selfWhy; its next run moves it (DEPLOY-3)"; & $Log 'Warning' $selfWhy }
-        & $Emit 'health' 'ok' "every job and the web app read back on $image$(if ($iuWhy) { "; $iuWhy" })$(if ($selfWhy) { "; $selfWhy" })"
+        & $Emit 'health' 'ok' "every $(if ($iuLeft) { 'other ' })job and the web app read back on $image$(if ($iuWhy) { "; $iuWhy" })$(if ($selfWhy) { "; $selfWhy" })"
         & $Log 'Info' "updated $RunningVersion -> $($Target.Version): $($rolled.Count) components on the new image"
         # IMAGE-PRUNE (contract point 1): only here - the update read back healthy; never fails the update (point 6)
         # 2.1.76 (owner FINAL 2026-11-16, framework IMAGE-PATCH-1: "current only, no previous, ever"): this clean-up keeps
@@ -2858,7 +2869,7 @@ function Invoke-EpsUpdateApply {
         }
         # the clean-up's totals ride on 'done' (one event per stage: a repeated stage Invardia might refuse would stop the
         # run's tracking before 'done'); an incomplete clean-up says so in the text - the update itself IS healthy
-        & $Emit 'done' 'ok' "$RunningVersion -> $($Target.Version)$(if ($pr) { "; image clean-up: $($pr.Summary)" })$(if ($iuWhy) { "; a setting of the image-update job is not right yet (DEPLOY-3)" })$(if ($selfWhy) { "; the update job stays on its previous image (DEPLOY-3)" })"
+        & $Emit 'done' 'ok' "$RunningVersion -> $($Target.Version)$(if ($pr) { "; image clean-up: $($pr.Summary)" })$(if ($iuLeft) { "; $($script:EpsIu.Job) is not on this release yet, the update job's next run moves it (DEPLOY-3)" } elseif ($iuWhy) { "; a setting of the image-update job is not right yet (DEPLOY-3)" })$(if ($selfWhy) { "; the update job stays on its previous image (DEPLOY-3)" })"
         # ~~2.1.124: the image-update converge ran HERE, after 'done' and after the update job's own move~~ MOVED 2.1.145
         # (framework DEPLOY-3, Invardia 2026-12-17): it runs before the update job's own move, above
         # UPLINK-SLOT-1 (framework §8.4, 2.1.48): the support link is started NOW on the new image (as this identity - the
@@ -2869,7 +2880,7 @@ function Invoke-EpsUpdateApply {
             try { [void](Invoke-EpsArm -Method POST -Path "$rg/providers/Microsoft.App/jobs/$ulName/start" -ApiVersion $script:EpsApi.acajob -Body @{} -WaitSeconds 60); & $Log 'Info' "support link: started now on $($Target.Version) - the new version goes to Invardia within minutes (UPLINK-SLOT-1)" }
             catch { & $Log 'Warning' "support link: not started now ($((("$($_.Exception.Message)") -split "`n")[0])) - its next run reports $($Target.Version)" }
         }
-        return @{ Ok = $true; Step = 'done'; Reason = "updated to $($Target.Version)"; Rolled = @($rolled); Patched = @($patched); Image = $image; Prune = $pr; Resent = @($resent); SelfUpdate = $(if ($selfWhy) { $selfWhy } else { 'ok' }); ImageUpdateJob = $(if ($iuWhy) { $iuWhy } else { 'ok' }); Resumed = [bool]$resume.Done; ChangedScopes = $a.ChangedScopes }
+        return @{ Ok = $true; Step = 'done'; Reason = "updated to $($Target.Version)"; Rolled = @($rolled); Patched = @($patched); Image = $image; Prune = $pr; Resent = @($resent); SelfUpdate = $(if ($selfWhy) { $selfWhy } else { 'ok' }); ImageUpdateJob = $(if ($iuWhy) { $iuWhy } else { 'ok' }); ImageUpdateLeft = [bool]$iuLeft; Resumed = [bool]$resume.Done; ChangedScopes = $a.ChangedScopes }
     } catch {
         $msg = "$((("$($_.Exception.Message)") -split "`n")[0])"
         if ($step -eq 'apply' -and $rollAt) {
@@ -3108,8 +3119,9 @@ function Test-EpsSecurityReleaseMarker {
     <#
       PURE (reads one file). 2.1.38, framework SECURE-WEB-1 point 6c (owner 2026-11-14: "stop and update the moment each
       release passes ring 0"; Invardia 2026-11-15): the signed package's tools/eps-engine/security-release.json
-      { security: true, version } marks a SECURITY release - the update then STOPS the running work executions and rolls
-      at once (24x7, no owner click) instead of waiting for them. Bound to THIS release; anything else = the normal wait.
+      { security: true, version } marks a SECURITY release - the update then rolls at once (24x7, no owner click) instead of
+      waiting for running work; 2.1.150 RUN-ON-1: it stops nothing (running work finishes on its image), and only when its database
+      step only adds (else it waits between runs like every update). Bound to THIS release; anything else = the normal wait.
       @{ Security; Reason }.
     #>
     param([Parameter(Mandatory)][string]$Root, [Parameter(Mandatory)][string]$Version)
@@ -3118,30 +3130,11 @@ function Test-EpsSecurityReleaseMarker {
     $j = try { Get-Content -LiteralPath $p -Raw | ConvertFrom-Json } catch { $null }
     if (-not $j -or $j.security -isnot [bool] -or -not $j.security) { return @{ Security = $false; Reason = 'the security marker cannot be read' } }
     if ("$($j.version)" -ne $Version) { return @{ Security = $false; Reason = "the security marker names $($j.version), not this release ($Version)" } }
-    @{ Security = $true; Reason = "a SECURITY release ($Version): running work is stopped, no wait (SECURE-WEB-1 point 6c)" }
+    @{ Security = $true; Reason = "a SECURITY release ($Version): no wait, nothing stopped - running work finishes on its image (SECURE-WEB-1 point 6c, RUN-ON-1)" }
 }
 
-function Stop-EpsRunningWorkForSecurity {
-    <#
-      2.1.38: every RUNNING execution of the install's own work jobs (caj-eps-*, never the updater itself and never the
-      database setup job) is stopped - as the updater identity (Contributor on the resource group). A stopped run is
-      started again by its schedule / queue after the update. Never throws: @{ Stopped; Failed; Lines }.
-    #>
-    # UPLINK-SLOT-1 (2.1.48): the Invardia support link is kept too (it must report the new version at once)
-    param([Parameter(Mandatory)][string]$JobsPath, [Parameter(Mandatory)][string]$ApiVersion, [string[]]$Keep = @('caj-eps-updater', 'caj-eps-update', 'caj-eps-dbinit', 'caj-eps-uplink'))
-    $lines = [System.Collections.Generic.List[string]]::new(); $stopped = 0; $failed = 0
-    try {
-        $jobs = @(@(Get-EpsArmAll -Path $JobsPath -ApiVersion $ApiVersion) | ForEach-Object { "$($_.name)" } | Where-Object { $_ -like 'caj-eps-*' -and $Keep -notcontains $_ })   # every page (2.1.123)
-        foreach ($j in $jobs) {
-            $ex = @(@(Get-EpsArmAll -Path "$JobsPath/$j/executions" -ApiVersion $ApiVersion) | Where-Object { "$($_.properties.status)" -eq 'Running' })
-            foreach ($e in $ex) {
-                try { Stop-EpsStuckJobExecution -JobsPath $JobsPath -Job $j -Execution "$($e.name)" -ApiVersion $ApiVersion; $stopped++; $lines.Add("stopped $j execution $($e.name) (a security release does not wait)") }
-                catch { $failed++; $lines.Add("WARNING could not stop $j execution $($e.name): $((("$($_.Exception.Message)") -split "`n")[0])") }
-            }
-        }
-    } catch { $failed++; $lines.Add("WARNING the running work could not be listed: $((("$($_.Exception.Message)") -split "`n")[0]) - the update waits as usual") }
-    @{ Stopped = $stopped; Failed = $failed; Lines = @($lines) }
-}
+# ~~Stop-EpsRunningWorkForSecurity (2.1.38: a security release stopped every running work execution)~~ REMOVED 2.1.150 RUN-ON-1 (owner:
+# "running jobs will continue to run, as we rip and replace the image") - an update never cancels or restarts running work
 
 function Test-EpsExecutionRecent {
     # PURE. An execution's startTime (text / DateTime / empty) is within the last 7 days (the jobs' longest timeout); none = $true
@@ -4065,8 +4058,8 @@ function Invoke-EpsBuiltInAuthCheck {
         $ac = Invoke-EpsArm -Path "$appPath/authConfigs/current" -ApiVersion $script:EpsWeb.AuthApi -AllowNotFound
         if ((Get-EpsWebSigninMode -App $app -AuthConfig $ac) -eq 'front') { return @{ State = 'front'; Diff = @(); Leftovers = @(); Lines = @('sign-in standard: still the sign-in front - checked after the switch') } }
         $sec = @(@((Invoke-EpsArm -Method POST -Path "$appPath/listSecrets" -ApiVersion $script:EpsApi.aca -Body @{}).value) | ForEach-Object { "$($_.name)" })
-        $reg = @(Invoke-EpsGraph -Path "v1.0/applications?`$filter=tags/any(t:t eq 'eps-install-$($n.Suffix)')&`$select=id,appId,api,web,passwordCredentials,keyCredentials" -All)[0]
-        $fics = if ($reg) { @(Invoke-EpsGraph -Path "v1.0/applications/$($reg.id)/federatedIdentityCredentials" -All) } else { @() }
+        $reg = @(Invoke-EpsGraph -Path "applications?`$filter=tags/any(t:t eq 'eps-install-$($n.Suffix)')&`$select=id,appId,api,web,passwordCredentials,keyCredentials" -All)[0]
+        $fics = if ($reg) { @(Invoke-EpsGraph -Path "applications/$($reg.id)/federatedIdentityCredentials" -All) } else { @() }
         # framework SECURITY-BASELINE-1 point 2: the updater converges allowedAudiences on a v1 registration, read back
         $conv = if ($reg -and $ac) { Invoke-EpsWebAudienceConverge -AuthPath "$appPath/authConfigs/current" -AuthConfig $ac -ClientId "$($reg.appId)" -AccessTokenVersion $reg.api.requestedAccessTokenVersion } else { @{ State = 'none'; Line = '' } }
         if ($conv.State -eq 'converged') { $ac = Invoke-EpsArm -Path "$appPath/authConfigs/current" -ApiVersion $script:EpsWeb.AuthApi -AllowNotFound }
@@ -4155,7 +4148,8 @@ function Invoke-EpsImageStateRefresh {
         if (-not $StartUplink) {
             $StartUplink = {
                 $ul = try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT TOP (1) AcaJobName FROM eps.JobSchedule WHERE Job = N'Uplink'")" } catch { '' }
-                if ($ul -notmatch '^caj-eps-[a-z0-9-]{1,40}$') { $ul = 'caj-eps-uplink' }
+                # 2.1.150 (review minor): only the support link is ever started here, whatever the schedule row says
+                if ($ul -cne 'caj-eps-uplink') { $ul = 'caj-eps-uplink' }
                 $s = $global:EPS_TokenProvider; $global:EPS_TokenProvider = $tp
                 try { [void](Invoke-EpsArm -Method POST -Path "/subscriptions/$env:EPS_SUBSCRIPTION_ID/resourceGroups/$env:EPS_RESOURCE_GROUP/providers/Microsoft.App/jobs/$ul/start" -ApiVersion $script:EpsApi.acajob -Body @{} -WaitSeconds 60) }
                 finally { $global:EPS_TokenProvider = $s }

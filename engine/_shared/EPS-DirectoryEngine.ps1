@@ -22,22 +22,25 @@ function Get-EpsDirectoryGraphPath {
       PURE. A validated key (Test-EpsDirectoryKey) -> the ONE Graph v1.0 read that answers it, built here from fixed text;
       the key is the only value in it (single quotes doubled, then URL-escaped). $null for a key that is not valid.
     #>
-    param([Parameter(Mandatory)]$Key, [int]$Top = 25)
+    # -Tags (2.1.148): a user or device is read with what the tags need (on / off, synced from AD, the extension attributes) - the same
+    # read and the same right (User.Read.All, Device.Read.All)
+    param([Parameter(Mandatory)]$Key, [int]$Top = 25, [switch]$Tags)
     if (-not $Key -or -not $Key.Ok) { return $null }
     $e = [uri]::EscapeDataString(("$($Key.Key)").Replace("'", "''"))
     $sel = @{ user = 'id,displayName,userPrincipalName,mail'; group = 'id,displayName,mail'; device = 'id,deviceId,displayName,operatingSystem'; application = 'id,appId,displayName' }[$Key.Kind]
+    if ($Tags) { $sel += switch ("$($Key.Kind)") { 'user' { ',accountEnabled,onPremisesSyncEnabled,onPremisesExtensionAttributes' } 'device' { ',accountEnabled,extensionAttributes' } default { '' } } }
     switch ("$($Key.Kind)|$($Key.KeyType)") {
-        'user|id'          { return "v1.0/users/$e`?`$select=$sel" }
-        'user|upn'         { return "v1.0/users?`$filter=userPrincipalName eq '$e' or mail eq '$e'&`$select=$sel&`$top=$Top" }
-        'user|prefix'      { return "v1.0/users?`$filter=startswith(displayName,'$e') or startswith(userPrincipalName,'$e') or startswith(mail,'$e')&`$select=$sel&`$top=$Top" }
-        'group|id'         { return "v1.0/groups/$e`?`$select=$sel" }
-        'group|upn'        { return "v1.0/groups?`$filter=mail eq '$e'&`$select=$sel&`$top=$Top" }
-        'group|prefix'     { return "v1.0/groups?`$filter=startswith(displayName,'$e') or startswith(mail,'$e')&`$select=$sel&`$top=$Top" }
-        'device|id'        { return "v1.0/devices?`$filter=deviceId eq '$e'&`$select=$sel&`$top=$Top" }
-        'device|prefix'    { return "v1.0/devices?`$filter=startswith(displayName,'$e')&`$select=$sel&`$top=$Top" }
-        'application|id'   { return "v1.0/servicePrincipals?`$filter=appId eq '$e'&`$select=$sel&`$top=$Top" }
-        'application|prefix' { return "v1.0/servicePrincipals?`$filter=startswith(displayName,'$e')&`$select=$sel&`$top=$Top" }
-        'domain|prefix'    { return 'v1.0/organization?$select=verifiedDomains' }
+        'user|id'          { return "users/$e`?`$select=$sel" }
+        'user|upn'         { return "users?`$filter=userPrincipalName eq '$e' or mail eq '$e'&`$select=$sel&`$top=$Top" }
+        'user|prefix'      { return "users?`$filter=startswith(displayName,'$e') or startswith(userPrincipalName,'$e') or startswith(mail,'$e')&`$select=$sel&`$top=$Top" }
+        'group|id'         { return "groups/$e`?`$select=$sel" }
+        'group|upn'        { return "groups?`$filter=mail eq '$e'&`$select=$sel&`$top=$Top" }
+        'group|prefix'     { return "groups?`$filter=startswith(displayName,'$e') or startswith(mail,'$e')&`$select=$sel&`$top=$Top" }
+        'device|id'        { return "devices?`$filter=deviceId eq '$e'&`$select=$sel&`$top=$Top" }
+        'device|prefix'    { return "devices?`$filter=startswith(displayName,'$e')&`$select=$sel&`$top=$Top" }
+        'application|id'   { return "servicePrincipals?`$filter=appId eq '$e'&`$select=$sel&`$top=$Top" }
+        'application|prefix' { return "servicePrincipals?`$filter=startswith(displayName,'$e')&`$select=$sel&`$top=$Top" }
+        'domain|prefix'    { return 'organization?$select=verifiedDomains' }
     }
     $null
 }
@@ -66,6 +69,20 @@ function ConvertTo-EpsDirectoryRows {
             }
         }
     })
+}
+
+function ConvertTo-EpsDirectoryTagAnswer {
+    # PURE. 2.1.148. Graph's answer of a -Tags read -> the JSON the page shows: @( { id; name; upn; os; on; synced; x: { extensionAttributeN:
+    # value } } ), at most 10; empty attributes left out. '' for a kind without tags
+    param([Parameter(Mandatory)][string]$Kind, $Answer)
+    if ($Kind -notin 'user', 'device') { return '' }
+    $items = if ($null -eq $Answer) { @() } elseif ($Answer -is [System.Collections.IDictionary]) { if ($Answer.Contains('value')) { @($Answer.value) } else { @($Answer) } } elseif ($Answer.PSObject.Properties['value']) { @($Answer.value) } else { @($Answer) }
+    $out = @(foreach ($o in @($items | Where-Object { $_ -and $_.id } | Select-Object -First 10)) {
+        $e = if ($Kind -eq 'user') { $o.onPremisesExtensionAttributes } else { $o.extensionAttributes }
+        $x = [ordered]@{}; foreach ($i in 1..15) { $v = if ($e) { "$($e."extensionAttribute$i")" } else { '' }; if ($v) { $x["extensionAttribute$i"] = $v } }
+        [ordered]@{ id = "$($o.id)".ToLowerInvariant(); name = "$($o.displayName)"; upn = "$($o.userPrincipalName)"; os = "$($o.operatingSystem)"; on = ($o.accountEnabled -ne $false); synced = ($o.onPremisesSyncEnabled -eq $true); x = $x }
+    })
+    ConvertTo-Json -InputObject $out -Compress -Depth 4
 }
 
 function Save-EpsDirectoryObjects {
@@ -105,12 +122,24 @@ function Invoke-EpsDirectoryLookups {
         $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ n = $script:EpsDirectoryLookupBatch } -Query "SELECT TOP (@n) LookupId, Kind, KeyType, KeyText FROM eps.DirectoryLookup WHERE Status = 'Pending' ORDER BY LookupId")
     } catch { $out.Lines.Add("people store: the lookups could not be read ($($_.Exception.Message))"); return $out }
     foreach ($q in $rows) {
-        $st = 'Done'; $found = 0; $err = $null
+        $st = 'Done'; $found = 0; $err = $null; $tagJson = ''
         $key = Test-EpsDirectoryKey -Kind "$($q.Kind)" -Text "$($q.KeyText)"
         if (-not $key.Ok -or $key.KeyType -ne "$($q.KeyType)") { $st = 'Failed'; $err = "refused: $(if ($key.Error) { $key.Error } else { 'the key type does not match the key' })" }
         else {
-            try { $found = Save-EpsDirectoryObjects -ConnectionString $ConnectionString -Rows (Read-EpsDirectoryKey -Key $key) -Source 'lookup' }
+            try {
+                if ($key.Kind -in 'user', 'device') {
+                    # 2.1.148: ONE read gives the name list its rows and the page the tag values as they are in Entra now
+                    $path = Get-EpsDirectoryGraphPath -Key $key -Tags; if (-not $path) { throw "not a key the engine reads: $($key.Error)" }
+                    $ans = Invoke-EpsGraph -Path $path; $tagJson = ConvertTo-EpsDirectoryTagAnswer -Kind $key.Kind -Answer $ans
+                    $found = Save-EpsDirectoryObjects -ConnectionString $ConnectionString -Rows @(ConvertTo-EpsDirectoryRows -Kind $key.Kind -Answer $ans) -Source 'lookup'
+                } else { $found = Save-EpsDirectoryObjects -ConnectionString $ConnectionString -Rows (Read-EpsDirectoryKey -Key $key) -Source 'lookup' }
+            }
             catch { $st = 'Failed'; $err = "$($_.Exception.Message)"; if ($err.Length -gt 380) { $err = $err.Substring(0, 377) + '...' } }
+        }
+        # the tag values in a statement of their own, before the answer is marked: a database that does not have the column yet keeps answering
+        if ($st -eq 'Done' -and $tagJson) {
+            try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [long]$q.LookupId; a = $tagJson } -Query 'UPDATE eps.DirectoryLookup SET AnswerJson = @a WHERE LookupId = @id') }
+            catch { $out.Lines.Add("people store: the tag values of lookup $($q.LookupId) could not be stored ($($_.Exception.Message))") }
         }
         try {
             [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [long]$q.LookupId; s = $st; f = $found; e = $(if ($err) { $err } else { [DBNull]::Value }) } -Query 'UPDATE eps.DirectoryLookup SET Status = @s, AnsweredAtUtc = SYSUTCDATETIME(), Found = @f, Error = @e WHERE LookupId = @id')

@@ -62,7 +62,7 @@ function Get-EpsIdentityReportConfig {
 }
 
 function Get-EpsIdentityUserSelect {
-    # the user fields the report reads (Graph v1.0; signInActivity needs AuditLog.Read.All and Entra ID P1)
+    # the user fields the report reads (Graph beta - owner 2026-12-17; signInActivity needs AuditLog.Read.All and Entra ID P1)
     'id', 'givenName', 'surname', 'userPrincipalName', 'displayName', 'accountEnabled', 'mail', 'mobilePhone', 'department', 'companyName',
     'usageLocation', 'userType', 'assignedLicenses', 'assignedPlans', 'onPremisesDistinguishedName', 'onPremisesSyncEnabled',
     'onPremisesSecurityIdentifier', 'onPremisesExtensionAttributes', 'passwordPolicies', 'signInActivity', 'createdDateTime'
@@ -76,9 +76,9 @@ function Read-EpsIdentitySources {
     #>
     param([Parameter(Mandatory)][string]$TenantId, [hashtable]$AdUsers, [scriptblock]$Log = { param($l, $m) })
     & $Log 'Info' 'reading users (Graph)'
-    $users = @(Invoke-EpsGraph -Path "v1.0/users?`$select=$((Get-EpsIdentityUserSelect) -join ',')&`$top=$(Get-EpsGraphPageSize)" -All)
+    $users = @(Invoke-EpsGraph -Path "users?`$select=$((Get-EpsIdentityUserSelect) -join ',')&`$top=$(Get-EpsGraphPageSize)" -All)
     & $Log 'Info' "$($users.Count) user(s); reading the MFA registration details"
-    $reg = @(Invoke-EpsGraph -Path 'v1.0/reports/authenticationMethods/userRegistrationDetails?$top=999' -All)
+    $reg = @(Invoke-EpsGraph -Path 'reports/authenticationMethods/userRegistrationDetails?$top=999' -All)
     & $Log 'Info' "$($reg.Count) registration row(s); reading the Intune managed devices"
     # the Intune devices need DeviceManagementManagedDevices.Read.All: without it (403) the report runs without devices and
     # says so - the device counts, the smartphone views and the device gaps stay empty, nothing else is lost
@@ -86,7 +86,7 @@ function Read-EpsIdentitySources {
     # 2.1.127 build (3) review B: an UNLICENSED tenant's Intune read usually answers 400 "Request not applicable to target tenant" -
     # kept aside here and taken as absent ONLY when the licences below agree (Test-EpsSourceUnlicensed); otherwise thrown as before
     $intuneNotApplicable = $null
-    try { $devices = @(Invoke-EpsGraph -Path 'v1.0/deviceManagement/managedDevices?$top=999' -All) }
+    try { $devices = @(Invoke-EpsGraph -Path 'deviceManagement/managedDevices?$top=999' -All) }
     catch {
         if ("$_" -match '-> 400' -and "$_" -match '(?i)not applicable to target tenant') { $intuneNotApplicable = $_ }
         elseif ("$_" -notmatch '-> (401|403)') { throw }
@@ -100,7 +100,7 @@ function Read-EpsIdentitySources {
     # 2.1.127 build (2) review B (TRUST-1 v2 point 9): "absent by design" = the tenant has no Intune / Exchange Online service plan
     # (subscribedSkus, read once here - the same read the licence columns use below). Both rights ARE approved, so without this
     # an unlicensed source was always the missing-right path. A sku list that cannot be read = doubt = never absent.
-    $skuList = $null; try { $skuList = @(Invoke-EpsGraph -Path 'v1.0/subscribedSkus?$select=skuId,skuPartNumber,capabilityStatus,servicePlans' -All) } catch { $skuList = $null }
+    $skuList = $null; try { $skuList = @(Invoke-EpsGraph -Path 'subscribedSkus?$select=skuId,skuPartNumber,capabilityStatus,servicePlans' -All) } catch { $skuList = $null }
     $planNow = Get-EpsTenantServicePlanNames -Skus $skuList
     $intuneUnlicensed = [bool]($noIntune -and (Test-EpsSourceUnlicensed -Source intune -PlanNames $planNow))
     if ($intuneNotApplicable -and -not $intuneUnlicensed) { throw $intuneNotApplicable }   # (licensed, or the licences unread: as before)
@@ -143,7 +143,7 @@ function Read-EpsIdentitySources {
     # read, the same right (Organization.Read.All)
     $skus = @{}; $planNames = @{}
     # (2.1.127: the list read above for the licence facts; read again here only when that read failed - as before, a failure here fails the run)
-    foreach ($s in $(if ($null -ne $skuList) { $skuList } else { Invoke-EpsGraph -Path 'v1.0/subscribedSkus?$select=skuId,skuPartNumber,servicePlans' -All })) {
+    foreach ($s in $(if ($null -ne $skuList) { $skuList } else { Invoke-EpsGraph -Path 'subscribedSkus?$select=skuId,skuPartNumber,servicePlans' -All })) {
         $skus[[string]$s.skuId] = [string]$s.skuPartNumber
         foreach ($sp in @($s.servicePlans)) { if ($sp -and $sp.servicePlanId) { $planNames[[string]$sp.servicePlanId] = [string]$sp.servicePlanName } }
     }
@@ -223,9 +223,9 @@ function Get-EpsIdentityAdminMap {
     param([scriptblock]$Log = { param($l, $m) })
     $map = @{}; $note = $null
     try {
-        $names = @{}; foreach ($d in @(Invoke-EpsGraph -Path 'v1.0/roleManagement/directory/roleDefinitions?$select=id,displayName' -All)) { $names[[string]$d.id] = [string]$d.displayName }
-        $rows = @(Invoke-EpsGraph -Path 'v1.0/roleManagement/directory/roleAssignments?$select=principalId,roleDefinitionId' -All) +
-                @(Invoke-EpsGraph -Path 'v1.0/roleManagement/directory/roleEligibilitySchedules?$select=principalId,roleDefinitionId' -All)
+        $names = @{}; foreach ($d in @(Invoke-EpsGraph -Path 'roleManagement/directory/roleDefinitions?$select=id,displayName' -All)) { $names[[string]$d.id] = [string]$d.displayName }
+        $rows = @(Invoke-EpsGraph -Path 'roleManagement/directory/roleAssignments?$select=principalId,roleDefinitionId' -All) +
+                @(Invoke-EpsGraph -Path 'roleManagement/directory/roleEligibilitySchedules?$select=principalId,roleDefinitionId' -All)
         $add = { param($uid, $role) if (-not $map.ContainsKey($uid)) { $map[$uid] = [System.Collections.Generic.SortedSet[string]]::new() }; [void]$map[$uid].Add($role) }
         $groupMembers = @{}; $roleGroups = @{}; $unexpanded = [System.Collections.Generic.List[string]]::new()
         foreach ($r in $rows) {
@@ -235,7 +235,7 @@ function Get-EpsIdentityAdminMap {
             if (-not $groupMembers.ContainsKey($pid0)) {
                 # a 404 = the principal is not a group (a user or a service principal); ANY OTHER failure = a role group whose
                 # members are UNKNOWN (TRUST-1 point 3, 2.1.15): named in the note, never silently "nobody has the role"
-                $groupMembers[$pid0] = try { @(Invoke-EpsGraph -Path "v1.0/groups/$pid0/transitiveMembers/microsoft.graph.user?`$select=id" -All | ForEach-Object { [string]$_.id }) }
+                $groupMembers[$pid0] = try { @(Invoke-EpsGraph -Path "groups/$pid0/transitiveMembers/microsoft.graph.user?`$select=id" -All | ForEach-Object { [string]$_.id }) }
                                        catch { if ("$_" -notmatch '-> 404') { $unexpanded.Add("$pid0 ($role)") }; $null }
             }
             if ($null -ne $groupMembers[$pid0]) { if (-not $roleGroups[$pid0]) { $roleGroups[$pid0] = [System.Collections.Generic.List[string]]::new() }; $roleGroups[$pid0].Add($role); foreach ($u in $groupMembers[$pid0]) { & $add $u $role } } else { & $add $pid0 $role }
@@ -260,13 +260,13 @@ function Get-EpsIdentityAdminMap {
             while ($todo.Count) {
                 $g = $todo.Dequeue(); if (-not $asked.Add($g)) { continue }
                 foreach ($kind in 'eligibilitySchedules', 'assignmentSchedules') {
-                    foreach ($s in @(Invoke-EpsGraph -Path "v1.0/identityGovernance/privilegedAccess/group/$($kind)?`$filter=groupId eq '$g'&`$select=principalId,groupId,accessId" -All)) {
+                    foreach ($s in @(Invoke-EpsGraph -Path "identityGovernance/privilegedAccess/group/$($kind)?`$filter=groupId eq '$g'&`$select=principalId,groupId,accessId" -All)) {
                         $acc = "$($s.accessId)".ToLowerInvariant()
                         if ($acc -and $acc -notin 'member', 'owner') { continue }
                         $edges = if ($acc -eq 'owner') { $pimOwner } else { $pim }
                         $p = [string]$s.principalId; if (-not $edges[$p]) { $edges[$p] = [System.Collections.Generic.List[string]]::new() }; if (-not $edges[$p].Contains($g)) { $edges[$p].Add($g) }
                         # a principal that is a GROUP: its own PIM members reach this chain too - read it next
-                        if (-not $isGroup.ContainsKey($p)) { $isGroup[$p] = $(if ($groupMembers.ContainsKey($p)) { $null -ne $groupMembers[$p] } else { try { [void](Invoke-EpsGraph -Path "v1.0/groups/$($p)?`$select=id"); $true } catch { if ("$_" -match '-> 404') { $false } else { throw } } }) }
+                        if (-not $isGroup.ContainsKey($p)) { $isGroup[$p] = $(if ($groupMembers.ContainsKey($p)) { $null -ne $groupMembers[$p] } else { try { [void](Invoke-EpsGraph -Path "groups/$($p)?`$select=id"); $true } catch { if ("$_" -match '-> 404') { $false } else { throw } } }) }
                         if ($isGroup[$p]) { $todo.Enqueue($p) }
                     }
                 }
@@ -282,7 +282,7 @@ function Get-EpsIdentityAdminMap {
                 $foundOwner.ExceptWith($found)
                 if (-not $found.Count -and -not $foundOwner.Count) { continue }
                 # the principal may itself be a group: its members get the chain's roles too
-                $who = if ($groupMembers.ContainsKey($p) -and $null -ne $groupMembers[$p]) { $groupMembers[$p] } else { @(try { @(Invoke-EpsGraph -Path "v1.0/groups/$p/transitiveMembers/microsoft.graph.user?`$select=id" -All | ForEach-Object { [string]$_.id }) } catch { $p }) }
+                $who = if ($groupMembers.ContainsKey($p) -and $null -ne $groupMembers[$p]) { $groupMembers[$p] } else { @(try { @(Invoke-EpsGraph -Path "groups/$p/transitiveMembers/microsoft.graph.user?`$select=id" -All | ForEach-Object { [string]$_.id }) } catch { $p }) }
                 foreach ($u in $who) { foreach ($x in $found) { & $add $u "$x (eligible through PIM for Groups)" }; foreach ($x in $foundOwner) { & $add $u "$x (as owner of a group through PIM for Groups)" }; $viaPim++ }
             }
             $pimNote = "PIM for Groups read ($viaPim principal(s) reach a role through it)"
@@ -447,7 +447,7 @@ function ConvertTo-EpsIdentityRows {
         # anyone who can reach a directory role (Get-EpsIdentityAdminMap, read once per run, cached per principal)
         $row.IsAdmin = [bool]($a.isAdmin -eq $true -or ($Sources.Admins -and $Sources.Admins.ContainsKey([string]$u.id)))
         $row.MailType = $(if ($Sources.Recipients) { $Sources.Recipients[[string]$u.id] })
-        $row.DefaultMfaMethod = $(if ($a.defaultMfaMethod) { $a.defaultMfaMethod } else { $a.userPreferredMethodForSecondaryAuthentication })   # v1.0 has no defaultMfaMethod (IDREPORT-VALIDATE)
+        $row.DefaultMfaMethod = $(if ($a.defaultMfaMethod) { $a.defaultMfaMethod } else { $a.userPreferredMethodForSecondaryAuthentication })   # beta has defaultMfaMethod (v1.0 had not); the fallback stays (IDREPORT-VALIDATE)
         $row.MethodsRegistered = $(if ($a) { @($a.methodsRegistered) -join ',' })
         foreach ($f in 'isMfaCapable', 'isMfaRegistered', 'isPasswordlessCapable', 'isSsprCapable', 'isSsprEnabled', 'isSsprRegistered', 'isSystemPreferredAuthenticationMethodEnabled') { $row[$f.Substring(0, 1).ToUpperInvariant() + $f.Substring(1)] = $a.$f }
         $row.AuthMethodsLastUpdatedDateTime = $(if ($x = ConvertFrom-EpsGraphDate $a.lastUpdatedDateTime) { $x })
@@ -505,7 +505,7 @@ function Get-EpsIdentityViewHelpers {
     $quiet = { param($r, $days, $C) $d = $C.Now.AddDays(-$days); foreach ($x in $r.AD_LastSignInDateTime, $r.Cloud_LastSignInDateTime, $r.Cloud_LastNonInteractiveSignInDateTime) { if ($x -and $x -ge $d) { return $false } }; $true }   # IDREPORT-VALIDATE: non-interactive sign-ins count too (tom@ was listed with one 2026-10-09)
     $mfaUser = { param($r) "$($r.UserAuthMethodType)" -like '*MFA' -and "$($r.UserAuthMethodType)" -notlike '*Guest*' }
     $strong = { param($r) $r.MethodsRegistered -match 'microsoftAuthenticatorPush' -or $r.MethodsRegistered -match 'windowsHello' }
-    $noMfaCandidate = { param($r) $x = "$($r.UserAuthMethodType)"; $r.AccountEnabled -and $x -notlike '*Guest*' -and $x -notlike '*_FIDO' -and $x -notlike '*_Pwd' -and $x -notlike '*_WHfB' -and $r.IsMfaRegistered -eq $false }   # IDREPORT-VALIDATE: was DefaultMfaMethod -like '*none*', a field Graph v1.0 never returns - the view could never fire. A user with NO registration row is unknown, never 'no MFA' (as SI)
+    $noMfaCandidate = { param($r) $x = "$($r.UserAuthMethodType)"; $r.AccountEnabled -and $x -notlike '*Guest*' -and $x -notlike '*_FIDO' -and $x -notlike '*_Pwd' -and $x -notlike '*_WHfB' -and $r.IsMfaRegistered -eq $false }   # IDREPORT-VALIDATE: was DefaultMfaMethod -like '*none*', a field Graph v1.0 never returned - the view could never fire. A user with NO registration row is unknown, never 'no MFA' (as SI)
     @{ act = $act; adSynced = $adSynced; isGuest = $isGuest; isMailboxOnly = $isMailboxOnly; quiet = $quiet; mfaUser = $mfaUser; strong = $strong; noMfaCandidate = $noMfaCandidate }
 }
 function Get-EpsIdentityViewCatalog {
@@ -1443,7 +1443,8 @@ function Invoke-EpsIdentityReportJob {
     if ($adDetail.Unread) { & $Log 'Warning' "the hybrid worker's AD read state could not be read ($($adDetail.Unread))" }
     $ad = Read-EpsAdUserSnapshotForReport -ConnectionString $ConnectionString -NowUtc $NowUtc
     if ($null -ne $ad) { $adFault = '' }   # a fresh AD read is there: nothing is held, whatever a later try said
-    & $Log 'Info' $(if ($null -eq $ad) { 'no fresh AD snapshot yet (the hybrid worker reads AD on its next cycle) - the AD values are held from the last report that read AD (empty when none did)' } else { "AD snapshot: $($ad.Count) user(s)" })
+    $hasWorker = if (Get-Command Test-EpsWorkerSetUp -ErrorAction SilentlyContinue) { Test-EpsWorkerSetUp -ConnectionString $ConnectionString } else { $true }   # 2.1.147: without a hybrid worker the log says nothing about AD
+    if ($null -ne $ad -or $hasWorker) { & $Log 'Info' $(if ($null -eq $ad) { 'no fresh AD snapshot yet (the hybrid worker reads AD on its next cycle) - the AD values are held from the last report that read AD (empty when none did)' } else { "AD snapshot: $($ad.Count) user(s)" }) }
     $src = if ($Sources) { $Sources.AdUsers = $ad; $Sources } else { Read-EpsIdentitySources -TenantId $TenantId -AdUsers $ad -Log $Log }   # -Sources: a test's data
     # 2.1.106 TRUST-1 point 7 ("holding is per workload / surface: hold only what that unread workload feeds ... keep the readable
     # surfaces' rows, the missing ones flagged with their last good date"): a failed Exchange read (eps-src-0104) holds ONLY the
@@ -1522,7 +1523,7 @@ function Invoke-EpsIdentityReportJob {
             if (Register-EpsIdentityStalePart -ConnectionString $ConnectionString -Part $p -SinceUtc $since -Log $Log) { $staleParts.Add($script:EpsIdentityParts[$p].Source) }
         }
     }
-    foreach ($n in $rep.Notes) { & $Log 'Warn' $n }
+    foreach ($n in $rep.Notes) { if (-not $hasWorker -and "$n" -like 'no AD snapshot (no hybrid worker*') { continue }; & $Log 'Warn' $n }
     Add-EpsIdentitySignInMethods -ConnectionString $ConnectionString -Report $rep -Registration @($src.Registration) -Log $Log
     $views = Get-EpsIdentityViews -Report $rep -Config $cfg -NowUtc $NowUtc
     $pivots = foreach ($p in Get-EpsIdentityPivotCatalog) {

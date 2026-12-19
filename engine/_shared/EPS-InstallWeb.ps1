@@ -173,7 +173,7 @@ END
 function Find-EpsWebAppRegistration {
     # the install's registration, found by its tag (a re-run finds the one it made; a display name is not unique)
     param([Parameter(Mandatory)][string]$Tag)
-    @(Invoke-EpsGraph -Path "v1.0/applications?`$filter=tags/any(t:t eq '$Tag')&`$select=id,appId,displayName,identifierUris,api,web,requiredResourceAccess,passwordCredentials,keyCredentials,appRoles,optionalClaims" -All)[0]
+    @(Invoke-EpsGraph -Path "applications?`$filter=tags/any(t:t eq '$Tag')&`$select=id,appId,displayName,identifierUris,api,web,requiredResourceAccess,passwordCredentials,keyCredentials,appRoles,optionalClaims" -All)[0]
 }
 
 function Wait-EpsGraphDisplayName {
@@ -228,70 +228,70 @@ function Invoke-EpsWebRegistrationStep {
     # the display name (framework decision, Invardia 2026-11-04): the product name only - plus " (<handle>)" only when
     # several installs share one tenant (another EPS install's registration carries another eps-install-<suffix> tag);
     # the handle is the resource group. Checked every run, so a second install renames neither itself nor the first.
-    $others = @(try { Invoke-EpsGraph -Path "v1.0/applications?`$filter=tags/any(t:startswith(t,'eps-install-'))&`$select=id,tags" -All } catch { @() }) |
+    $others = @(try { Invoke-EpsGraph -Path "applications?`$filter=tags/any(t:startswith(t,'eps-install-'))&`$select=id,tags" -All } catch { @() }) |
         Where-Object { @($_.tags) -notcontains $tag -and @($_.tags | Where-Object { "$_" -like 'eps-install-*' }).Count }
     if ($others.Count -and $n.WebAppRegistration -notmatch '\)$') { $n.WebAppRegistration = "$($n.WebAppRegistration) ($($n.ResourceGroup))" }
     $app = Find-EpsWebAppRegistration -Tag $tag
-    if (-not $app) { $app = Invoke-EpsGraph -Method POST -Path 'v1.0/applications' -Body (New-EpsWebAppRegistrationBody -DisplayName $n.WebAppRegistration -Tag $tag) }
+    if (-not $app) { $app = Invoke-EpsGraph -Method POST -Path 'applications' -Body (New-EpsWebAppRegistrationBody -DisplayName $n.WebAppRegistration -Tag $tag) }
     if (@($app.passwordCredentials).Count -or @($app.keyCredentials).Count) { throw "the registration '$($app.displayName)' carries a secret or a certificate - the sign-in front never uses one, and this install never adds one, so the install stops here and changes nothing (whoever added it decides what happens to it)" }
     # the standard name (framework §12.11c, owner 2026-11-04): an older install's "EntraPolicySuite (<rg>)" is renamed in
     # place - same object, same app id, found by its tag - and read back
     if ("$($app.displayName)" -cne $n.WebAppRegistration) {
         $was = "$($app.displayName)"
         Invoke-EpsOwnedRegistrationWrite -What "the registration's name '$($n.WebAppRegistration)'" -Do {
-            Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/applications/$($app.id)" -Body @{ displayName = $n.WebAppRegistration }) }
-            $rb = Wait-EpsGraphDisplayName -Path "v1.0/applications/$($app.id)" -Want $n.WebAppRegistration
+            Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method PATCH -Path "applications/$($app.id)" -Body @{ displayName = $n.WebAppRegistration }) }
+            $rb = Wait-EpsGraphDisplayName -Path "applications/$($app.id)" -Want $n.WebAppRegistration
             $app.displayName = $rb.displayName
             if (-not $Ctx.Renamed) { $Ctx.Renamed = [System.Collections.Generic.List[string]]::new() }
             $Ctx.Renamed.Add("app registration '$was' -> '$($n.WebAppRegistration)'")
         }
     }
     $uri = "api://$($app.appId)"
-    if (@($app.identifierUris) -notcontains $uri) { Invoke-EpsOwnedRegistrationWrite -What "the registration's address $uri" -Do { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/applications/$($app.id)" -Body @{ identifierUris = @($uri) }) } } }
+    if (@($app.identifierUris) -notcontains $uri) { Invoke-EpsOwnedRegistrationWrite -What "the registration's address $uri" -Do { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method PATCH -Path "applications/$($app.id)" -Body @{ identifierUris = @($uri) }) } } }
     # 2.0.90: the Azure CLI pre-authorised for the app's own scope (a person's own token for the API / MCP) - merged, kept;
     # a scope just created can refuse a pre-authorisation for a while (Graph replication): a few tries, then a warning -
     # never a stop (the sign-in does not need it; the next run of the install adds it)
     try {
-        $preAuth = Get-EpsWebPreAuthPatch -Api (Invoke-EpsGraph -Path "v1.0/applications/$($app.id)?`$select=id,api").api
+        $preAuth = Get-EpsWebPreAuthPatch -Api (Invoke-EpsGraph -Path "applications/$($app.id)?`$select=id,api").api
         foreach ($wait in 0, 10, 20, 40) {
             if (-not $preAuth) { break }
             if ($wait) { Start-Sleep -Seconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { $wait }) }
-            try { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/applications/$($app.id)" -Body $preAuth); $preAuth = $null } catch { if ($wait -eq 40) { throw } }
+            try { [void](Invoke-EpsGraph -Method PATCH -Path "applications/$($app.id)" -Body $preAuth); $preAuth = $null } catch { if ($wait -eq 40) { throw } }
         }
     } catch { Write-Warning "the Azure CLI could not be pre-authorised for $($script:EpsWeb.Scope) yet ($((("$($_.Exception.Message)") -split "`n")[0])) - the API / MCP token then asks for consent once; the next run of the install adds it" }
     # §12.30 / §12.31 layer 1: the app role for applications, the idtyp claim, v2 tokens (merged - nothing there is lost);
     # who is ASSIGNED the role is a person's step (Set-EpsApiAuth.ps1), never this run's
     # CLOSED (§12.35): nothing is added while the API for applications is off
-    $apiAuth = if ($script:EpsAppApiOpen -eq $true) { Get-EpsWebApiAuthPatch -App (Invoke-EpsGraph -Path "v1.0/applications/$($app.id)?`$select=id,api,appRoles,optionalClaims") } else { @{ Patch = $null; Missing = @() } }
-    if ($apiAuth.Patch) { Invoke-EpsOwnedRegistrationWrite -What "the registration's API for applications ($($apiAuth.Missing -join ', '))" -Do { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/applications/$($app.id)" -Body $apiAuth.Patch) } } }
+    $apiAuth = if ($script:EpsAppApiOpen -eq $true) { Get-EpsWebApiAuthPatch -App (Invoke-EpsGraph -Path "applications/$($app.id)?`$select=id,api,appRoles,optionalClaims") } else { @{ Patch = $null; Missing = @() } }
+    if ($apiAuth.Patch) { Invoke-EpsOwnedRegistrationWrite -What "the registration's API for applications ($($apiAuth.Missing -join ', '))" -Do { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method PATCH -Path "applications/$($app.id)" -Body $apiAuth.Patch) } } }
     # a service principal just made may not be readable yet, and an answer without its id is no service principal
     # (live, internal 2026-10-30: the consent query then went out with an empty id) - "not visible yet", retried
-    $sp = Invoke-EpsWithRetry { $x = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($app.appId)'&`$select=id,appRoleAssignmentRequired,displayName" -All)[0]; if (-not $x) { $x = Invoke-EpsGraph -Method POST -Path 'v1.0/servicePrincipals' -Body @{ appId = $app.appId; appRoleAssignmentRequired = $true; tags = @('WindowsAzureActiveDirectoryIntegratedApp') } }
+    $sp = Invoke-EpsWithRetry { $x = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$($app.appId)'&`$select=id,appRoleAssignmentRequired,displayName" -All)[0]; if (-not $x) { $x = Invoke-EpsGraph -Method POST -Path 'servicePrincipals' -Body @{ appId = $app.appId; appRoleAssignmentRequired = $true; tags = @('WindowsAzureActiveDirectoryIntegratedApp') } }
         if (-not "$($x.id)") { throw "the service principal of $($app.appId) does not exist yet (not found)" }; $x }
-    if (-not $sp.appRoleAssignmentRequired) { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/servicePrincipals/$($sp.id)" -Body @{ appRoleAssignmentRequired = $true }) }
+    if (-not $sp.appRoleAssignmentRequired) { [void](Invoke-EpsGraph -Method PATCH -Path "servicePrincipals/$($sp.id)" -Body @{ appRoleAssignmentRequired = $true }) }
     # the enterprise application keeps the name it was made with: renamed with the registration, read back
     if ($sp.PSObject.Properties['displayName'] -and "$($sp.displayName)" -cne $n.WebAppRegistration) {
-        Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/servicePrincipals/$($sp.id)" -Body @{ displayName = $n.WebAppRegistration }) }
-        [void](Wait-EpsGraphDisplayName -Path "v1.0/servicePrincipals/$($sp.id)" -Want $n.WebAppRegistration)
+        Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method PATCH -Path "servicePrincipals/$($sp.id)" -Body @{ displayName = $n.WebAppRegistration }) }
+        [void](Wait-EpsGraphDisplayName -Path "servicePrincipals/$($sp.id)" -Want $n.WebAppRegistration)
         if (-not $Ctx.Renamed) { $Ctx.Renamed = [System.Collections.Generic.List[string]]::new() }
         $Ctx.Renamed.Add("enterprise application '$($sp.displayName)' -> '$($n.WebAppRegistration)'")
     }
-    $graphSp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($script:EpsWeb.GraphAppId)'&`$select=id" -All)[0]
+    $graphSp = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$($script:EpsWeb.GraphAppId)'&`$select=id" -All)[0]
     foreach ($g in @(@{ Resource = $graphSp.id; Scope = 'openid profile offline_access User.Read' }, @{ Resource = $sp.id; Scope = $script:EpsWeb.Scope })) {
         # GRAPH-CONSENT-RETRY (the NET-1 re-run 2026-11-03): right after the service principal is made, this query can 404 ("Resource '' does
         # not exist ...") until Graph replicates it - the same bounded retry as the lookup above
-        $have = Invoke-EpsWithRetry { @(Invoke-EpsGraph -Path "v1.0/oauth2PermissionGrants?`$filter=clientId eq '$($sp.id)' and resourceId eq '$($g.Resource)'" -All | Where-Object { $_.consentType -eq 'AllPrincipals' })[0] }
+        $have = Invoke-EpsWithRetry { @(Invoke-EpsGraph -Path "oauth2PermissionGrants?`$filter=clientId eq '$($sp.id)' and resourceId eq '$($g.Resource)'" -All | Where-Object { $_.consentType -eq 'AllPrincipals' })[0] }
         $missing = @($g.Scope -split ' ' | Where-Object { " $($have.scope) " -notmatch " $([regex]::Escape($_)) " })
-        if (-not $have) { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method POST -Path 'v1.0/oauth2PermissionGrants' -Body @{ clientId = $sp.id; consentType = 'AllPrincipals'; resourceId = $g.Resource; scope = $g.Scope }) } }
-        elseif ($missing) { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/oauth2PermissionGrants/$($have.id)" -Body @{ scope = ("$($have.scope) $($missing -join ' ')").Trim() }) }
+        if (-not $have) { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method POST -Path 'oauth2PermissionGrants' -Body @{ clientId = $sp.id; consentType = 'AllPrincipals'; resourceId = $g.Resource; scope = $g.Scope }) } }
+        elseif ($missing) { [void](Invoke-EpsGraph -Method PATCH -Path "oauth2PermissionGrants/$($have.id)" -Body @{ scope = ("$($have.scope) $($missing -join ' ')").Trim() }) }
     }
     $fic = Get-EpsFicSpec -TenantId $Ctx.TenantId -PrincipalId $Ctx.Identities.WebIdentity.PrincipalId
-    $fics = @(Invoke-EpsGraph -Path "v1.0/applications/$($app.id)/federatedIdentityCredentials" -All)
-    if (-not @($fics | Where-Object { $_.issuer -eq $fic.issuer -and $_.subject -eq $fic.subject }).Count) { Invoke-EpsOwnedRegistrationWrite -What 'the web identity''s federated credential' -Do { [void](Invoke-EpsGraph -Method POST -Path "v1.0/applications/$($app.id)/federatedIdentityCredentials" -Body $fic) } }
+    $fics = @(Invoke-EpsGraph -Path "applications/$($app.id)/federatedIdentityCredentials" -All)
+    if (-not @($fics | Where-Object { $_.issuer -eq $fic.issuer -and $_.subject -eq $fic.subject }).Count) { Invoke-EpsOwnedRegistrationWrite -What 'the web identity''s federated credential' -Do { [void](Invoke-EpsGraph -Method POST -Path "applications/$($app.id)/federatedIdentityCredentials" -Body $fic) } }
     # who gets in: assignment required + the installing person (a SuperAdmin adds others: Entra assignment + the Access page)
     if ("$($Ctx.Person.PrincipalType)" -in '', 'User' -and $Ctx.Person.ObjectId) {
-        $as = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$($sp.id)/appRoleAssignedTo" -All | Where-Object { $_.principalId -eq $Ctx.Person.ObjectId })
-        if (-not $as.Count) { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method POST -Path "v1.0/servicePrincipals/$($sp.id)/appRoleAssignedTo" -Body @{ principalId = $Ctx.Person.ObjectId; resourceId = $sp.id; appRoleId = $script:EpsWeb.DefaultAccess }) } }
+        $as = @(Invoke-EpsGraph -Path "servicePrincipals/$($sp.id)/appRoleAssignedTo" -All | Where-Object { $_.principalId -eq $Ctx.Person.ObjectId })
+        if (-not $as.Count) { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method POST -Path "servicePrincipals/$($sp.id)/appRoleAssignedTo" -Body @{ principalId = $Ctx.Person.ObjectId; resourceId = $sp.id; appRoleId = $script:EpsWeb.DefaultAccess }) } }
     }
     $Ctx.Web = @{ ClientId = [string]$app.appId; AppObjectId = [string]$app.id; SpId = [string]$sp.id }
 }
@@ -325,12 +325,12 @@ function Invoke-EpsRegistrationOwnerHandoff {
     # the calling APP: 'ServicePrincipal', or 'Application' as the setup run names it for the SQL admin (live, internal
     # 2026-11-07 on 2.0.94: 'Application' was not recognised and the Support app stayed owner)
     $caller = if ("$($Ctx.Person.PrincipalType)" -in 'ServicePrincipal', 'Application') { "$($Ctx.Person.ObjectId)" } else { '' }
-    foreach ($t in @(@{ What = 'app registration'; Path = "v1.0/applications/$($Ctx.Web.AppObjectId)" }, @{ What = 'enterprise application'; Path = "v1.0/servicePrincipals/$($Ctx.Web.SpId)" })) {
+    foreach ($t in @(@{ What = 'app registration'; Path = "applications/$($Ctx.Web.AppObjectId)" }, @{ What = 'enterprise application'; Path = "servicePrincipals/$($Ctx.Web.SpId)" })) {
         if ($t.Path -match '/$') { continue }
         try {
             $read = { @(Invoke-EpsGraph -Path "$($t.Path)/owners?`$select=id" -All | ForEach-Object { "$($_.id)".ToLowerInvariant() }) }
             $p = Get-EpsRegistrationOwnerPlan -Owners (& $read) -UpdaterId $upd -CallerId $caller
-            if ($p.Add) { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method POST -Path "$($t.Path)/owners/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$upd" }) } }
+            if ($p.Add) { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method POST -Path "$($t.Path)/owners/`$ref" -Body @{ '@odata.id' = (Get-EpsGraphUri -Path "directoryObjects/$upd") }) } }
             # Graph replicas: an owner just added can read back a while later (live, internal 2026-11-07: the enterprise
             # application's add read back only after the run) - a few waits before it counts as not done
             $now = & $read
@@ -370,6 +370,128 @@ function Get-EpsVaultPlanText {
     $(if ($p.Own -or -not $f.Vault) { '' } else { ". It $($script:EpsOwnStopText): $($p.Why) - setup stops, nothing is written to it (a typed name is no proof for a vault, rule 11)" }) + $(if ($r.Count) { ". $($r.Count) network rule(s) that Entra Policy Suite did not set are kept: $($r -join ', ')" } else { '' })
 }
 
+# ---- a Key Vault an EPS setup made before its record existed (2.1.148; framework DELIVERY-CONTRACT-1 rule 11, Invardia's ruling
+# 2026-12-17). Setup writes what it MADE into its state file since 2.1.139; an install that stopped before its first job and was made
+# by an older setup therefore has a vault nothing can prove. It counts as the install's own only when ALL six points hold, read live;
+# one that is missing or cannot be read = the stop as before, nothing written. And never by itself: a person names the vault.
+# The only names the setup scripts of 2.0.0 - 2.1.138 gave anything in the vault (read from every version's code): the secret
+# uplink-key (the install key), the secret customer-trust-ca (Set-EpsCustomerTrustCa) and the key signin-front (the old sign-in front,
+# until 2.1.34). No version made a certificate. The license item is written by the update JOB, so an install without jobs has none.
+$script:EpsOldVaultNames = @{ secrets = @('uplink-key', 'customer-trust-ca'); keys = @('signin-front') }
+$script:EpsOldVaultPurposes = @('signin-front', 'support-link')   # the mark's second tag, as those versions wrote it
+$script:EpsActivityLogApi = '2015-04-01'
+
+function Get-EpsVaultCreator {
+    <# READ-ONLY: who made the vault, as Azure says it: the resource's systemData, else the create entry of the activity log (Azure keeps
+       90 days). @{ By; Source; Silent } - Silent: Azure answered, but can no longer say it. THROWS when a read is refused. #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)]$Vault, [Parameter(Mandatory)][string]$Id, [datetime]$NowUtc = [datetime]::UtcNow)
+    $by = "$($Vault.systemData.createdBy)".Trim()
+    if ($by) { return @{ By = $by; Source = 'the vault''s own creation data'; Silent = $false } }
+    $f = { param($d) $d.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    $flt = "eventTimestamp ge '$(& $f $NowUtc.AddDays(-89))' and eventTimestamp le '$(& $f $NowUtc)' and resourceUri eq '$Id'"
+    $ev = @(Get-EpsArmList -Path "/subscriptions/$($Ctx.SubscriptionId)/providers/Microsoft.Insights/eventtypes/management/values?`$filter=$([uri]::EscapeDataString($flt))" -ApiVersion $script:EpsActivityLogApi)
+    $mk = @($ev | Where-Object { "$($_.resourceId)".TrimEnd('/') -eq $Id -and "$($_.operationName.value)" -eq 'Microsoft.KeyVault/vaults/write' -and "$($_.status.value)" -eq 'Succeeded' -and "$($_.subStatus.value)" -eq 'Created' -and "$($_.caller)".Trim() })
+    # more than one name for the creation = Azure does not say WHO: each must match, so all are given back
+    if ($mk.Count) { return @{ By = (@($mk | ForEach-Object { "$($_.caller)".Trim() } | Select-Object -Unique) -join ', '); Source = 'the activity log'; Silent = $false } }
+    @{ By = ''; Source = ''; Silent = $true }
+}
+
+function Get-EpsOldVaultProof {
+    <# READ-ONLY, never throws: the six points for the install's Key Vault -> @{ Vault; Ok; Points = @(@{ N; Ok; Text }) }. Point 0 = the
+       case itself: the install has no jobs. -Ticket: the number of the written confirmation Invardia accepted - it counts only where
+       Azure can no longer say who made the vault; setup cannot check it with Invardia, it writes it into the setup log. #>
+    param([Parameter(Mandatory)]$Ctx, [string]$Ticket = "$($Ctx.VaultConfirmationTicket)", [datetime]$NowUtc = [datetime]::UtcNow)
+    $n = $Ctx.Names; $rg = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)"; $id = "$rg/providers/Microsoft.KeyVault/vaults/$($n.KeyVault)"
+    $pts = [System.Collections.Generic.List[object]]::new()
+    $add = { param($no, $ok, $t) $pts.Add([pscustomobject]@{ N = $no; Ok = [bool]$ok; Text = "$t" }) }
+    $one = { param($e) (("$($e.Exception.Message)") -split "`n")[0] }
+    $done = { @{ Vault = "$($n.KeyVault)"; Ok = ($pts.Count -eq 7 -and -not @($pts | Where-Object { -not $_.Ok }).Count); Points = @($pts) } }
+    $v = $null
+    try { $v = Invoke-EpsArm -Path $id -ApiVersion $script:EpsWeb.KvApi -AllowNotFound } catch { & $add 1 $false "the Key Vault could not be read ($(& $one $_))"; return (& $done) }
+    if (-not $v) { & $add 1 $false "there is no Key Vault $($n.KeyVault) in the resource group $($n.ResourceGroup). A deleted one is never taken this way"; return (& $done) }
+    # the case: an install without jobs (an install with jobs is proven by them, or it stays a stop)
+    try {
+        $jobs = @(Get-EpsArmList -Path "$rg/providers/Microsoft.App/jobs" -ApiVersion $script:EpsApi.acajob | Where-Object { (Get-EpsResourceTag $_ 'product') -eq $script:EpsOwnProduct })
+        if ($jobs.Count) { & $add 0 $false "this install has jobs ($(@($jobs | ForEach-Object { "$($_.name)" }) -join ', ')): this check is only for an install that stopped before its first job" }
+        else { & $add 0 $true 'this install has no jobs yet' }
+    } catch { & $add 0 $false "the install's jobs could not be read ($(& $one $_))" }
+    # 1. the calculated id
+    $same = "$($v.id)".Trim().TrimEnd('/') -eq $id
+    & $add 1 $same $(if ($same) { "its name is the one this install calculates, in the install's own resource group $($n.ResourceGroup)" } else { "it is not the Key Vault this install calculates (it reads '$($v.id)')" })
+    # 2. the mark. The install's suffix is in the mark since 2.1.139; an older mark is product + purpose, and the suffix is then only in
+    #    the calculated name (point 1) - said in the text, so the person and the log see which of the two it was
+    $prod = Get-EpsResourceTag $v 'product'; $key = Get-EpsResourceTag $v $script:EpsOwnInstallTag; $pur = Get-EpsResourceTag $v 'purpose'
+    if ($prod -ne $script:EpsOwnProduct) { & $add 2 $false 'it does not carry Entra Policy Suite''s mark' }
+    elseif ($key) { & $add 2 ($key -ceq "$($n.Suffix)") $(if ($key -ceq "$($n.Suffix)") { "it carries Entra Policy Suite's mark for this install ($key)" } else { "its mark names another Entra Policy Suite install ($key)" }) }
+    elseif ($pur -cin $script:EpsOldVaultPurposes -and "$($n.Suffix)" -and "$($v.name)".EndsWith("-$($n.Suffix)", [StringComparison]::OrdinalIgnoreCase)) { & $add 2 $true "it carries the mark of a setup before 2.1.139 (product and purpose '$pur'). Those versions did not write the install into the mark; this install's suffix $($n.Suffix) is in the vault's name" }
+    else { & $add 2 $false 'it carries only a part of Entra Policy Suite''s mark' }
+    # 3. an approved private endpoint of ours. A public install has none, and nothing else in Azure ties the vault to the install: a stop
+    try {
+        $hit = ''; $seen = 0
+        foreach ($c in @($v.properties.privateEndpointConnections | Where-Object { $_ })) {
+            $pid0 = "$($c.properties.privateEndpoint.id)".Trim().TrimEnd('/'); if (-not $pid0) { continue }; $seen++
+            if ("$($c.properties.privateLinkServiceConnectionState.status)" -ne 'Approved' -or -not $pid0.StartsWith("$rg/providers/Microsoft.Network/privateEndpoints/", [StringComparison]::OrdinalIgnoreCase)) { continue }
+            $pe = Invoke-EpsArm -Path $pid0 -ApiVersion $script:EpsNetApi.net -AllowNotFound
+            $to = @(@($pe.properties.privateLinkServiceConnections) | Where-Object { $_ -and "$($_.properties.privateLinkServiceId)".TrimEnd('/') -eq $id -and "$($_.properties.privateLinkServiceConnectionState.status)" -eq 'Approved' })
+            if ($pe -and $to.Count -and (Get-EpsResourceTag $pe 'product') -eq $script:EpsOwnProduct) { $hit = ($pid0 -split '/')[-1]; break }
+        }
+        & $add 3 ([bool]$hit) $(if ($hit) { "its private endpoint $hit is approved, in the same resource group, and carries Entra Policy Suite's mark" } elseif ($seen) { 'none of its private endpoints is approved, in this resource group and marked as Entra Policy Suite''s' } else { 'it has no private endpoint. Only a private install can be proven this way' })
+    } catch { & $add 3 $false "its private endpoint could not be read ($(& $one $_))" }
+    # 4. who made it: the identity that runs setup now, or the tenant's Invardia Support app (an earlier run through support)
+    try {
+        $cr = Get-EpsVaultCreator -Ctx $Ctx -Vault $v -Id $id -NowUtc $NowUtc
+        if ($cr.Silent) {
+            $okT = $Ticket -cmatch '^SUP-\d{4}-\d{3,6}$'
+            & $add 4 $okT $(if ($okT) { "Azure can no longer say who made it. The written confirmation Invardia accepted: ticket $Ticket (written to the setup log)" } else { 'Azure can no longer say who made it. Ask Invardia support: a written confirmation from your contact on record, accepted by Invardia, has a ticket number for -VaultConfirmationTicket' })
+        } else {
+            $me = @("$($Ctx.Person.Upn)", "$($Ctx.Person.ObjectId)", "$($Ctx.Person.Sid)" | Where-Object { "$_".Trim() })
+            $sup = @(if (-not (Test-EpsSignedInApp $Ctx.Person)) { foreach ($s in @(Get-EpsSupportAppPrincipals -Ctx @{ Person = $Ctx.Person })) { "$($s.Id)"; "$($s.AppId)" } }) | Where-Object { "$_".Trim() }
+            $names = @($cr.By -split ',\s*'); $mine = -not @($names | Where-Object { $_ -notin $me }).Count; $ours = -not @($names | Where-Object { $_ -notin $sup }).Count
+            & $add 4 ($mine -or $ours) $(if ($mine) { "Azure says it was made by $($cr.By), who runs setup now ($($cr.Source))" } elseif ($ours) { "Azure says it was made by your Support app for Invardia ($($cr.By)), which ran setup before ($($cr.Source))" } else { "Azure says it was made by $($cr.By) ($($cr.Source)). That is not who runs setup now; run setup as that identity" })
+        }
+    } catch { & $add 4 $false "who made it could not be read ($(& $one $_))" }
+    # 5. nothing in it that is not ours: NAMES only, through Azure Resource Manager (a private vault's own address is closed). Azure Resource
+    #    Manager has no list of certificates: a certificate has a secret and a key of its own name, so it shows in those two lists
+    try {
+        $bad = [System.Collections.Generic.List[string]]::new(); $cnt = 0
+        foreach ($k in 'secrets', 'keys') {
+            foreach ($x in @(Get-EpsArmList -Path "$id/$k" -ApiVersion $script:EpsWeb.KvApi)) { $cnt++; $nm = (("$($x.name)" -split '/')[-1]).Trim(); if (-not $nm) { $bad.Add("a $($k.TrimEnd('s')) without a name") } elseif ($nm -notin $script:EpsOldVaultNames[$k]) { $bad.Add("$($k.TrimEnd('s')) '$nm'") } } }
+        & $add 5 (-not $bad.Count) $(if ($bad.Count) { "it holds something Entra Policy Suite's setup did not make: $(@($bad | Select-Object -First 10) -join ', ')$(if ($bad.Count -gt 10) { " and $($bad.Count - 10) more" })" } elseif ($cnt) { "everything in it ($cnt) has a name Entra Policy Suite's setup gave (names only, no value was read)" } else { 'it is empty: no secret and no key' })
+    } catch { & $add 5 $false "the names in it could not be read ($(& $one $_))" }
+    # 6. the person's own word: shown by Confirm-EpsOldVault; here only that points 0-5 allow it
+    $five = $pts.Count -eq 6 -and -not @($pts | Where-Object { -not $_.Ok }).Count
+    & $add 6 $five $(if ($five) { "a person can take it once with -AcceptOwnVault $($n.KeyVault)" } else { 'it cannot be taken while a point above is missing' })
+    & $done
+}
+
+function Format-EpsOldVaultProof {
+    # PURE. The check as a person reads it: one line per point
+    param([Parameter(Mandatory)]$Proof)
+    "Is the Key Vault $($Proof.Vault) this install's own?"
+    foreach ($p in @($Proof.Points)) { "  {0,-8} {1}{2}" -f $(if ($p.Ok) { 'ok' } else { 'missing' }), $(if ($p.N) { "$($p.N). " } else { '' }), $p.Text }
+}
+
+function Confirm-EpsOldVault {
+    <# Setup's side of the ruling: the proof is shown point by point. Not complete = $null (the caller stops as before). Complete = setup
+       still stops, until a person starts it again with -AcceptOwnVault <the vault's name>. Then who, when and the proof go into the setup
+       log FIRST (a log that cannot be written stops setup), setup's own record and the mark follow - so it is asked once. The network
+       rules the customer put on the vault are not touched here, and kept by every later step. #>
+    param([Parameter(Mandatory)]$Ctx)
+    $n = $Ctx.Names; $id = "/subscriptions/$($Ctx.SubscriptionId)/resourceGroups/$($n.ResourceGroup)/providers/Microsoft.KeyVault/vaults/$($n.KeyVault)"
+    $pr = Get-EpsOldVaultProof -Ctx $Ctx
+    foreach ($l in @(Format-EpsOldVaultProof -Proof $pr)) { Write-Host $l -ForegroundColor $(if ($l -like '  missing*') { 'Yellow' } else { 'Cyan' }) }
+    if (-not $pr.Ok) { return $null }
+    if (-not "$($Ctx.AcceptOwnVault)") { throw "EPS-WAITING: every point says that the Key Vault $($n.KeyVault) is this install's own, but setup never takes a vault by itself. Nothing was changed. If it is yours, run the same command again with -AcceptOwnVault $($n.KeyVault). Your name and the time are written to the setup log." }
+    if ("$($Ctx.AcceptOwnVault)" -ne "$($n.KeyVault)") { throw "-AcceptOwnVault names '$($Ctx.AcceptOwnVault)', but this install's Key Vault is $($n.KeyVault). Nothing was changed." }
+    if (-not $Ctx.OnConfirm) { throw "the Key Vault $($n.KeyVault) was not taken: this run has no setup log to write it to. Nothing was changed." }
+    Add-EpsConfirmed -Ctx $Ctx -Id $id -Kind 'Key Vault' -Why (@($pr.Points | ForEach-Object { "$($_.N). $($_.Text)" }) -join ' | ') -Changes "taken as this install's own with -AcceptOwnVault$(if ("$($Ctx.VaultConfirmationTicket)") { " (ticket $($Ctx.VaultConfirmationTicket))" })"
+    Add-EpsMade -Ctx $Ctx -Id $id
+    Set-EpsOwnMark -Ctx $Ctx -Id $id
+    if (-not $Ctx.OwnOk) { $Ctx.OwnOk = @{} }
+    $Ctx.OwnOk[$id] = @{ Own = $true; Case = 'accepted'; Why = "six points proven, taken by $($Ctx.Person.Upn)" }
+    $Ctx.OwnOk[$id]
+}
+
 function Confirm-EpsOwnVault {
     # OWN-RESOURCE-1: before ANY network, access or delete write on the install's vault (Confirm-EpsOwnResource -NoTyped: proven by the
     # calculated id, the mark and the install's own jobs, or a stop - 2.1.145: a typed name is no proof). Asked at most once per run.
@@ -379,6 +501,9 @@ function Confirm-EpsOwnVault {
     $f = Get-EpsInstallVaultFacts -Ctx $Ctx
     if (-not $f.Vault) { return $null }
     $chg = "$(if ($Ctx.Network -and $Ctx.Network.Private) { 'switch its public network access off (Azure services stay allowed; network rules already on it are kept), connect it to the install''s network and ' })keep only Entra Policy Suite's rights and license items in it"
+    # 2.1.148: marked, but neither a job nor the setup record shows it (a vault from before the record existed): the six points
+    $p0 = Get-EpsOwnProof -Resource $f.Vault -ExpectedId $f.Id -InstallKey "$($Ctx.Names.Suffix)" -UsedBy $f.UsedBy -Made @($Ctx.Made) -UsedByUnread:([bool]$f.Unread)
+    if (-not $p0.Own -and $p0.Case -eq 'unused') { $ov = Confirm-EpsOldVault -Ctx $Ctx; if ($ov) { return $ov } }
     # 2.1.145 DELIVERY-CONTRACT-1 rule 11 (Invardia ruling 2026-12-17): no typed name for a vault (-NoTyped) - unproven = a stop
     Confirm-EpsOwnResource -Ctx $Ctx -Resource $f.Vault -Id $f.Id -Kind 'Key Vault' -Changes $chg -UsedBy $f.UsedBy -NoTyped -UsedByUnread:([bool]$f.Unread)
 }
@@ -542,10 +667,10 @@ function Invoke-EpsWebAppStep {
     if (-not $app.properties.configuration.ingress.fqdn) { $app = Invoke-EpsArm -Path $appPath -ApiVersion $script:EpsApi.aca }
     $fqdn = "$($app.properties.configuration.ingress.fqdn)".Trim().ToLowerInvariant()
     if (-not $fqdn) { throw "the web app $($n.WebApp) has no address yet (provisioning $($app.properties.provisioningState))" }
-    $reg = Invoke-EpsGraph -Path "v1.0/applications/$($Ctx.Web.AppObjectId)?`$select=web"
+    $reg = Invoke-EpsGraph -Path "applications/$($Ctx.Web.AppObjectId)?`$select=web"
     $ru = Get-EpsWebRedirectUris -Fqdn $fqdn -Existing @($reg.web.redirectUris)
     if ($ru.Missing.Count -or "$($reg.web.logoutUrl)" -ne "https://$fqdn/.auth/logout" -or $reg.web.implicitGrantSettings.enableIdTokenIssuance -ne $true -or $reg.web.implicitGrantSettings.enableAccessTokenIssuance) {
-        Invoke-EpsOwnedRegistrationWrite -What "the sign-in addresses $($ru.Want -join ' + ') and ID-token issuance" -Do { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/applications/$($Ctx.Web.AppObjectId)" -Body @{ web = @{ redirectUris = $ru.All; logoutUrl = "https://$fqdn/.auth/logout"; implicitGrantSettings = @{ enableIdTokenIssuance = $true; enableAccessTokenIssuance = $false } } }) }
+        Invoke-EpsOwnedRegistrationWrite -What "the sign-in addresses $($ru.Want -join ' + ') and ID-token issuance" -Do { [void](Invoke-EpsGraph -Method PATCH -Path "applications/$($Ctx.Web.AppObjectId)" -Body @{ web = @{ redirectUris = $ru.All; logoutUrl = "https://$fqdn/.auth/logout"; implicitGrantSettings = @{ enableIdTokenIssuance = $true; enableAccessTokenIssuance = $false } } }) }
     }
     $Ctx.Web.Fqdn = $fqdn
     $Ctx.Web.Url = "https://$fqdn/"
@@ -1031,7 +1156,7 @@ function Invoke-EpsBuiltInAuthConverge {
         $wi = Invoke-EpsArm -Path "$rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n.WebIdentity)" -ApiVersion $script:EpsApi.mi -AllowNotFound
         $reg = Find-EpsWebAppRegistration -Tag "eps-install-$($n.Suffix)"
         if (-not $reg -or -not $wi) { return @{ State = 'waiting'; Lines = @("sign-in: still the sign-in front - $(if (-not $reg) { 'the web app registration' } else { "the identity $($n.WebIdentity)" }) is not found; nothing changed") } }
-        $fics = @(Invoke-EpsGraph -Path "v1.0/applications/$($reg.id)/federatedIdentityCredentials" -All)
+        $fics = @(Invoke-EpsGraph -Path "applications/$($reg.id)/federatedIdentityCredentials" -All)
         $contPath = "$rg/providers/Microsoft.Storage/storageAccounts/$($n.Storage)/blobServices/default/containers/$($script:EpsWeb.TokenContainer)"
         $cont = Invoke-EpsArm -Path $contPath -ApiVersion $script:EpsApi.st -AllowNotFound
         $ras = if ($cont) { @(@(Get-EpsArmList -Path "$contPath/providers/Microsoft.Authorization/roleAssignments?`$filter=atScope()" -ApiVersion $script:EpsApi.rbac)) } else { @() }

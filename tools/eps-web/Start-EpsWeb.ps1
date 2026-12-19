@@ -13,7 +13,7 @@ param([string]$ConnectionString = $env:EPS_SQL_CONNECTION, [int]$Port = $(if ($e
 #Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-foreach ($f in 'EPS-SqlStore', 'EPS-Scheduler', 'EPS-Conditions', 'EPS-WebAuth', 'EPS-Audit', 'EPS-Guard', 'EPS-Settings', 'EPS-Rules', 'EPS-V1Import', 'EPS-Mail', 'EPS-CaAnalyzer', 'EPS-DeployReady', 'EPS-CaManage', 'EPS-CaOptions', 'EPS-Backup', 'EPS-Onboarding', 'EPS-GroupManage', 'EPS-OnboardManage', 'EPS-IdentityReport', 'EPS-WorkerPage', 'EPS-Wizard', 'EPS-WebApi', 'EPS-WebAppApi', 'EPS-Licence', 'EPS-TgtModel', 'EPS-TgtDelegation', 'EPS-TgtMembership', 'EPS-TgtSwitch', 'EPS-TgtReports', 'EPS-TgtWebBridge') { . (Join-Path $sol "engine\_shared\$f.ps1") }   # + 2.1.104 SECRETS-WRITE (seal only, no Key Vault right)
+foreach ($f in 'EPS-SqlStore', 'EPS-Scheduler', 'EPS-Conditions', 'EPS-WebAuth', 'EPS-Audit', 'EPS-Guard', 'EPS-Settings', 'EPS-Rules', 'EPS-V1Import', 'EPS-Mail', 'EPS-CaAnalyzer', 'EPS-DeployReady', 'EPS-CaManage', 'EPS-CaOptions', 'EPS-Backup', 'EPS-Onboarding', 'EPS-GroupManage', 'EPS-OnboardManage', 'EPS-IdentityReport', 'EPS-WorkerPage', 'EPS-BreakGlassPage', 'EPS-Wizard', 'EPS-WebApi', 'EPS-WebAppApi', 'EPS-Licence', 'EPS-TgtModel', 'EPS-TgtDelegation', 'EPS-TgtMembership', 'EPS-TgtSwitch', 'EPS-TgtReports', 'EPS-TgtWebBridge', 'EPS-IntuneBaseline', 'EPS-AuthRegistration', 'EPS-AuthRegWaves') { . (Join-Path $sol "engine\_shared\$f.ps1") }   # + 2.1.104 SECRETS-WRITE (seal only, no Key Vault right)
 # 2.1.94 Targeting Packages (the last six above): the routes READ through CORE / WRITE's functions (SQL only; every change is
 # the engine's, from a signed request) and the bridge mapping the routes' names onto them - never EPS-TgtSync (it reads Graph).
 # The WRITE files (EPS-TgtMembership / EPS-TgtSwitch / EPS-TgtDelegation / EPS-TgtReports / the bridge's change half) are loaded
@@ -47,18 +47,44 @@ Write-Host "[eps web] identity-model self-check OK: $($self.detail)"
 # restart loop: Azure's probe waited behind the page's calls). A full queue answers 503 at once, never waits.
 # 2.1.95 (the Targeting content read once before requests) and 2.1.96 (the idle warm-up, step by step, stopping as soon as a
 # request waits) are kept - per worker, in $workerScript below.
+# 2.1.150: the memory OUTSIDE .NET (measured 2.1.148: about 170 MiB). glibc gives every busy thread its own malloc arena (up to 8 per
+# processor) and keeps freed memory in them; the web app limits the arenas to 2 before its workers start (mallopt, measured: 873 ->
+# 752 MiB after 300 requests, no slower) and the tidy-up gives the freed memory back (malloc_trim). Linux only; any failure = said, the
+# web app starts as before. The two calls are made through the runtime's own P/Invoke (Reflection.Emit) - no compiler, no module.
+$script:EpsWebTrim = $null
+if ($IsLinux -and "$env:EPS_WEB_NATIVE_TUNE" -ne '0') {
+    try {
+        $nb = [System.Reflection.Emit.AssemblyBuilder]::DefineDynamicAssembly([System.Reflection.AssemblyName]::new('EpsWebNative'), [System.Reflection.Emit.AssemblyBuilderAccess]::Run)
+        $nt = $nb.DefineDynamicModule('EpsWebNative').DefineType('EpsWebLibc', 'Public, Abstract, Sealed')
+        foreach ($d in @(@('mallopt', @([int], [int])), @('malloc_trim', @([UIntPtr])))) {
+            $pm = $nt.DefinePInvokeMethod($d[0], 'libc.so.6', 'Public, Static, PinvokeImpl', 'Standard', [int], [Type[]]$d[1], [System.Runtime.InteropServices.CallingConvention]::Cdecl, [System.Runtime.InteropServices.CharSet]::Ansi)
+            $pm.SetImplementationFlags($pm.GetMethodImplementationFlags() -bor [System.Reflection.MethodImplAttributes]::PreserveSig)
+        }
+        $lt = $nt.CreateType()
+        $ok = $lt.GetMethod('mallopt').Invoke($null, @([int]-8, [int]2))   # M_ARENA_MAX = -8
+        $script:EpsWebTrim = $lt.GetMethod('malloc_trim')
+        Write-Host "[eps web] native memory: at most 2 malloc arenas ($(if ($ok -eq 1) { 'set' } else { "not set ($ok)" })), freed memory given back on tidy-up"
+    } catch { Write-Host "[eps web] native memory tuning not set: $((("$($_.Exception.Message)") -split "`n")[0])" }
+}
 $script:EpsWebWorkerCount = [int]"0$env:EPS_WEB_WORKERS"
 if ($script:EpsWebWorkerCount -lt 1) { $script:EpsWebWorkerCount = 4 }
 $script:EpsWebWorkerCount = [Math]::Min(8, $script:EpsWebWorkerCount)
 $script:EpsWebQueueMax = 64
 $webQueue = [System.Collections.Concurrent.BlockingCollection[object]]::new($script:EpsWebQueueMax)
-$webShared = [hashtable]::Synchronized(@{ McpRate = @{}; AppApiRate = @{}; Marks = @{}; AuditThrottle = @{}; Wake = @{ Last = [datetime]::MinValue }; Sweep = @{ At = [datetime]::UtcNow } })
+$webShared = [hashtable]::Synchronized(@{ McpRate = @{}; AppApiRate = @{}; Marks = @{}; AuditThrottle = @{}; Wake = @{ Last = [datetime]::MinValue }; Sweep = @{ At = [datetime]::UtcNow }; Memory = @{ At = [datetime]::MinValue; After = 0; Trim = $script:EpsWebTrim }; ReadOnly = [hashtable]::Synchronized(@{}); Busy = [hashtable]::Synchronized(@{}) })   # ReadOnly: 2.1.150, the content held once (EPS-SqlStore.ps1 Get-EpsSharedRead)
 $global:EpsWebShared = $webShared
 $webLibs = @(Get-Content -LiteralPath $PSCommandPath | Where-Object { $_ -match "^foreach \(\`$f in ('EPS-[^)]+)\) \{ \. \(Join-Path \`$sol `"engine\\_shared\\\`$f\.ps1`"\) \}" } | Select-Object -First 1 | ForEach-Object { [regex]::Matches($_.Substring(0, $_.IndexOf(')')), "'(EPS-[A-Za-z]+)'") | ForEach-Object { $_.Groups[1].Value } })
 if (-not $webLibs.Count) { Write-Host '[eps web] the library list was not found in this file - not starting'; exit 2 }
+# 2.1.152 (the web app's memory, Test-EpsWebMemory): the two page modules of 2.1.152 that only their own pages use are read by a
+# worker on the first request to such a page, never at start - four workers do not each keep their code for pages nobody opens.
+# The list above still names them (the loaders' tests and this process load them as before); $webLazyRoutes = every path that
+# calls into them (the pages, their Check / Deploy, and the Intune write grant of a prepared baseline change on Pending changes)
+$webLazyLibs = @($webLibs | Where-Object { $_ -in 'EPS-IntuneBaseline', 'EPS-AuthRegistration' })
+$webLibs = @($webLibs | Where-Object { $webLazyLibs -notcontains $_ })
+$webLazyRoutes = '^/api/(intune/baseline|authreg)(/|$)|^/api/targeting/intune/grant$'
 $proFiles = @(if (Test-Path -LiteralPath $proEngine) { Get-ChildItem -LiteralPath $proEngine -Filter '*.ps1' -File | Where-Object { $_.Name -notlike '*Write.ps1' } | Sort-Object Name | ForEach-Object FullName })
 $workerScript = {
-    param($Sol, $Libs, $ProFiles, $ConnectionString, $Version, $StaticRoot, $Queue, $Index)
+    param($Sol, $Libs, $ProFiles, $ConnectionString, $Version, $StaticRoot, $Queue, $Index, $LazyLibs = @(), $LazyRoutes = '')
     $ErrorActionPreference = 'Stop'
     $tl = [Diagnostics.Stopwatch]::StartNew()
     foreach ($f in $Libs) { . (Join-Path $Sol "engine\_shared\$f.ps1") }
@@ -94,6 +120,28 @@ $workerScript = {
             $sw = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ s = 'web' } -Query 'EXEC eps.SupportJitSweep @Source = @s')[0]
             if ($sw -and ([int]"0$($sw.Found)" -or [int]"0$($sw.Failed)")) { Write-Host "[eps web] support access sweep: $([int]"0$($sw.Revoked)") expired just-in-time grant(s) closed, $([int]"0$($sw.SessionsEnded)") session(s) ended$(if ([int]"0$($sw.Failed)") { ", $([int]$sw.Failed) NOT closed: $($sw.LastError)" })" }
         } catch { Write-Host "[eps web] support access sweep not run: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    }
+    # 2.1.148 (2026-12-17, a customer's web app stood at its 1 GiB and answered too late; measured: of 900 MiB only about 300 were in use):
+    # .NET lets the heap grow towards 768 MiB in a 1 GiB container before it cleans up. Here the garbage goes back to the container in a
+    # second without a request once the heap has grown by 40 MiB since the last time, or after an answer when it grew by 130 (a long
+    # row of requests without a pause). One worker at a time, the claim in the shared table; it stops every worker for about half a second
+    $tidyMemory = { param([long]$GrownMb)
+        # 2.1.150: measured by the process' own memory (what the container counts), and the memory outside .NET is given back too
+        # (malloc_trim - the SQL driver's and the runtime's native buffers; measured 2.1.148: a full collection alone left 530 MiB
+        # committed for a 318 MiB heap, and about 170 MiB outside .NET)
+        $mm = $global:EpsWebShared['Memory']; if ($mm -isnot [System.Collections.IDictionary]) { return }
+        $mb = [Environment]::WorkingSet / 1MB
+        if ($mb - [double]$mm['After'] -lt $GrownMb) { return }
+        $go = Invoke-EpsWebLocked -Store $mm -Do { if (([datetime]::UtcNow - [datetime]$mm['At']).TotalSeconds -lt 15) { $false } else { $mm['At'] = [datetime]::UtcNow; $true } }
+        if (-not $go) { return }
+        try {
+            $tm = [Diagnostics.Stopwatch]::StartNew()
+            [GC]::Collect(2, [GCCollectionMode]::Aggressive, $true, $true)
+            if ($mm['Trim'] -is [System.Reflection.MethodInfo]) { [void]$mm['Trim'].Invoke($null, @([UIntPtr]::Zero)) }
+            $now = [Environment]::WorkingSet / 1MB
+            Write-Host "[eps web] memory tidied: $([int]$mb) -> $([int]$now) MiB in $([int]$tm.ElapsedMilliseconds) ms"
+            $mm['After'] = $now
+        } catch { Write-Host "[eps web] memory not tidied: $((("$($_.Exception.Message)") -split "`n")[0])" }
     }
     $warmTgt = { param([scriptblock]$Busy)
         if (-not (Get-Command Get-EpsTgtContent -ErrorAction SilentlyContinue)) { return }
@@ -134,7 +182,10 @@ $workerScript = {
         $Rs.StatusCode = $R.Status
         $Rs.ContentType = $R.ContentType
         foreach ($k in $R.Headers.Keys) { $Rs.Headers[$k] = "$($R.Headers[$k])" }
-        $bytes = if ($R.Body -is [byte[]]) { $R.Body } elseif ($R.Body -is [string]) { [Text.Encoding]::UTF8.GetBytes($R.Body) } else { [Text.Encoding]::UTF8.GetBytes(($R.Body | ConvertTo-Json -Depth 10 -Compress)) }
+        # 2.1.150: assigned INSIDE each branch - "$bytes = if (...) { <byte[]> }" sends the array through the pipeline, which takes it
+        # apart into one object per byte and builds an object[] again (app.js, 1.4 MB: 1.4 million objects for each answer; every
+        # JSON answer the same - the garbage that filled the heap between collections)
+        if ($R.Body -is [byte[]]) { $bytes = $R.Body } elseif ($R.Body -is [string]) { $bytes = [Text.Encoding]::UTF8.GetBytes($R.Body) } else { $bytes = [Text.Encoding]::UTF8.GetBytes(($R.Body | ConvertTo-Json -Depth 10 -Compress)) }
         $Rs.ContentLength64 = $bytes.Length
         if ($Head) { return $true }
         $task = $Rs.OutputStream.WriteAsync($bytes, 0, $bytes.Length)
@@ -144,7 +195,8 @@ $workerScript = {
         $item = $null
         $got = $false
         try { $got = $Queue.TryTake([ref]$item, 1000) } catch { break }   # the queue closed (the web app stops)
-        if (-not $got) { & $sweepWorker; & $warmTgt { $Queue.Count -gt 0 }; continue }
+        if (-not $got) { & $sweepWorker; & $warmTgt { $Queue.Count -gt 0 }; if ($script:EpsWebWarmDone -and $Queue.Count -eq 0 -and -not $global:EpsWebShared['Busy'].ContainsValue($true)) { & $tidyMemory 40 }; continue }
+        $global:EpsWebShared['Busy'][$Index] = $true   # 2.1.150: the idle tidy-up waits until no worker answers a request
         $item.QueuedMs = [int]$item.Accepted.Elapsed.TotalMilliseconds
         $hc = $item.Context; $rq = $hc.Request; $rs = $hc.Response
         $cut = $false; $r = $null; $path = "$($rq.Url.AbsolutePath)"
@@ -167,6 +219,11 @@ $workerScript = {
                     $body = & $readBody $rq
                     if ($null -eq $body) { $cut = $true; $r = New-EpsWebError 408 'the request body came too slowly'; Write-Host "[eps web] CUT $($rq.HttpMethod) $path - the body did not arrive within $($script:EpsWebBodyDeadlineMs) ms" }
                 }
+            }
+            if (-not $cut -and -not $script:EpsWebLazyIn -and $LazyRoutes -and $path -match $LazyRoutes) {
+                # 2.1.152: the page modules read on first use (above, $webLazyLibs) - dot-sourced HERE, in the worker's own scope as at start
+                foreach ($f in $LazyLibs) { . (Join-Path $Sol "engine\_shared\$f.ps1") }
+                $script:EpsWebLazyIn = $true; Write-Host "[eps web] worker $Index`: $($LazyLibs -join ', ') read on first use"
             }
             if (-not $cut) {
                 # 2.1.95: a stray 'break' / 'continue' anywhere below would otherwise end THIS worker's loop without an error
@@ -193,6 +250,8 @@ $workerScript = {
         # B-M8: the engine wake-up a request asked for, sent now that the answer is out (2 s timeout, at most one per 20 s -
         # across the workers: the shared table)
         if ($script:EpsWakePending) { try { [void](Send-EpsWake -Now) } catch { } }
+        $global:EpsWebShared['Busy'][$Index] = $false
+        & $tidyMemory 130
         & $sweepWorker   # at most every 5 minutes across the workers (its own lock), after the answer went out
     }
 }
@@ -208,7 +267,7 @@ $startWorker = { param([int]$Index)
     $rsp.SessionStateProxy.SetVariable('EpsWebShared', $webShared)
     foreach ($k in $hooks.Keys) { $v = $hooks[$k]; $rsp.SessionStateProxy.SetVariable($k, $(if ($v -is [scriptblock]) { [scriptblock]::Create($v.ToString()) } else { $v })) }
     $ps = [powershell]::Create(); $ps.Runspace = $rsp
-    [void]$ps.AddScript($workerScript.ToString()).AddParameters(@{ Sol = $sol; Libs = $webLibs; ProFiles = $proFiles; ConnectionString = $ConnectionString; Version = $version; StaticRoot = $ctx.StaticRoot; Queue = $webQueue; Index = $Index })
+    [void]$ps.AddScript($workerScript.ToString()).AddParameters(@{ Sol = $sol; Libs = $webLibs; ProFiles = $proFiles; ConnectionString = $ConnectionString; Version = $version; StaticRoot = $ctx.StaticRoot; Queue = $webQueue; Index = $Index; LazyLibs = $webLazyLibs; LazyRoutes = $webLazyRoutes })
     $w = [pscustomobject]@{ Index = $Index; PowerShell = $ps; Runspace = $rsp; Handle = $ps.BeginInvoke(); StartedUtc = [datetime]::UtcNow }
     if ($script:EpsWebWorkers.Count -ge $Index) { $script:EpsWebWorkers[$Index - 1] = $w } else { $script:EpsWebWorkers.Add($w) }
 }
@@ -260,7 +319,7 @@ Write-Host "[eps web] $($script:EpsWebWorkerCount) request workers starting (que
 $answerHere = { param($Rs, $R, [bool]$Head)
     $Rs.StatusCode = $R.Status; $Rs.ContentType = $R.ContentType
     foreach ($k in $R.Headers.Keys) { $Rs.Headers[$k] = "$($R.Headers[$k])" }
-    $bytes = if ($R.Body -is [string]) { [Text.Encoding]::UTF8.GetBytes($R.Body) } else { [Text.Encoding]::UTF8.GetBytes(($R.Body | ConvertTo-Json -Depth 5 -Compress)) }
+    if ($R.Body -is [string]) { $bytes = [Text.Encoding]::UTF8.GetBytes($R.Body) } else { $bytes = [Text.Encoding]::UTF8.GetBytes(($R.Body | ConvertTo-Json -Depth 5 -Compress)) }   # 2.1.150: never through the pipeline (one object per byte)
     $Rs.ContentLength64 = $bytes.Length
     $ok = $Head -or [bool]$Rs.OutputStream.WriteAsync($bytes, 0, $bytes.Length).Wait(2000)
     if ($ok) { try { $Rs.Close() } catch { } } else { try { $Rs.Abort() } catch { } }

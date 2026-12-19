@@ -580,9 +580,9 @@ function Confirm-EpsJobRequest {
     if ($v.noProof) {
         $script:EpsClaimsOnlyRefused++
         Write-Host "  [auth] REFUSED request $($Request.RequestId) of $($Request.RequestedBy) (Security.SignedRequests = $mode): $($v.reason) ($script:EpsClaimsOnlyRefused in this run)"
-        return @{ Allow = $false; Text = "REFUSED$(if ($mode -eq 'enforce') { ' (Security.SignedRequests = enforce)' } else { ' (observed: a tenant change needs a verifiable sign-in proof in every mode)' }): $($v.reason)" }
+        return @{ Allow = $false; Text = "REFUSED$(if ($mode -eq 'enforce') { ' (signed requests are required)' } else { ' (observed: a tenant change needs a verifiable sign-in proof in every mode)' }): $($v.reason)" }
     }
-    if ($mode -eq 'enforce') { return @{ Allow = $false; Text = "REFUSED (Security.SignedRequests = enforce): $($v.reason)" } }
+    if ($mode -eq 'enforce') { return @{ Allow = $false; Text = "REFUSED (signed requests are required): $($v.reason)" } }
     # PROOF-START-1: a proof request that does not verify says so
     if ("$($Request.RequestedBy)" -like 'release:*') { return @{ Allow = $false; Text = "REFUSED (a proof request is never run unverified): $($v.reason)" } }
     # 2.1.138: a proof that is there but does not verify, or whose person lost the role, never runs a change - in observe too

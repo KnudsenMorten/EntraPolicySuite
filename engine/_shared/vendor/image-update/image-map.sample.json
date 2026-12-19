@@ -2,7 +2,7 @@
   "schema": "invardia.image-map/1",
   "product": "example-product",
   "job": { "name": "caj-example-imageupdate", "identity": "id-example-updater" },
-  "tool": { "version": "1.0.0" },
+  "tool": { "version": "1.2.4" },
   "archive": { "name": "ExampleProduct-{version}.zip", "inner": "pkg/ExampleProduct-{version}.zip", "root": "SOLUTIONS/ExampleProduct" },
   "components": [
     { "component": "engine", "kind": "mixed", "dockerfile": "src/Engine/Dockerfile", "context": "src",

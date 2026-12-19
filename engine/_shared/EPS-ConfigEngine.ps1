@@ -9,7 +9,7 @@ Set-StrictMode -Off
 if (-not (Get-Command Get-EpsSettingWriteRightCheck -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'EPS-Onboarding.ps1') }
 
 # the person's object id for an access grant (the engine reads Entra; a test sets its own): $null = no such user
-$script:EpsResolveUserObjectId = { param($upn) try { [string](Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString($upn))?`$select=id").id } catch { if ("$_" -match '-> 404') { $null } else { throw } } }
+$script:EpsResolveUserObjectId = { param($upn) try { [string](Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString($upn))?`$select=id").id } catch { if ("$_" -match '-> 404') { $null } else { throw } } }
 
 function Update-EpsWebAccessObjectIds {
     # the engine binds every grant that has no object id yet (grants from before 2.0.8, Set-EpsWebAccess without one) to
@@ -75,6 +75,31 @@ function Test-EpsConfigPendingAllowed {
         if (Test-EpsForceHold -ConnectionString $ConnectionString) { return $false }
         $true
     } catch { $false }
+}
+
+function Test-EpsPendingRedoAfter {
+    <# PURE. 2.1.151 PENDING-QUEUE-1: does this applied change carry the held work on? A setting change, a commit (approval) of the
+       commit queue, an approval on Pending changes or of a targeting proposal / Intune change. Never a read. #>
+    param([string]$Method, [string]$Path)
+    if ("$Method" -notin 'POST', 'PUT', 'PATCH') { return $false }
+    "$Path" -match '^/api/(settings(/|$)|targeting/settings|queue/commit$|pending/approve$|targeting/.*/(approve|grant)$)'
+}
+function Get-EpsConfigPublicText {
+    # PURE. A request's answer as the run (open to Readers) and the container's log may carry it. 2.1.157: the answer of a request about a
+    # Temporary Access Pass names people - there only a general text; the answer itself stays with the request, and in the audit
+    param([string]$Path, [string]$Status, [string]$Text)
+    if ("$Path" -notmatch '^/api/(authreg|breakglass)/tap(/|$)') { return $Text }
+    if ($Status -eq 'Done') { return 'a Temporary Access Pass request was completed - the person who asked sees the result on the page' }
+    'a Temporary Access Pass request was not completed - the person who asked sees why on the page'
+}
+function Limit-EpsRequestText {
+    # PURE. A request's answer cut to -Max characters. 2.1.157 (API review B): the sentence about a right that is still granted, with the
+    # command that takes it away, is never cut - the text before it gives way
+    param([string]$Text, [int]$Max = 1000)
+    if ($Text.Length -le $Max) { return $Text }
+    $i = $Text.LastIndexOf(' The right granted for this change ('); $tail = if ($i -ge 0) { $Text.Substring($i) } else { '' }
+    if ($tail.Length -gt $Max - 100) { $tail = '' }
+    $Text.Substring(0, $Max - 3 - $tail.Length) + '...' + $tail
 }
 
 function Invoke-EpsConfigQueue {
@@ -146,7 +171,9 @@ function Invoke-EpsConfigQueue {
         if ($gate.Verified) {
             $sc = $q.Scope | ConvertFrom-Json
             if ("$($sc.path)" -notlike '/api/targeting/move/*') { $script:EpsTgtBgLive = $null }   # 2.1.138: any other change may touch the break-glass setup - read it again
-            $r = Invoke-EpsEngineConfigRequest -ConnectionString $ConnectionString -Scope $sc -Identity $gate.Identity -ObjectId $gate.ObjectId -Token $q.SignedToken -CorrelationId $q.CorrelationId -SupportUse $gate.SupportUse -RequestId "$($q.RequestId)"
+            Start-EpsRequestProgress -ConnectionString $ConnectionString -RequestId "$($q.RequestId)"   # 2.1.148: its step and count, read by the page
+            try { $r = Invoke-EpsEngineConfigRequest -ConnectionString $ConnectionString -Scope $sc -Identity $gate.Identity -ObjectId $gate.ObjectId -Token $q.SignedToken -CorrelationId $q.CorrelationId -SupportUse $gate.SupportUse -RequestId "$($q.RequestId)" }
+            finally { Stop-EpsRequestProgress }
             $st = if ($r.Status -lt 400) { 'Done' } elseif ($r.Status -in 400, 403, 404, 409) { 'Refused' } else { 'Failed' }
             # 2.1.90 (owner 2026-12-05 "messages is not customer fiendly"): the person sees the answer only; the route
             # stays in the run log and the Support mail (What)
@@ -156,9 +183,12 @@ function Invoke-EpsConfigQueue {
         if ($txt.Length -gt 1000) {
             # 2.1.140 review A1: a SUPPORT-CHANGE line (the answer Invardia's tool reads) is never cut - the text around it is
             $scl = @("$txt" -split '\r?\n' | Where-Object { $_ -like 'SUPPORT-CHANGE *' })[0]
-            $txt = if ($scl -and $scl.Length -le 996) { $rest = ("$txt".Replace($scl, '') -replace '\r?\n', ' ').Trim(); $room = 1000 - $scl.Length - 1; "$(if ($rest.Length -gt $room) { $rest.Substring(0, $room - 3) + '...' } else { $rest })`n$scl" } else { $txt.Substring(0, 997) + '...' }
+            $txt = if ($scl -and $scl.Length -le 996) { $rest = ("$txt".Replace($scl, '') -replace '\r?\n', ' ').Trim(); $room = 1000 - $scl.Length - 1; "$(if ($rest.Length -gt $room) { $rest.Substring(0, $room - 3) + '...' } else { $rest })`n$scl" } else { Limit-EpsRequestText -Text $txt }
         }
-        & $Say "request $($q.RequestId) by $($q.RequestedBy): $st - $txt"
+        # the signed path decides (read from the row also when the signature was refused)
+        $rqPath = if ($sc) { "$($sc.path)" } else { try { "$(("$($q.Scope)" | ConvertFrom-Json).path)" } catch { '' } }
+        $pub = Get-EpsConfigPublicText -Path $rqPath -Status $st -Text $txt
+        & $Say "request $($q.RequestId)$(if ($pub -ceq $txt) { " by $($q.RequestedBy)" }): $st - $pub"
         # §12.30 / §12.32: a change by the Invardia Support app is mailed to the install's admins (never fails the request)
         if ("$($q.RequestedBy)" -like 'app:*') {
             $sc0 = try { $q.Scope | ConvertFrom-Json } catch { $null }
@@ -168,7 +198,12 @@ function Invoke-EpsConfigQueue {
             $sm = Send-EpsSupportActionMail -ConnectionString $ConnectionString -RequestedBy "$($q.RequestedBy)" -What "$(if ($sc0) { "$($sc0.method) $($sc0.path)" })" -Reason "$(if ($sc0.body) { $sc0.body.reason })" -Result "$st - $txt" -Version $Version -OldValue "$(if ($sc0.body) { $sc0.body.expected })" -NewValue "$(if ($sc0.body) { $sc0.body.value })"
             if ($sm.Reason -ne 'not the Support app') { & $Say "Support action mail: $(if ($sm.Sent) { 'sent' } else { 'NOT sent' }) ($($sm.Reason))" }
         }
-        switch ($st) { 'Done' { $cDone++ } 'Failed' { $cFailed++; $cLast = $txt } default { $cRefused++ } }
+        switch ($st) { 'Done' { $cDone++ } 'Failed' { $cFailed++; $cLast = $pub } default { $cRefused++ } }
+        # 2.1.151 PENDING-QUEUE-1 (owner 2026-12-18: "and then it redo the queue"): after an approval or a setting change a person made
+        # (verified), the held work goes on by itself - the same go-on as after a guard release, inside the stops (never throws)
+        if ($st -eq 'Done' -and $gate.Verified -and $sc -and (Test-EpsPendingRedoAfter -Method "$($sc.method)" -Path "$($sc.path)") -and (Get-Command Start-EpsTgtHeldAgain -ErrorAction SilentlyContinue)) {
+            try { if ([int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT COUNT(*) FROM eps.JobRequest WHERE Job = N'TargetingMembership' AND Status = N'Held'")) { & $Say "pending: $(Start-EpsTgtHeldAgain -ConnectionString $ConnectionString -Actor "$($q.RequestedBy)")" } } catch { & $Say "pending: the held work goes on at the next run ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+        }
         # (the route with its ids and names replaced - ConvertTo-EpsWebRouteLabel - never a person's name)
         Add-EpsRunItem -Kind 'request' -Name "$(if ($gate.Verified -and $sc) { "$($sc.method) $(try { ConvertTo-EpsWebRouteLabel -Path "$($sc.path)" } catch { 'a route' })" } else { "$($q.RequestId)" })"
         # MAIL-RETRY (2.1.74; 2.1.75 review L3): the status and the notice's sent-mark in ONE statement - an unsent notice is
@@ -202,6 +237,13 @@ function Invoke-EpsConfigQueue {
             Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; j = 'Config'; t = $StartedUtc; s = $cst; h = $(if ($text) { $text } else { $null }); a = $cDone; f = $cFailed; k = $cRefused; sj = $sj } `
                 -Query "INSERT INTO eps.Run (RunId, Job, Mode, StartedAtUtc, EndedAtUtc, Status, HeldReason, Applied, Failed, Skipped, SummaryJson) VALUES (@id, @j, 'Apply', @t, SYSUTCDATETIME(), @s, @h, @a, @f, @k, @sj)" | Out-Null
         } catch { & $Say "could not record the run: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    }
+    # 2.1.150 GO-ON-1: what an applied request asked the engine to go on with (the groups it made are filled, the holds a SuperAdmin released
+    # are written) runs now, in this process - never a request row (a person's path, REQ-SIGNED-1)
+    if ($script:EpsTgtGoOn -and (Get-Command Invoke-EpsTgtGoOnNow -ErrorAction SilentlyContinue)) {
+        $go = $script:EpsTgtGoOn; $script:EpsTgtGoOn = $null
+        $gr = Invoke-EpsTgtGoOnNow -ConnectionString $ConnectionString -Why @($go.Why) -Actor "$($go.Actor)" -CreateTwins:([bool]$go.CreateTwins) -Log { param($l, $m) & $Say "$l $m" }
+        & $Say "go on ($(@($go.Why) -join '; ')): $($gr.Reason)"
     }
     @{ Taken = $n; Done = $cDone; Failed = $cFailed; Refused = $cRefused; RunId = $runId; Status = $cst }
 }
@@ -306,7 +348,7 @@ function Invoke-EpsEngineConfigRequest {
         # 2.1.131 (2.1.130 review low): a change on the support path (an Invardia-signed support change, or a setting the enrolled
         # Support app sets) is journaled with its own Source 'support' - never the generic 'gui'
         $script:EpsJournalContext = @{ CommitId = "$cor"; ApprovedBy = ''; UndoOf = (Get-EpsJournalUndoOf -Reason "$($body.reason)"); Source = $(if ($SupportUse -or $isSupport) { 'support' } else { Get-EpsJournalSource -Reason "$($body.reason)" }) }
-        try { & $route.Handler $c $m } catch { $cid = [guid]::NewGuid(); Write-Host "  [config] ERROR $method $path ($cid): $($_.Exception.Message)"; @{ Status = 500; Body = @{ error = "internal error (reference $cid - see the engine log)" }; Audit = @{ Outcome = 'error'; OutcomeText = "$($_.Exception.Message) ($cid)" } } }
+        try { & $route.Handler $c $m } catch { $cid = [guid]::NewGuid(); Write-Host "  [config] ERROR $method $path ($cid): $(Get-EpsConfigPublicText -Path $path -Status 'Failed' -Text "$($_.Exception.Message)")"; @{ Status = 500; Body = @{ error = "internal error (reference $cid - see the engine log)" }; Audit = @{ Outcome = 'error'; OutcomeText = "$($_.Exception.Message) ($cid)" } } }
         finally { $script:EpsJournalContext = $null }
     }
     if ($SupportUse) {

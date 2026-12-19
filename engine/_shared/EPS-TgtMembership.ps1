@@ -20,8 +20,11 @@
 #   A group without a mode row is Manual (report only).
 #   2.1.114 GUARD-HEALS-1 (owner 2026-12-09, SUP-2026-00998; framework 12.21 BLOCKERS-VS-ANOMALIES) SUPERSEDES (a) and (c): only a
 #   change that does not heal holds - a MASS REMOVAL from a group a policy uses (only the removals wait; the additions are written),
-#   a run that would empty such a group, and every change to the break-glass group. Additions and first fills never hold (a first
-#   fill only when Targeting.Stop.FirstFill is explicitly on); a large one is an anomaly line. One stop mail a day per install.
+#   a run that would empty such a group, and every change to the break-glass group. Additions and first fills never hold; a large
+#   one is an anomaly line. One stop mail a day per install.
+#   2.1.148 LIMITS-GONE-1 (owner 2026-12-17: "remove those guards also") SUPERSEDES the mass removal: no size holds anything any more.
+#   What is left: a used group is never emptied, the break-glass accounts and their group, a failed read writes nothing, and the ONE
+#   brake Targeting.Membership.Freeze ("Stop all writes", off).
 #
 #   The four modes (Assigned groups only; Dynamic groups are Entra's - expected sets are computed for parity, never written):
 #     AutoReport       adds + removes the in-scope difference; a member EPS did not add is kept and reported (deviation)
@@ -40,18 +43,13 @@ if (-not (Get-Command Get-EpsBreakGlassGroupSql -ErrorAction SilentlyContinue)) 
 $script:EpsTgtModes = @('AutoReport', 'AutoEnforce', 'AutoAllowManual', 'Manual')
 $script:EpsTgtRingOrder = @{ 'Pilot1' = 1; 'Pilot' = 1; 'Pilot2' = 2; 'Pilot3' = 3; 'Prod' = 4; '' = 4 }
 $script:EpsTgtDefaults = [ordered]@{
-    StopPercent = 10; StopAbsolute = 50; StopFloor = 2          # item 9: stop = min(% , absolute), never below the floor
-    ExcludeAddPercent = 10; ExcludeAddAbsolute = 20              # item 9: a large ADD to an exclude group is a stop
-    MassWipePercent = 5                                          # item 37: rolling 24 h, per object type, tenant-wide
     ResumeMaxMinutes = 60                                        # item 40: an older resume re-plans from live state
     BindPerPatch = 20; RequestsPerBatch = 20; MaxTries = 5       # item 20: Graph's limits
     PartitionAbove = 20000; Partitions = 4                       # item 41: evaluate in partitions above this many objects
     PlanIdsKept = 1000                                           # the stored plan keeps at most this many ids per list
-    # 2.1.114 GUARD-HEALS-1 (owner 2026-12-09, SUP-2026-00998: "Kill these guards that block my business"; framework 12.21
-    # BLOCKERS-VS-ANOMALIES "block only damage that does not heal"): a first fill heals (Undo, the next run) - OFF by default now;
-    # only an explicit 'true' of Targeting.Stop.FirstFill holds it (SUPERSEDES 2.1.111 "on by default")
-    FirstFillReview = $false                                     # Targeting.Stop.FirstFill (off by default since 2.1.114)
 }
+# a change larger than this is SAID on the run and in the daily Data quality mail (the smaller of percent and count, never under Floor) - it holds nothing
+$script:EpsTgtSayAbove = @{ Percent = 10; Count = 50; ExcludeAddCount = 20; Floor = 2 }
 $script:EpsTgtBatchSend = $null          # { param([string[]]$Bodies) } -> one @{ Status; RetryAfter; Body; Error } per body
 $script:EpsTgtSleep = { param([int]$Seconds) Start-Sleep -Seconds $Seconds }
 # item 41 (c): ONE adaptive budget for every lane and partition of this process (and, with SQL, of every process)
@@ -74,25 +72,10 @@ function Get-EpsTgtMembershipSettings {
     $s = [ordered]@{}; foreach ($k in $script:EpsTgtDefaults.Keys) { $s[$k] = $script:EpsTgtDefaults[$k] }
     $s.Enabled = $false; $s.Live = $false; $s.FillsGroups = $false; $s.LinkedGroups = $true
     if (-not $ConnectionString) { return $s }
-    $num = @{ StopPercent = 'Targeting.Stop.Percent'; StopAbsolute = 'Targeting.Stop.Absolute'; StopFloor = 'Targeting.Stop.Floor'; ExcludeAddPercent = 'Targeting.Stop.ExcludeAddPercent'
-              ExcludeAddAbsolute = 'Targeting.Stop.ExcludeAddAbsolute'; MassWipePercent = 'Targeting.MassWipe.Percent'; ResumeMaxMinutes = 'Targeting.Membership.ResumeMaxMinutes'; PartitionAbove = 'Targeting.Membership.PartitionAbove' }
+    # 2.1.148: no limit and no tuning number is a setting any more - a stored value does nothing
+    $num = @{}
     foreach ($k in $num.Keys) { $v = 0.0; if ([double]::TryParse("$(Get-EpsSetting -ConnectionString $ConnectionString -Name $num[$k] -Default $s[$k])", [ref]$v) -and $v -ge 0) { $s[$k] = $v } }
-    # GUARD-STRICT v2 (framework 12.11b, owner 2026-12-09; was 2.1.104 "the stop numbers are half"): for 24 h after a release that
-    # changed engine code the stops keep the CONFIGURED numbers; half of them (StrictLimits) is only a WARNING point - a group
-    # that reaches it is an anomaly on the run (EPS-Guard.ps1 Get-EpsTgtStrictAnomaly); an unreadable state = no extra warnings
-    $s.Strict = $false
-    # (the engine's runs only: the web app shows the CONFIGURED numbers; its Guards view shows configured -> effective)
-    if ("$env:EPS_JOB" -ne 'Web' -and (Get-Command Get-EpsGuardStrictNow -ErrorAction SilentlyContinue)) {
-        # 2.1.111 GUARD-STRICT-WARN-1 (owner 2026-12-09: "so many stupid cicks, reasons, guards") SUPERSEDES "the stop numbers are
-        # half": the limits stay as set; StrictLimits (the halved numbers) only mark a group that they WOULD have stopped
-        try { $gsn = Get-EpsGuardStrictNow -ConnectionString $ConnectionString; if ($gsn.Strict) { $h = [ordered]@{}; foreach ($k in $s.Keys) { $h[$k] = $s[$k] }; foreach ($k in $script:EpsStrictTgtKeys) { if ($h.Contains($k)) { $h[$k] = Get-EpsStrictLimit -Configured ([double]$h[$k]) } }; $s.StrictLimits = $h; $s.Strict = $true; $s.StrictRelease = "$($gsn.StartedBy)" } } catch { }
-    }
     $s.Enabled = $true
-    # 2.1.111 GUARD-FIRSTFILL-SETTING-1 (owner 2026-12-09: "can i chg a value so it release autatically"): only an explicit
-    # 'false' switches the first-fill review off; unset or unreadable = on (fail closed)
-    # 2.1.114 GUARD-HEALS-1 SUPERSEDES the line above: a first fill heals, so only an explicit 'true' holds it; unset or unreadable = off
-    $s.FirstFillReview = $false
-    try { if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name $script:EpsTgtFirstFillKey -Default 'false')".Trim().ToLowerInvariant() -eq 'true') { $s.FirstFillReview = $true } } catch { }
     $s.FillsGroups = [bool](Get-EpsTgtFillsGroups -ConnectionString $ConnectionString)
     $s.Live = $s.FillsGroups
     $s
@@ -100,20 +83,32 @@ function Get-EpsTgtMembershipSettings {
 
 # ---- GUARDS-NOT-SWITCHES-1: the ONE switch and the migration of the old ones (2.1.103) ------------------------------------
 $script:EpsTgtFillsKey = 'Targeting.Membership.EpsFillsGroups'
-$script:EpsTgtFirstFillKey = 'Targeting.Stop.FirstFill'   # 2.1.111 GUARD-FIRSTFILL-SETTING-1
 # the retired switches, read ONLY by the migration (no code path decides anything by them any more)
 $script:EpsTgtFillsMigrationSql = @"
 SELECT CASE WHEN EXISTS (SELECT 1 FROM eps.Setting WHERE Name = N'Targeting.Membership.Enabled' AND LOWER(LTRIM(RTRIM(CONVERT(NVARCHAR(10), Value)))) = N'true')
              AND EXISTS (SELECT 1 FROM eps.Setting WHERE Name LIKE N'Targeting.Membership.Live.%' AND LOWER(LTRIM(RTRIM(CONVERT(NVARCHAR(10), Value)))) = N'true')
             THEN 1 ELSE 0 END
 "@
+# 2.1.150 review: only the membership engine's OWN fill writes count (Save-EpsTgtMemberChanges from the run: Actor 'engine', Reason 'Targeting <mode>').
+# A person's member change (Invoke-EpsTgtManualMembership / undo: Actor = the person) and the engine's end of a person's hand-pick
+# ('Targeting expired hand-pick ...') are not a fill - an import with one hand change stays off until Start filling
+$script:EpsTgtFilledBeforeSql = "SELECT CASE WHEN EXISTS (SELECT 1 FROM eps.GroupMemberChange WHERE Status = N'Applied' AND Mode = N'Live' AND Actor = N'engine' AND Reason LIKE N'Targeting %' AND Reason NOT LIKE N'Targeting Manual%' AND Reason NOT LIKE N'Targeting Undo%' AND Reason NOT LIKE N'Targeting expired hand-pick%') THEN 1 ELSE 0 END"
 function Get-EpsTgtFillsGroups {
     # 'EPS fills groups': the stored value; never set = the migration of the old switches (on only when the old membership
     # switch AND a package's live switch were both on - owner: off by default, Entra dynamic fills); unreadable = off (fail closed)
     param([Parameter(Mandatory)][string]$ConnectionString)
     try {
+        # 2.1.150 review B3 (rule: nothing changes in a tenant by itself after an update): a STORED 'false' stays off, whatever the group type says -
+        # an install that chose EPS-assigned before and switched filling off is never filled by the update; the Groups page offers "Start filling"
+        # (POST /api/targeting/fills/start, a SuperAdmin's signed request). Choosing EPS-assigned stores 'true' with it (Set-EpsWebGroupTypeFills).
         $v = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $script:EpsTgtFillsKey -Default '')".Trim().ToLowerInvariant()
-        if ($v -in 'true', 'false') { return ($v -eq 'true') }
+        if ($v -eq 'false') { return $false }
+        if ($v -eq 'true') { return $true }
+        # 2.1.150 (coordinator, after the reviews): EPS-assigned with NOTHING stored (a configuration import) is off too, the same as a stored 'false' - the
+        # Groups page offers "Start filling"; choosing EPS-assigned in the app stores 'true' (Set-EpsWebGroupTypeFills). An install that already filled its
+        # groups under EPS-assigned before this version (a membership write applied live) goes on filling - nothing changes by itself after the update
+        $asg = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.GroupType' -Default '')".Trim().Trim('"') -eq 'EpsAssigned' -or "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Intune.GroupType' -Default '')".Trim().Trim('"') -eq 'EpsAssigned'
+        if ($asg) { return ([int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query $script:EpsTgtFilledBeforeSql) -eq 1) }
         # the same answer for every package of one request (Start-EpsSettingBatch)
         $b = $script:EpsSettingBatch
         if ($b -and $b.Cs -ceq $ConnectionString) { if (-not $b.Memo.ContainsKey('fills')) { $b.Memo.fills = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query $script:EpsTgtFillsMigrationSql) -eq 1 }; return [bool]$b.Memo.fills }
@@ -130,11 +125,99 @@ function Sync-EpsTgtFillsGroupsMigration {
         $had = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsTgtFillsKey } -Query 'SELECT COUNT(*) FROM eps.Setting WHERE Name = @n'
         if ([int]$had -gt 0) { return @{ Moved = 0; Reason = '' } }
         if ([int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query $script:EpsTgtFillsMigrationSql) -ne 1) { return @{ Moved = 0; Reason = '' } }
-        Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name $script:EpsTgtFillsKey -Value 'true' -Actor 'engine (2.1.103 migration)' -Reason 'the membership switch and a live package were on before 2.1.103: EPS fills groups is on (GUARDS-NOT-SWITCHES-1)'
+        Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name $script:EpsTgtFillsKey -Value 'true' -Actor 'engine (2.1.103 migration)' -Reason 'the membership switch and a live package were on before 2.1.103: EPS fills groups is on'
         @{ Moved = 1; Reason = 'EPS fills groups set on: the old membership switch and a live package were on' }
     } catch { @{ Moved = 0; Reason = "EPS fills groups could not be migrated: $((("$($_.Exception.Message)") -split "`n")[0])" } }
 }
 
+$script:EpsTgtLiveStopSql = "(Kind = N'BreakGlass' OR (Scope = N'Group' AND Kind = N'group' AND Reason LIKE N'%leave it empty%'))"   # the only two holds there are
+# ---- 2.1.148 OLD-HOLDS-1 (coordinator 2026-12-17): the removals an open stop held BEFORE the update are shown once before they are written. The stop itself is
+# closed like every stop of a guard that is gone; who it held is kept here, the Groups page names them, and one click lets them go. Nothing else waits, and no
+# new hold is ever made. A person who is no longer to be removed leaves the list by itself; an empty list is the end of it
+$script:EpsTgtOldHoldsKey = 'targeting.oldholds'   # engine state (a lower-case row), never a setting
+
+function Get-EpsTgtOldHolds {
+    # SQL READ. -> $null | @{ status = open | released; atUtc; scopes = @('tenant' | group id); people = $null (not worked out yet) | @(@{ group; name; id; person }) }
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $v = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $script:EpsTgtOldHoldsKey -Default '')"; if (-not $v) { return $null }
+    $v | ConvertFrom-Json -AsHashtable
+}
+
+function Save-EpsTgtOldHolds {
+    # ENGINE, before the stops of the gone guards are closed: which of them held removals. Once per install -> $true = kept (or nothing to keep)
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT LOWER(Scope) AS HoldScope, LOWER(ScopeKey) AS HoldKey FROM eps.TgtStop WHERE Status = N'Open' AND ReleasedAtUtc IS NULL AND Kind IN (N'masswipe', N'rolling', N'group', N'Threshold') AND NOT $script:EpsTgtLiveStopSql" | Where-Object { $_ -and $_.HoldScope })
+    if (-not $r.Count -or (Get-EpsTgtOldHolds -ConnectionString $ConnectionString)) { return $true }
+    $sc = @($r | ForEach-Object { if ("$($_.HoldScope)" -eq 'tenant') { 'tenant' } else { "$($_.HoldKey)" } } | Select-Object -Unique)
+    Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name $script:EpsTgtOldHoldsKey -Value ([ordered]@{ status = 'open'; atUtc = [datetime]::UtcNow.ToString('o'); scopes = $sc; people = $null } | ConvertTo-Json -Compress -Depth 5) -Actor 'engine' -Reason 'removals held before the update are shown before they are written'
+    $true
+}
+
+function Use-EpsTgtOldHolds {
+    <# ENGINE, the member run, after its plan: the first run works out who the old stops held and keeps them in their groups; every later run keeps only those of
+       them it would still take out. Nobody is added to the list after that. Not readable = the run's removals in its groups wait this run. -> how many wait #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Plans = @(), [hashtable]$Live = @{}, [scriptblock]$Log = { param($l, $m) })
+    $h = Get-EpsTgtOldHolds -ConnectionString $ConnectionString
+    if (-not $h -or "$($h.status)" -ne 'open') { return 0 }
+    $first = $null -eq $h.people; $was = @{}; foreach ($x in @($h.people)) { if ($x) { $was["$($x.group)|$($x.id)".ToLowerInvariant()] = $x } }
+    $keep = [System.Collections.Generic.List[object]]::new()
+    foreach ($p in @($Plans | Where-Object { $_.Status -eq 'ok' -and $Live["$($_.PackageId)"] -and @($_.Removes).Count })) {
+        $g = "$($p.GroupObjectId)".ToLowerInvariant(); if ($first -and @($h.scopes) -notcontains 'tenant' -and @($h.scopes) -notcontains $g) { continue }
+        $w = @($p.Removes | Where-Object { $first -or $was["$g|$($_.Id)".ToLowerInvariant()] }); if (-not $w.Count) { continue }
+        foreach ($x in $w) { $keep.Add(@{ group = $g; name = "$($p.Name)"; id = "$($x.Id)".ToLowerInvariant(); person = "$($x.Name)" }) }
+        $ids = @($w | ForEach-Object { "$($_.Id)".ToLowerInvariant() }); $p.HeldRemoves = @(@($p.HeldRemoves) + $w | Where-Object { $_ }); $p.Removes = @($p.Removes | Where-Object { $ids -notcontains "$($_.Id)".ToLowerInvariant() })
+    }
+    $no = @($keep | Where-Object { -not $_.person } | ForEach-Object { $_.id } | Select-Object -Unique)
+    if ($no.Count) { $nm = @{}; foreach ($o in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject $no -Compress) } -Query 'SELECT LOWER(CONVERT(NVARCHAR(36), ObjectId)) AS PersonId, DisplayName AS PersonName FROM eps.TgtObject WHERE ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j))')) { if ($o.PersonId) { $nm["$($o.PersonId)"] = "$($o.PersonName)" } }; foreach ($x in $keep) { if (-not $x.person) { $x.person = $(if ($nm[$x.id]) { $nm[$x.id] } else { $x.id }) } } }
+    $h.people = $keep.ToArray(); if (-not $keep.Count) { $h.status = 'released' }
+    Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name $script:EpsTgtOldHoldsKey -Value ($h | ConvertTo-Json -Compress -Depth 5) -Actor 'engine' -Reason $(if ($keep.Count) { "$($keep.Count) removal(s) held before the update wait for a person" } else { 'nobody is to be taken out any more' })
+    if ($keep.Count) { & $Log 'Warning' "  $($keep.Count) removal(s) that were held before the update wait on the Groups page" }
+    $keep.Count
+}
+
+function Approve-EpsTgtOldHolds {
+    # ENGINE, a SuperAdmin's signed request: the people the page named may go; the member run starts when this request ends. -Expected = the list the person saw
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Expected, [Parameter(Mandatory)][string]$Actor)
+    $h = Get-EpsTgtOldHolds -ConnectionString $ConnectionString
+    if (-not $h -or "$($h.status)" -ne 'open' -or -not @($h.people | Where-Object { $_ }).Count) { return @{ Ok = $false; Reason = 'nobody waits to be taken out any more' } }
+    if ($Expected -ne (Get-EpsTgtOldHoldsHash -People @($h.people))) { return @{ Ok = $false; Reason = 'the list changed since you opened the page - look at it again' } }
+    $h.status = 'released'; $n = @($h.people).Count
+    Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name $script:EpsTgtOldHoldsKey -Value ($h | ConvertTo-Json -Compress -Depth 5) -Actor $Actor -Reason "$n removal(s) held before the update may go"
+    @{ Ok = $true; Count = $n }
+}
+
+function Get-EpsTgtOldHoldsHash {
+    # PURE. The list as the person saw it
+    param([object[]]$People = @())
+    $t = @($People | Where-Object { $_ } | ForEach-Object { "$($_.group)|$($_.id)".ToLowerInvariant() } | Sort-Object) -join "`n"
+    ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($t)))).Replace('-', '').ToLowerInvariant()
+}
+
+function Close-EpsTgtRetiredStops {
+    <# ENGINE (the update job and every membership run; never throws). 2.1.148 LIMITS-GONE-1: an open stop of a guard that is gone (all groups
+       together, the size of a removal, a first fill, a package) is closed - journaled as the engine's own, never an approval. A hold that
+       keeps a used group from being emptied and one on the break-glass group stay. -> the number closed #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) })
+    try {
+        if (-not (Save-EpsTgtOldHolds -ConnectionString $ConnectionString)) { return 0 }   # OLD-HOLDS-1: what they held is kept first, else they stay open
+        $n = 0
+        foreach ($o in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT StopId AS RetiredStopId, Scope, ScopeKey, Kind, Reason FROM eps.TgtStop WHERE Status = N'Open' AND ReleasedAtUtc IS NULL AND NOT $script:EpsTgtLiveStopSql")) {
+            if (-not $o -or "$($o.RetiredStopId)" -notmatch '^\d{1,18}$') { continue }
+            $why = 'closed by itself: this guard is gone (2.1.148)'
+            $p = @{ i = [long]$o.RetiredStopId; r = $why } + (New-EpsJournalParameters -Actor 'engine' -Entity 'TgtStop' -Key "$($o.RetiredStopId)" -Action 'Update' -Before ([ordered]@{ scope = "$($o.Scope)"; key = "$($o.ScopeKey)"; kind = "$($o.Kind)"; reason = "$($o.Reason)" } | ConvertTo-Json -Compress) -After ([ordered]@{ released = $true; closedBy = 'engine'; reason = $why } | ConvertTo-Json -Compress))
+            $n += [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters $p -Query @"
+SET XACT_ABORT ON; BEGIN TRAN;
+UPDATE eps.TgtStop SET Status = N'Released', ReleasedAtUtc = SYSUTCDATETIME(), ReleasedBy = N'engine', ReleaseReason = @r, ConsumedAtUtc = SYSUTCDATETIME() WHERE StopId = @i AND ReleasedAtUtc IS NULL;
+DECLARE @n INT = @@ROWCOUNT;
+IF @n = 1 BEGIN $(Get-EpsJournalSql) END
+COMMIT;
+SELECT @n;
+"@)
+        }
+        if ($n) { & $Log 'Info' "  $n open stop(s) of a guard that is gone closed" }
+        $n
+    } catch { & $Log 'Warning' "  the stops of guards that are gone could not be closed: $((("$($_.Exception.Message)") -split "`n")[0])"; 0 }
+}
 # ---- stops (item 9, 37) - PURE ---------------------------------------------------------------------------------------------
 function Get-EpsTgtStopLimit {
     <# PURE. The most changes a group takes in a run: the SMALLER of Percent % of its size and Absolute, never below Floor
@@ -146,77 +229,43 @@ function Get-EpsTgtStopLimit {
 
 function Test-EpsTgtGroupStop {
     <#
-      PURE. One group's stop decision (item 9). -Adds / -Removes: this run's counts; -Rolling @{ Adds; Removes } the APPLIED
-      changes of the last 24 h (item 37 rolling stop); -Carried @{ Adds; Removes }: the changes the lower rings of the same
-      RingSet plan in this run (flow-down counts toward each higher ring, item 9 A). -Actual: members now; -Linked: the group
-      is linked to a CA policy or an Intune object. -Approved @{ Adds; Removes }: a SuperAdmin released this group's stop
-      for up to these counts. Rules:
-        Include: removals above the limit stop; the run never leaves a linked group empty
-        Exclude: ANY removal stops (needs review); adds above the exclude-add limit stop
-      Returns @{ Stopped; Reasons; Limit }.
+      PURE. One group's decision, called only for a group a policy or an assignment uses. -Adds / -Removes: this run's counts; -Rolling
+      @{ Adds; Removes }: applied in the last 24 h; -Carried: planned by the lower rings of the same RingSet. -Actual: members now.
+      -Approved @{ Adds; Removes }: a SuperAdmin released this group's stop for up to these counts.
+      2.1.148 LIMITS-GONE-1 (owner 2026-12-17: "remove those guards also"): the size of a change and a first fill hold nothing. Two holds are
+      left, both against a lock-out: a run that would EMPTY the group (its removals wait, the additions are written) and every change to
+      the break-glass group. A large change is an anomaly line: written, said on the run and in the daily Data quality mail, with Undo.
+      Returns @{ Stopped; HoldAll; HoldRemovals; Reasons; Anomalies; Base; Kind }.
     #>
-    # -BreakGlass (review M item 4): the break-glass group - EVERY change (any add, any removal) stops for an operator's review,
-    # beyond what a released stop approved
-    # 2.1.103 GUARDS-NOT-SWITCHES-1 (owner 2026-12-07: "the risk is not solved by 10+ on/off buttons but more on the guards
-    # side"): the SAME guard set for every EPS-filled group, CA and Intune alike, linked or not -
-    #   (a) mass change: removals AND additions above the limit (this run + 24 h + lower rings) are held for a review
-    #   (b) never empty a group (any group, not only a linked one)
-    #   (c) -FirstFill: the first fill of a group EPS never wrote is shown as a preview and held until it is released once
-    # 2.1.114 GUARD-HEALS-1 (owner 2026-12-09, SUP-2026-00998: "Kill these guards that block my business. I thought we had a plan
-    # to reduce this"; framework 12.21 BLOCKERS-VS-ANOMALIES "block only damage that does not heal; everything else is anomaly
-    # detection") SUPERSEDES (a) and the exclude rules above: a membership change heals (Undo, the next run), so this is called only
-    # for a group a CA policy / Intune object USES (Get-EpsTgtPlan) and HOLDS only
-    #   - a MASS REMOVAL: more removals (this run + 24 h + lower rings) than the HIGHER of the absolute floor (Targeting.Stop.Absolute)
-    #     and a share (Targeting.Stop.Percent) of the group's own baseline (its members before the last 24 h's changes) - include and
-    #     exclude groups alike; only the REMOVALS are held (HoldRemovals), the additions are written
-    #   - a run that would EMPTY a group a policy uses (more removals than the floor, Targeting.Stop.Floor) - removals held
-    #   - the break-glass group: every change (HoldAll); a first fill only when Targeting.Stop.FirstFill is explicitly on (HoldAll)
-    # Additions never hold: a large one is an ANOMALY line (Anomalies, on the plan and the run log), written and audited, with Undo.
-    # Returns @{ Stopped; HoldAll; HoldRemovals; Reasons (the holds, in numbers); Anomalies; Limit (the removal limit); Base; Kind }.
     param([int]$Adds, [int]$Removes, [int]$Actual, [ValidateSet('Include', 'Exclude')][string]$Role = 'Include', [bool]$Linked,
-          [hashtable]$Rolling = @{}, [hashtable]$Carried = @{}, [hashtable]$Approved = @{}, $Settings = $script:EpsTgtDefaults, [bool]$BreakGlass = $false, [bool]$FirstFill = $false)
+          [hashtable]$Rolling = @{}, [hashtable]$Carried = @{}, [hashtable]$Approved = @{}, $Settings = $script:EpsTgtDefaults, [bool]$BreakGlass = $false)
     if ($null -eq $Rolling) { $Rolling = @{} }; if ($null -eq $Carried) { $Carried = @{} }; if ($null -eq $Approved) { $Approved = @{} }
     $reasons = [System.Collections.Generic.List[string]]::new(); $anom = [System.Collections.Generic.List[string]]::new()
     $rem = $Removes + [int]$Rolling.Removes + [int]$Carried.Removes
     $add = $Adds + [int]$Rolling.Adds + [int]$Carried.Adds
     # the group's own baseline: its members before the changes of the last 24 h (a series of small runs is measured against it)
     $base = [math]::Max(0, $Actual + [int]$Rolling.Removes - [int]$Rolling.Adds)
-    $limit = Get-EpsTgtRemovalLimit -Base $base -Percent $Settings.StopPercent -Absolute $Settings.StopAbsolute -Floor $Settings.StopFloor
     $ok = { param($n, $a) $null -ne $a -and $n -le [int]$a }
     $kind = 'group'; $all = $false; $remHold = $false
-    if ($FirstFill -and ($Adds + $Removes) -gt 0 -and -not ((& $ok $Adds $Approved.Adds) -and (& $ok $Removes $Approved.Removes))) {
-        $kind = 'FirstFill'; $all = $true
-        $reasons.Add("first fill: Entra Policy Suite has not written this group before - its $Adds addition(s) and $Removes removal(s) wait for one release because 'Hold the first fill of a group for a review' is switched on")
-    }
     if ($BreakGlass -and (($Adds -gt 0 -and -not (& $ok $Adds $Approved.Adds)) -or ($Removes -gt 0 -and -not (& $ok $Removes $Approved.Removes)))) {
-        if ($kind -ne 'FirstFill') { $kind = 'BreakGlass' }; $all = $true
+        $kind = 'BreakGlass'; $all = $true
         $reasons.Add("$Adds addition(s) and $Removes removal(s) in the break-glass group - a wrong change can lock every administrator out, which no undo heals, so every change to it waits for a review")
     }
     $roleTxt = if ($Role -eq 'Exclude') { 'an exclude group a policy uses (the people removed lose their exclusion at once)' } else { 'a group a policy uses (the people removed lose what the policy gives them at once)' }
-    if ($rem -gt $limit -and -not (& $ok $Removes $Approved.Removes)) {
-        $remHold = $true
-        $reasons.Add("$rem removal(s) from $roleTxt - this run $Removes, last 24 h $([int]$Rolling.Removes), lower rings $([int]$Carried.Removes), of $base member(s): more than the larger of $([int]$Settings.StopAbsolute) and $([double]$Settings.StopPercent) % of the members ($limit). The removals wait for a review; the additions are written")
-    }
     # never empty a group a policy uses (review A MEDIUM 2, the owner's approved list "emptying a used group": NO floor - a 2-member
     # CA exclude group emptied takes those people out of their exclusion at once). This function runs for USED groups only; an
     # unused group may be emptied (it heals, nothing uses it)
-    if (-not $remHold -and $Actual -gt 0 -and ($Actual - $Removes + $Adds) -le 0 -and $Removes -gt 0 -and -not (& $ok $Removes $Approved.Removes)) {
+    if ($Actual -gt 0 -and ($Actual - $Removes + $Adds) -le 0 -and $Removes -gt 0 -and -not (& $ok $Removes $Approved.Removes)) {
         $remHold = $true
         $reasons.Add("the run would remove all $Removes member(s) of $roleTxt and leave it empty. The removals wait for a review")
     }
     # ANOMALIES (12.21): never a hold - written, audited, undo on the run page
-    $usual = Get-EpsTgtStopLimit -Base $base -Percent $(if ($Role -eq 'Exclude') { $Settings.ExcludeAddPercent } else { $Settings.StopPercent }) -Absolute $(if ($Role -eq 'Exclude') { $Settings.ExcludeAddAbsolute } else { $Settings.StopAbsolute }) -Floor $Settings.StopFloor
+    $say = $script:EpsTgtSayAbove
+    if (-not $remHold -and $Removes -gt 0 -and $rem -gt (Get-EpsTgtStopLimit -Base $base -Percent $say.Percent -Absolute $say.Count -Floor $say.Floor)) { $anom.Add("$rem of $base member(s) taken out of $roleTxt in 24 h (this run $Removes) - written; Undo on the run page puts them back") }
+    $usual = Get-EpsTgtStopLimit -Base $base -Percent $say.Percent -Absolute $(if ($Role -eq 'Exclude') { $say.ExcludeAddCount } else { $say.Count }) -Floor $say.Floor
     if ($base -gt 0 -and $add -gt $usual) { $anom.Add("$add addition(s) to $(if ($Role -eq 'Exclude') { 'an exclude group' } else { 'the group' }) (this run $Adds, last 24 h $([int]$Rolling.Adds), lower rings $([int]$Carried.Adds)) - more than the usual $usual; written and audited, Undo on the run page") }
-    if (-not $remHold -and $Removes -gt 0 -and $rem -gt [math]::Floor($limit / 2) -and $rem -gt [int]$Settings.StopFloor) { $anom.Add("$rem removal(s) in 24 h - more than half of the $limit that would hold them; written and audited, Undo on the run page") }
     if (-not $all -and -not $remHold) { $kind = '' }
-    @{ Stopped = ($all -or $remHold); HoldAll = $all; HoldRemovals = ($remHold -and -not $all); Reasons = @($reasons); Anomalies = @($anom); Limit = $limit; Base = $base; Kind = $(if ($all -or $remHold) { $kind } else { 'group' }) }
-}
-
-function Get-EpsTgtRemovalLimit {
-    <# PURE. 2.1.114 GUARD-HEALS-1: the most removals a group a policy uses takes (this run + 24 h + lower rings) before they are
-       held - the HIGHER of the absolute floor (-Absolute), Percent % of its baseline members and -Floor. #>
-    param([int]$Base, [double]$Percent = 10, [int]$Absolute = 50, [int]$Floor = 2)
-    [int][math]::Max([math]::Max($Floor, $Absolute), [math]::Floor([math]::Max(0, $Base) * $Percent / 100))
+    @{ Stopped = ($all -or $remHold); HoldAll = $all; HoldRemovals = ($remHold -and -not $all); Reasons = @($reasons); Anomalies = @($anom); Base = $base; Kind = $(if ($all -or $remHold) { $kind } else { 'group' }) }
 }
 
 function Select-EpsTgtBreakGlassSafe {
@@ -238,7 +287,7 @@ function Select-EpsTgtBreakGlassSafe {
     # the admin text (Why) - it rides on the kept item (Key) and goes to the run log only
     $unres = @(@($BreakGlassIds) | Where-Object { "$_" -like '*unresolved:*' } | ForEach-Object { "$_".Substring(12) })
     if ($protectsBg -and $unres.Count) {
-        foreach ($x in @($Removes | Where-Object { $_ })) { $kept.Add(@{ Id = $(if ($x -is [string]) { $x } else { "$($x.Id)" }); Action = 'Remove'; Why = $(if (-not @($unres | Where-Object { "$_" -notlike 'ad:*' }).Count) { "the synced user of an AD break-glass account could not be read - removals from exclusion groups and the break-glass group wait; tried again on the next run" } else { "a break-glass account could not be found in Entra - removals from exclusion groups and the break-glass group wait: press Check the tenant in Conditional Access > Set up > Break-glass accounts and fix the account shown as not in the tenant" }); Key = "$($unres[0])" }) }
+        foreach ($x in @($Removes | Where-Object { $_ })) { $kept.Add(@{ Id = $(if ($x -is [string]) { $x } else { "$($x.Id)" }); Action = 'Remove'; Why = $(if (-not @($unres | Where-Object { "$_" -notlike 'ad:*' }).Count) { "the synced user of an AD break-glass account could not be read - removals from exclusion groups and the break-glass group wait; tried again on the next run" } else { "a break-glass account could not be found in Entra - removals from exclusion groups and the break-glass group wait: open Get Started > Break-glass accounts and fix the account shown as not in the tenant" }); Key = "$($unres[0])" }) }
         $Removes = @()
     }
     # 2.1.131 BG-REUSE-1 (build (1) review A LOW): '*reused:<id>' - the new user of a reused break-glass sign-in name is HELD (it may be
@@ -305,7 +354,7 @@ function Get-EpsTgtMemberBreakGlassIds {
         $sidFail = $false
         $sid = if ($r.PSObject.Properties['Sid'] -and $r.Sid -is [string]) { "$($r.Sid)".Trim() } else { '' }
         if ("$($r.Directory)" -eq 'AD' -and $sid -match '^S-1-[0-9-]{5,180}$') {
-            try { foreach ($su in @((Invoke-EpsGraph -Path "v1.0/users?`$filter=onPremisesSecurityIdentifier eq '$sid'&`$select=id").value)) { if ("$($su.id)") { $mine.Add("$($su.id)".ToLowerInvariant()) } } }
+            try { foreach ($su in @((Invoke-EpsGraph -Path "users?`$filter=onPremisesSecurityIdentifier eq '$sid'&`$select=id").value)) { if ("$($su.id)") { $mine.Add("$($su.id)".ToLowerInvariant()) } } }
             catch { $sidFail = $true }
         }
         foreach ($i in $mine) { [void]$ids.Add($i) }
@@ -316,25 +365,6 @@ function Get-EpsTgtMemberBreakGlassIds {
         if ($holdThis) { [void]$ids.Add("*unresolved:$(if ("$($r.Directory)" -eq 'AD') { 'ad:' })$(if ($upn -and (Get-Command Get-EpsBreakGlassUpnKey -ErrorAction SilentlyContinue)) { Get-EpsBreakGlassUpnKey $upn } else { 'unknown' })") }
     }
     , @($ids)
-}
-
-function Test-EpsTgtMassWipe {
-    <#
-      PURE. item 37 mass-wipe: per object type, the objects that changed a dimension attribute (or fell out of their groups)
-      in this run PLUS the rolling 24 h total, against the tenant's object count of that type. Above Percent % = fired.
-      -Changed @{ user = n; device = n }; -Rolling the same shape; -Totals the same shape. Returns @{ Fired; Reasons }.
-    #>
-    param([hashtable]$Changed = @{}, [hashtable]$Rolling = @{}, [hashtable]$Totals = @{}, [double]$Percent = 5)
-    # 2.1.103 gate: a $null passed in (a snapshot without Totals) is NOT replaced by the default - no totals = nothing to measure
-    if ($null -eq $Changed) { $Changed = @{} }; if ($null -eq $Rolling) { $Rolling = @{} }; if ($null -eq $Totals) { $Totals = @{} }
-    $reasons = [System.Collections.Generic.List[string]]::new()
-    foreach ($t in 'user', 'device') {
-        $tot = [int]$Totals[$t]; if ($tot -le 0) { continue }
-        $n = [int]$Changed[$t] + [int]$Rolling[$t]
-        $pct = 100.0 * $n / $tot
-        if ($pct -gt $Percent) { $reasons.Add("$n of $tot $($t)s changed in 24 h ($([math]::Round($pct, 1)) %) - above $Percent %: every removal from a group in the tenant waits until a SuperAdmin releases it (additions go on)") }
-    }
-    @{ Fired = [bool]$reasons.Count; Reasons = @($reasons) }
 }
 
 # ---- expected sets: cumulative RingSets in ring order, fail closed (items 1, 8, 41) - PURE ------------------------------
@@ -419,8 +449,49 @@ function Test-EpsTgtNestedGroup {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$GroupObjectId)
     try {
         if ([int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ g = $GroupObjectId } -Query 'SELECT COUNT(*) FROM eps.TgtMemberSnap WHERE MemberId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)') -gt 0) { return $true }
-        @(Invoke-EpsGraph -Path "v1.0/groups/$GroupObjectId/memberOf?`$select=id" -All | Where-Object { $_ -and "$($_.id)" }).Count -gt 0
+        @(Invoke-EpsGraph -Path "groups/$GroupObjectId/memberOf?`$select=id" -All | Where-Object { $_ -and "$($_.id)" }).Count -gt 0
     } catch { $true }
+}
+function Test-EpsTgtUnusedNow {
+    <# ENGINE, SQL READ + one Graph read. One group by the rule of the membership run's snapshot (InUse), read now: $true only when every link
+       read is fresh and nothing uses it. -Protection: Get-EpsTgtGroupProtection. Unknown or unreadable = $false (counts as used). #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$GroupObjectId, $Protection)
+    try {
+        if (-not $Protection -or $Protection.Error -or $Protection.BreakGlass -or $Protection.Exclude -or @($Protection.LinkRoles | Where-Object { $_ }).Count -or -not (Test-EpsTgtLinksTrusted -ConnectionString $ConnectionString)) { return $false }
+        if (@(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsTgtSwitchedToSql | ForEach-Object { "$($_.G)" }) -contains $GroupObjectId) { return $false }
+        $g = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $GroupObjectId } -Query 'SELECT DisplayName AS UnusedName, RoleAssignable FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)' | Where-Object { $_ -and $_.UnusedName })[0]
+        [bool]($g -and -not (Test-EpsTgtAlwaysInUse -Name "$($g.UnusedName)" -RoleAssignable ($g.RoleAssignable -eq $true)) -and -not (Test-EpsTgtNestedGroup -ConnectionString $ConnectionString -GroupObjectId $GroupObjectId))
+    } catch { $false }
+}
+$script:EpsTgtSnapFreshMinutes = 65   # review B4: "read within the last run" - the hourly membership run and a margin
+function Get-EpsTgtFreshMemberSnaps {
+    <# SQL READ (2.1.150 review B4). The Assigned groups whose stored member list (eps.TgtMemberSnap) can stand for a live list now: the list is whole (its
+       length = the group's count, no group inside it) and the group-delta batch that holds the group read OK within EpsTgtSnapFreshMinutes. -> a set of
+       lower-case ids; a read that fails = an empty set (every group read live, as before) #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [int]$Minutes = $script:EpsTgtSnapFreshMinutes)
+    $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    try {
+        # a break-glass group is ALWAYS read live (coordinator, after the reviews): a hand change to the list-filled group is found and put back on the next run
+        $bgw = if (Get-Command Get-EpsBreakGlassGroupSql -ErrorAction SilentlyContinue) { "AND NOT EXISTS (SELECT 1 FROM eps.TgtGroupSnap b WHERE b.ObjectId = g.ObjectId AND $(Get-EpsBreakGlassGroupSql -ConnectionString $ConnectionString))" } else { 'AND 1 = 0' }
+        foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ w = $Minutes } -Query @"
+SELECT CONVERT(NVARCHAR(40), g.ObjectId) AS FreshId FROM eps.TgtGroupSnap g
+WHERE g.GroupType = N'Assigned' AND g.MemberCount IS NOT NULL $bgw
+  AND g.MemberCount = (SELECT COUNT(*) FROM eps.TgtMemberSnap m WHERE m.GroupObjectId = g.ObjectId)
+  AND NOT EXISTS (SELECT 1 FROM eps.TgtMemberSnap m WHERE m.GroupObjectId = g.ObjectId AND m.MemberType = N'group')
+  AND EXISTS (SELECT 1 FROM eps.TgtDeltaLink d CROSS APPLY OPENJSON(CASE WHEN ISJSON(d.Members) = 1 THEN d.Members END) j
+              WHERE d.Resource LIKE N'groups:%' AND d.LastResult = N'ok' AND d.LastDeltaUtc >= DATEADD(minute, -@w, SYSUTCDATETIME()) AND TRY_CONVERT(UNIQUEIDENTIFIER, j.value) = g.ObjectId)
+"@)) { if ($r.FreshId -is [string] -and $r.FreshId) { [void]$set.Add("$($r.FreshId)".ToLowerInvariant()) } }
+    } catch { $set.Clear() }
+    , $set
+}
+function Test-EpsTgtScopedFillKeeps {
+    <# PURE (2.1.150 review B4). Does the scoped fill (after tagging) take this group? A group something uses (a link, a switch to it in the last 2 days, a
+       role-assignable or SSPR group, or links that are not trusted) - yes; else only an EPS-assigned group (one EPS made from a definition) of a package whose
+       chosen mode is EPS-assigned. A group left out waits for the hourly run, and costs no memberOf read #>
+    param([Parameter(Mandatory)]$Row, [bool]$LinksTrusted, [object[]]$Links = @(), [string[]]$SwitchedTo = @(), [hashtable]$AssignedMode = @{})
+    $gid = "$($Row.ObjectId)".ToLowerInvariant()
+    if (-not $LinksTrusted -or @($Links | Where-Object { $_ }).Count -or @($SwitchedTo) -contains $gid -or (Test-EpsTgtAlwaysInUse -Name "$($Row.DisplayName)" -RoleAssignable ($Row.RoleAssignable -eq $true))) { return $true }
+    [bool]($Row.DefinitionId -is [string] -and "$($Row.DefinitionId)" -and "$($Row.GroupType)" -eq 'Assigned' -and $AssignedMode["$($Row.PackageId)"] -eq $true)
 }
 function Test-EpsTgtGroupInUse {
     <# PURE (2.1.111 GUARD-WHERE-IT-MATTERS-1). $false ONLY when the snapshot says so (InUse = $false: no CA include / exclude,
@@ -447,8 +518,19 @@ function Get-EpsTgtOwnSets {
     #>
     param([object[]]$Groups = @(), [object[]]$Objects = @(), [scriptblock]$Evaluate, [int]$Partition = 0, [int]$Partitions = 1)
     $out = @{}
+    $isList = { param($g) $g -is [System.Collections.IDictionary] -and $g.Contains('ListFill') -and $null -ne $g.ListFill }
     foreach ($g in $Groups) {
         $out["$($g.ObjectId)"] = @{ Members = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); Types = @{}; Unavailable = $false; Why = $null; Unknown = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); UnknownWhy = $null }
+        # 2.1.150 BG-LIST-FILL-1: a break-glass group under EPS-assigned - its set is the break-glass LIST (by object id), never a rule or a tag.
+        # A list that cannot be read, or has no account with an id, writes nothing (a group a policy uses is never emptied)
+        if (& $isList $g) {
+            $lf = $g.ListFill; $set = $out["$($g.ObjectId)"]
+            if (-not $lf.Ok) { $set.Unavailable = $true; $set.Why = "the break-glass list could not be read ($($lf.Error)) - nothing is written to this group" }
+            elseif (-not @($lf.Ids | Where-Object { $_ }).Count) { $set.Unavailable = $true; $set.Why = "the break-glass list has no account for this group$(if ([int]$lf.NoId) { " with an id in Entra ($([int]$lf.NoId) listed account(s) were not found)" }) - nothing is written, the group is never emptied" }
+            else { foreach ($i in @($lf.Ids | Where-Object { $_ })) { [void]$set.Members.Add("$i"); $set.Types["$i".ToLowerInvariant()] = 'user' } }
+            if (@($lf.NotResolved).Count) { $set.UnknownWhy = "not put in (its synced Entra user is not known): $(@($lf.NotResolved) -join '; ')" }   # review A2: said, nothing written for those
+            continue
+        }
         # 2.1.99: a group whose filter could not be made is unavailable even when no object is in this partition (fail closed)
         if (-not $Evaluate -and $g -is [System.Collections.IDictionary] -and $g.Contains('FilterReady') -and -not $g.FilterReady) { $out["$($g.ObjectId)"].Unavailable = $true; $out["$($g.ObjectId)"].Why = "$($g.FilterWhy)" }
         # 2.1.99 (engine review 1, fail closed): a built Assigned group with NO filter (the definition expects nobody by
@@ -459,6 +541,7 @@ function Get-EpsTgtOwnSets {
     foreach ($o in $Objects) {
         if ($Partitions -gt 1) { $h = 0; foreach ($ch in "$($o.Id)".ToLowerInvariant().ToCharArray()) { $h = ($h * 31 + [int]$ch) % 1000003 }; if (($h % $Partitions) -ne $Partition) { continue } }
         foreach ($g in $Groups) {
+            if (& $isList $g) { continue }   # 2.1.150: the list's group is never evaluated over the users' tags
             $set = $out["$($g.ObjectId)"]; if ($set.Unavailable) { continue }
             $tgt = "$($g.Target)"
             if ($tgt -eq 'User' -and "$($o.Type)" -ne 'user') { continue }
@@ -511,7 +594,10 @@ function Get-EpsTgtPlan {
     param([Parameter(Mandatory)][hashtable]$Snapshot, [scriptblock]$Evaluate, $Settings = (Get-EpsTgtMembershipSettings), [switch]$NoStops,
           # 2.1.117 (review D M1): -Watch @{ <groupObjectId> = @(member ids) } - the hand-picks past their end date; each plan gets PickInScope =
           # those of them the group's rules (with its lower rings) want in it - the expiry never takes out a member the rules keep
-          [hashtable]$Watch = @{})
+          [hashtable]$Watch = @{},
+          # 2.1.150 the scoped fill: -Only = the object ids (lower case) this run may add or remove - every other object is left as it is,
+          # and the stops are measured on these changes against the group's real size (Group.ActualCount)
+          [System.Collections.Generic.HashSet[string]]$Only)
     $groups = @($Snapshot.Groups | Where-Object { $_ })
     $own = $Snapshot.OwnSets
     if (-not $own) {
@@ -535,14 +621,21 @@ function Get-EpsTgtPlan {
                 # review M item 4: the protection follows the group's LINKS - ANY Exclude link (CA or Intune) = the exclude rules,
                 # whatever its name says (the name's role still counts: the stricter wins)
                 Lifecycle = "$($g.Lifecycle)"; GroupType = $gt; Mode = $(if ("$($g.Mode)" -in $script:EpsTgtModes) { "$($g.Mode)" } else { 'Manual' }); Role = $(if ("$($g.Role)" -eq 'Exclude' -or @($g.Links | Where-Object { $_ -and "$($_.Role)" -eq 'Exclude' }).Count) { 'Exclude' } else { 'Include' })
-                BreakGlass = [bool]$g.IsBreakGlass; HeldByStop = $false; Protected = @(); StopKind = ''; FirstFill = $false
+                BreakGlass = [bool]$g.IsBreakGlass; HeldByStop = $false; Protected = @(); StopKind = ''
                 HeldRemoves = @(); RaiseStop = $false; Anomalies = @()   # 2.1.114 GUARD-HEALS-1: the held removals, a removal stop to raise, the anomaly lines
-                Linked = [bool]@($g.Links).Where({ $_ }).Count; ExpectedCount = 0; ActualCount = @($g.Members).Count
+                Linked = [bool]@($g.Links).Where({ $_ }).Count; ExpectedCount = 0; ActualCount = $(if ($null -ne $g.ActualCount) { [int]$g.ActualCount } else { @($g.Members).Count })
                 # 2.1.111 GUARD-WHERE-IT-MATTERS-1 (owner 2026-12-09: "there is simple too many blocking that kills the product"):
                 # a group used by NO CA policy and NO Intune assignment is filled with no stop. Only the snapshot says "not in use"
                 # (Get-EpsTgtMembershipSnapshot, InUse = $false); a group without InUse, with a link, or the break-glass group is in use
                 InUse = (Test-EpsTgtGroupInUse -Group $g)
                 Adds = @(); Removes = @(); Unmanaged = @(); Accepted = @(); Missing = @(); Undecided = 0; Status = 'ok'; Reasons = [System.Collections.Generic.List[string]]::new(); Stop = $null }
+            # 2.1.150 BG-LIST-FILL-1: a break-glass group filled from the list - every member not on the list goes (whoever added it), every
+            # listed account comes in; a hand change is named (HandAdded / HandRemoved) for the alert. No safety stop: the list is the source
+            $lf = $g -is [System.Collections.IDictionary] -and $g.Contains('ListFill') -and $null -ne $g.ListFill
+            $p.ListFill = [bool]$lf; $p.HandAdded = @(); $p.HandRemoved = @(); $p.ListNoId = 0
+            if ($lf) { $p.Mode = 'AutoEnforce'; $p.BreakGlass = $true; $p.ListNoId = [int]$g.ListFill.NoId; $p.ListNotResolved = @($g.ListFill.NotResolved | Where-Object { $_ })
+                # review A2: an AD break-glass account whose synced Entra user is not known is named on the run, and nothing is written for it
+                if ($p.ListNotResolved.Count) { $p.Reasons.Add("not put in from the break-glass list (its synced Entra user is not known): $($p.ListNotResolved -join '; ')") } }
             if (-not $mine -or $mine.Unavailable) {
                 $p.Status = 'unavailable'; $p.Reasons.Add("fail closed: $(if ($mine) { $mine.Why } else { 'no evaluation for this group' }) - nothing is written to this group or to the higher rings")
                 $blocked[$gt] = "ring $($p.Ring) ($($p.Name)) could not be evaluated"; $plans.Add($p); continue
@@ -561,11 +654,21 @@ function Get-EpsTgtPlan {
             $p.PickBlocked = $blocked.ContainsKey($gt)
             $add = @(foreach ($e in $exp) { if (-not $actual.ContainsKey("$e".ToLowerInvariant())) { @{ Id = "$e"; Type = $cumTypes["$e".ToLowerInvariant()] } } })
             $extra = @(foreach ($k in $actual.Keys) { if (-not $exp.Contains($k) -and -not $unk[$gt].Contains($k)) { @{ Id = $k; Type = $actual[$k] } } })
+            if ($Only) { $add = @($add | Where-Object { $Only.Contains("$($_.Id)".ToLowerInvariant()) }); $extra = @($extra | Where-Object { $Only.Contains("$($_.Id)".ToLowerInvariant()) }) }
             $p.Undecided = @($unk[$gt] | Where-Object { -not $exp.Contains($_) }).Count
             if ($p.Undecided) { $p.Reasons.Add("$($p.Undecided) object(s) could not be evaluated ($($mine.UnknownWhy)) - left as they are: not added, not removed") }
-            if ($gt -ne 'Assigned') { $p.Status = 'report'; $p.Missing = $add; $p.Unmanaged = $extra; $p.Reasons.Add('a Dynamic group is Entra''s: expected members are shown for parity, never written'); $plans.Add($p); continue }
+            if ($lf) {
+                # added by hand = a member EPS never added (the ledger) that is not on the list; removed by hand = a listed account that is not in the
+                # group although EPS added it or it was there at the last read (eps.TgtMemberSnap) - a new listed account is simply added
+                $prev = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); foreach ($x in @($g.PrevMembers)) { if ($x) { [void]$prev.Add("$x") } }
+                $p.HandAdded = @($extra | Where-Object { -not $ledger.Contains("$($_.Id)") } | ForEach-Object { "$($_.Id)".ToLowerInvariant() })
+                $p.HandRemoved = @($add | Where-Object { $ledger.Contains("$($_.Id)") -or $prev.Contains("$($_.Id)") } | ForEach-Object { "$($_.Id)".ToLowerInvariant() })
+                $p.Reasons.Add('filled only from the break-glass list (Get Started > Break-glass accounts): a member not on the list is removed, whoever added it')
+                if ($p.ListNoId) { $p.Reasons.Add("$($p.ListNoId) listed account(s) have no id in Entra (deleted, or not found yet) - left out of this group") }
+            }
+            if ($gt -ne 'Assigned') { $p.Status = 'report'; $p.Missing = $add; $p.Unmanaged = $extra; $p.Reasons.Add('an Entra dynamic group is Entra''s: expected members are shown for information, never written'); $plans.Add($p); continue }
             # item 14 / 12: a CA-linked group never mixes users and devices
-            $types = @(@($add + $extra) | ForEach-Object { "$($_.Type)" } | Where-Object { $_ -in 'user', 'device' }) + @($actual.Values | Where-Object { $_ -in 'user', 'device' })
+            $types = @(@($add + $extra) | ForEach-Object { "$($_.Type)" } | Where-Object { $_ -in 'user', 'device' }) + @($actual.Values | Where-Object { $_ -in 'user', 'device' }) + @($g.ExistingTypes | Where-Object { $_ -in 'user', 'device' })
             if (@($g.Links | Where-Object { "$($_.Kind)" -eq 'CA' }).Count -and @($types | Select-Object -Unique).Count -gt 1) { $p.Status = 'refused'; $p.Reasons.Add('users and devices in one group linked to Conditional Access - refused'); $blocked[$gt] = "ring $($p.Ring) was refused"; $plans.Add($p); continue }
             switch ($p.Mode) {
                 'AutoEnforce'     { $p.Adds = $add; $p.Removes = @($extra | Where-Object { $_.Type -ne 'group' }); $p.Unmanaged = @($extra | Where-Object { $_.Type -eq 'group' }) }
@@ -573,6 +676,7 @@ function Get-EpsTgtPlan {
                 'AutoAllowManual' { $p.Adds = $add; $p.Removes = @($extra | Where-Object { $ledger.Contains($_.Id) }); $p.Accepted = @($extra | Where-Object { -not $ledger.Contains($_.Id) }) }
                 default           { $p.Missing = $add; $p.Unmanaged = $extra; $p.Status = 'report'; $p.Reasons.Add('Manual: people own the members, EPS only reports') }
             }
+            if ($lf) { $p.Removes = $extra; $p.Unmanaged = @() }   # 2.1.150: a nested group not on the list goes too (it would reach the exclusions)
             # item 21 / 23: role-assignable, restricted administrative units and PIM-managed groups are read-only for the engine
             $ro = if ($g.RoleAssignable) { 'a role-assignable group' } elseif ($g.RestrictedAu) { 'a group in a restricted administrative unit' } elseif ($g.PimManaged) { 'a group another product (PIM) manages' }
             if ($ro -and $p.Mode -ne 'Manual') { $p.Missing = $p.Adds; $p.Adds = @(); $p.Removes = @(); $p.Status = 'readonly'; $p.Reasons.Add("$ro is read-only for the membership engine") }
@@ -582,7 +686,7 @@ function Get-EpsTgtPlan {
             # review A (6): a snapshot WITHOUT the break-glass ids HOLDS the group (fail closed) - the check is never skipped
             if ($p.Status -eq 'ok' -and -not $Snapshot.ContainsKey('BreakGlassIds')) { $p.Status = 'unavailable'; $p.Reasons.Add('fail closed: the break-glass accounts were not read - nothing is written to this group or to the higher rings'); $blocked[$gt] = "ring $($p.Ring) ($($p.Name)): the break-glass accounts were not read"; $plans.Add($p); continue }
             if ($p.Status -eq 'ok' -and $Snapshot.ContainsKey('BreakGlassIds')) {
-                $bgs = Select-EpsTgtBreakGlassSafe -Adds @($p.Adds) -Removes @($p.Removes) -Role $p.Role -IsBreakGlassGroup $p.BreakGlass -BreakGlassIds $Snapshot.BreakGlassIds -HasIncludeLink ([bool]@($g.Links | Where-Object { $_ -and "$($_.Role)" -eq 'Include' }).Count)
+                $bgs = Select-EpsTgtBreakGlassSafe -Adds @($p.Adds) -Removes @($p.Removes) -Role $p.Role -IsBreakGlassGroup $p.BreakGlass -BreakGlassIds $Snapshot.BreakGlassIds -HasIncludeLink ((-not $lf) -and [bool]@($g.Links | Where-Object { $_ -and "$($_.Role)" -eq 'Include' }).Count)
                 if (@($bgs.Kept).Count) { $p.Adds = @($bgs.Adds); $p.Removes = @($bgs.Removes); $p.Protected = @($bgs.Kept); $p.Reasons.Add("break-glass: $(@($bgs.Kept).Count) change(s) left out - $(@($bgs.Kept | ForEach-Object { $_.Why } | Select-Object -Unique) -join '; ')") }
             }
             if ($blocked.ContainsKey($gt) -and $p.Status -in 'ok') { $p.Status = 'blocked'; $p.Reasons.Add("blocked: $($blocked[$gt]) - a higher ring waits for its lower rings"); $plans.Add($p); continue }
@@ -593,13 +697,13 @@ function Get-EpsTgtPlan {
             # 2.1.111 GUARD-WHERE-IT-MATTERS-1: a group stop does not hold a group used by nothing (the run closes it); a package stop still does
             # 2.1.114 GUARD-HEALS-1 (framework 12.21 "a blocker holds ONLY the dangerous part"): an open REMOVAL stop of the group (kind
             # 'group', or a snapshot that does not say the kind) holds only its removals - the additions are written; the break-glass
-            # group, an open FirstFill / BreakGlass stop and a package stop hold every write
+            # group and an open BreakGlass stop hold every write
             $gk = "$gid".ToLowerInvariant()
             $okind = if ($os -and $os.Kinds -and $os.Kinds[$gk]) { "$($os.Kinds[$gk])" } else { 'group' }
             $held = $null; $heldRem = $false
             if ($os) {
-                if ($p.InUse -and @($os.Groups) -contains $gk) { if ($p.BreakGlass -or $okind -in 'FirstFill', 'BreakGlass') { $held = 'an open stop of this group' } else { $heldRem = $true } }
-                elseif ($p.PackageId -and @($os.Packages) -contains "$($p.PackageId)") { $held = "an open stop of the $($p.PackageId) package" }
+                # 2.1.150 BG-LIST-FILL-1: an open group stop never holds the list's group (2.1.148: there is no package stop any more)
+                if ($p.InUse -and -not $lf -and @($os.Groups) -contains $gk) { if ($p.BreakGlass -or $okind -eq 'BreakGlass') { $held = 'an open stop of this group' } else { $heldRem = $true } }
             }
             if ($held -and $p.Status -in 'ok', 'nochange' -and -not $NoStops) {
                 $p.Status = 'stopped'; $p.HeldByStop = $true; $p.Reasons.Add("stop: $held holds every write until a SuperAdmin releases it (Administration > People & roles > Package access)")
@@ -610,16 +714,15 @@ function Get-EpsTgtPlan {
                 $p.Reasons.Add("stop: an open removal stop of this group holds its $(@($p.HeldRemoves).Count) removal(s) until a SuperAdmin lets them through (Targeting > Safety stops); its $(@($p.Adds).Count) addition(s) are written")
                 if (-not @($p.Adds).Count) { $p.Status = 'stopped' }
             }
-            if ($p.Status -eq 'ok' -and -not $NoStops -and -not $p.InUse) {
+            if ($p.Status -eq 'ok' -and $lf) {
+                $p.Reasons.Add('no safety stop: the members come only from the break-glass list, which a SuperAdmin keeps')
+            }
+            elseif ($p.Status -eq 'ok' -and -not $NoStops -and -not $p.InUse) {
                 $p.Reasons.Add('used by no Conditional Access policy and no Intune assignment: filled without a safety stop (the stops apply once a policy uses the group)')
             }
             elseif ($p.Status -eq 'ok' -and -not $NoStops) {
-                # (c) 2.1.103: a group EPS never wrote (Snapshot.Written: the groups with an applied live change) = its first fill
-                # review A (6): a snapshot WITHOUT the groups EPS wrote = a first fill (held for its one release) - never skipped
-                # 2.1.111 GUARD-FIRSTFILL-SETTING-1: Targeting.Stop.FirstFill off = no first-fill hold (the size stops still apply)
-                $first = (-not $Snapshot.ContainsKey('Written') -or -not (@($Snapshot.Written) -contains "$gid".ToLowerInvariant())) -and $Settings.FirstFillReview -ne $false
-                $st = Test-EpsTgtGroupStop -Adds @($p.Adds).Count -Removes @($p.Removes).Count -Actual $p.ActualCount -Role $p.Role -Linked $p.Linked -Rolling $(if ($Snapshot.Rolling) { $Snapshot.Rolling[$gid] } else { @{} }) -Carried $carried[$gt] -Approved $(if ($Snapshot.Approved -and $Snapshot.Approved[$gid]) { $Snapshot.Approved[$gid] } else { @{} }) -Settings $Settings -BreakGlass $p.BreakGlass -FirstFill $first
-                $p.Stop = $st; $p.StopKind = "$($st.Kind)"; $p.FirstFill = $first
+                $st = Test-EpsTgtGroupStop -Adds @($p.Adds).Count -Removes @($p.Removes).Count -Actual $p.ActualCount -Role $p.Role -Linked $p.Linked -Rolling $(if ($Snapshot.Rolling) { $Snapshot.Rolling[$gid] } else { @{} }) -Carried $carried[$gt] -Approved $(if ($Snapshot.Approved -and $Snapshot.Approved[$gid]) { $Snapshot.Approved[$gid] } else { @{} }) -Settings $Settings -BreakGlass $p.BreakGlass
+                $p.Stop = $st; $p.StopKind = "$($st.Kind)"
                 # 2.1.114 GUARD-HEALS-1: anomalies are lines on the plan (and the run log), never a hold
                 foreach ($a in @($st.Anomalies)) { $p.Anomalies += $a; $p.Reasons.Add("anomaly: $a") }
                 if ($st.HoldAll) { $p.Status = 'stopped'; foreach ($r in $st.Reasons) { $p.Reasons.Add("stop: $r") }; $blocked[$gt] = "ring $($p.Ring) ($($p.Name)) is stopped" }
@@ -629,19 +732,6 @@ function Get-EpsTgtPlan {
                     $p.HeldRemoves = @($p.Removes); $p.Removes = @(); $p.RaiseStop = $true
                     foreach ($r in $st.Reasons) { $p.Reasons.Add("stop (removals only): $r") }
                     if (-not @($p.Adds).Count) { $p.Status = 'stopped' }
-                }
-                elseif ($Settings.StrictLimits) {
-                    # 2.1.111 GUARD-STRICT-WARN-1 / GUARD-STRICT v2: strict mode only WARNS - the group's removals that reach half
-                    # of its removal limit are an anomaly (the plain line + what to check), written as planned, never held
-                    $sx = Test-EpsTgtGroupStop -Adds @($p.Adds).Count -Removes @($p.Removes).Count -Actual $p.ActualCount -Role $p.Role -Linked $p.Linked -Rolling $(if ($Snapshot.Rolling) { $Snapshot.Rolling[$gid] } else { @{} }) -Carried $carried[$gt] -Approved $(if ($Snapshot.Approved -and $Snapshot.Approved[$gid]) { $Snapshot.Approved[$gid] } else { @{} }) -Settings $Settings.StrictLimits -BreakGlass $p.BreakGlass -FirstFill $first
-                    if ($sx.Stopped) {
-                        $rr = if ($Snapshot.Rolling -and $Snapshot.Rolling[$gid]) { [int]$Snapshot.Rolling[$gid].Removes } else { 0 }
-                        $remS = @($p.Removes).Count + $rr + $(if ($carried[$gt]) { [int]$carried[$gt].Removes } else { 0 })
-                        $p.StrictAnomaly = if (Get-Command Get-EpsTgtStrictAnomaly -ErrorAction SilentlyContinue) { Get-EpsTgtStrictAnomaly -Group "$($p.Name)" -Removals $remS -Members ([int]$sx.Base) -Limit ([double]$st.Limit) -Release "$($Settings.StrictRelease)" }
-                                           else { @{ Line = "Targeting group '$($p.Name)': $remS removal(s) in 24 h against its usual $([int]$sx.Base) member(s) - half of the limit of $([int]$st.Limit) reached after a release that changed engine code."; Check = 'the policy that uses the group and the rules that fill it.' } }
-                        $p.StrictWouldStop = "$($p.StrictAnomaly.Line)"
-                        $p.Reasons.Add("strict mode (extra warnings only, limits unchanged): $($p.StrictWouldStop)")
-                    }
                 }
             }
             if ($p.Status -in 'ok', 'stopped') { $carried[$gt] = @{ Adds = $carried[$gt].Adds + @($p.Adds).Count; Removes = $carried[$gt].Removes + @($p.Removes).Count + @($p.HeldRemoves).Count } }
@@ -688,7 +778,7 @@ function New-EpsTgtMemberRequests {
     for ($i = 0; $i -lt $adds.Count; $i += $BindPerPatch) {
         $ids = @($adds[$i..([math]::Min($adds.Count, $i + $BindPerPatch) - 1)])
         $out.Add(@{ Key = "a$($n++)"; Method = 'PATCH'; Url = "/groups/$GroupObjectId"; Action = 'Add'; Ids = $ids
-                    Body = @{ 'members@odata.bind' = @($ids | ForEach-Object { "https://graph.microsoft.com/v1.0/directoryObjects/$_" }) } })
+                    Body = @{ 'members@odata.bind' = @($ids | ForEach-Object { (Get-EpsGraphUri -Path "directoryObjects/$_") }) } })
     }
     foreach ($r in @($Removes | Where-Object { $_ })) { $out.Add(@{ Key = "r$($n++)"; Method = 'DELETE'; Url = "/groups/$GroupObjectId/members/$r/`$ref"; Action = 'Remove'; Ids = @("$r"); Body = $null }) }
     , $out.ToArray()
@@ -795,7 +885,7 @@ function Invoke-EpsTgtMemberWrites {
                 if ($s -in 200, 201, 204) { foreach ($i in $it.Ids) { $res.Applied.Add(@{ Id = $i; Action = $it.Action }) }; continue }
                 if ($s -in 429, 503, 504) { $throttled = $true; $ra = 0; if ($x.headers -and [int]::TryParse("$($x.headers.'Retry-After')", [ref]$ra)) { $wait = [math]::Max($wait, $ra) }; & $again $it ($s -ne 429); continue }
                 if ($s -eq 400 -and $it.Action -eq 'Add' -and $msg -match '(?i)already exist') {
-                    if (@($it.Ids).Count -gt 1) { $split++; foreach ($i in $it.Ids) { $queue.Enqueue(@{ Key = "$($it.Key).$i"; Method = 'PATCH'; Url = $it.Url; Action = 'Add'; Ids = @($i); Tries = 0; Maybe = [bool]$it.Maybe; Body = @{ 'members@odata.bind' = @("https://graph.microsoft.com/v1.0/directoryObjects/$i") } }) } }
+                    if (@($it.Ids).Count -gt 1) { $split++; foreach ($i in $it.Ids) { $queue.Enqueue(@{ Key = "$($it.Key).$i"; Method = 'PATCH'; Url = $it.Url; Action = 'Add'; Ids = @($i); Tries = 0; Maybe = [bool]$it.Maybe; Body = @{ 'members@odata.bind' = @((Get-EpsGraphUri -Path "directoryObjects/$i")) } }) } }
                     elseif ($it.Maybe) { foreach ($i in $it.Ids) { $res.Applied.Add(@{ Id = $i; Action = 'Add'; Error = 'applied by the first attempt (it timed out)' }) } }
                     else { foreach ($i in $it.Ids) { $res.Skipped.Add(@{ Id = $i; Action = 'Add'; Error = 'already a member' }) } }
                     continue
@@ -803,7 +893,7 @@ function Invoke-EpsTgtMemberWrites {
                 # 2.1.147 MEMBER-GONE-1: the person or device is gone only when Entra's 404 names that member; a 404 of several is split (never
                 # when it names the GROUP), a single one that names something else, or nothing, is a failure with its reason
                 if ($s -eq 404 -and $it.Action -eq 'Add' -and $msg -notmatch [regex]::Escape($GroupObjectId) -and (@($it.Ids).Count -gt 1 -or $msg -match [regex]::Escape("$(@($it.Ids)[0])"))) {
-                    if (@($it.Ids).Count -gt 1) { $split++; foreach ($i in $it.Ids) { $queue.Enqueue(@{ Key = "$($it.Key).$i"; Method = 'PATCH'; Url = $it.Url; Action = 'Add'; Ids = @($i); Tries = 0; Maybe = [bool]$it.Maybe; Body = @{ 'members@odata.bind' = @("https://graph.microsoft.com/v1.0/directoryObjects/$i") } }) } }
+                    if (@($it.Ids).Count -gt 1) { $split++; foreach ($i in $it.Ids) { $queue.Enqueue(@{ Key = "$($it.Key).$i"; Method = 'PATCH'; Url = $it.Url; Action = 'Add'; Ids = @($i); Tries = 0; Maybe = [bool]$it.Maybe; Body = @{ 'members@odata.bind' = @((Get-EpsGraphUri -Path "directoryObjects/$i")) } }) } }
                     else { foreach ($i in $it.Ids) { $res.Skipped.Add(@{ Id = $i; Action = 'Add'; Error = $script:EpsTgtGoneText; Gone = $true }) } }
                     continue
                 }
@@ -824,7 +914,58 @@ function Invoke-EpsTgtMemberWrites {
     }
     if ($split) { & $Log 'Info' "  $GroupObjectId`: $split chunk(s) split into single writes (a member was already there, or is gone)" }
     $res.FirstFailed = "$(Write-EpsTgtMemberProblems -ConnectionString $ConnectionString -Result $res -GroupName $(if ($GroupName) { $GroupName } else { $GroupObjectId }) -Log $Log)"
+    # 2.1.150 (owner 2026-12-17: the pages said "0 members" for hours after a fill): what was written goes into the snapshot at once
+    if ($ConnectionString -and ($res.Applied.Count -or $res.Skipped.Count)) {
+        try { [void](Update-EpsTgtSnapAfterWrite -ConnectionString $ConnectionString -GroupObjectId $GroupObjectId -Result $res) }
+        catch { & $Log 'Warning' "  $(if ($GroupName) { $GroupName } else { $GroupObjectId }): the member count on the pages follows at the next sync ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    }
     $res
+}
+
+$script:EpsTgtSnapListMax = 5000   # as EPS-TgtSync.ps1's EpsTgtMemberListMax: no member list is kept for a larger group
+function Update-EpsTgtSnapAfterWrite {
+    <# 2.1.150 point 3 (owner 2026-12-17: after the engine filled 49 groups the pages said "0 members" until the next full read). After a
+       group's member writes: the snapshot (eps.TgtMemberSnap + eps.TgtGroupSnap.MemberCount, SeenAtUtc) follows what Entra now holds.
+       In = added + "already a member"; out = removed + "not a member" + gone in Entra. A stored list that is the whole group (its length
+       = its count) gets the changes and its count from the list (members and group one SeenAtUtc - the expected-members compare reads
+       them as one read); a group with no whole list gets count + added - removed (writes that changed Entra only); a group with a group
+       inside it is left to the sync's $count. Never throws for its caller's sake (the caller catches). -> @{ MemberCount; How } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$GroupObjectId, [Parameter(Mandatory)]$Result)
+    $in = @(@($Result.Applied | Where-Object { "$($_.Action)" -eq 'Add' }) + @($Result.Skipped | Where-Object { "$($_.Action)" -eq 'Add' -and -not $_.Gone }) | ForEach-Object { "$($_.Id)" } | Select-Object -Unique)
+    $out = @(@($Result.Applied | Where-Object { "$($_.Action)" -eq 'Remove' }) + @($Result.Skipped | Where-Object { "$($_.Action)" -eq 'Remove' -or $_.Gone }) | ForEach-Object { "$($_.Id)" } | Select-Object -Unique)
+    $na = @($Result.Applied | Where-Object { "$($_.Action)" -eq 'Add' }).Count; $nr = @($Result.Applied | Where-Object { "$($_.Action)" -eq 'Remove' }).Count
+    $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = "$GroupObjectId"; a = (ConvertTo-Json -InputObject @($in) -Compress); x = (ConvertTo-Json -InputObject @($out) -Compress); na = $na; nr = $nr; max = $script:EpsTgtSnapListMax } -Query @'
+SET XACT_ABORT ON;
+DECLARE @gid UNIQUEIDENTIFIER = TRY_CONVERT(UNIQUEIDENTIFIER, @g), @t DATETIME2 = SYSUTCDATETIME(), @c INT, @n INT, @nest INT, @how NVARCHAR(10) = N'none';
+BEGIN TRAN;
+SELECT @c = MemberCount FROM eps.TgtGroupSnap WITH (UPDLOCK, HOLDLOCK) WHERE ObjectId = @gid;
+IF @@ROWCOUNT > 0
+BEGIN
+    SELECT @n = COUNT(*), @nest = ISNULL(SUM(CASE WHEN MemberType = N'group' THEN 1 ELSE 0 END), 0) FROM eps.TgtMemberSnap WHERE GroupObjectId = @gid;
+    IF @nest > 0 SET @how = N'nested';
+    ELSE IF @c IS NOT NULL AND @n = @c
+    BEGIN
+        DELETE FROM eps.TgtMemberSnap WHERE GroupObjectId = @gid AND MemberId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@x));
+        INSERT INTO eps.TgtMemberSnap (GroupObjectId, MemberId, DisplayName, MemberType, SeenAtUtc)
+        SELECT @gid, a.mid, LEFT(o.DisplayName, 400), COALESCE(o.ObjectType, N'user'), @t
+        FROM (SELECT DISTINCT TRY_CONVERT(UNIQUEIDENTIFIER, value) AS mid FROM OPENJSON(@a)) AS a LEFT JOIN eps.TgtObject o ON o.ObjectId = a.mid
+        WHERE a.mid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM eps.TgtMemberSnap m WHERE m.GroupObjectId = @gid AND m.MemberId = a.mid);
+        SELECT @n = COUNT(*) FROM eps.TgtMemberSnap WHERE GroupObjectId = @gid;
+        IF @n > @max DELETE FROM eps.TgtMemberSnap WHERE GroupObjectId = @gid;
+        ELSE UPDATE eps.TgtMemberSnap SET SeenAtUtc = @t WHERE GroupObjectId = @gid;
+        SET @c = @n; SET @how = N'list';
+        UPDATE eps.TgtGroupSnap SET MemberCount = @c, SeenAtUtc = @t WHERE ObjectId = @gid;
+    END
+    ELSE IF @c IS NOT NULL AND (@na > 0 OR @nr > 0)
+    BEGIN
+        SET @c = CASE WHEN @c + @na - @nr < 0 THEN 0 ELSE @c + @na - @nr END; SET @how = N'count';
+        UPDATE eps.TgtGroupSnap SET MemberCount = @c, SeenAtUtc = @t WHERE ObjectId = @gid;
+    END
+END
+COMMIT;
+SELECT @c AS MemberCount, @how AS How;
+'@)[0]
+    @{ MemberCount = $(if ($r -and $r.MemberCount -isnot [DBNull]) { $r.MemberCount }); How = "$($r.How)" }
 }
 
 # ---- kill switches (item 16) and tenant stops (item 37) ------------------------------------------------------------------
@@ -834,13 +975,14 @@ function Get-EpsTgtStops {
       mass-wipe / rolling, per group). Returns @{ Frozen; FrozenPackages; Tenant (open tenant stops); Groups (open group
       stops); Text }.
     #>
+    # (2.1.148 LIMITS-GONE-1: only the two holds there are - Tenant and Packages stay in the answer, empty)
     param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$PackageIds = @('CA', 'Intune'))
     $frozen = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.Membership.Freeze' -Default 'false')" -eq 'true'
-    $fp = @($PackageIds | Where-Object { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.Membership.Freeze.$_" -Default 'false')" -eq 'true' })
-    $open = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT StopId, Scope, ScopeKey, Kind, RaisedAtUtc, RaisedAtUtc AS FiredAtUtc, Reason, DetailJson, CONVERT(NVARCHAR(40), RunId) AS RunId FROM eps.TgtStop WHERE ReleasedAtUtc IS NULL AND Status = N'Open' ORDER BY RaisedAtUtc")
+    $fp = @()   # 2.1.148: no kill switch per package any more
+    $open = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT StopId, Scope, ScopeKey, Kind, RaisedAtUtc, RaisedAtUtc AS FiredAtUtc, Reason, DetailJson, CONVERT(NVARCHAR(40), RunId) AS RunId FROM eps.TgtStop WHERE ReleasedAtUtc IS NULL AND Status = N'Open' AND $script:EpsTgtLiveStopSql ORDER BY RaisedAtUtc")
     $t = @($open | Where-Object { "$($_.Scope)" -eq 'Tenant' }); $g = @($open | Where-Object { "$($_.Scope)" -eq 'Group' }); $pk = @($open | Where-Object { "$($_.Scope)" -eq 'Package' })
     @{ Frozen = $frozen; FrozenPackages = $fp; Tenant = $t; Groups = $g; Packages = $pk
-       Text = $(if ($frozen) { 'membership writes are frozen for every package' } elseif ($t.Count) { "removals from groups are held for the whole tenant (additions go on): $($t[0].Reason)" } elseif ($fp.Count) { "frozen: $($fp -join ', ')" } elseif ($pk.Count) { "stopped: the $(@($pk | ForEach-Object { $_.ScopeKey }) -join ', ') package(s), waiting for a review" } elseif ($g.Count) { "$($g.Count) group(s) stopped, waiting for a review" } else { 'no stop' }) }
+       Text = $(if ($frozen) { 'membership writes are frozen for every package' } elseif ($t.Count) { "nobody is taken out of a group until a SuperAdmin decides (new members are still added): $($t[0].Reason)" } elseif ($fp.Count) { "frozen: $($fp -join ', ')" } elseif ($pk.Count) { "stopped: the $(@($pk | ForEach-Object { $_.ScopeKey }) -join ', ') package(s), waiting for a review" } elseif ($g.Count) { "$($g.Count) group(s) stopped, waiting for a review" } else { 'no stop' }) }
 }
 
 function Get-EpsTgtKillReason {
@@ -848,22 +990,21 @@ function Get-EpsTgtKillReason {
     # $null. Review M item 2: an OPEN stop of the group or of its package holds every write to it - the scheduled run, a
     # resume and an operator's manual change alike - until a SuperAdmin releases it (Clear-EpsTgtStop, signed). A stop is
     # never cleared by a later run.
-    # 2.1.114 GUARD-HEALS-1 -AddsOnly: the writes are additions only - an open REMOVAL stop (kind 'group') of the group does not hold
-    # them (12.21: a blocker holds only the dangerous part); a FirstFill / BreakGlass stop, the package stop and the kill switches do
-    param([Parameter(Mandatory)][string]$ConnectionString, [string]$PackageId, [string]$GroupObjectId, [switch]$AddsOnly)
+    # 2.1.114 GUARD-HEALS-1 -AddsOnly: the writes are additions only - the hold that keeps the group from being emptied does not hold them; a
+    # BreakGlass stop and the kill switch do. 2.1.148 LIMITS-GONE-1: no other stop holds a write (one left open by an earlier version is closed
+    # by the update), and there is ONE kill switch - the two per package are gone, a stored value does nothing
+    # 2.1.148 PERSON-NOT-HELD-1: -Person = one person taken out by a person, -Undo = the way back of a run: never held by a stop (they are the
+    # decision a stop waits for). The kill switches and a change to the break-glass group still hold them; a paused fill holds -Person,
+    # not -Undo (the undo asks for the pause first)
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$PackageId, [string]$GroupObjectId, [switch]$AddsOnly, [switch]$Person, [switch]$Undo)
+    $byPerson = [bool]($Person -or $Undo)
     try {
         if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.Membership.Freeze' -Default 'false')" -eq 'true') { return 'the global kill switch is on' }
-        if ($PackageId -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.Membership.Freeze.$PackageId" -Default 'false')" -eq 'true') { return "the kill switch of $PackageId is on" }
         # 2.1.103 GROUPS-MENU-1 (owner 2026-12-05 "... delete, pau, etc"): an operator paused Entra Policy Suite filling this group
         # (POST /api/targeting/groups/pause) - its writes are held until it is resumed
-        if ($GroupObjectId -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.Fill.Paused.$("$GroupObjectId".ToLowerInvariant())" -Default 'false')" -eq 'true') { return 'an operator paused Entra Policy Suite filling this group (EPS-assigned groups > Groups > Resume)' }
-        # 2.1.119 BLOCKERS-VS-ANOMALIES v2: a tenant stop (a mass removal across the tenant) holds REMOVALS only - additions go on
-        if (-not $AddsOnly) {
-            $t = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT TOP 1 Reason FROM eps.TgtStop WHERE Scope = N'Tenant' AND ReleasedAtUtc IS NULL"
-            if ($t) { return "the tenant stop holds removals: $t" }
-        }
-        if ($PackageId -or $GroupObjectId) {
-            $o = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = "$GroupObjectId".ToLowerInvariant(); p = "$PackageId"; ao = [int][bool]$AddsOnly } -Query "SELECT TOP 1 StopId, Scope, ScopeKey, Reason FROM eps.TgtStop WHERE ReleasedAtUtc IS NULL AND Status = N'Open' AND ((Scope = N'Group' AND @g <> N'' AND LOWER(ScopeKey) = @g AND (@ao = 0 OR Kind <> N'group')) OR (Scope = N'Package' AND @p <> N'' AND ScopeKey = @p)) ORDER BY RaisedAtUtc")[0]
+        if ($GroupObjectId -and -not $Undo -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.Fill.Paused.$("$GroupObjectId".ToLowerInvariant())" -Default 'false')" -eq 'true') { return 'an operator paused Entra Policy Suite filling this group (the group''s own page > Resume)' }
+        if ($GroupObjectId) {
+            $o = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = "$GroupObjectId".ToLowerInvariant(); ao = [int][bool]$AddsOnly; bp = [int]$byPerson } -Query "SELECT TOP 1 StopId, Scope, ScopeKey, Reason FROM eps.TgtStop WHERE ReleasedAtUtc IS NULL AND Status = N'Open' AND $script:EpsTgtLiveStopSql AND Scope = N'Group' AND LOWER(ScopeKey) = @g AND (@ao = 0 OR Kind <> N'group') AND (@bp = 0 OR Kind = N'BreakGlass') ORDER BY RaisedAtUtc")[0]
             if ($o) { return "an open $("$($o.Scope)".ToLowerInvariant()) stop holds it until a SuperAdmin releases it (Administration > People & roles > Package access): $($o.Reason)" }
         }
         $null
@@ -873,17 +1014,20 @@ function Get-EpsTgtKillReason {
 function Get-EpsTgtFillGuardHold {
     <#
       2.1.103 GUARDS-NOT-SWITCHES-1: the named hook other parts (group management + migration) ask before they act on
-      EPS-filled groups. -Action twins.create: the kill switch and an open tenant stop hold it (new groups, used by nothing);
+      EPS-filled groups. -Action twins.create: nothing holds it - a new, empty group takes nobody in or out (owner
+      2026-12-17: "i am also missing lots of groups");
       fill.resume: also 'EPS fills groups' off and an open stop of any of -GroupObjectIds (or its package) hold it. The plan's
       own guards (mass change, first fill, never empty, break-glass) still run on every write. Returns $null when allowed,
       else the hold text. Never throws: a read that fails = a hold (fail closed).
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$GroupObjectIds = @(), [Parameter(Mandatory)][ValidateSet('twins.create', 'fill.resume')][string]$Action)
     try {
+        # 2.1.148: a new group is empty and nothing uses it - no stop and no kill switch holds a person who creates it
+        if ($Action -eq 'twins.create') { return $null }
         $k = Get-EpsTgtKillReason -ConnectionString $ConnectionString
         if ($k) { return "held: $k" }
         if ($Action -eq 'fill.resume') {
-            if (-not (Get-EpsTgtFillsGroups -ConnectionString $ConnectionString)) { return 'held: EPS fills groups is off - Entra dynamic groups fill the groups (a SuperAdmin switches it on in the package settings)' }
+            if (-not (Get-EpsTgtFillsGroups -ConnectionString $ConnectionString)) { return 'held: Entra dynamic groups fill the groups (Get Started > Who fills the groups)' }
             foreach ($g in @($GroupObjectIds | Where-Object { "$_" -match '^[0-9a-fA-F-]{36}$' })) {
                 $pk = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ g = "$g" } -Query 'SELECT TOP (1) PackageId FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)'
                 $r = Get-EpsTgtKillReason -ConnectionString $ConnectionString -PackageId $(if ($pk -is [string]) { "$pk" } else { '' }) -GroupObjectId "$g"
@@ -896,17 +1040,17 @@ function Get-EpsTgtFillGuardHold {
 
 function Set-EpsTgtKillSwitch {
     <#
-      Turns a kill switch ON or OFF (-Scope global or a package id). ON: any package Operator (and any EPS Admin) - it only
-      stops writes, at once. OFF: a SuperAdmin from a signed request, with a reason (writes start again). Journaled.
+      Turns the ONE kill switch ("Stop all writes", -Scope global) ON or OFF; the ones per package are gone (2.1.148). ON: any package
+      Operator (and any EPS Admin) - it only stops writes, at once. OFF: a SuperAdmin from a signed request, with a reason (writes start again). Journaled.
       Returns @{ Result = ok | refused; Reason }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][bool]$On, [Parameter(Mandatory)][string]$Actor, [string]$ActorObjectId, [string]$AppRole, [string]$Reason)
-    if ($Scope -ne 'global' -and $Scope -notmatch '^[A-Za-z0-9_-]{1,40}$') { return @{ Result = 'refused'; Reason = 'the scope is global or a package id' } }
+    if ($Scope -ne 'global') { return @{ Result = 'refused'; Reason = 'there is one switch for every package: Stop all writes (Settings > Guards)' } }
     $act = if ($On) { 'killswitch.on' } else { 'killswitch.off' }
     $chk = Test-EpsTgtPackageRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId -Action $act -PackageIds $(if ($Scope -eq 'global') { @('CA', 'Intune') } else { @($Scope) }) -AppRole $AppRole
     if (-not $chk.Allowed) { return @{ Result = 'refused'; Reason = $chk.Reason } }
     if (-not "$Reason".Trim()) { $Reason = 'no reason given' }   # 2.1.111 NO-REASON-1 (owner 2026-12-09): a reason is never required; the audit stores "no reason given"
-    $name = if ($Scope -eq 'global') { 'Targeting.Membership.Freeze' } else { "Targeting.Membership.Freeze.$Scope" }
+    $name = 'Targeting.Membership.Freeze'
     Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name $name -Value $(if ($On) { 'true' } else { 'false' }) -Actor $Actor -Reason $Reason
     @{ Result = 'ok'; Reason = "$(if ($Scope -eq 'global') { 'every package' } else { $Scope }): membership writes $(if ($On) { 'frozen' } else { 'allowed again' })" }
 }
@@ -919,7 +1063,7 @@ function Clear-EpsTgtStop {
       Returns @{ Result = ok | refused | missing; Reason }.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$StopId, [Parameter(Mandatory)]$Confirmation, [Parameter(Mandatory)][string]$Actor, [string]$ActorObjectId,
-          [string]$Reason, [switch]$PreviewSeen, [Nullable[int]]$ApprovedAdds, [Nullable[int]]$ApprovedRemoves)
+          [string]$Reason, [switch]$PreviewSeen, [Nullable[int]]$ApprovedAdds, [Nullable[int]]$ApprovedRemoves, [switch]$NoRun)
     if (-not $Confirmation.Allow -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'a stop is released only by a signed request' } }
     if ((Get-EpsWebRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId) -ne 'SuperAdmin') { return @{ Result = 'refused'; Reason = 'only a SuperAdmin releases a stop' } }
     if (-not "$Reason".Trim()) { $Reason = 'no reason given' }   # 2.1.111 NO-REASON-1 (owner 2026-12-09): a reason is never required; the audit stores "no reason given"
@@ -941,7 +1085,8 @@ UPDATE eps.TgtStop SET Status = N'Released', ReleasedAtUtc = SYSUTCDATETIME(), R
 $(Get-EpsJournalSql)
 COMMIT;
 "@)
-    @{ Result = 'ok'; Reason = "the $($row.Kind) stop on $(if ("$($row.Scope)" -eq 'Tenant') { 'the whole tenant' } else { "$($row.Scope) $($row.ScopeKey)" }) is released" }
+    $again = if (-not $NoRun -and (Get-Command Start-EpsTgtHeldAgain -ErrorAction SilentlyContinue)) { Start-EpsTgtHeldAgain -ConnectionString $ConnectionString -Actor $Actor -MarkReleased }   # 2.1.148 RELEASED-RUNS-1
+    @{ Result = 'ok'; Reason = "the $($row.Kind) stop on $(if ("$($row.Scope)" -eq 'Tenant') { 'all groups' } else { "$($row.Scope) $($row.ScopeKey)" }) is released"; Text = "Released.$(if ($again) { " $again" })" }
 }
 
 function Clear-EpsTgtStops {
@@ -957,13 +1102,78 @@ function Clear-EpsTgtStops {
     if (-not $ids.Count -or $ids.Count -gt 50) { return @{ Result = 'refused'; Reason = 'name 1 to 50 stops'; Released = @(); Refused = @() } }
     $ok = [System.Collections.Generic.List[string]]::new(); $bad = [System.Collections.Generic.List[object]]::new()
     foreach ($id in $ids) {
-        $r = Clear-EpsTgtStop -ConnectionString $ConnectionString -StopId $id -Confirmation $Confirmation -Actor $Actor -ActorObjectId $ActorObjectId -Reason $Reason -PreviewSeen:$PreviewSeen
+        $r = Clear-EpsTgtStop -ConnectionString $ConnectionString -StopId $id -Confirmation $Confirmation -Actor $Actor -ActorObjectId $ActorObjectId -Reason $Reason -PreviewSeen:$PreviewSeen -NoRun
         if ("$($r.Result)" -eq 'ok') { $ok.Add($id) } else { $bad.Add(@{ Id = $id; Reason = "$($r.Reason)" }) }
     }
     $why = (@($bad | Select-Object -First 3 | ForEach-Object { "stop $($_.Id): $($_.Reason)" }) -join '; ')
-    $text = "$($ok.Count) of $($ids.Count) stop(s) let through once - their held changes are written at the next run, within the stops$(if ($bad.Count) { "; $($bad.Count) not: $why" })."
+    $again = if ($ok.Count -and (Get-Command Start-EpsTgtHeldAgain -ErrorAction SilentlyContinue)) { Start-EpsTgtHeldAgain -ConnectionString $ConnectionString -Actor $Actor -MarkReleased }   # 2.1.148 RELEASED-RUNS-1: once, after the last one
+    $text = "Released: $($ok.Count) of $($ids.Count) stop(s) let through once$(if ($bad.Count) { "; $($bad.Count) not: $why" }).$(if ($again) { " $again" })"
     @{ Result = $(if (-not $bad.Count) { 'ok' } elseif ($ok.Count) { 'partial' } else { 'refused' }); Text = $text; Reason = $(if ($bad.Count) { $why }); Released = @($ok); Refused = @($bad)
        After = @{ released = @($ok); notReleased = @($bad | ForEach-Object { $_.Id }) } }
+}
+
+# 2.1.147 HELD-CONTEXT-1 (owner 2026-12-17 on one held row: "what is the context here i am missing - what group, what users, what change"):
+# a stop keeps WHO it counted and WHAT changed about each of them, as it was when it was raised (DetailJson.who); the page adds the names
+# and the groups that wait (Get-EpsTgtStopRows). At most 200 people or devices; whoTotal is the real number
+$script:EpsTgtStopWhoMax = 200
+function Get-EpsTgtStopWho {
+    <# ENGINE, SQL READ. The changes (eps.TgtObjectChange) of the 24 h before -AtUtc (none = now) - of -Type (user | device; '' = both), or
+       only of -Ids; -Also: ids counted without a change of their own (a member that leaves a group).
+       -> @{ who = @(@{ i; t; c = @(@{ a; o; n; at }) }); whoTotal }, the newest change first. A read that fails = $null (never an empty list) #>
+    param([Parameter(Mandatory)][string]$ConnectionString, $AtUtc, [string]$Type = '', [string[]]$Ids, [object[]]$Also = @())
+    try {
+        $p = @{ at = $(if ($AtUtc -is [datetime]) { $AtUtc } else { [DBNull]::Value }); t = $Type; j = $(if ($PSBoundParameters.ContainsKey('Ids')) { ConvertTo-Json -InputObject @($Ids | Where-Object { $_ }) -Compress } else { [DBNull]::Value }) }
+        $by = [ordered]@{}
+        foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters $p -Query @"
+DECLARE @e DATETIME2 = COALESCE(CAST(@at AS DATETIME2), SYSUTCDATETIME());
+SELECT CONVERT(NVARCHAR(36), x.ObjectId) AS WhoChangedId, x.ObjectType, x.Attribute, x.OldValue, x.NewValue, x.AtUtc,
+  COALESCE((SELECT TOP (1) e.Initiator FROM eps.TamperEvent e WHERE e.ObjectId = x.ObjectId AND e.Attribute = x.Attribute AND e.NewValue = x.NewValue AND e.Initiator IS NOT NULL AND e.FoundAtUtc > DATEADD(HOUR, -24, x.AtUtc) ORDER BY e.EventId DESC),
+           (SELECT TOP (1) N'a tag rule of Entra Policy Suite' FROM eps.TagChange c WHERE c.ObjectId = x.ObjectId AND c.Attribute = x.Attribute AND c.NewValue = x.NewValue AND c.Status = N'Applied' AND c.AtUtc > DATEADD(HOUR, -24, x.AtUtc))) AS ChangedBy
+FROM eps.TgtObjectChange x
+WHERE AtUtc > DATEADD(HOUR, -24, @e) AND AtUtc <= DATEADD(MINUTE, 1, @e) AND (@t = N'' OR ObjectType = @t)
+  AND (@j IS NULL OR ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j)))
+ORDER BY AtUtc DESC, ChangeId DESC;
+"@)) {
+            if (-not $r -or -not "$($r.WhoChangedId)") { continue }
+            $i = "$($r.WhoChangedId)".ToLowerInvariant()
+            if (-not $by.Contains($i)) { $by[$i] = [ordered]@{ i = $i; t = "$($r.ObjectType)"; c = [System.Collections.Generic.List[object]]::new() } }
+            if ($by[$i].c.Count -lt 5) { $by[$i].c.Add([ordered]@{ a = "$($r.Attribute)"; o = $(if ($r.OldValue -is [string]) { $r.OldValue }); n = $(if ($r.NewValue -is [string]) { $r.NewValue }); b = $(if ($r.ChangedBy -is [string]) { $r.ChangedBy }); at = $(if ($r.AtUtc -is [datetime]) { $r.AtUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") }) }) }
+        }
+        foreach ($x in @($Also | Where-Object { $_ -and $_.Id })) { $i = "$($x.Id)".ToLowerInvariant(); if (-not $by.Contains($i)) { $by[$i] = [ordered]@{ i = $i; t = "$($x.Type)"; c = @() } } }
+        @{ who = @($by.Values | Select-Object -First $script:EpsTgtStopWhoMax); whoTotal = $by.Count }
+    } catch { $null }
+}
+
+function Add-EpsTgtStopContext {
+    # ENGINE. A stop's detail + its who (Get-EpsTgtStopWho; nothing added when it could not be read - Update-EpsTgtStopContext tries again)
+    param([Parameter(Mandatory)][string]$ConnectionString, $Detail, [string]$Type = '', [string[]]$Ids, [object[]]$Also = @())
+    $d = [ordered]@{}; foreach ($k in @($Detail.Keys)) { $d[$k] = $Detail[$k] }
+    $q = @{ ConnectionString = $ConnectionString; Type = $Type; Also = $Also }; if ($PSBoundParameters.ContainsKey('Ids')) { $q.Ids = $Ids }
+    $w = Get-EpsTgtStopWho @q; if ($w) { $d.who = @($w.who); $d.whoTotal = $w.whoTotal }
+    $d
+}
+
+function Update-EpsTgtStopContext {
+    # ENGINE (the membership run): an open stop without its who - raised before this version - gets it from the changes around the time it was
+    # raised. Nothing else in the stop changes. -> the number of stops completed
+    param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) })
+    $n = 0
+    foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query @'
+SELECT s.StopId AS ContextStopId, s.Scope, s.Reason, s.RaisedAtUtc, s.DetailJson, CASE WHEN ISJSON(p.PlanJson) = 1 THEN JSON_QUERY(p.PlanJson, '$.heldRemoveIds') END AS HeldIds
+FROM eps.TgtStop s LEFT JOIN eps.TgtMembershipPlan p ON s.Scope = N'Group' AND p.GroupObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, s.ScopeKey)
+WHERE s.ReleasedAtUtc IS NULL AND s.Status = N'Open' AND (s.DetailJson IS NULL OR ISJSON(s.DetailJson) = 0 OR JSON_QUERY(s.DetailJson, '$.who') IS NULL);
+'@)) {
+        if (-not $s -or -not $s.ContextStopId) { continue }
+        $q = @{ ConnectionString = $ConnectionString; AtUtc = $s.RaisedAtUtc }
+        if ("$($s.Scope)" -eq 'Group') { $q.Ids = @(if ($s.HeldIds -is [string]) { ConvertFrom-Json -InputObject $s.HeldIds }) }
+        else { $ty = @([regex]::Matches("$($s.Reason)", '\bof \d+ (user|device)s\b') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique); if ($ty.Count -eq 1) { $q.Type = $ty[0] } }
+        $w = Get-EpsTgtStopWho @q; if (-not $w) { continue }
+        $n += [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = [long]$s.ContextStopId; w = (ConvertTo-Json -InputObject @($w.who) -Depth 5 -Compress); t = [int]$w.whoTotal } -Query @'
+UPDATE eps.TgtStop SET DetailJson = JSON_MODIFY(JSON_MODIFY(CASE WHEN ISJSON(DetailJson) = 1 THEN DetailJson ELSE N'{}' END, '$.who', JSON_QUERY(@w)), '$.whoTotal', @t) WHERE StopId = @i AND ReleasedAtUtc IS NULL;
+'@)
+    }
+    if ($n) { & $Log 'Info' "  $n held change(s): who and what they counted was added" }
+    $n
 }
 
 function Add-EpsTgtStop {
@@ -972,7 +1182,7 @@ function Add-EpsTgtStop {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][string]$Kind, [Parameter(Mandatory)][string]$Reason, $Detail, [string]$RunId)
     $sc = 'Tenant'; $key = 'tenant'
     if ($Scope -match '^(?i)group:(.+)$') { $sc = 'Group'; $key = $Matches[1] } elseif ($Scope -match '^(?i)package:(.+)$') { $sc = 'Package'; $key = $Matches[1] }
-    $id = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ s = $sc; sk = $key; k = $Kind; r = $Reason.Substring(0, [math]::Min(1000, $Reason.Length)); d = $(if ($Detail) { ConvertTo-Json -InputObject $Detail -Depth 6 -Compress } else { [DBNull]::Value }); run = $(if ($RunId) { [guid]$RunId } else { [DBNull]::Value }) } -Query @'
+    $id = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ s = $sc; sk = $key; k = $Kind; r = $Reason.Substring(0, [math]::Min(1000, $Reason.Length)); d = $(if ($Detail) { ConvertTo-Json -InputObject $Detail -Depth 8 -Compress } else { [DBNull]::Value }); run = $(if ($RunId) { [guid]$RunId } else { [DBNull]::Value }) } -Query @'
 IF NOT EXISTS (SELECT 1 FROM eps.TgtStop WHERE Scope = @s AND ScopeKey = @sk AND Kind = @k AND ReleasedAtUtc IS NULL)
 INSERT INTO eps.TgtStop (Scope, ScopeKey, Kind, RunId, Reason, DetailJson) OUTPUT INSERTED.StopId VALUES (@s, @sk, @k, @run, @r, @d);
 '@
@@ -981,7 +1191,7 @@ INSERT INTO eps.TgtStop (Scope, ScopeKey, Kind, RunId, Reason, DetailJson) OUTPU
     if ("$id" -and (Get-Command Write-EpsAuditEvent -ErrorAction SilentlyContinue)) {
         try {
             [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'guard.event.trip' -Actor 'engine' -ActorSource 'job' -Target "Guard|eps.targeting.$($Kind.ToLowerInvariant() -replace '[^a-z0-9-]', '')" -Outcome 'held' `
-                -OutcomeText $Reason.Substring(0, [math]::Min(1000, $Reason.Length)) -After ([ordered]@{ stopId = "$id"; scope = $sc; key = $key; detail = $Detail }) -RunId $RunId)
+                -OutcomeText $Reason.Substring(0, [math]::Min(1000, $Reason.Length)) -After ([ordered]@{ stopId = "$id"; scope = $sc; key = $key; detail = $(if ($Detail -is [System.Collections.IDictionary]) { $dA = [ordered]@{}; foreach ($k0 in @($Detail.Keys)) { if ($k0 -ne 'who') { $dA[$k0] = $Detail[$k0] } }; $dA } else { $Detail }) }) -RunId $RunId)   # (the people stay with the stop)
         } catch { Write-Host "  guard trip: the audit row of stop $id could not be written" }
     }
     "$id"
@@ -989,9 +1199,9 @@ INSERT INTO eps.TgtStop (Scope, ScopeKey, Kind, RunId, Reason, DetailJson) OUTPU
 
 function New-EpsTgtStopDetail {
     <# PURE. 2.1.114 GUARD-HEALS-1: the numbers a group stop carries (the preview, the release's approved counts, the mail): a removal
-       stop approves its REMOVALS only (adds 0 - additions never wait); a hold of every write (FirstFill, BreakGlass) both. #>
+       stop approves its REMOVALS only (adds 0 - additions never wait); a hold of every write (BreakGlass) both. #>
     param([Parameter(Mandatory)]$Plan)
-    $remOnly = -not ($Plan.Stop -and $Plan.Stop.HoldAll) -and "$($Plan.StopKind)" -notin 'FirstFill', 'BreakGlass'
+    $remOnly = -not ($Plan.Stop -and $Plan.Stop.HoldAll) -and "$($Plan.StopKind)" -ne 'BreakGlass'
     [ordered]@{ rule = 'GUARD-HEALS-1'; part = $(if ($remOnly) { 'removals' } else { 'all' })
                 adds = $(if ($remOnly) { 0 } else { @($Plan.Adds).Count }); removes = @($Plan.Removes).Count + @($Plan.HeldRemoves).Count
                 actual = $Plan.ActualCount; expected = $Plan.ExpectedCount; base = $(if ($Plan.Stop) { $Plan.Stop.Base }); limit = $(if ($Plan.Stop) { $Plan.Stop.Limit }) }
@@ -1002,7 +1212,6 @@ function Close-EpsTgtNeedlessStops {
       2.1.111, the membership run (before its plan). Closes the OPEN group stops that are no longer needed, each audited
       (eps.ConfigChange, entity TgtStop, actor 'engine') and taken out of -Snapshot.OpenStops so this run fills the group:
         GUARD-WHERE-IT-MATTERS-1: the group is used by nothing (Test-EpsTgtGroupInUse = $false) -> 'not needed - the group is used by nothing'
-        GUARD-FIRSTFILL-SETTING-1: a FirstFill stop while Targeting.Stop.FirstFill is off -> 'first-fill review switched off by <who>'
       A closed stop is never an approval (ConsumedAtUtc set): the run plans the group again under the stops that apply.
       Returns the closed stop ids.
     #>
@@ -1010,7 +1219,7 @@ function Close-EpsTgtNeedlessStops {
     $byId = @{}; foreach ($g in @($Snapshot.Groups | Where-Object { $_ })) { $byId["$($g.ObjectId)".ToLowerInvariant()] = $g }
     # 2.1.114 GUARD-HEALS-1: also a 'group' stop raised under the OLD rules (its detail has no rule GUARD-HEALS-1: a mass ADD, a
     # single removal from an exclude group, ...) - closed, audited; this run checks the group again under the new rules and raises
-    # a new stop only for a change that does not heal (a mass removal from a used group, the break-glass group)
+    # a new stop only for a change that could lock people out (a run that would empty a used group, the break-glass group)
     $open = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT StopId, ScopeKey, Kind, Reason, DetailJson FROM eps.TgtStop WHERE Scope = N'Group' AND Status = N'Open' AND ReleasedAtUtc IS NULL ORDER BY StopId")
     if (-not $open.Count) { return @() }
     $who = $null
@@ -1019,12 +1228,7 @@ function Close-EpsTgtNeedlessStops {
         $gid = "$($o.ScopeKey)".ToLowerInvariant(); $g = $byId[$gid]
         $why = $null
         if ($g -and -not (Test-EpsTgtGroupInUse -Group $g)) { $why = 'not needed - the group is used by nothing' }
-        elseif ("$($o.Kind)" -eq 'group' -and "$($o.DetailJson)" -notmatch '"rule"\s*:\s*"GUARD-HEALS-1"') { $why = 'raised under the rules before 2.1.114 - the run checks the change again and holds only a mass removal from a group a policy uses (framework 12.21: block only damage that does not heal)' }
-        elseif ("$($o.Kind)" -eq 'FirstFill' -and $Settings.FirstFillReview -eq $false) {
-            if ($null -eq $who) { $who = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsTgtFirstFillKey } -Query 'SELECT UpdatedBy FROM eps.Setting WHERE Name = @n')"; if (-not $who) { $who = '' } }
-            # 2.1.114 GUARD-HEALS-1: never set = off by default now (a first fill heals: Undo, the next run)
-            $why = if ($who) { "first-fill review switched off by $who" } else { 'not needed - a first fill no longer waits for a review (2.1.114: it heals - Undo, the next run)' }
-        }
+        elseif ("$($o.Kind)" -eq 'group' -and "$($o.DetailJson)" -notmatch '"rule"\s*:\s*"GUARD-HEALS-1"' -and "$($o.Reason)" -notmatch 'leave it empty') { $why = 'raised under the rules before 2.1.114 - the run checks the change again and holds only a run that would empty a group a policy uses (framework 12.21: block only damage that does not heal)' }
         if (-not $why) { [void]$kept.Add($gid); continue }
         $p = @{ i = [long]$o.StopId; r = $why } + (New-EpsJournalParameters -Actor 'engine' -Entity 'TgtStop' -Key "$($o.StopId)" -Action 'Update' -Before ([ordered]@{ scope = 'Group'; key = $gid; kind = "$($o.Kind)"; reason = "$($o.Reason)" } | ConvertTo-Json -Compress) -After ([ordered]@{ released = $true; closedBy = 'engine'; reason = $why } | ConvertTo-Json -Compress))
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
@@ -1044,11 +1248,10 @@ function Send-EpsTgtStopAlert {
     # item 16: an immediate mail when a stop fires. Never throws.
     # 2.1.114 GUARD-HEALS-1 (owner 2026-12-09, SUP-2026-00998: "Action needed" mails must be rare): a GROUP stop mail goes at most
     # ONCE a day per install (eps.TgtStop.AlertedAtUtc), with EVERY open group stop not mailed yet - those of the day's later runs
-    # ride on the next mail; -Tenant (every write in the tenant stopped) always mails. Nothing to list = no mail.
-    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Rows = @(), [string]$What = 'EPS-assigned groups: membership writes stopped', [switch]$Tenant)
+    # ride on the next mail. Nothing to list = no mail.
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Rows = @(), [string]$What = 'EPS-assigned groups: membership writes stopped')
     try {
         $list = @($Rows | Where-Object { $_ })
-        if (-not $Tenant) {
             $last = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT MAX(AlertedAtUtc) FROM eps.TgtStop WHERE Scope = N'Group' AND AlertedAtUtc > DATEADD(hour, -24, SYSUTCDATETIME())"
             if ($last -is [datetime]) { return @{ Sent = $false; Reason = "one stop mail a day: the last went at $($last.ToString('u')) - the stops are listed on Targeting > Safety stops" } }
             $open = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query @'
@@ -1057,20 +1260,98 @@ LEFT JOIN eps.TgtGroupSnap g ON g.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, s.Sco
 WHERE s.Scope = N'Group' AND s.Status = N'Open' AND s.ReleasedAtUtc IS NULL AND s.AlertedAtUtc IS NULL ORDER BY s.StopId
 '@ | Where-Object { $_ -and $_.StopId })
             if ($open.Count) { $list = @($open | ForEach-Object { @{ Group = "$($_.GroupName)"; Stop = "$($_.Reason)" } }) }
-        }
         if (-not $list.Count) { return @{ Sent = $false; Reason = 'nothing held - no mail' } }
         $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
-        $html = New-EpsMailBody -Summary $(if ($Tenant) { 'The Targeting membership engine found a mass removal across the tenant and holds every removal of a group member. Additions are still written. No member is taken out of a group until a SuperAdmin looks at the preview and releases the stop.' } else { "A change that does not heal by itself is held: $($list.Count) group(s) below. Only the held part waits (a mass removal from a group a policy uses, or a change to the break-glass group); every other change was written and can be undone. One mail a day lists them." }) `
-            -Rows @($list | ForEach-Object { [pscustomobject]@{ Group = "$($_.Group)"; Stop = "$($_.Stop)" } }) -Columns 'Group', 'Stop' `
-            -WhatToDo 'Open Targeting > Safety stops, read the numbers of each held change, and let it through (SuperAdmin) or fix the cause.' -ButtonText 'Open Targeting' -ButtonPage 'targeting' `
+        # 2.1.147 HELD-CONTEXT-1: who and what, which groups wait, and what letting it through does - the page's own rows
+        $cx = @(); if (Get-Command Get-EpsTgtStopRows -ErrorAction SilentlyContinue) { try { $cx = @(Get-EpsTgtStopRows -ConnectionString $ConnectionString | Where-Object { $_ -and $_.happened }) } catch { $cx = @() } }
+        $mr = @(foreach ($c0 in $cx) { [pscustomobject]@{ 'What happened' = "$($c0.happened)"; 'What waits' = "$($c0.waitsText)"; 'Why it stopped' = "$($c0.whyShort)"; 'If you let it through' = "$($c0.releaseText)" } })
+        $html = New-EpsMailBody -Summary "A change that could lock people out is held: $($list.Count) group(s) below. Only the held part waits (a run that would empty a group a policy uses, or a change to the break-glass group); every other change was written and can be undone. One mail a day lists them." `
+            -Rows $(if ($mr.Count) { $mr } else { @($list | ForEach-Object { [pscustomobject]@{ Group = "$($_.Group)"; Stop = "$($_.Stop)" } }) }) -Columns $(if ($mr.Count) { 'What happened', 'What waits', 'Why it stopped', 'If you let it through' } else { 'Group', 'Stop' }) `
+            -WhatToDo 'Open Guards, read who and what of each held change, and let it through (SuperAdmin) or fix the cause.' -ButtonText 'Open Guards' -ButtonPage 'guards' `
             -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; PortalEnvironmentId = "$($cfg.InvardiaEnvironmentId)" }   # 2.1.122 UPLINK-CAUSES: the portal line
         # 2.1.142 MAIL-2 pts 1 + 2: each recipient's Notifications settings (Changes waiting for a grant or an approver; critical)
         $sent = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What $What -Severity 'Action needed') -Html $html -Importance 'high' -PrefType 'grant' -Severity 'critical'
         # review A (MEDIUM 1): marked as mailed ONLY when the mail went (as EPS-CaManage) - a mail not set up or a sendMail error
         # leaves them unmarked, so the next run mails them and the 24 h cap is not started by a mail nobody got
-        if (-not $Tenant -and $sent -and $sent.Sent -eq $true) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query "UPDATE eps.TgtStop SET AlertedAtUtc = SYSUTCDATETIME() WHERE Scope = N'Group' AND Status = N'Open' AND ReleasedAtUtc IS NULL AND AlertedAtUtc IS NULL") }
+        if ($sent -and $sent.Sent -eq $true) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query "UPDATE eps.TgtStop SET AlertedAtUtc = SYSUTCDATETIME() WHERE Scope = N'Group' AND Status = N'Open' AND ReleasedAtUtc IS NULL AND AlertedAtUtc IS NULL") }
         $sent
     } catch { @{ Sent = $false; Reason = "$($_.Exception.Message)" } }
+}
+
+# ---- 2.1.150 BG-LIST-FILL-1 (owner 2026-12-17: "yes, build it filled from the break-glass list"): a hand change in a list-filled break-glass
+# group is put back by the run and alerted AT ONCE (who, by whom when Entra's audit log says, put back or not). One mail per change and day
+# (eps.UplinkState 'breakglass.handchange'); the run log has every one --------------------------------------------------------------------
+$script:EpsBgHandStateName = 'breakglass.handchange'
+function Test-EpsTgtListFilledGroup {
+    # SQL READ. $true when this group is a break-glass group filled from the list (an Assigned group of a break-glass definition, under
+    # EPS-assigned). A read that fails = $false (the break-glass group's own guards still hold)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$GroupObjectId)
+    try {
+        $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $GroupObjectId; n = 'CA.GroupType' } -Query 'SELECT g.DefinitionId AS LfDef, g.GroupType AS LfType, (SELECT TOP (1) Value FROM eps.Setting WHERE Name = @n) AS LfGt FROM eps.TgtGroupSnap g WHERE g.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)')[0]
+        [bool]($r -and "$($r.LfType)" -eq 'Assigned' -and (Test-EpsBreakGlassListFill -DefinitionId "$($r.LfDef)" -GroupType "$($r.LfGt)".Trim().Trim('"').Trim()))
+    } catch { $false }
+}
+function Get-EpsBreakGlassHandRows {
+    # PURE. The plans with a hand change -> one row per member: @{ Key; GroupId; Group; MemberId; Change; PutBack ($true / $false); Why }
+    param([object[]]$Plans = @(), [hashtable]$Live = @{}, [string]$Hold = '')
+    @(foreach ($p in @($Plans | Where-Object { $_ -and $_.ListFill })) {
+        $res = $p.ApplyResult
+        $done = @{}; if ($res) { foreach ($x in @(@($res.Applied) + @($res.Skipped | Where-Object { -not $_.Gone }))) { if ($x) { $done["$($x.Action)|$("$($x.Id)".ToLowerInvariant())"] = 1 } } }
+        $why = if ($Live -and $Live.ContainsKey("$($p.PackageId)") -and -not $Live["$($p.PackageId)"]) { "'EPS fills groups' is off" } elseif ($Hold) { $Hold } elseif ($p.Status -ne 'ok') { "$(@($p.Reasons)[-1])" } elseif (-not $res) { 'membership writes are stopped' } else { 'the write failed - see the run log' }
+        foreach ($c in @(@($p.HandAdded | ForEach-Object { @{ Id = "$_"; Change = 'added by hand'; Act = 'Remove' } }) + @($p.HandRemoved | ForEach-Object { @{ Id = "$_"; Change = 'removed by hand'; Act = 'Add' } }))) {
+            $ok = [bool]$done["$($c.Act)|$($c.Id)"]
+            @{ Key = "$($p.GroupObjectId)|$($c.Id)|$($c.Act)".ToLowerInvariant(); GroupId = "$($p.GroupObjectId)"; Group = "$($p.Name)"; MemberId = $c.Id; Change = $c.Change; PutBack = $ok; Why = $(if ($ok) { '' } else { $why }) }
+        }
+    })
+}
+function Find-EpsBreakGlassGroupChanger {
+    <# ENGINE (GET only; AuditLog.Read.All - the engine holds it, as Find-EpsCaPolicyChanger). Who added -MemberId to, or removed it from, the
+       group -GroupObjectId in the last 7 days -> the user principal name / app, or '' (not in the log, or the log cannot be read). Never throws. #>
+    param([Parameter(Mandatory)][string]$GroupObjectId, [Parameter(Mandatory)][string]$MemberId, [ValidateSet('added by hand', 'removed by hand')][string]$Change = 'added by hand')
+    if ("$MemberId" -notmatch '^[0-9a-fA-F-]{36}$' -or "$GroupObjectId" -notmatch '^[0-9a-fA-F-]{36}$') { return '' }
+    $act = if ($Change -eq 'added by hand') { 'Add member to group' } else { 'Remove member from group' }
+    $f = "activityDateTime ge $([datetime]::UtcNow.AddDays(-7).ToString('yyyy-MM-ddTHH:mm:ssZ')) and activityDisplayName eq '$act' and targetResources/any(t:t/id eq '$("$MemberId".ToLowerInvariant())')"
+    $rows = try { @(Invoke-EpsGraph -Path "auditLogs/directoryAudits?`$filter=$([uri]::EscapeDataString($f))&`$top=50" -All) } catch { return '' }
+    $g = "$GroupObjectId".ToLowerInvariant()
+    $hit = @($rows | Where-Object { $_ -and (@($_.targetResources | Where-Object { "$($_.id)".ToLowerInvariant() -eq $g }).Count -or "$(ConvertTo-Json -InputObject @($_.targetResources) -Depth 6 -Compress)".ToLowerInvariant().Contains($g)) } | Sort-Object { [datetime]$_.activityDateTime } -Descending)[0]
+    if (-not $hit) { return '' }
+    if ($hit.initiatedBy.user -and "$($hit.initiatedBy.user.userPrincipalName)") { return "$($hit.initiatedBy.user.userPrincipalName)" }
+    if ($hit.initiatedBy.app -and "$($hit.initiatedBy.app.displayName)") { return "the app $($hit.initiatedBy.app.displayName)" }
+    ''
+}
+function Send-EpsBreakGlassHandAlert {
+    # ENGINE. The alert mail of the hand changes in the list-filled break-glass groups (critical, a security mail). A change mailed in the last
+    # 24 h is not mailed again (still in the run log). Never throws. -> @{ Sent; Rows; Text }
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Plans = @(), [hashtable]$Live = @{}, [string]$Hold = '', [scriptblock]$Log = { param($l, $m) })
+    try {
+        $rows = @(Get-EpsBreakGlassHandRows -Plans $Plans -Live $Live -Hold $Hold)
+        if (-not $rows.Count) { return @{ Sent = $false; Rows = 0; Text = 'no hand change' } }
+        $who = Get-EpsTgtMemberWho -ConnectionString $ConnectionString -Ids @($rows | ForEach-Object { $_.MemberId })
+        foreach ($r in $rows) { & $Log 'Warning' "  break-glass group $($r.Group): $(if ($who[$r.MemberId]) { $who[$r.MemberId] } else { $r.MemberId }) was $($r.Change) - $(if ($r.PutBack) { 'put back' } else { "not put back: $($r.Why)" })" }
+        $state = @{}
+        $v = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsBgHandStateName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')"
+        if ($v.Trim().StartsWith('{')) { try { $j = $v | ConvertFrom-Json; foreach ($pp in @($j.PSObject.Properties)) { $at = [datetime]::MinValue; $ok = if ($pp.Value -is [datetime]) { $at = $pp.Value.ToUniversalTime(); $true } else { [datetime]::TryParse("$($pp.Value)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal, [ref]$at) }; if ($ok -and $at -gt [datetime]::UtcNow.AddHours(-24)) { $state[$pp.Name] = $at.ToString('yyyy-MM-ddTHH:mm:ssZ') } } } catch { } }
+        $new = @($rows | Where-Object { -not $state.ContainsKey($_.Key) })
+        if (-not $new.Count) { return @{ Sent = $false; Rows = $rows.Count; Text = "$($rows.Count) hand change(s) - mailed in the last 24 h already" } }
+        $show = @($new | Select-Object -First 20)
+        $tbl = @(foreach ($r in $show) { [pscustomobject]@{ Group = $r.Group; Member = $(if ($who[$r.MemberId]) { $who[$r.MemberId] } else { $r.MemberId }); Change = $r.Change; By = $(if ($b = Find-EpsBreakGlassGroupChanger -GroupObjectId $r.GroupId -MemberId $r.MemberId -Change $r.Change) { $b } else { 'not in the audit log' }); 'Put back' = $(if ($r.PutBack) { 'yes' } else { "not yet: $($r.Why)" }) } })
+        $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
+        $html = New-EpsMailBody -Summary "Somebody changed the members of a break-glass group by hand: $($new.Count) change(s). These groups take their members only from the break-glass list, so Entra Policy Suite puts every hand change back. A person added to a break-glass group is left out of every Conditional Access policy." `
+            -Rows $tbl -Columns 'Group', 'Member', 'Change', 'By', 'Put back' `
+            -WhatToDo 'Check who made the change and why. To change who is a break-glass account, change the list: Get Started > Break-glass accounts.' -ButtonText 'Open Get Started' -ButtonPage 'onboarding' `
+            -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; PortalEnvironmentId = "$($cfg.InvardiaEnvironmentId)" }
+        $sent = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What 'Break-glass group changed by hand' -Severity 'Action needed') -Html $html -Importance 'high' -PrefType 'tamper' -Severity 'critical' -SecurityAlert
+        if ($sent -and $sent.Sent -eq $true) {
+            $now = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); foreach ($r in $new) { $state[$r.Key] = $now }
+            $keep = [ordered]@{}; foreach ($k in @($state.Keys | Sort-Object { "$($state[$_])" } -Descending | Select-Object -First 30)) { $keep[$k] = $state[$k] }   # the column holds 4000 characters
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsBgHandStateName; v = (ConvertTo-Json -InputObject $keep -Compress) } -Query @'
+MERGE eps.UplinkState WITH (HOLDLOCK) AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name
+WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME()
+WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);
+'@)
+        }
+        @{ Sent = [bool]($sent -and $sent.Sent -eq $true); Rows = $rows.Count; Text = "$($new.Count) hand change(s) alerted$(if (-not ($sent -and $sent.Sent -eq $true)) { " - the mail was not sent ($($sent.Reason))" })" }
+    } catch { @{ Sent = $false; Rows = 0; Text = "the alert failed: $((("$($_.Exception.Message)") -split "`n")[0])" } }
 }
 
 # ---- the ledger and the rolling counts (items 5, 37) -----------------------------------------------------------------------
@@ -1129,31 +1410,9 @@ function Get-EpsTgtRollingCounts {
         if ("$($r.Action)" -eq 'Add') { $g[$k].Adds = [int]$r.N } else { $g[$k].Removes = [int]$r.N }
     }
     foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT MemberType, COUNT(DISTINCT MemberId) AS N FROM eps.GroupMemberChange WHERE Status = N'Applied' AND Action = N'Remove' AND AtUtc > DATEADD(hour, -24, SYSUTCDATETIME()) GROUP BY MemberType")) { if ("$($r.MemberType)" -in 'user', 'device') { $t["$($r.MemberType)"] = [int]$r.N } }
-    $a = @{ user = 0; device = 0 }
-    # the distinct objects whose dimension attributes the delta reader saw change (CORE's eps.TgtObjectChange), the run in hand left out
-    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ x = "$ExceptRunId" } -Query "SELECT ObjectType, COUNT(DISTINCT ObjectId) AS N FROM eps.TgtObjectChange WHERE AtUtc > DATEADD(hour, -24, SYSUTCDATETIME()) AND (@x = N'' OR RunId IS NULL OR RunId <> TRY_CONVERT(UNIQUEIDENTIFIER, @x)) GROUP BY ObjectType")) { if ("$($r.ObjectType)" -in 'user', 'device') { $a["$($r.ObjectType)"] = [int]$r.N } }
-    @{ Groups = $g; RemovedByType = $t; AttributeChanges = $a }
+    @{ Groups = $g; RemovedByType = $t }
 }
 
-function Register-EpsTgtAttributeChanges {
-    <#
-      Called by the tagging / delta reader (CORE) after each delta page set: how many objects of a type changed a dimension
-      attribute (@removed entries count). Checks the mass-wipe stop at once (item 37) - fired = a tenant stop + an alert.
-      Returns @{ Fired; Reasons }.
-    #>
-    # The changes themselves are CORE's eps.TgtObjectChange rows (written by Invoke-EpsTgtObjectDelta); -Changed = the distinct
-    # objects of this run, the rolling 24 h = the other runs' rows. With EPS fills groups off (the default, 2.1.103) the check is
-    # made and returned, but no stop is raised and nothing is mailed (inert by default).
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('user', 'device')][string]$ObjectType, [Parameter(Mandatory)][int]$Changed, [Parameter(Mandatory)][int]$Total, [string]$RunId)
-    $roll = (Get-EpsTgtRollingCounts -ConnectionString $ConnectionString -ExceptRunId $RunId).AttributeChanges
-    $s = Get-EpsTgtMembershipSettings -ConnectionString $ConnectionString
-    $mw = Test-EpsTgtMassWipe -Changed @{ $ObjectType = $Changed } -Rolling @{ $ObjectType = [int]$roll[$ObjectType] } -Totals @{ $ObjectType = $Total } -Percent $s.MassWipePercent
-    if ($mw.Fired -and $s.FillsGroups) {   # 2.1.103: a stop is raised only while EPS fills groups (off = Entra fills, nothing to hold)
-        [void](Add-EpsTgtStop -ConnectionString $ConnectionString -Scope 'tenant' -Kind 'masswipe' -Reason ($mw.Reasons -join '; ') -Detail @{ objectType = $ObjectType; changed = $Changed; rolling = [int]$roll[$ObjectType]; total = $Total } -RunId $RunId)
-        [void](Send-EpsTgtStopAlert -ConnectionString $ConnectionString -Rows @(@{ Group = 'the whole tenant'; Stop = ($mw.Reasons -join '; ') }) -What 'EPS-assigned groups: mass removal found - removals held' -Tenant)   # 2.1.119: removals only, additions go on
-    }
-    $mw
-}
 
 # ---- the snapshot from CORE's tables + Graph ------------------------------------------------------------------------------
 function Get-EpsTgtGroupFilter {
@@ -1196,20 +1455,30 @@ function Get-EpsTgtMembershipSnapshot {
       -PackageIds empty = every package of the content (CA, Intune and the custom packages). A read that fails throws: the
       whole run then writes nothing (fail closed).
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$PackageIds = @())
+    # -Scoped (2.1.150, the scoped fill): @{ Ids = @{ user = @(ids); device = @(ids) }; MemberOf = @{ id = HashSet of group ids } } - only
+    # these objects are evaluated, each Assigned group's Members are THEIR direct memberships (read live by id, Read-EpsTgtObjectsById) and
+    # its ActualCount the stored member count (the stops measure against the real size; no count = the group waits for the hourly run).
+    # No member list is read per group: the plan only adds or removes these objects (Get-EpsTgtPlan -Only). Dynamic groups are left out.
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$PackageIds = @(), [hashtable]$Scoped)
     $content = Get-EpsTgtContent -ConnectionString $ConnectionString -NoCache
     if (-not @($PackageIds).Count) { $PackageIds = @($content.Packages.Keys | ForEach-Object { "$_" }) }
     $pk = ConvertTo-Json -InputObject @($PackageIds) -Compress
     $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ p = $pk } -Query @'
-SELECT g.ObjectId, g.DisplayName, g.DefinitionId, g.PackageId, g.GroupType, g.Lifecycle, g.Role, g.Target, g.RoleAssignable, g.Unmanaged, g.MembershipRule, m.AssignmentMode AS Mode
+SELECT g.ObjectId, g.DisplayName, g.DefinitionId, g.PackageId, g.GroupType, g.Lifecycle, g.Role, g.Target, g.RoleAssignable, g.Unmanaged, g.MembershipRule, g.MemberCount, m.AssignmentMode AS Mode
 FROM eps.TgtGroupSnap g LEFT JOIN eps.TgtGroupInstance m ON m.ObjectId = g.ObjectId
 WHERE g.Unmanaged = 0 AND g.AdoptedBy IS NULL AND g.PackageId IN (SELECT value FROM OPENJSON(@p))
 '@)   # 2.1.110 TGT-USED-IS-MANAGED-1: a group managed by its use (AdoptedBy) has no definition - the engine never fills it
     $dynRule = @{}; foreach ($r in $rows) { if ("$($r.GroupType)" -eq 'Dynamic' -and $r.DefinitionId -is [string]) { $dynRule["$($r.DefinitionId)"] = $(if ($r.MembershipRule -is [string]) { "$($r.MembershipRule)" }) } }
     # the synced users / devices with their attributes (the same objects the expected counts are evaluated over)
     $objects = [System.Collections.Generic.List[object]]::new()
-    foreach ($t in 'user', 'device') { foreach ($o in @(Get-EpsTgtScopeObjects -ConnectionString $ConnectionString -Type $t)) { $objects.Add($o) } }
-    $synced = @{ user = @($objects | Where-Object { $_.Type -eq 'user' }).Count; device = @($objects | Where-Object { $_.Type -eq 'device' }).Count }
+    if ($Scoped) {
+        foreach ($t in 'user', 'device') { $si = @($Scoped.Ids[$t] | Where-Object { $_ }); if ($si.Count) { foreach ($o in @(Get-EpsTgtScopeObjects -ConnectionString $ConnectionString -Type $t -Ids $si)) { $objects.Add($o) } } }
+        $synced = @{}; foreach ($t in 'user', 'device') { $synced[$t] = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ t = $t } -Query 'SELECT COUNT(*) FROM eps.TgtObject WHERE ObjectType = @t AND Deleted = 0') }
+        $existing = @{}; foreach ($x in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT DISTINCT CONVERT(NVARCHAR(40), GroupObjectId) AS G, MemberType FROM eps.TgtMemberSnap')) { $k = "$($x.G)".ToLowerInvariant(); if (-not $existing.ContainsKey($k)) { $existing[$k] = [System.Collections.Generic.List[string]]::new() }; $existing[$k].Add("$($x.MemberType)") }
+    } else {
+        foreach ($t in 'user', 'device') { foreach ($o in @(Get-EpsTgtScopeObjects -ConnectionString $ConnectionString -Type $t)) { $objects.Add($o) } }
+        $synced = @{ user = @($objects | Where-Object { $_.Type -eq 'user' }).Count; device = @($objects | Where-Object { $_.Type -eq 'device' }).Count }
+    }
     $fcache = @{}
     $links = @{}; foreach ($l in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT ObjectId, TargetKind, Role FROM eps.TgtLinkSnap')) { $k = "$($l.ObjectId)".ToLowerInvariant(); if (-not $links.ContainsKey($k)) { $links[$k] = [System.Collections.Generic.List[object]]::new() }; $links[$k].Add(@{ Kind = "$($l.TargetKind)"; Role = "$($l.Role)" }) }
     # 2.1.111 GUARD-WHERE-IT-MATTERS-1: "used" = a CA include / exclude or an Intune assignment (TgtLinkSnap), or a switch / link
@@ -1227,30 +1496,46 @@ WHERE g.Unmanaged = 0 AND g.AdoptedBy IS NULL AND g.PackageId IN (SELECT value F
     # review M item 2: the stops still OPEN (group / package) - they hold their groups until a SuperAdmin releases them
     # 2.1.114 GUARD-HEALS-1: with each group stop's KIND (Kinds) - an open removal stop ('group') holds only the removals
     $openStops = @{ Groups = @(); Packages = @(); Kinds = @{} }
-    foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Scope, ScopeKey, Kind FROM eps.TgtStop WHERE ReleasedAtUtc IS NULL AND Status = N'Open' AND Scope IN (N'Group', N'Package')")) {
+    foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Scope, ScopeKey, Kind FROM eps.TgtStop WHERE ReleasedAtUtc IS NULL AND Status = N'Open' AND $script:EpsTgtLiveStopSql AND Scope = N'Group'")) {
         if ("$($s.Scope)" -eq 'Group') {
             $sk = "$($s.ScopeKey)".ToLowerInvariant(); $openStops.Groups += $sk
-            # a group with several open stops: the one that holds the most wins (FirstFill / BreakGlass hold every write)
-            if (-not $openStops.Kinds.ContainsKey($sk) -or "$($s.Kind)" -in 'FirstFill', 'BreakGlass') { $openStops.Kinds[$sk] = "$($s.Kind)" }
+            # a group with several open stops: the one that holds the most wins (BreakGlass holds every write)
+            if (-not $openStops.Kinds.ContainsKey($sk) -or "$($s.Kind)" -eq 'BreakGlass') { $openStops.Kinds[$sk] = "$($s.Kind)" }
         } else { $openStops.Packages += "$($s.ScopeKey)" }
     }
+    $scopedTypes = if ($Scoped) { @('user', 'device' | Where-Object { @($Scoped.Ids[$_] | Where-Object { $_ }).Count }) } else { @() }
+    # 2.1.150 review B4: the hourly run takes an Assigned group's members from the snapshot the group delta keeps (Invoke-EpsTgtGroupDelta; the fill's own
+    # writes follow it there) when that list is WHOLE (its length = its count, no group inside) and its batch was read within the last run; only the others
+    # are listed live. The scoped fill leaves out a group nothing uses unless it is an EPS-assigned group of the mode its package chose (no memberOf call)
+    $snapFresh = if ($Scoped) { $null } else { Get-EpsTgtFreshMemberSnaps -ConnectionString $ConnectionString }
+    $asgMode = @{}; if ($Scoped) { foreach ($pp in 'CA', 'Intune') { $asgMode[$pp] = [bool]((Get-Command Get-EpsPackageGroupType -ErrorAction SilentlyContinue) -and "$(try { Get-EpsPackageGroupType -ConnectionString $ConnectionString -Package $pp } catch { '' })" -eq 'EpsAssigned') } }
     $groups = foreach ($r in $rows) {
         $gid = "$($r.ObjectId)".ToLowerInvariant()
-        $mem = if ("$($r.GroupType)" -eq 'Assigned') { @(Invoke-EpsGraph -Path "v1.0/groups/$gid/members?`$select=id&`$top=999" -All | ForEach-Object { @{ Id = "$($_.id)"; Type = (ConvertTo-EpsTgtMemberType "$($_.'@odata.type')") } }) }
-               else { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $gid } -Query 'SELECT MemberId, MemberType FROM eps.TgtMemberSnap WHERE GroupObjectId = @g' | ForEach-Object { @{ Id = "$($_.MemberId)"; Type = "$($_.MemberType)" } }) }
+        $actualCount = $null; $existingTypes = @()
+        if ($Scoped) {
+            # the scoped fill: Assigned groups with a known size, of a type the scope has; members = the scope's own memberships
+            if ("$($r.GroupType)" -ne 'Assigned' -or $r.MemberCount -isnot [int]) { continue }
+            $rt = "$($r.Target)"
+            if (($rt -match '^(?i)users?$' -and $scopedTypes -notcontains 'user') -or ($rt -match '^(?i)devices?$' -and $scopedTypes -notcontains 'device')) { continue }
+            if (-not (Test-EpsTgtScopedFillKeeps -Row $r -LinksTrusted $linksTrusted -Links @($links[$gid]) -SwitchedTo $switchedTo -AssignedMode $asgMode)) { continue }
+            $actualCount = [int]$r.MemberCount; $existingTypes = @($existing[$gid])
+            $mem = @(foreach ($t in $scopedTypes) { foreach ($sid in @($Scoped.Ids[$t])) { $ms = $Scoped.MemberOf["$sid".ToLowerInvariant()]; if ($ms -and $ms.Contains($gid)) { @{ Id = "$sid".ToLowerInvariant(); Type = $t } } } })
+        }
+        else { $mem = if ("$($r.GroupType)" -eq 'Assigned' -and -not ($snapFresh -and $snapFresh.Contains($gid) -and $bg -notcontains $gid -and -not ("$($r.DefinitionId)" -like 'BreakGlassAccounts*'))) { @(Invoke-EpsGraph -Path "groups/$gid/members?`$select=id&`$top=999" -All | ForEach-Object { @{ Id = "$($_.id)"; Type = (ConvertTo-EpsTgtMemberType "$($_.'@odata.type')") } }) }
+               else { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $gid } -Query 'SELECT MemberId, MemberType FROM eps.TgtMemberSnap WHERE GroupObjectId = @g' | ForEach-Object { @{ Id = "$($_.MemberId)"; Type = "$($_.MemberType)" } }) } }
         $def = if ($r.DefinitionId -is [string]) { $content.Definitions["$($r.DefinitionId)"] }
         $tgt = if ($def -and "$($def.target)" -eq 'Device') { 'Device' } elseif ($def -and "$($def.target)" -eq 'Both') { 'Mixed' } elseif ($def) { 'User' } else { "$($r.Target)" -replace '^(?i)users?$', 'User' -replace '^(?i)devices?$', 'Device' }
         $ev = Get-EpsTgtGroupFilter -Definition $def -Content $content -Rule $(if ($r.MembershipRule -is [string]) { "$($r.MembershipRule)" }) -TwinRule "$($dynRule["$($r.DefinitionId)"])" -Target $tgt -Synced $synced -Cache $fcache
         @{ ObjectId = $gid; Name = "$($r.DisplayName)"; PackageId = "$($r.PackageId)"; DefinitionId = "$($r.DefinitionId)"; Definition = $def; Lifecycle = "$($r.Lifecycle)"
            Filter = $ev.Filter; FilterReady = $ev.Ready; FilterWhy = $ev.Why
            Target = $tgt; GroupType = "$($r.GroupType)"; Mode = $(if ($r.Mode -is [string]) { "$($r.Mode)" } else { 'Manual' }); Role = $(if ("$($r.Role)" -match '(?i)^exclu' -or @($links[$gid] | Where-Object { $_ -and "$($_.Role)" -eq 'Exclude' }).Count) { 'Exclude' } else { 'Include' })
-           Members = $mem; Links = @($links[$gid]); RoleAssignable = ($r.RoleAssignable -eq $true); IsBreakGlass = ($bg -contains $gid.ToLowerInvariant()); PimManaged = $false; RestrictedAu = $false
+           Members = $mem; ActualCount = $actualCount; ExistingTypes = @($existingTypes); Links = @($links[$gid]); RoleAssignable = ($r.RoleAssignable -eq $true); IsBreakGlass = ($bg -contains $gid.ToLowerInvariant()); PimManaged = $false; RestrictedAu = $false
            InUse = (-not $linksTrusted -or @($links[$gid] | Where-Object { $_ }).Count -gt 0 -or $switchedTo -contains $gid -or (Test-EpsTgtAlwaysInUse -Name "$($r.DisplayName)" -RoleAssignable ($r.RoleAssignable -eq $true)) -or (Test-EpsTgtNestedGroup -ConnectionString $ConnectionString -GroupObjectId $gid)) }
     }
     $roll = Get-EpsTgtRollingCounts -ConnectionString $ConnectionString
     $approved = @{}
     # 2.1.103: a released FIRST FILL counts as an approval too (guard (c)); the counts are the preview's (Clear-EpsTgtStop)
-    foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT StopId, ScopeKey, ApprovedAdds, ApprovedRemoves FROM eps.TgtStop WHERE Scope = N'Group' AND Kind IN (N'group', N'FirstFill', N'BreakGlass') AND ReleasedAtUtc IS NOT NULL AND ConsumedAtUtc IS NULL AND ReleasedAtUtc > DATEADD(hour, -24, SYSUTCDATETIME()) ORDER BY StopId")) {
+    foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT StopId, ScopeKey, ApprovedAdds, ApprovedRemoves FROM eps.TgtStop WHERE Scope = N'Group' AND Kind IN (N'group', N'BreakGlass') AND ReleasedAtUtc IS NOT NULL AND ConsumedAtUtc IS NULL AND ReleasedAtUtc > DATEADD(hour, -24, SYSUTCDATETIME()) ORDER BY StopId")) {
         $approved["$($s.ScopeKey)".ToLowerInvariant()] = @{ StopId = "$($s.StopId)"; Adds = $(if ($s.ApprovedAdds -is [int]) { [int]$s.ApprovedAdds }); Removes = $(if ($s.ApprovedRemoves -is [int]) { [int]$s.ApprovedRemoves }) }
     }
     # 2.1.103 GUARDS-NOT-SWITCHES-1: the groups EPS has written before (guard (c), first fill) and the break-glass accounts (guard (d))
@@ -1258,9 +1543,17 @@ WHERE g.Unmanaged = 0 AND g.AdoptedBy IS NULL AND g.PackageId IN (SELECT value F
     # 2.1.130 (review minor): the bare "could not be read live" message says what it means for the run
     $bgIds = try { Get-EpsTgtMemberBreakGlassIds -ConnectionString $ConnectionString -Objects $objects.ToArray() }
              catch { throw "$((("$($_.Exception.Message)") -split "`n")[0]) - no membership change while the break-glass accounts are not known; tried again on the next run" }
+    # 2.1.150 BG-LIST-FILL-1: under EPS-assigned the Assigned break-glass groups are filled from the LIST - read AFTER the live check above,
+    # so an account not found in Entra has lost its stored id by now (Resolve-EpsBreakGlassAccountLive) and is left out
+    $gtNow = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = 'CA.GroupType' } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')".Trim().Trim('"').Trim()
+    foreach ($g in @($groups)) {
+        if ("$($g.GroupType)" -ne 'Assigned' -or -not (Test-EpsBreakGlassListFill -DefinitionId "$($g.DefinitionId)" -GroupType $gtNow)) { continue }
+        $g.ListFill = Get-EpsBreakGlassListIds -ConnectionString $ConnectionString -DefinitionId "$($g.DefinitionId)" -Live; $g.IsBreakGlass = $true
+        $g.PrevMembers = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $g.ObjectId } -Query 'SELECT CONVERT(NVARCHAR(40), MemberId) AS PrevId FROM eps.TgtMemberSnap WHERE GroupObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)' | ForEach-Object { "$($_.PrevId)".ToLowerInvariant() } | Where-Object { $_ })
+    }
     @{ Groups = @($groups); Objects = $objects.ToArray(); PackageIds = @($PackageIds); Ledger = (Get-EpsTgtLedger -ConnectionString $ConnectionString); Rolling = $roll.Groups; RollingRemovedByType = $roll.RemovedByType
-       RollingAttributeChanges = $roll.AttributeChanges; Approved = $approved; OpenStops = $openStops; Written = $written; BreakGlassIds = @($bgIds)
-       Totals = @{ user = @($objects | Where-Object { $_.Type -eq 'user' }).Count; device = @($objects | Where-Object { $_.Type -eq 'device' }).Count } }
+       Approved = $approved; OpenStops = $openStops; Written = $written; BreakGlassIds = @($bgIds)
+       Totals = @{ user = [int]$synced.user; device = [int]$synced.device } }   # 2.1.150: the whole tenant's, also for a scoped fill (the mass-change share)
 }
 
 function ConvertTo-EpsTgtMemberType {
@@ -1300,7 +1593,7 @@ function Save-EpsTgtPlanPreview {
     $j = [ordered]@{ runId = $RunId; dryRun = $DryRun; status = $Plan.Status; mode = $Plan.Mode; role = $Plan.Role; ring = $Plan.Ring; ringKey = $Plan.RingKey; expected = $Plan.ExpectedCount; actual = $Plan.ActualCount
         adds = @($Plan.Adds).Count; removes = @($Plan.Removes).Count; unmanaged = @($Plan.Unmanaged).Count; accepted = @($Plan.Accepted).Count; missing = @($Plan.Missing).Count
         addIds = (& $cut $Plan.Adds); removeIds = (& $cut $Plan.Removes); unmanagedIds = (& $cut $Plan.Unmanaged); missingIds = (& $cut $Plan.Missing); reasons = @($Plan.Reasons)
-        firstFill = [bool]$Plan.FirstFill; protected = @($Plan.Protected | Where-Object { $_ }).Count   # 2.1.103 GUARDS-NOT-SWITCHES-1 (c) / (d)
+        protected = @($Plan.Protected | Where-Object { $_ }).Count   # 2.1.103 GUARDS-NOT-SWITCHES-1 (c) / (d)
         # 2.1.119 review D L6: the removals a stop holds - listed as held, never in removes
         heldRemoves = @($Plan.HeldRemoves | Where-Object { $_ }).Count; heldRemoveIds = (& $cut @($Plan.HeldRemoves | Where-Object { $_ })) }
     [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ g = $Plan.GroupObjectId; r = [guid]$RunId; j = ($j | ConvertTo-Json -Compress -Depth 4) } -Query @'
@@ -1332,7 +1625,7 @@ function Invoke-EpsTgtApplyGroup {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$RunId, [Parameter(Mandatory)]$Plan, [hashtable]$Types = @{}, $Settings = $script:EpsTgtDefaults, [scriptblock]$Log = { param($l, $m) },
           [bool]$InUse = $true, [bool]$EmptyApproved = $false)
     $live = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    foreach ($m in (Invoke-EpsGraph -Path "v1.0/groups/$($Plan.GroupObjectId)/members?`$select=id&`$top=999" -All)) { [void]$live.Add("$($m.id)") }
+    foreach ($m in (Invoke-EpsGraph -Path "groups/$($Plan.GroupObjectId)/members?`$select=id&`$top=999" -All)) { [void]$live.Add("$($m.id)") }
     $adds = @($Plan.Adds | Where-Object { -not $live.Contains("$($_.Id)") } | ForEach-Object { "$($_.Id)" })
     $rems = @($Plan.Removes | Where-Object { $live.Contains("$($_.Id)") } | ForEach-Object { "$($_.Id)" })
     # 2.1.103 GUARDS-NOT-SWITCHES-1 (b): never write from an incomplete read, never empty a group - checked on the LIVE read
@@ -1414,7 +1707,7 @@ function Invoke-EpsTgtMembership {
     [CmdletBinding(DefaultParameterSetName = 'Job')]
     param([Parameter(Mandatory)][string]$ConnectionString,
           [Parameter(ParameterSetName = 'Job')][string]$RunId = ([guid]::NewGuid().ToString()), [Parameter(ParameterSetName = 'Job')][hashtable]$Snapshot, [Parameter(ParameterSetName = 'Job')][scriptblock]$Evaluate,
-          [Parameter(ParameterSetName = 'Job')][string[]]$PackageIds = @(), [Parameter(ParameterSetName = 'Job')]$Request,
+          [Parameter(ParameterSetName = 'Job')][string[]]$PackageIds = @(), [Parameter(ParameterSetName = 'Job')]$Request, [Parameter(ParameterSetName = 'Job')][hashtable]$Scoped,
           [Parameter(ParameterSetName = 'Manual', Mandatory)][string]$GroupObjectId, [Parameter(ParameterSetName = 'Manual')][string[]]$Add = @(), [Parameter(ParameterSetName = 'Manual')][string[]]$Remove = @(),
           [Parameter(ParameterSetName = 'Manual', Mandatory)][switch]$Manual, [Parameter(ParameterSetName = 'Manual', Mandatory)][string]$Actor, [Parameter(ParameterSetName = 'Manual')][string]$ActorObjectId,
           [Parameter(ParameterSetName = 'Manual')][string]$AppRole, [Parameter(ParameterSetName = 'Manual')][string]$Reason, [Parameter(ParameterSetName = 'Manual')][string]$RequestId,
@@ -1438,54 +1731,36 @@ function Invoke-EpsTgtMembership {
     if (-not @($PackageIds).Count) { $PackageIds = if ($snapPk.Count) { $snapPk } elseif ($Snapshot) { @($Snapshot.Groups | ForEach-Object { "$($_.PackageId)" } | Where-Object { $_ } | Select-Object -Unique) } else { @((Get-EpsTgtContent -ConnectionString $ConnectionString -NoCache).Packages.Keys | ForEach-Object { "$_" }) } }
     if (-not @($PackageIds).Count) { $PackageIds = @('CA', 'Intune') }
     $live = @{}; foreach ($p in $PackageIds) { $live[$p] = [bool]$s.FillsGroups }   # 2.1.103: ONE switch for every package
+    try { [void](Update-EpsTgtStopContext -ConnectionString $ConnectionString -Log $Log) } catch { & $Log 'Warning' "  the held changes' people could not be added ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again at the next run" }   # 2.1.147
+    [void](Close-EpsTgtRetiredStops -ConnectionString $ConnectionString -Log $Log)   # 2.1.148 LIMITS-GONE-1
     $stops = Get-EpsTgtStops -ConnectionString $ConnectionString -PackageIds $PackageIds
     $resumed = @()
-    # (2.1.119: while a tenant stop is open no rest is resumed - the run re-plans those groups from live state, so their additions
-    # are written and their removals held below)
-    if (-not $stops.Frozen -and -not $stops.Tenant.Count) { $resumed = Resume-EpsTgtMembership -ConnectionString $ConnectionString -RunId $RunId -Settings $s -Log $Log }
-    if (-not $Snapshot) { $Snapshot = Get-EpsTgtMembershipSnapshot -ConnectionString $ConnectionString -PackageIds $PackageIds }
+    if (-not $Scoped -and -not $stops.Frozen) { $resumed = Resume-EpsTgtMembership -ConnectionString $ConnectionString -RunId $RunId -Settings $s -Log $Log }
+    if (-not $Snapshot) { $Snapshot = Get-EpsTgtMembershipSnapshot -ConnectionString $ConnectionString -PackageIds $PackageIds -Scoped $Scoped }
     $Snapshot.Groups = @($Snapshot.Groups | Where-Object { @($resumed) -notcontains "$($_.ObjectId)" })
     # 2.1.111 GUARD-WHERE-IT-MATTERS-1 + GUARD-FIRSTFILL-SETTING-1: the open group stops that are no longer needed are closed by
     # the engine (audited) BEFORE the plan, so this run fills those groups the normal way
-    try { [void](Close-EpsTgtNeedlessStops -ConnectionString $ConnectionString -Snapshot $Snapshot -Settings $s -Log $Log) } catch { & $Log 'Warning' "  the stops no longer needed could not be closed: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    if (-not $Scoped) { try { [void](Close-EpsTgtNeedlessStops -ConnectionString $ConnectionString -Snapshot $Snapshot -Settings $s -Log $Log) } catch { & $Log 'Warning' "  the stops no longer needed could not be closed: $((("$($_.Exception.Message)") -split "`n")[0])" } }
     # 2.1.117 (review D M1): the hand-picks past their end date are read BEFORE the plan, so the plan says which of them its rules keep
     $picks = $null; $watch = @{}
-    if (-not $PSBoundParameters.ContainsKey('Snapshot')) {
+    if (-not $PSBoundParameters.ContainsKey('Snapshot') -and -not $Scoped) {
         try { $picks = @(Get-EpsTgtExpiredPicks -ConnectionString $ConnectionString); foreach ($x in $picks) { if (-not $watch.ContainsKey($x.GroupObjectId)) { $watch[$x.GroupObjectId] = [System.Collections.Generic.List[string]]::new() }; $watch[$x.GroupObjectId].Add($x.MemberId) } }
         catch { & $Log 'Warning' "  hand-picked members past their end date: not read this run ($((("$($_.Exception.Message)") -split "`n")[0]))"; $picks = $null }
     }
-    $plans = Get-EpsTgtPlan -Snapshot $Snapshot -Evaluate $Evaluate -Settings $s -Watch $watch
+    $plans = Get-EpsTgtPlan -Snapshot $Snapshot -Evaluate $Evaluate -Settings $s -Watch $watch -Only $(if ($Scoped) { $Scoped.Only })
     $types = @{}; foreach ($o in @($Snapshot.Objects)) { $types["$($o.Id)".ToLowerInvariant()] = "$($o.Type)" }
-    # item 37: the run's distinct removals per type (+ the rolling 24 h, + attribute changes the delta reader registered)
-    $rem = @{ user = [System.Collections.Generic.HashSet[string]]::new(); device = [System.Collections.Generic.HashSet[string]]::new() }
-    # review A (MEDIUM 4): the removals of EVERY group count toward the mass-wipe stop - also an unused one (a source-attribute wipe empties it)
-    foreach ($p in @($plans | Where-Object { $_.Status -in 'ok', 'stopped' })) { foreach ($x in @($p.Removes)) { $t = if ($x.Type) { "$($x.Type)" } else { $types["$($x.Id)".ToLowerInvariant()] }; if ($t -in 'user', 'device') { [void]$rem[$t].Add("$($x.Id)") } } }
-    $rollT = if ($Snapshot.RollingRemovedByType) { $Snapshot.RollingRemovedByType } else { @{} }; $rollA = if ($Snapshot.RollingAttributeChanges) { $Snapshot.RollingAttributeChanges } else { @{} }
-    $mw = Test-EpsTgtMassWipe -Changed @{ user = $rem.user.Count; device = $rem.device.Count } -Rolling @{ user = [math]::Max([int]$rollT.user, [int]$rollA.user); device = [math]::Max([int]$rollT.device, [int]$rollA.device) } -Totals $Snapshot.Totals -Percent $s.MassWipePercent
     $alerts = [System.Collections.Generic.List[object]]::new()
-    # 2.1.119 BLOCKERS-VS-ANOMALIES v2 (owner GUARD-BUSINESS-1, framework 12.21 "a blocker holds ONLY the dangerous part, never the
-    # whole run"): the kill switch ($hold) still holds every write (an operator's own switch, not a guard); a tenant stop and the
-    # mass-wipe check ($holdRem) hold only the REMOVALS - every addition is written
-    $hold = $null; $holdRem = $null
-    if ($stops.Frozen) { $hold = 'the global kill switch is on' } elseif ($stops.Tenant.Count) { $holdRem = "the tenant stop: $($stops.Tenant[0].Reason)" }
-    if (-not $hold -and -not $holdRem -and $mw.Fired -and @($plans | Where-Object { $live["$($_.PackageId)"] -and $_.Status -eq 'ok' }).Count) {
-        [void](Add-EpsTgtStop -ConnectionString $ConnectionString -Scope 'tenant' -Kind 'rolling' -Reason ($mw.Reasons -join '; ') -Detail @{ removedUsers = $rem.user.Count; removedDevices = $rem.device.Count; totals = $Snapshot.Totals } -RunId $RunId)
-        $alerts.Add(@{ Group = 'the whole tenant'; Stop = ($mw.Reasons -join '; ') }); $holdRem = "mass removal: $($mw.Reasons -join '; ')"
-    }
+    # the ONE brake: Stop all writes holds every write
+    $hold = if ($stops.Frozen) { 'the global kill switch is on' }
     $sum = [ordered]@{ Groups = @($plans).Count; Applied = 0; Failed = 0; Throttled = 0; Skipped = 0; Stopped = 0; DryRun = 0; Unavailable = 0; Undecided = 0; PartHeld = 0; HeldRemoves = 0; AddsApplied = 0 }
     $firstFailed = ''   # 2.1.147 MEMBER-GONE-1: who could not be changed, and why - the run's reason when it fails
     foreach ($p in $plans) { $sum.Undecided += [int]$p.Undecided }
-    # 2.1.119 review D L6: the tenant-wide removal hold is applied to the plans BEFORE their preview is stored - the preview never
-    # shows a held removal as planned (it lists it as held), and the run's Planned never counts it (Summary.HeldRemoves does)
-    if ($holdRem -and -not $hold) {
-        foreach ($p in @($plans | Where-Object { $_.Status -eq 'ok' -and $live["$($_.PackageId)"] -and @($_.Removes).Count })) {
-            $p.TenantHeld = @($p.Removes).Count
-            $p.HeldRemoves = @(@($p.HeldRemoves) + @($p.Removes) | Where-Object { $_ }); $p.Removes = @()
-        }
-    }
+    # OLD-HOLDS-1: who a stop held before the update is named on the Groups page first; a state that cannot be read keeps every removal of this run
+    try { $sum.HeldRemoves += [int](Use-EpsTgtOldHolds -ConnectionString $ConnectionString -Plans @($plans) -Live $live -Log $Log) }
+    catch { & $Log 'Warning' "  the removals held before the update could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - nobody is taken out in this run"; foreach ($p in $plans) { $p.Removes = @() } }
     foreach ($p in $plans) {
         $dry = -not $live["$($p.PackageId)"]
-        try { Save-EpsTgtPlanPreview -ConnectionString $ConnectionString -RunId $RunId -Plan $p -DryRun $dry -Keep $s.PlanIdsKept } catch { & $Log 'Warning' "  the plan of $($p.Name) could not be stored: $($_.Exception.Message)" }
+        if (-not $Scoped) { try { Save-EpsTgtPlanPreview -ConnectionString $ConnectionString -RunId $RunId -Plan $p -DryRun $dry -Keep $s.PlanIdsKept } catch { & $Log 'Warning' "  the plan of $($p.Name) could not be stored: $($_.Exception.Message)" } }
         # 2.1.130: the break-glass account's key behind a hold goes to the run log only (the admin text names no key)
         $pk = @(@($p.Protected) | Where-Object { $_ -and $_.Key } | ForEach-Object { "$($_.Key)" } | Select-Object -Unique)
         if ($pk.Count) { & $Log 'Warning' "  $($p.Name): removals held - a break-glass account was not found in Entra (key $($pk -join ', '))" }
@@ -1494,32 +1769,26 @@ function Invoke-EpsTgtMembership {
             # review A (LOW): only removals held (none to add) is a PART hold, never a full stop
             if (@($p.HeldRemoves).Count -and -not ($p.Stop -and $p.Stop.HoldAll)) { $sum.PartHeld++; $sum.HeldRemoves += @($p.HeldRemoves).Count } else { $sum.Stopped++ }
             # held by a stop already open: no second stop, no second alert (it waits for its release)
-            if (-not $dry -and -not $p.HeldByStop) { [void](Add-EpsTgtStop -ConnectionString $ConnectionString -Scope "group:$($p.GroupObjectId)" -Kind $(if ($p.StopKind -in 'FirstFill', 'BreakGlass') { "$($p.StopKind)" } else { 'group' }) -Reason (@($p.Stop.Reasons) -join '; ') -Detail (New-EpsTgtStopDetail -Plan $p) -RunId $RunId); $alerts.Add(@{ Group = $p.Name; Stop = (@($p.Stop.Reasons) -join '; ') }) }
+            if (-not $dry -and -not $p.HeldByStop) { [void](Add-EpsTgtStop -ConnectionString $ConnectionString -Scope "group:$($p.GroupObjectId)" -Kind $(if ($p.StopKind -eq 'BreakGlass') { 'BreakGlass' } else { 'group' }) -Reason (@($p.Stop.Reasons) -join '; ') -Detail (Add-EpsTgtStopContext -ConnectionString $ConnectionString -Detail (New-EpsTgtStopDetail -Plan $p) -Ids @(@($p.Removes) + @($p.HeldRemoves) + @($p.Adds) | Where-Object { $_ } | ForEach-Object { "$($_.Id)" })) -RunId $RunId); $alerts.Add(@{ Group = $p.Name; Stop = (@($p.Stop.Reasons) -join '; ') }) }
             continue
         }
-        # 2.1.114 GUARD-HEALS-1: a mass removal holds only its removals - the stop is raised and the additions below are written
+        # 2.1.114 GUARD-HEALS-1: a run that would empty a used group holds only its removals - the stop is raised and the additions below are written
         # review A (LOW): these are PART holds (the removals wait, the additions are written) - counted apart from full stops
         if ($p.HeldByStop -and $p.Status -eq 'ok') { $sum.PartHeld++; $sum.HeldRemoves += @($p.HeldRemoves).Count }   # removals held by a stop already open (no second stop, no second alert)
         if ($p.RaiseStop -and $p.Status -eq 'ok' -and -not $p.HeldByStop) {
             $sum.PartHeld++; $sum.HeldRemoves += @($p.HeldRemoves).Count
-            if (-not $dry) { [void](Add-EpsTgtStop -ConnectionString $ConnectionString -Scope "group:$($p.GroupObjectId)" -Kind 'group' -Reason (@($p.Stop.Reasons) -join '; ') -Detail (New-EpsTgtStopDetail -Plan $p) -RunId $RunId); $alerts.Add(@{ Group = $p.Name; Stop = (@($p.Stop.Reasons) -join '; ') }) }
+            if (-not $dry) { [void](Add-EpsTgtStop -ConnectionString $ConnectionString -Scope "group:$($p.GroupObjectId)" -Kind 'group' -Reason (@($p.Stop.Reasons) -join '; ') -Detail (Add-EpsTgtStopContext -ConnectionString $ConnectionString -Detail (New-EpsTgtStopDetail -Plan $p) -Ids @(@($p.Removes) + @($p.HeldRemoves) + @($p.Adds) | Where-Object { $_ } | ForEach-Object { "$($_.Id)" })) -RunId $RunId); $alerts.Add(@{ Group = $p.Name; Stop = (@($p.Stop.Reasons) -join '; ') }) }
         }
         foreach ($a in @($p.Anomalies)) { & $Log 'Warning' "  anomaly - $($p.Name): $a" }
         if ($p.Status -ne 'ok') { continue }
         if ($dry) { $sum.DryRun++; continue }
         if ($hold) { continue }
-        if ($holdRem -and [int]$p.TenantHeld) {
-            # 2.1.119: the tenant-wide removal hold - this group's removals wait (moved to the plan's held list above, before its
-            # preview), its additions are written
-            $sum.PartHeld++; $sum.HeldRemoves += [int]$p.TenantHeld
-            & $Log 'Warning' "  $($p.Name): $(@($p.HeldRemoves).Count) removal(s) held - $holdRem; $(@($p.Adds).Count) addition(s) written"
-            if (-not @($p.Adds).Count) { continue }
-        }
         $kill = Get-EpsTgtKillReason -ConnectionString $ConnectionString -PackageId $p.PackageId -GroupObjectId $p.GroupObjectId -AddsOnly:(-not @($p.Removes).Count)
         if ($kill) { & $Log 'Warning' "  $($p.Name): not written - $kill"; continue }
         # item 35 (c): the engine re-checks nothing person-bound here (no requester: a standing scheduled sync, item 34)
         $apr = if ($Snapshot.Approved) { $Snapshot.Approved[$p.GroupObjectId] }
         $res = Invoke-EpsTgtApplyGroup -ConnectionString $ConnectionString -RunId $RunId -Plan $p -Types $types -Settings $s -Log $Log -InUse ($p.InUse -ne $false) -EmptyApproved ([bool]($apr -and $null -ne $apr.Removes -and @($p.Removes).Count -le [int]$apr.Removes -and @($p.Removes).Count -gt 0))
+        $p.ApplyResult = $res   # 2.1.150: whether a hand change in a break-glass group was put back (Send-EpsBreakGlassHandAlert)
         foreach ($x in @($res.Applied | Where-Object { "$($_.Action)" -eq 'Add' })) { $sum.AddsApplied++ }
         if (-not $firstFailed -and $res.FirstFailed) { $firstFailed = "$($res.FirstFailed)" }
         $sum.Applied += $res.Applied.Count; $sum.Failed += $res.Failed.Count; $sum.Throttled += $res.Throttled.Count + $res.Remaining.Count; $sum.Skipped += $res.Skipped.Count
@@ -1529,36 +1798,36 @@ function Invoke-EpsTgtMembership {
     # plans (the members the rules keep stay) and the mass-removal stop of a used group; a stop it raises is in this run's one mail
     $exp = $null
     if ($null -ne $picks -and @($picks).Count) {
-        # (2.1.119: taking a hand-pick out is a removal - the tenant-wide removal hold holds it too)
-        try { $exp = Invoke-EpsTgtExpiredPicks -ConnectionString $ConnectionString -RunId $RunId -Settings $s -Hold "$(if ($hold) { $hold } else { $holdRem })" -Due @($picks) -Plans @($plans) -Log $Log } catch { & $Log 'Warning' "  hand-picked members past their end date: not handled this run ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+        try { $exp = Invoke-EpsTgtExpiredPicks -ConnectionString $ConnectionString -RunId $RunId -Settings $s -Hold "$hold" -Due @($picks) -Plans @($plans) -Log $Log } catch { & $Log 'Warning' "  hand-picked members past their end date: not handled this run ($((("$($_.Exception.Message)") -split "`n")[0]))" }
         if ($exp -and -not $firstFailed) { $firstFailed = "$($exp.FirstFailed)" }
         if ($exp) { $sum.Applied += [int]$exp.Removed; $sum.Failed += [int]$exp.Failed; $sum.PartHeld += $(if ([int]$exp.Held) { 1 } else { 0 }); $sum.HeldRemoves += [int]$exp.Held; foreach ($k in @($exp.Kept)) { & $Log 'Info' "  end date: $k" }; foreach ($a in @($exp.Alerts)) { $alerts.Add($a) } }
     }
+    # 2.1.150 BG-LIST-FILL-1: a member added to or removed from a list-filled break-glass group by hand - an alert at once (not the daily stop
+    # mail): who, by whom when the audit log says, and whether it was put back
+    $bgHand = @($plans | Where-Object { $_.ListFill -and (@($_.HandAdded).Count + @($_.HandRemoved).Count) })
+    if ($bgHand.Count) {
+        $why0 = if ($hold) { $hold } elseif ($holdRem) { $holdRem } else { '' }
+        try { $ha = Send-EpsBreakGlassHandAlert -ConnectionString $ConnectionString -Plans $bgHand -Live $live -Hold $why0 -Log $Log; & $Log $(if ($ha.Sent) { 'Info' } else { 'Warning' }) "  break-glass groups: $($ha.Text)" }
+        catch { & $Log 'Warning' "  break-glass groups: the alert of a hand change could not be sent ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+    }
     # 2.1.114 GUARD-HEALS-1: "Action needed" only for a real held change, at most ONE a day per install with the whole list (the
-    # stops of a day's later runs ride on the next day's mail; a run with open stops not yet mailed asks too); a tenant stop always mails
-    $tenantAlert = @($alerts | Where-Object { "$($_.Group)" -eq 'the whole tenant' }).Count -gt 0
-    $alertWhat = if ($tenantAlert) { 'EPS-assigned groups: mass removal found - removals held' } else { 'EPS-assigned groups: membership writes stopped' }   # 2.1.119: a tenant stop holds removals only
-    if ($alerts.Count -or @($Snapshot.OpenStops.Groups | Where-Object { $_ }).Count) { [void](Send-EpsTgtStopAlert -ConnectionString $ConnectionString -Rows @($alerts) -What $alertWhat -Tenant:$tenantAlert) }
+    # stops of a day's later runs ride on the next day's mail; a run with open stops not yet mailed asks too)
+    if ($alerts.Count -or (-not $Scoped -and @($Snapshot.OpenStops.Groups | Where-Object { $_ }).Count)) { [void](Send-EpsTgtStopAlert -ConnectionString $ConnectionString -Rows @($alerts) -What 'EPS-assigned groups: membership writes stopped') }
     $result = if ($sum.Failed -and $sum.Applied) { 'partial' } elseif ($sum.Failed) { 'failed' } elseif ($sum.Throttled) { 'throttled' } elseif ($hold -or $sum.Stopped) { 'stopped' } elseif ($sum.DryRun -and -not $sum.Applied) { 'dryrun' } else { 'ok' }
     $planned = 0; foreach ($p in @($plans | Where-Object { $_.Status -eq 'ok' })) { $planned += @($p.Adds).Count + @($p.Removes).Count }
-    # 2.1.111 GUARD-STRICT-WARN-1 / GUARD-STRICT v2: the groups whose removals reached half of a limit (they were written) - ONE
-    # note on the run record: the plain lines + what to check (the Guards view's Data quality part and the daily mail show it)
-    $sw = @($plans | Where-Object { $_.StrictAnomaly })
-    $strictNote = $null
-    if ($sw.Count) {
-        $j = if (Get-Command Join-EpsStrictAnomalies -ErrorAction SilentlyContinue) { Join-EpsStrictAnomalies -Items @($sw | ForEach-Object { $_.StrictAnomaly }) } else { $null }
-        $strictNote = if ($j) { "$($j.Text)" } else { "$(@($sw | Select-Object -First 3 | ForEach-Object { $_.StrictAnomaly.Line }) -join ' ') What to check: $($sw[0].StrictAnomaly.Check)" }
-        & $Log 'Warning' "strict mode (extra warnings only, limits unchanged): $strictNote"
-    }
-    @{ Result = $result; AdvanceDelta = ($result -notin 'throttled', 'failed', 'partial' -and -not $sum.Unavailable); Summary = $sum; Plans = $plans; Hold = $hold; MassWipe = $mw
-       Objects = @($Snapshot.Objects).Count; Planned = $planned; Applied = $sum.Applied; Failed = $sum.Failed; Held = [bool]($hold -or $sum.Stopped); StrictNote = $strictNote
+    # 2.1.148 LIMITS-GONE-1: what was taken out of groups policies use, on the run and in the daily Data quality mail (Get-EpsAnomalyReport)
+    $big = @(foreach ($p in @($plans | Where-Object { $live["$($_.PackageId)"] -and $_.Status -eq 'ok' })) { foreach ($a in @($p.Anomalies | Where-Object { "$_" -match 'taken out of' })) { "$($p.Name): $a" } })
+    $bigText = if ($big.Count -and -not $hold) { "$((@($big | Select-Object -First 3)) -join '. ')$(if ($big.Count -gt 3) { ". $($big.Count - 3) more group(s) - see the run's log" }). What to check: the tag or the rule changed before the run, and who lost what the policy gives." }
+    if ("$bigText".Length -gt 1000) { $bigText = $bigText.Substring(0, 997) + '...' }
+    @{ RemovalWarning = $bigText; Result = $result; AdvanceDelta = ($result -notin 'throttled', 'failed', 'partial' -and -not $sum.Unavailable); Summary = $sum; Plans = $plans; Hold = $hold
+       Objects = @($Snapshot.Objects).Count; Planned = $planned; Applied = $sum.Applied; Failed = $sum.Failed; Held = [bool]($hold -or $sum.Stopped)
        HeldRemovals = [int]$sum.HeldRemoves   # 2.1.119 review D L6: the removals held this run (never in Planned)
        FailedReason = $(if ($sum.Failed) { "$(if ($firstFailed) { $firstFailed } else { 'a member change failed' })$(if ($sum.Failed -gt 1) { " (and $($sum.Failed - 1) more - see the run's log)" })" })   # 2.1.147
        # review A (LOW): a run where only removals wait (its additions written) is NOT held (no Held status, no hourly held alert):
        # PartlyHeld is its own line on the run record
-       PartlyHeld = $(if ($sum.PartHeld) { "Partly held: $($sum.HeldRemoves) removal(s) wait for a review; $($sum.AddsApplied) addition(s) written$(if ($holdRem) { " ($holdRem)" })" })
-       HeldReason = $(if ($hold) { "no write: $hold" } elseif ($sum.Stopped) { "stopped by a safety limit: $($sum.Stopped) group(s) - let it through once on the run page or EPS-assigned groups > Groups > Package settings$(if ($sum.PartHeld) { "; partly held: $($sum.HeldRemoves) removal(s) wait for a review, $($sum.AddsApplied) addition(s) written" })" })
-       Text = "$($sum.Groups) group(s): $($sum.Applied) member change(s) written, $($sum.Failed) failed, $($sum.Throttled) left for a resume, $($sum.Stopped) group(s) stopped, $($sum.PartHeld) partly held ($($sum.HeldRemoves) removal(s) wait), $($sum.DryRun) dry-run, $($sum.Unavailable) could not be evaluated$(if ($sum.Undecided) { ", $($sum.Undecided) object(s) left as they are (a value the rule reads is not available)" })$(if ($exp -and $exp.Removed) { ", $($exp.Removed) hand-picked member(s) taken out at their end date" })$(if ($hold) { " - no write: $hold" } elseif ($holdRem) { " - removals held: $holdRem" })"; ExpiredPicks = $exp; HoldRemovals = $holdRem }
+       PartlyHeld = $(if ($sum.PartHeld) { "Partly held: $($sum.HeldRemoves) removal(s) wait for a review; $($sum.AddsApplied) addition(s) written" })
+       HeldReason = $(if ($hold) { "no write: $hold" } elseif ($sum.Stopped) { "stopped by a safety limit: $($sum.Stopped) group(s) - let it through once on the run page or Operations > Guards$(if ($sum.PartHeld) { "; partly held: $($sum.HeldRemoves) removal(s) wait for a review, $($sum.AddsApplied) addition(s) written" })" })
+       Text = "$($sum.Groups) group(s): $($sum.Applied) member change(s) written, $($sum.Failed) failed, $($sum.Throttled) left for a resume, $($sum.Stopped) group(s) stopped, $($sum.PartHeld) partly held ($($sum.HeldRemoves) removal(s) wait), $($sum.DryRun) dry-run, $($sum.Unavailable) could not be evaluated$(if ($sum.Undecided) { ", $($sum.Undecided) object(s) left as they are (a value the rule reads is not available)" })$(if ($exp -and $exp.Removed) { ", $($exp.Removed) hand-picked member(s) taken out at their end date" })$(if ($hold) { " - no write: $hold" })"; ExpiredPicks = $exp }
 }
 
 function Resolve-EpsTgtMemberRef {
@@ -1568,12 +1837,12 @@ function Resolve-EpsTgtMemberRef {
     $r = "$Ref".Trim()
     try {
         if ($r -match '^[0-9a-fA-F-]{36}$') {
-            $o = try { Invoke-EpsGraph -Path "v1.0/directoryObjects/$r`?`$select=id,displayName,userPrincipalName" } catch { $null }
-            if (-not $o) { $o = @(Invoke-EpsGraph -Path "v1.0/devices?`$filter=deviceId eq '$r'&`$select=id,displayName" -All)[0]; if ($o) { return @{ Id = "$($o.id)"; Type = 'device'; Name = "$($o.displayName)" } } ; return $null }
+            $o = try { Invoke-EpsGraph -Path "directoryObjects/$r`?`$select=id,displayName,userPrincipalName" } catch { $null }
+            if (-not $o) { $o = @(Invoke-EpsGraph -Path "devices?`$filter=deviceId eq '$r'&`$select=id,displayName" -All)[0]; if ($o) { return @{ Id = "$($o.id)"; Type = 'device'; Name = "$($o.displayName)" } } ; return $null }
             $t = ConvertTo-EpsTgtMemberType "$($o.'@odata.type')"
             return @{ Id = "$($o.id)"; Type = $t; Name = $(if ($o.userPrincipalName) { "$($o.userPrincipalName)" } else { "$($o.displayName)" }) }
         }
-        if ($r -match '^[^@\s/]+@[^@\s/]+$') { $u = Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString($r))`?`$select=id,userPrincipalName"; if ($u) { return @{ Id = "$($u.id)"; Type = 'user'; Name = "$($u.userPrincipalName)" } } }
+        if ($r -match '^[^@\s/]+@[^@\s/]+$') { $u = Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString($r))`?`$select=id,userPrincipalName"; if ($u) { return @{ Id = "$($u.id)"; Type = 'user'; Name = "$($u.userPrincipalName)" } } }
     } catch { }
     $null
 }
@@ -1581,9 +1850,7 @@ function Resolve-EpsTgtMemberRef {
 function Invoke-EpsTgtManualMembership {
     <#
       ENGINE, from the operator's signed request (the GUI's POST /api/targeting/members, Apply = Engine): add / remove the
-      named people or devices in ONE Assigned targeting group. 2.1.103 GUARDS-NOT-SWITCHES-1: EPS fills groups off (the
-      default) = dry run, nothing written (SUPERSEDED: the membership switch refused it, the package's live switch made a dry
-      run; the linked-groups switch below is retired too - the guard set holds: break-glass kept, never empty). The
+      named people or devices in ONE Assigned targeting group. 2.1.148: written whoever fills the groups - it is a person's own change. The
       package role (members.manual, every package the group belongs to, the self rules) is checked again here (item 35 c);
       a role-assignable group is never written (item 21); a group linked to CA / Intune is held by the guard set (the
       linked-groups switch was dropped 2026-12-07); the kill switches and the tenant stops hold it. Writes through $batch, journaled in
@@ -1607,8 +1874,10 @@ function Invoke-EpsTgtManualMembership {
     if (-not $s.Enabled) { return (& $no 'refused' 'the targeting settings could not be read - nothing was changed') }
     $g = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $GroupObjectId } -Query 'SELECT ObjectId, DisplayName, DefinitionId, PackageId, GroupType, Role, RoleAssignable FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)')[0]
     if (-not $g -or $g.PackageId -isnot [string]) { return (& $no 'refused' 'not a group of a targeting package') }
-    if ("$($g.GroupType)" -ne 'Assigned') { return (& $no 'refused' 'only an Assigned group takes members by hand (a Dynamic group follows its rule)') }
+    if ("$($g.GroupType)" -ne 'Assigned') { return (& $no 'refused' 'only an EPS-assigned group takes members by hand (an Entra dynamic group follows its rule)') }
     if ($g.RoleAssignable -eq $true) { return (& $no 'refused' 'a role-assignable group is never changed by EPS - change it in Entra (PIM)') }
+    # 2.1.150 BG-LIST-FILL-1: a break-glass group filled from the list takes no member by hand (the next run would put it back)
+    if (Test-EpsTgtListFilledGroup -ConnectionString $ConnectionString -GroupObjectId $GroupObjectId) { return (& $no 'refused' 'this break-glass group takes its members only from the break-glass list - change the list instead (Get Started > Break-glass accounts)') }
     $links = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $GroupObjectId } -Query 'SELECT TargetKind, Role FROM eps.TgtLinkSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)')
     # (2.1.103: the linked-groups switch is retired - a group a policy uses gets the guard set below like every other group)
     # review M item 4: the protection from the LINKS (any Exclude link = the exclude rules) and the break-glass group (SuperAdmin
@@ -1630,7 +1899,8 @@ function Invoke-EpsTgtManualMembership {
     # review M item 2: an open stop of this group or its package holds the operator's change too, until a SuperAdmin releases it
     # 2.1.114 GUARD-HEALS-1: an operator's ADDITIONS are not held by an open removal stop (the break-glass group's always are)
     $addsOnly = -not $rr.Count -and -not [bool]$prot.BreakGlass
-    $kill = Get-EpsTgtKillReason -ConnectionString $ConnectionString -PackageId "$($g.PackageId)" -GroupObjectId $GroupObjectId -AddsOnly:$addsOnly
+    $one = $rr.Count -eq 1   # 2.1.148 PERSON-NOT-HELD-1: one named person taken out by a person is never held by a stop
+    $kill = Get-EpsTgtKillReason -ConnectionString $ConnectionString -PackageId "$($g.PackageId)" -GroupObjectId $GroupObjectId -AddsOnly:$addsOnly -Person:$one
     if ($kill) { return (& $no 'held' "membership writes are stopped: $kill") }
     $before = [ordered]@{ group = "$($g.DisplayName)"; add = @($ra | ForEach-Object { $_.Name }); remove = @($rr | ForEach-Object { $_.Name }) }
     # 2.1.103 GUARDS-NOT-SWITCHES-1 (d): a break-glass account is never taken out of an exclusion or put into an include group
@@ -1638,7 +1908,7 @@ function Invoke-EpsTgtManualMembership {
     $bgIds = try { Get-EpsTgtMemberBreakGlassIds -ConnectionString $ConnectionString }
              catch { return (& $no 'held' "the break-glass accounts could not be read live ($((("$($_.Exception.Message)") -split "`n")[0])) - nothing was changed; try again shortly") }
     $bgs = Select-EpsTgtBreakGlassSafe -Adds @($ra | ForEach-Object { $_.Id }) -Removes @($rr | ForEach-Object { $_.Id }) -Role $(if ($roles -contains 'Exclude') { 'Exclude' } else { 'Include' }) -IsBreakGlassGroup ([bool]$prot.BreakGlass) -BreakGlassIds $bgIds -HasIncludeLink (@($links | Where-Object { $_ -and "$($_.Role)" -eq 'Include' }).Count -gt 0 -or @($prot.LinkRoles) -contains 'Include' -or [bool]$prot.Error)
-    if (@($bgs.Kept).Count) { return (& $no 'refused' "$(@($bgs.Kept | ForEach-Object { "$($_.Why)" -replace ' wait: press ', ' are refused until it is fixed: press ' -replace ' wait; tried again on the next run$', ' are refused; try again shortly' } | Select-Object -Unique) -join '; ') - nothing was changed") }
+    if (@($bgs.Kept).Count) { return (& $no 'refused' "$(@($bgs.Kept | ForEach-Object { "$($_.Why)" -replace ' wait: open ', ' are refused until it is fixed: open ' -replace ' wait; tried again on the next run$', ' are refused; try again shortly' } | Select-Object -Unique) -join '; ') - nothing was changed") }
     # 2.1.138 PILOT-MEMBERS-1: in a group the engine fills a person changes the hand-picked members only (and adds nobody where the next run
     # would take them out again: AutoEnforce).
     # Someone the group's rule wants is never taken out by hand (the next run would add them again): their pick ends with a record
@@ -1658,18 +1928,18 @@ function Invoke-EpsTgtManualMembership {
             $rr = @($rr | Where-Object { -not $tp.Now.ContainsKey("$($_.Id)".ToLowerInvariant()) })
         }
     }
-    if (-not $s.FillsGroups) { return @{ Result = 'dryrun'; Text = "Dry run: EPS fills groups is off - $($ra.Count) addition(s) and $($rr.Count) removal(s) to $($g.DisplayName) were checked, nothing was written."; Reason = 'EPS fills groups is off'; Before = $before } }
-    # (b) never empty a group: the live members first
-    $now = @(Invoke-EpsGraph -Path "v1.0/groups/$GroupObjectId/members?`$select=id&`$top=999" -All | ForEach-Object { "$($_.id)".ToLowerInvariant() })
+    # (b) never empty a group a policy or an assignment uses: the live members first. 2.1.148: a person's own click is written, whoever fills the
+    # groups, and a group nothing uses may be emptied by hand
+    $now = @(Invoke-EpsGraph -Path "groups/$GroupObjectId/members?`$select=id&`$top=999" -All | ForEach-Object { "$($_.id)".ToLowerInvariant() })
     $after = [System.Collections.Generic.HashSet[string]]::new([string[]]$now, [StringComparer]::OrdinalIgnoreCase)
     foreach ($m in $ra) { [void]$after.Add("$($m.Id)") }; foreach ($m in $rr) { [void]$after.Remove("$($m.Id)") }
-    if ($now.Count -gt 0 -and $after.Count -eq 0) { return (& $no 'refused' 'the change would leave the group empty - a group is never emptied by Entra Policy Suite') }
+    if ($now.Count -gt 0 -and $after.Count -eq 0 -and ($links.Count -or $prot.BreakGlass -or $prot.Exclude -or $prot.Error)) { return (& $no 'refused' 'the change would leave the group empty, and a policy or an assignment uses it - add somebody first') }
     $types = @{}; foreach ($m in @($ra + $rr)) { $types["$($m.Id)".ToLowerInvariant()] = "$($m.Type)" }
     $plan = @{ GroupObjectId = $GroupObjectId; DefinitionId = $g.DefinitionId; PackageId = "$($g.PackageId)"; Mode = 'Manual' }
     if ($record.Count) { [void](Save-EpsTgtMemberChanges -ConnectionString $ConnectionString -RunId ([guid]::NewGuid().ToString()) -Plan $plan -Result @{ Skipped = @($record | ForEach-Object { @{ Id = $_.Id; Action = 'Remove'; Error = 'the pick ended; the group''s rule keeps the member' } }) } -Types $types -Actor $Actor -RequestId $RequestId) }
     $recText = if ($record.Count) { "; no longer added by hand, still in through the tag: $(@($record | ForEach-Object { $_.Name }) -join ', ')" } else { '' }
     if (-not ($ra.Count + $rr.Count)) { return @{ Result = 'ok'; Text = "$($g.DisplayName)$recText"; Before = $before; After = [ordered]@{ applied = 0; skipped = $record.Count; failed = @() } } }
-    $res = Invoke-EpsTgtMemberWrites -GroupObjectId $GroupObjectId -Adds @($ra | ForEach-Object { $_.Id }) -Removes @($rr | ForEach-Object { $_.Id }) -CheckKill { Get-EpsTgtKillReason -ConnectionString $ConnectionString -PackageId "$($g.PackageId)" -GroupObjectId $GroupObjectId -AddsOnly:$addsOnly } `
+    $res = Invoke-EpsTgtMemberWrites -GroupObjectId $GroupObjectId -Adds @($ra | ForEach-Object { $_.Id }) -Removes @($rr | ForEach-Object { $_.Id }) -CheckKill { Get-EpsTgtKillReason -ConnectionString $ConnectionString -PackageId "$($g.PackageId)" -GroupObjectId $GroupObjectId -AddsOnly:$addsOnly -Person:$one } `
         -RequestsPerBatch $s.RequestsPerBatch -BindPerPatch $s.BindPerPatch -MaxTries $s.MaxTries -ConnectionString $ConnectionString -Log $Log -GroupName "$($g.DisplayName)"
     [void](Save-EpsTgtMemberChanges -ConnectionString $ConnectionString -RunId ([guid]::NewGuid().ToString()) -Plan $plan -Result $res -Types $types -Actor $Actor -RequestId $RequestId -ExpiresUtc $untilUtc)
     $gone = @($res.Skipped | Where-Object { $_.Gone } | ForEach-Object { $gid0 = "$($_.Id)"; "$(@($ra | Where-Object { "$($_.Id)" -ieq $gid0 })[0].Name)" } | Where-Object { $_ })   # 2.1.147
@@ -1790,7 +2060,7 @@ function Get-EpsTgtReleasedStops {
     # the snapshot's Approved, read again when it is needed: <group object id, lower case> = @{ StopId; Adds; Removes }
     param([Parameter(Mandatory)][string]$ConnectionString)
     $out = @{}
-    foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT StopId, ScopeKey, ApprovedAdds, ApprovedRemoves FROM eps.TgtStop WHERE Scope = N'Group' AND Kind IN (N'group', N'FirstFill', N'BreakGlass') AND ReleasedAtUtc IS NOT NULL AND ConsumedAtUtc IS NULL AND ReleasedAtUtc > DATEADD(hour, -24, SYSUTCDATETIME()) ORDER BY StopId")) {
+    foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT StopId, ScopeKey, ApprovedAdds, ApprovedRemoves FROM eps.TgtStop WHERE Scope = N'Group' AND Kind IN (N'group', N'BreakGlass') AND ReleasedAtUtc IS NOT NULL AND ConsumedAtUtc IS NULL AND ReleasedAtUtc > DATEADD(hour, -24, SYSUTCDATETIME()) ORDER BY StopId")) {
         $out["$($s.ScopeKey)".ToLowerInvariant()] = @{ StopId = "$($s.StopId)"; Adds = $(if ($s.ApprovedAdds -is [int]) { [int]$s.ApprovedAdds }); Removes = $(if ($s.ApprovedRemoves -is [int]) { [int]$s.ApprovedRemoves }) }
     }
     $out
@@ -1820,7 +2090,7 @@ function Invoke-EpsTgtExpiredPicks {
         $gid = "$($grp.Name)".ToLowerInvariant()
         $g = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $gid } -Query 'SELECT DisplayName, DefinitionId, PackageId, GroupType, Role, RoleAssignable FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)')[0]
         $name = if ($g) { "$($g.DisplayName)" } else { $gid }
-        if (-not $g -or "$($g.GroupType)" -ne 'Assigned' -or $g.RoleAssignable -eq $true) { $out.Kept.Add("$name`: $(@($grp.Group).Count) end date(s) passed - not a targeting Assigned group EPS writes, left as it is"); continue }
+        if (-not $g -or "$($g.GroupType)" -ne 'Assigned' -or $g.RoleAssignable -eq $true) { $out.Kept.Add("$name`: $(@($grp.Group).Count) end date(s) passed - not a targeting EPS-assigned group EPS writes, left as it is"); continue }
         # M1: the run's plan of this group - none (or not evaluated) = left as it is (fail closed); the members its rules keep stay
         $pl = $planBy[$gid]
         if (-not $pl) { $out.Kept.Add("$name`: $(@($grp.Group).Count) end date(s) passed - the group has no plan in this run, left as it is"); continue }
@@ -1842,7 +2112,7 @@ function Invoke-EpsTgtExpiredPicks {
         $bgs = Select-EpsTgtBreakGlassSafe -Removes @($cand | ForEach-Object { $_.MemberId }) -Role $role -IsBreakGlassGroup $isBg -BreakGlassIds $bgIds
         foreach ($k in @($bgs.Kept)) { $out.Kept.Add("$name`: $($k.Why)$(if ($k.Key) { " (key $($k.Key))" })") }
         $live = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($m in (Invoke-EpsGraph -Path "v1.0/groups/$gid/members?`$select=id&`$top=999" -All)) { [void]$live.Add("$($m.id)") }
+        foreach ($m in (Invoke-EpsGraph -Path "groups/$gid/members?`$select=id&`$top=999" -All)) { [void]$live.Add("$($m.id)") }
         $rems = @(@($bgs.Removes) | Where-Object { $live.Contains("$_") } | ForEach-Object { "$_" })
         if (-not $rems.Count) { continue }
         $why = Test-EpsTgtLiveReadGuard -LiveCount $live.Count -PlanActual 0 -Adds 0 -Removes $rems.Count -Floor 0
@@ -1856,7 +2126,7 @@ function Invoke-EpsTgtExpiredPicks {
             if ($st.HoldAll -or $st.HoldRemovals) {
                 $kind = if ($isBg) { 'BreakGlass' } else { 'group' }
                 $det = New-EpsTgtStopDetail -Plan @{ Stop = $st; StopKind = $kind; Adds = @(); Removes = @(); HeldRemoves = $rems; ActualCount = $live.Count; ExpectedCount = $pl.ExpectedCount }
-                [void](Add-EpsTgtStop -ConnectionString $ConnectionString -Scope "group:$gid" -Kind $kind -Reason "hand-picked members past their end date: $(@($st.Reasons) -join '; ')" -Detail $det -RunId $RunId)
+                [void](Add-EpsTgtStop -ConnectionString $ConnectionString -Scope "group:$gid" -Kind $kind -Reason "hand-picked members past their end date: $(@($st.Reasons) -join '; ')" -Detail (Add-EpsTgtStopContext -ConnectionString $ConnectionString -Detail $det -Ids $rems) -RunId $RunId)
                 $out.Alerts.Add(@{ Group = $name; Stop = "hand-picked members past their end date: $(@($st.Reasons) -join '; ')" }); $out.Held += $rems.Count
                 $out.Kept.Add("$name`: $($rems.Count) hand-picked member(s) past their end date wait for a review - $(@($st.Reasons) -join '; ')")
                 & $Log 'Warning' "  $name`: $($rems.Count) hand-picked member(s) past their end date held - $(@($st.Reasons) -join '; ')"
@@ -1870,8 +2140,7 @@ function Invoke-EpsTgtExpiredPicks {
         $types = @{}; foreach ($x in @($grp.Group)) { $types["$($x.MemberId)"] = "$($x.MemberType)" }
         [void](Save-EpsTgtMemberChanges -ConnectionString $ConnectionString -RunId $RunId -Plan @{ GroupObjectId = $gid; DefinitionId = $(if ($g.DefinitionId -is [string]) { "$($g.DefinitionId)" }); PackageId = "$($g.PackageId)"; Mode = 'expired hand-pick' } -Result $res -Types $types -Actor 'engine')
         # a released stop that covered these removals is used up (as the run's own writes use it)
-        # 2.1.117 review D (2nd): the count the stop check used (this run + the last 24 h) decides whether the release was needed - used up
-        if ($st -and $apr.StopId -and ($rems.Count + [int]$(if ($rolling -and $rolling[$gid]) { $rolling[$gid].Removes } else { 0 })) -gt [int]$st.Limit) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = [long]$apr.StopId } -Query 'UPDATE eps.TgtStop SET ConsumedAtUtc = SYSUTCDATETIME() WHERE StopId = @i') }
+        if ($st -and $apr.StopId -and ($isBg -or $live.Count - $rems.Count -le 0)) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = [long]$apr.StopId } -Query 'UPDATE eps.TgtStop SET ConsumedAtUtc = SYSUTCDATETIME() WHERE StopId = @i') }
         $out.Groups++; $out.Removed += @($res.Applied).Count; $out.Failed += @($res.Failed).Count
         & $Log 'Info' "  $name`: $(@($res.Applied).Count) hand-picked member(s) taken out at their end date$(if (@($res.Failed).Count) { ", $(@($res.Failed).Count) failed" })"
     }
@@ -1929,22 +2198,26 @@ function Undo-EpsTgtMemberRun {
     $sum = @{ Applied = 0; Failed = 0; Left = 0; Kept = 0; Skipped = [System.Collections.Generic.List[string]]::new() }
     foreach ($u in (Get-EpsTgtUndoPlan -Rows $rows)) {
         $gid = "$($u.GroupObjectId)"
+        # 2.1.150 BG-LIST-FILL-1: a break-glass group filled from the list is never undone (an undo would put a hand change back in)
+        if (Test-EpsTgtListFilledGroup -ConnectionString $ConnectionString -GroupObjectId $gid) { $sum.Skipped.Add("$gid (a break-glass group filled from the break-glass list - not undone)"); continue }
         $prot = if (Get-Command Get-EpsTgtGroupProtection -ErrorAction SilentlyContinue) { Get-EpsTgtGroupProtection -ConnectionString $ConnectionString -GroupObjectId $gid } else { @{ Exclude = $true; BreakGlass = $false } }
         $bgs = Select-EpsTgtBreakGlassSafe -Adds @($u.Adds) -Removes @($u.Removes) -Role $(if ($prot.Exclude) { 'Exclude' } else { 'Include' }) -IsBreakGlassGroup ([bool]$prot.BreakGlass) -BreakGlassIds $bgIds -HasIncludeLink (@($prot.LinkRoles) -contains 'Include' -or [bool]$prot.Error)
         $sum.Kept += @($bgs.Kept).Count
         # review A (4): the package from the group's OWN row (eps.TgtGroupSnap.PackageId), never a text; none = this group is not written
         $pkg = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ g = $gid } -Query 'SELECT PackageId FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)')".Trim()
         if ($pkg -notmatch '^[A-Za-z0-9_-]{1,40}$') { $sum.Skipped.Add("$gid (its package is not known - not written)"); continue }
-        # review A (4): every hold of the group: the kill switches, the tenant stop, an open group / package stop, a paused fill
-        $kill = Get-EpsTgtKillReason -ConnectionString $ConnectionString -PackageId $pkg -GroupObjectId $gid
+        # review A (4): the kill switches and the break-glass group hold an undo; 2.1.148 PERSON-NOT-HELD-1: no stop and no paused fill does
+        $kill = Get-EpsTgtKillReason -ConnectionString $ConnectionString -PackageId $pkg -GroupObjectId $gid -Undo
         if ($kill) { $sum.Skipped.Add("$gid ($kill)"); continue }
         $live = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($m in (Invoke-EpsGraph -Path "v1.0/groups/$gid/members?`$select=id&`$top=999" -All)) { [void]$live.Add("$($m.id)") }
+        foreach ($m in (Invoke-EpsGraph -Path "groups/$gid/members?`$select=id&`$top=999" -All)) { [void]$live.Add("$($m.id)") }
         $adds = @($bgs.Adds | Where-Object { -not $live.Contains("$_") }); $rems = @($bgs.Removes | Where-Object { $live.Contains("$_") })
         $why = Test-EpsTgtLiveReadGuard -LiveCount $live.Count -PlanActual 0 -Adds $adds.Count -Removes $rems.Count
+        # 2.1.148: the undo of a first fill leaves the group empty, as it was - fine while nothing uses the group (a used one is never emptied)
+        if ($why -and (Test-EpsTgtUnusedNow -ConnectionString $ConnectionString -GroupObjectId $gid -Protection $prot)) { $why = $null }
         if ($why) { $sum.Skipped.Add("$gid ($why)"); continue }
         if (-not ($adds.Count + $rems.Count)) { continue }
-        $res = Invoke-EpsTgtMemberWrites -GroupObjectId $gid -Adds $adds -Removes $rems -CheckKill { Get-EpsTgtKillReason -ConnectionString $ConnectionString -PackageId $pkg -GroupObjectId $gid }.GetNewClosure() `
+        $res = Invoke-EpsTgtMemberWrites -GroupObjectId $gid -Adds $adds -Removes $rems -CheckKill { Get-EpsTgtKillReason -ConnectionString $ConnectionString -PackageId $pkg -GroupObjectId $gid -Undo }.GetNewClosure() `
             -RequestsPerBatch $s.RequestsPerBatch -BindPerPatch $s.BindPerPatch -MaxTries $s.MaxTries -ConnectionString $ConnectionString -Log $Log
         [void](Save-EpsTgtMemberChanges -ConnectionString $ConnectionString -RunId $undoRun -Plan @{ GroupObjectId = $gid; DefinitionId = $u.DefinitionId; PackageId = $pkg; Mode = 'Undo' } -Result $res -Types $types -Actor $Actor -RequestId $RequestId)
         $sum.Applied += $res.Applied.Count; $sum.Failed += $res.Failed.Count; $sum.Left += $res.Throttled.Count + $res.Remaining.Count
@@ -1968,7 +2241,7 @@ function Set-EpsTgtAssignMode {
     if ("$GroupObjectId" -notmatch '^[0-9a-fA-F-]{36}$') { return @{ Result = 'refused'; Reason = 'the group is given by its object id' } }
     $g = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = $GroupObjectId } -Query 'SELECT ObjectId, DisplayName, DefinitionId, PackageId, GroupType, Role FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)')[0]
     if (-not $g -or $g.DefinitionId -isnot [string]) { return @{ Result = 'refused'; Reason = 'not a group of a targeting package' } }
-    if ("$($g.GroupType)" -ne 'Assigned') { return @{ Result = 'refused'; Reason = 'only an Assigned group has a mode (a Dynamic group is Entra''s)' } }
+    if ("$($g.GroupType)" -ne 'Assigned') { return @{ Result = 'refused'; Reason = 'only an EPS-assigned group has a mode (an Entra dynamic group is Entra''s)' } }
     $excl = "$($g.Role)" -match '(?i)^exclu'
     $chk = Test-EpsTgtPackageRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId -Action 'mode.set' -GroupObjectId $GroupObjectId -AppRole $AppRole -Target @{ LinkRoles = @($(if ($excl) { 'Exclude' })) }
     if (-not $chk.Allowed) { return @{ Result = 'refused'; Reason = $chk.Reason } }
@@ -2008,4 +2281,256 @@ FROM eps.GroupMemberChange c LEFT JOIN eps.TgtGroupSnap s ON s.ObjectId = c.Grou
 WHERE (@m = N'' OR c.MemberId = TRY_CONVERT(UNIQUEIDENTIFIER, @m)) AND (@g = N'' OR c.GroupObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g))
 ORDER BY c.ChangeId DESC
 '@)
+}
+
+# ==== 2.1.150 THE SCOPED FILL (owner 2026-12-17: "otherwise we gain no benefit compared to entra dynamic, goal was the speed ... the longer it
+# takes for tags to be applied + groups to detect the tag, the longer new users/devices [wait for their] ca policies and [their] intune
+# policies/packages" / "same with intune, if we have to deploy 100 devices, we want things to move fast"). When the directory check sees new or
+# changed users / devices, or a tagging run writes tags, those objects go to eps.TgtFillQueue and a membership run for EXACTLY them starts in the
+# same process at once: they are read by id (attributes + their group memberships, Graph $batch), evaluated against every EPS-assigned group of
+# their type, and only they are added or removed - the same plan, the same stops (measured against each group's real size), the same writer
+# ($batch, 20 members a PATCH). The hourly full run stays the catch-all. ONE lease (eps.MonitorState 'tgtFill.lease') is held by every
+# membership run, full or scoped: two runs never work on the same objects at the same time; a queue left while the lease was held is taken by
+# the holder before it lets go.
+$script:EpsTgtFillLeaseName = 'tgtFill.lease'
+$script:EpsTgtFillChunk = 1000            # objects per scoped run
+$script:EpsTgtFillSwitch = 'TargetingMembership.FillOnDirectoryChange'
+
+function Add-EpsTgtFillQueue {
+    # the objects a scoped fill takes (one row per object; queued again = its time moves). -> the number queued
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$Ids = @(), [Parameter(Mandatory)][ValidateSet('user', 'device')][string]$ObjectType, [string]$Source = 'directory')
+    $ids = @($Ids | Where-Object { "$_" -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+    if (-not $ids.Count) { return 0 }
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject @($ids) -Compress); t = $ObjectType; s = $Source } -Query @'
+UPDATE q SET QueuedAtUtc = SYSUTCDATETIME(), ObjectType = @t, Source = @s FROM eps.TgtFillQueue q WHERE q.ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j));
+INSERT INTO eps.TgtFillQueue (ObjectId, ObjectType, Source)
+SELECT DISTINCT TRY_CONVERT(UNIQUEIDENTIFIER, value), @t, @s FROM OPENJSON(@j)
+WHERE TRY_CONVERT(UNIQUEIDENTIFIER, value) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM eps.TgtFillQueue q WHERE q.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, value));
+'@)
+    $ids.Count
+}
+
+function Request-EpsTgtFillLease {
+    <# The membership lease: $true = -Holder (a run id) holds it now. Free = never taken, given back, past its time, or its holder's run
+       is no longer Running (eps.Run; 2 minutes after it took the lease - its run row is written right after) - a run that died never
+       blocks the next one. -> [bool] #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Holder, [int]$Minutes = 360)
+    [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsTgtFillLeaseName; h = "$Holder"; m = $Minutes } -Query @'
+SET XACT_ABORT ON; BEGIN TRAN;
+DECLARE @v NVARCHAR(400) = CONCAT(N'{"holder":"', @h, N'","until":"', CONVERT(NVARCHAR(33), DATEADD(minute, @m, SYSUTCDATETIME()), 126), N'"}'), @ok INT = 0;
+DECLARE @cur NVARCHAR(MAX) = (SELECT Value FROM eps.MonitorState WITH (UPDLOCK, HOLDLOCK) WHERE Name = @n);
+IF @cur IS NULL AND NOT EXISTS (SELECT 1 FROM eps.MonitorState WHERE Name = @n) BEGIN INSERT INTO eps.MonitorState (Name, Value) VALUES (@n, @v); SET @ok = 1; END
+ELSE IF ISJSON(@cur) = 0 OR JSON_VALUE(@cur, '$.holder') IS NULL OR JSON_VALUE(@cur, '$.holder') = @h
+     OR TRY_CONVERT(DATETIME2, JSON_VALUE(@cur, '$.until')) < SYSUTCDATETIME()
+     OR (NOT EXISTS (SELECT 1 FROM eps.Run r WHERE r.RunId = TRY_CONVERT(UNIQUEIDENTIFIER, JSON_VALUE(@cur, '$.holder')) AND r.Status = N'Running' AND r.EndedAtUtc IS NULL)
+         AND (SELECT UpdatedAtUtc FROM eps.MonitorState WHERE Name = @n) < DATEADD(minute, -2, SYSUTCDATETIME()))
+BEGIN UPDATE eps.MonitorState SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHERE Name = @n; SET @ok = 1; END
+COMMIT;
+SELECT @ok;
+'@) -eq 1
+}
+
+function Exit-EpsTgtFillLease {
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Holder)
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsTgtFillLeaseName; h = "$Holder" } -Query "UPDATE eps.MonitorState SET Value = N'{}', UpdatedAtUtc = SYSUTCDATETIME() WHERE Name = @n AND ISJSON(Value) = 1 AND JSON_VALUE(Value, '$.holder') = @h")
+}
+
+function Wait-EpsTgtFillLease {
+    # the full run: waits for a scoped fill (minutes) to finish - at most -Seconds; -> [bool]
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Holder, [int]$Seconds = 600, [int]$Every = 10)
+    $until = [datetime]::UtcNow.AddSeconds($Seconds)
+    while ($true) {
+        if (Request-EpsTgtFillLease -ConnectionString $ConnectionString -Holder $Holder) { return $true }
+        if ([datetime]::UtcNow -ge $until) { return $false }
+        & $script:EpsTgtSleep $Every
+    }
+}
+
+function Read-EpsTgtObjectsById {
+    <# 2.1.150 (the scoped fill; owner 2026-12-17: "goal was the speed"). Users or devices by id through Graph $batch: for each object
+       TWO GETs in one batch - the object with every attribute TargetingSync stores (Get-EpsTgtFullListSelect) and its direct group
+       memberships (memberOf/microsoft.graph.group, ids) - 10 objects (20 requests) a batch. A throttled answer (429 / 503 / 504) is
+       asked again after its Retry-After (at most 2 more rounds, 30 s at most); an object with either answer missing is FAILED (left
+       out of the fill: fail closed, the hourly run takes it). -> @{ Objects = @(); MemberOf = @{ id = HashSet of group ids }; Failed; Calls } #>
+    param([Parameter(Mandatory)][ValidateSet('user', 'device')][string]$Type, [string[]]$Ids = @(), [scriptblock]$Log = { param($l, $m) })
+    $ids = @($Ids | Where-Object { "$_" -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
+    $out = @{ Objects = [System.Collections.Generic.List[object]]::new(); MemberOf = @{}; Failed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); Calls = 0 }
+    if (-not $ids.Count) { return $out }
+    $path = "$($script:EpsTgtFullListPath[$Type])"   # GRAPH-BETA-1: the path carries no version (the ONE base)
+    $sel = (Get-EpsTgtFullListSelect -Type $Type) -join ','
+    $per = 10   # 2 requests an object: 20 a $batch, Graph's limit
+    for ($i = 0; $i -lt $ids.Count; $i += $per) {
+        $slice = @($ids[$i..([Math]::Min($i + $per - 1, $ids.Count - 1))])
+        $pending = [System.Collections.Generic.List[object]]::new()
+        for ($j = 0; $j -lt $slice.Count; $j++) {
+            $pending.Add(@{ id = "o$j"; method = 'GET'; url = "/$path/$($slice[$j])?`$select=$sel" })
+            $pending.Add(@{ id = "m$j"; method = 'GET'; url = "/$path/$($slice[$j])/memberOf/microsoft.graph.group?`$select=id&`$top=999" })
+        }
+        $obj = @{}; $mem = @{}; $round = 0
+        while ($pending.Count) {
+            $out.Calls++
+            $resp = try { Invoke-EpsGraph -Method POST -Path '$batch' -Body @{ requests = @($pending) } } catch { & $Log 'Warning' "$($Type)s: a batch read failed ($((("$($_.Exception.Message)") -split "`n")[0]))"; $null }
+            if (-not $resp) { break }
+            $again = [System.Collections.Generic.List[object]]::new(); $wait = 1
+            foreach ($a in @($resp.responses | Where-Object { $_ })) {
+                $k = "$($a.id)"; $q = @($pending | Where-Object { "$($_.id)" -eq $k })[0]; if (-not $q) { continue }
+                $n = [int]$k.Substring(1); $st = [int]"0$($a.status)"
+                if ($st -eq 200 -and $k[0] -eq 'o' -and $a.body -and "$($a.body.id)" -ieq $slice[$n]) { $obj[$slice[$n]] = $a.body }
+                elseif ($st -eq 200 -and $k[0] -eq 'm') {
+                    $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+                    foreach ($g in @($a.body.value | Where-Object { $_ })) { [void]$set.Add("$($g.id)") }
+                    $next = "$($a.body.'@odata.nextLink')"
+                    if ($next) { try { $out.Calls++; foreach ($g in @(Invoke-EpsGraph -Path $next -All)) { [void]$set.Add("$($g.id)") } } catch { continue } }
+                    $mem[$slice[$n]] = $set
+                }
+                elseif ($st -in 429, 503, 504 -and $round -lt 2) { $again.Add($q); $ra = 0; if ($a.headers -and [int]::TryParse("$($a.headers.'Retry-After')", [ref]$ra)) { $wait = [Math]::Max($wait, $ra) } }
+            }
+            $pending = $again; $round++
+            if ($pending.Count) { Start-Sleep -Seconds ([Math]::Min(30, $wait)) }
+        }
+        foreach ($s in $slice) { if ($obj.ContainsKey($s) -and $mem.ContainsKey($s)) { $out.Objects.Add($obj[$s]); $out.MemberOf[$s] = $mem[$s] } else { [void]$out.Failed.Add($s) } }
+    }
+    $out
+}
+
+function Get-EpsTgtScopedRead {
+    <# The scoped fill's read: -Ids @{ user = @(); device = @() } read by id (Read-EpsTgtObjectsById: attributes + direct group
+       memberships), the attributes stored (Save-EpsTgtObjectsRead, watched changes counted with -RunId). An object that could not be
+       read is left out (the hourly run takes it). -> @{ Ids = @{ user; device }; MemberOf; Only (HashSet); Failed; Calls } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][hashtable]$Ids, $RunId, [hashtable]$Pinned = @{}, [scriptblock]$Log = { param($l, $m) })
+    $out = @{ Ids = @{ user = @(); device = @() }; MemberOf = @{}; Only = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); Failed = 0; Calls = 0 }
+    foreach ($t in 'user', 'device') {
+        $want = @($Ids[$t] | Where-Object { $_ }); if (-not $want.Count) { continue }
+        $rd = Read-EpsTgtObjectsById -Type $t -Ids $want -Log $Log
+        $out.Calls += $rd.Calls; $out.Failed += $rd.Failed.Count
+        [void](Save-EpsTgtObjectsRead -ConnectionString $ConnectionString -Type $t -Objects @($rd.Objects) -RunId $RunId -Pinned $Pinned)
+        $ok = @($rd.Objects | ForEach-Object { "$($_.id)".ToLowerInvariant() })
+        $out.Ids[$t] = $ok
+        foreach ($i in $ok) { [void]$out.Only.Add($i); $out.MemberOf[$i] = $rd.MemberOf[$i] }
+        if ($rd.Failed.Count) { & $Log 'Warning' "$($rd.Failed.Count) $t(s) could not be read now - left as they are; the hourly run takes them" }
+    }
+    $out
+}
+
+function Invoke-EpsTgtScopedFill {
+    <# Takes eps.TgtFillQueue in runs of EpsTgtFillChunk objects while it holds the lease (a run row 'TargetingMembership', Scope
+       {"trigger":...,"objects":n}, its log in eps.RunLog). The lease is given back, then the queue looked at again (an object queued while
+       it was held is never left behind). Off: the switch TargetingMembership.FillOnDirectoryChange 'false', or EPS fills groups off (the
+       queue is then emptied - the hourly run plans everyone). Never throws. -> @{ Runs; Objects; Applied; Failed; Calls; Seconds; Reason } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Trigger = 'directory', [int]$MaxPasses = 5, [hashtable]$Pinned = @{}, [scriptblock]$Log = { param($l, $m) })
+    $out = @{ Runs = [System.Collections.Generic.List[string]]::new(); Objects = 0; Applied = 0; Failed = 0; Calls = 0; Seconds = 0.0; Reason = '' }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    try {
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query 'DELETE FROM eps.TgtFillQueue WHERE QueuedAtUtc < DATEADD(hour, -2, SYSUTCDATETIME())')   # the hourly run has planned those
+        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name $script:EpsTgtFillSwitch -Default 'true')" -eq 'false') { $out.Reason = 'switched off'; return $out }
+        if (-not (Get-EpsTgtFillsGroups -ConnectionString $ConnectionString)) { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query 'DELETE FROM eps.TgtFillQueue'); $out.Reason = 'EPS fills groups is off'; return $out }
+        for ($pass = 0; $pass -lt $MaxPasses; $pass++) {
+            if (-not [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT COUNT(*) FROM eps.TgtFillQueue')) { break }
+            $runId = [guid]::NewGuid().ToString()
+            # the lease first, then the run row at once (a holder without a Running row is taken over only after 2 minutes)
+            if (-not (Request-EpsTgtFillLease -ConnectionString $ConnectionString -Holder $runId -Minutes 60)) { $out.Reason = 'another membership run is working - it takes the queue before it ends'; break }
+            try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [guid]$runId; sc = (@{ trigger = $Trigger; scoped = $true } | ConvertTo-Json -Compress) } -Query "INSERT INTO eps.Run (RunId, Job, Mode, Scope) VALUES (@id, 'TargetingMembership', 'Apply', @sc)") }
+            catch { Exit-EpsTgtFillLease -ConnectionString $ConnectionString -Holder $runId; throw }
+            # (no GetNewClosure, and names no callee uses: the run's -Log is this block, so it never reaches itself through $Log)
+            $__epsFillBox = @{ n = 0; cs = $ConnectionString; id = [guid]$runId; up = $Log }
+            $rlog = { param($l, $m) $__epsFillBox.n++; try { Invoke-EpsSql -ConnectionString $__epsFillBox.cs -NonQuery -Parameters @{ r = $__epsFillBox.id; s = $__epsFillBox.n; l = "$l"; m = "$m" } -Query 'INSERT INTO eps.RunLog (RunId, Seq, Level, Message) VALUES (@r, @s, @l, @m)' | Out-Null } catch { }; try { & $__epsFillBox.up $l $m } catch { } }
+            $sc = $null
+            $claimed = @(); $res = $null; $err = $null; $t0 = $sw.Elapsed.TotalSeconds
+            try {
+                $claimed = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ n = $script:EpsTgtFillChunk } -Query 'DELETE TOP (@n) FROM eps.TgtFillQueue OUTPUT CONVERT(NVARCHAR(40), DELETED.ObjectId) AS Id, DELETED.ObjectType AS T, DELETED.QueuedAtUtc AS Q')
+                $ids = @{ user = @($claimed | Where-Object { "$($_.T)" -eq 'user' } | ForEach-Object { "$($_.Id)".ToLowerInvariant() }); device = @($claimed | Where-Object { "$($_.T)" -eq 'device' } | ForEach-Object { "$($_.Id)".ToLowerInvariant() }) }
+                & $rlog 'Info' "scoped fill ($Trigger): $(@($ids.user).Count) user(s), $(@($ids.device).Count) device(s) - only these are added or removed, under the same stops"
+                $sc = Get-EpsTgtScopedRead -ConnectionString $ConnectionString -Ids $ids -RunId $runId -Pinned $Pinned -Log $rlog
+                $out.Calls += $sc.Calls
+                if ($sc.Only.Count) { $res = Invoke-EpsTgtMembership -ConnectionString $ConnectionString -RunId $runId -Scoped $sc -Log $rlog }
+                $out.Objects += $sc.Only.Count
+                if ($res) { $out.Applied += [int]$res.Applied; $out.Failed += [int]$res.Failed; & $rlog 'Info' "scoped fill: $($res.Text) ($($sc.Calls) Graph read call(s), $([math]::Round($sw.Elapsed.TotalSeconds - $t0, 1)) s)" }
+            } catch {
+                $err = "$($_.Exception.Message)"
+                try { & $rlog 'Error' "scoped fill: $err - the objects go back to the queue" } catch { }
+                if ($claimed.Count) { foreach ($t in 'user', 'device') { try { [void](Add-EpsTgtFillQueue -ConnectionString $ConnectionString -Ids @($claimed | Where-Object { "$($_.T)" -eq $t } | ForEach-Object { "$($_.Id)" }) -ObjectType $t -Source 'retry') } catch { } } }
+            } finally {
+                $st = if ($err -or ($res -and $res.Failed)) { 'Failed' } elseif ($res -and $res.Held) { 'Held' } else { 'Succeeded' }
+                try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [guid]$runId; s = $st; o = [int]$(if ($sc) { $sc.Only.Count } else { 0 }); p = [int]$(if ($res) { $res.Planned } else { 0 }); a = [int]$(if ($res) { $res.Applied } else { 0 }); h = $(if ($err) { $err.Substring(0, [math]::Min(1000, $err.Length)) } elseif ($res -and $res.Held) { "$($res.HeldReason)" } elseif ($res -and $res.PartlyHeld) { "$($res.PartlyHeld)" } else { [DBNull]::Value })
+                    sc = (@{ trigger = $Trigger; scoped = $true; objects = $claimed.Count; graphReads = $sc.Calls; seconds = [math]::Round($sw.Elapsed.TotalSeconds - $t0, 1) } | ConvertTo-Json -Compress) } -Query 'UPDATE eps.Run SET Status = @s, EndedAtUtc = SYSUTCDATETIME(), Objects = @o, Planned = @p, Applied = @a, HeldReason = @h, Scope = @sc WHERE RunId = @id') } catch { }
+                Exit-EpsTgtFillLease -ConnectionString $ConnectionString -Holder $runId
+                $out.Runs.Add($runId)
+            }
+            if ($err) { break }
+        }
+    } catch { $out.Reason = "the scoped fill could not run: $((("$($_.Exception.Message)") -split "`n")[0])"; try { & $Log 'Warning' $out.Reason } catch { } }
+    $out.Seconds = [math]::Round($sw.Elapsed.TotalSeconds, 2)
+    $out
+}
+
+# ==== 2.1.150 GO-ON-1 (coordinator 2026-12-17, the owner's "fill at once" + 2.1.149 REQ-SIGNED-1): what the ENGINE itself asks to go on -
+# the groups a request just made are filled, the holds a SuperAdmin just released are written - never goes through eps.JobRequest (a
+# person's row: a request without a verified signature is refused there, as 2.1.149 made it). The ask lives only in the engine's own
+# process (Request-EpsTgtGoOn); the Config apply loop runs it when the request that asked ends (Invoke-EpsConfigQueue ->
+# Invoke-EpsTgtGoOnNow), under the one membership lease. Its authority is the request that asked: verified before it was applied.
+$script:EpsTgtGoOn = $null
+function Request-EpsTgtGoOn {
+    <# ENGINE, PURE (process state only). Asks the membership run to go on when the request being applied ends; -CreateTwins = the EPS
+       groups a SuperAdmin's release let through are made in it. Several asks in one request = one run. #>
+    param([Parameter(Mandatory)][string]$Why, [string]$Actor = '', [switch]$CreateTwins)
+    if (-not $script:EpsTgtGoOn) { $script:EpsTgtGoOn = @{ Why = [System.Collections.Generic.List[string]]::new(); Actor = "$Actor"; CreateTwins = $false } }
+    if (-not $script:EpsTgtGoOn.Why.Contains($Why)) { $script:EpsTgtGoOn.Why.Add($Why) }
+    if ($CreateTwins) { $script:EpsTgtGoOn.CreateTwins = $true }
+    if (-not $script:EpsTgtGoOn.Actor -and $Actor) { $script:EpsTgtGoOn.Actor = "$Actor" }
+    $true
+}
+
+function Invoke-EpsTgtGoOnNow {
+    <# ENGINE. 2.1.150 GO-ON-1: one membership run of every group NOW, in this process, under the one membership lease (a run that holds it
+       already writes the same - then nothing more is started here), with its own run row (Scope {"trigger":"go-on","why":..,"by":..}) and log.
+       -CreateTwins: the EPS groups the release let through are made after it (Invoke-EpsTgtAutoTwins -Create, in the releaser's name).
+       Never throws. -> @{ Ran; RunId; Status; Reason } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$Why = @(), [string]$Actor = '', [switch]$CreateTwins, [scriptblock]$Log = { param($l, $m) })
+    $out = @{ Ran = $false; RunId = ''; Status = ''; Reason = '' }
+    try {
+        if (-not (Get-EpsTgtFillsGroups -ConnectionString $ConnectionString)) { $out.Reason = 'EPS fills groups is off - nothing to go on with'; return $out }
+        $runId = [guid]::NewGuid().ToString()
+        if (-not (Request-EpsTgtFillLease -ConnectionString $ConnectionString -Holder $runId -Minutes 60)) { $out.Reason = 'a membership run is working now - it writes the same'; return $out }
+        $sw = [System.Diagnostics.Stopwatch]::StartNew(); $res = $null; $err = $null
+        $scope = @{ trigger = 'go-on'; why = (@($Why) -join '; '); by = "$Actor" } | ConvertTo-Json -Compress
+        try {
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [guid]$runId; sc = $scope } -Query "INSERT INTO eps.Run (RunId, Job, Mode, Scope) VALUES (@id, 'TargetingMembership', 'Apply', @sc)")
+            $out.Ran = $true; $out.RunId = $runId
+            $__epsGoBox = @{ n = 0; cs = $ConnectionString; id = [guid]$runId; up = $Log }
+            $rlog = { param($l, $m) $__epsGoBox.n++; try { Invoke-EpsSql -ConnectionString $__epsGoBox.cs -NonQuery -Parameters @{ r = $__epsGoBox.id; s = $__epsGoBox.n; l = "$l"; m = "$m" } -Query 'INSERT INTO eps.RunLog (RunId, Seq, Level, Message) VALUES (@r, @s, @l, @m)' | Out-Null } catch { }; try { & $__epsGoBox.up $l $m } catch { } }
+            & $rlog 'Info' "go on now ($(@($Why) -join '; ')$(if ($Actor) { ", asked by $Actor" })): every group, under the same stops as every run"
+            try { $res = Invoke-EpsTgtMembership -ConnectionString $ConnectionString -RunId $runId -Log $rlog }
+            catch { $err = "$($_.Exception.Message)"; & $rlog 'Error' "go on: $err" }
+            if (-not $err -and $CreateTwins -and (Get-Command Invoke-EpsTgtAutoTwins -ErrorAction SilentlyContinue)) {
+                try { [void](Invoke-EpsTgtAutoTwins -ConnectionString $ConnectionString -Force -Create -RequestedBy "$Actor" -Log $rlog) } catch { & $rlog 'Warning' "the released EPS groups could not be made: $((("$($_.Exception.Message)") -split "`n")[0])" }
+            }
+        } finally {
+            $st = if ($err -or ($res -and $res.Failed)) { 'Failed' } elseif ($res -and $res.Held) { 'Held' } else { 'Succeeded' }
+            $out.Status = $st
+            if ($out.Ran) { try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = [guid]$runId; s = $st; o = 0; p = [int]$(if ($res) { $res.Planned } else { 0 }); a = [int]$(if ($res) { $res.Applied } else { 0 }); h = $(if ($err) { $err.Substring(0, [math]::Min(1000, $err.Length)) } elseif ($res -and $res.Held) { "$($res.HeldReason)" } else { $null }); sc = $scope } -Query 'UPDATE eps.Run SET Status = @s, EndedAtUtc = SYSUTCDATETIME(), Objects = @o, Planned = @p, Applied = @a, HeldReason = @h, Scope = @sc WHERE RunId = @id') } catch { } }
+            Exit-EpsTgtFillLease -ConnectionString $ConnectionString -Holder $runId
+        }
+        # what was queued meanwhile (the scoped fill waits for the lease) goes too
+        try { [void](Invoke-EpsTgtScopedFill -ConnectionString $ConnectionString -Trigger 'queued' -Log $Log) } catch { }
+        $out.Reason = "the membership run went on now ($($out.Status), $([math]::Round($sw.Elapsed.TotalSeconds, 1)) s)"
+    } catch { $out.Reason = "go on could not run: $((("$($_.Exception.Message)") -split "`n")[0]) - the next membership run writes it"; try { & $Log 'Warning' $out.Reason } catch { } }
+    $out
+}
+
+function Invoke-EpsTgtFillAfterTagging {
+    <# After a tagging run (the directory check's or any other that wrote tags): the objects it changed (-Ids: the directory check's changed
+       objects; plus the objects whose tags were written - -Run.Plan.Changes Applied) are queued and the scoped fill runs at once.
+       Never throws (the tagging run's result stands). -> Invoke-EpsTgtScopedFill's answer + Queued #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType, [string[]]$Ids = @(), $Run, [string]$Trigger = 'directory', [scriptblock]$Log = { param($l, $m) })
+    $t = $ObjectType.ToLowerInvariant(); $q = 0; $pin = @{}
+    try {
+        $written = @(@($Run.Plan.Changes) | Where-Object { $_ -and "$($_.Status)" -eq 'Applied' })
+        # the tags just written win over a read that may still answer the old value (extension attributes, by the name the cache uses)
+        foreach ($c in $written) { if ("$($c.Attribute)" -match '^(?i)extensionAttribute([1-9]|1[0-5])$') { $k = "$($c.ObjectId)".ToLowerInvariant(); if (-not $pin.ContainsKey($k)) { $pin[$k] = @{} }; $pin[$k]["extensionAttribute$($Matches[1])"] = $(if ("$($c.NewValue)") { "$($c.NewValue)" } else { $null }) } }
+        $all = @(@($Ids) + @($written | ForEach-Object { "$($_.ObjectId)" }) | Where-Object { $_ } | Select-Object -Unique)
+        if ($all.Count) { $q = Add-EpsTgtFillQueue -ConnectionString $ConnectionString -Ids $all -ObjectType $t -Source $Trigger }
+    } catch { try { & $Log 'Warning' "the changed $($t)s could not be queued for their groups: $((("$($_.Exception.Message)") -split "`n")[0]) - the hourly run takes them" } catch { } }
+    $r = Invoke-EpsTgtScopedFill -ConnectionString $ConnectionString -Trigger $Trigger -Pinned $pin -Log $Log
+    $r.Queued = $q
+    $r
 }

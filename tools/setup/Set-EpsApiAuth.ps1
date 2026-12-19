@@ -57,7 +57,7 @@ $names = Resolve-EpsInstallNames -TenantId "$TenantId" -SubscriptionId "$Subscri
 # the Entra Policy Suite registration (found by the install's tag) and its enterprise application
 $web = Find-EpsWebAppRegistration -Tag "eps-install-$($names.Suffix)"
 if (-not $web) { Write-Host "No Entra Policy Suite registration (tag eps-install-$($names.Suffix)) in this tenant - is Entra Policy Suite installed in $ResourceGroup?" -ForegroundColor Red; exit 2 }
-$epsSp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($web.appId)'&`$select=id,appRoleAssignmentRequired,displayName" -All)[0]
+$epsSp = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$($web.appId)'&`$select=id,appRoleAssignmentRequired,displayName" -All)[0]
 if (-not $epsSp) { Write-Host "The registration $($web.appId) has no enterprise application - run the install once." -ForegroundColor Red; exit 2 }
 Write-Host "Entra Policy Suite: $($web.displayName) (app id $($web.appId))" -ForegroundColor Cyan
 Write-Host $(if ($what) { 'Plan (WhatIf - nothing is changed):' } else { 'Result:' }) -ForegroundColor Cyan
@@ -68,14 +68,14 @@ $p = Get-EpsWebApiAuthPatch -App $web
 if ($p.Patch) {
     if ($what) { & $say 'would set' "the registration: $($p.Missing -join ', ')" 'Yellow' }
     else {
-        [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/applications/$($web.id)" -Body $p.Patch)
-        $back = $null; foreach ($w in 0, 5, 10, 20, 30) { if ($w) { Start-Sleep -Seconds $w }; $back = Get-EpsWebApiAuthPatch -App (Invoke-EpsGraph -Path "v1.0/applications/$($web.id)?`$select=id,api,appRoles,optionalClaims"); if (-not $back.Patch) { break } }
+        [void](Invoke-EpsGraph -Method PATCH -Path "applications/$($web.id)" -Body $p.Patch)
+        $back = $null; foreach ($w in 0, 5, 10, 20, 30) { if ($w) { Start-Sleep -Seconds $w }; $back = Get-EpsWebApiAuthPatch -App (Invoke-EpsGraph -Path "applications/$($web.id)?`$select=id,api,appRoles,optionalClaims"); if (-not $back.Patch) { break } }
         if ($back.Patch) { & $say 'refused' "the registration still misses: $($back.Missing -join ', ')" 'Red'; $failed = $true } else { & $say 'set' "the registration: $($p.Missing -join ', ') (read back)" 'Green' }
     }
 } else { & $say 'already there' "the registration: the app role $script:EpsApiAppRoleValue, the idtyp claim, v2 tokens" }
 if (-not $epsSp.appRoleAssignmentRequired) {
     if ($what) { & $say 'would set' 'assignment required on the enterprise application' 'Yellow' }
-    else { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/servicePrincipals/$($epsSp.id)" -Body @{ appRoleAssignmentRequired = $true }); & $say 'set' 'assignment required on the enterprise application' 'Green' }
+    else { [void](Invoke-EpsGraph -Method PATCH -Path "servicePrincipals/$($epsSp.id)" -Body @{ appRoleAssignmentRequired = $true }); & $say 'set' 'assignment required on the enterprise application' 'Green' }
 } else { & $say 'already there' 'assignment required on the enterprise application' }
 $web = Find-EpsWebAppRegistration -Tag "eps-install-$($names.Suffix)"
 $roleId = "$(@(@($web.appRoles) | Where-Object { "$($_.value)" -eq $script:EpsApiAppRoleValue })[0].id)"
@@ -84,30 +84,30 @@ if (-not $roleId) { $roleId = $script:EpsApiAppRoleId }
 # the application
 $sel = '$select=id,appId,displayName,tags'
 if ($SupportApp) {
-    $t = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&$sel" -All)
-    if (-not $t.Count) { foreach ($a in @(Invoke-EpsGraph -Path "v1.0/applications?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=appId" -All)) { $t += @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($a.appId)'&$sel" -All) } }
+    $t = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&$sel" -All)
+    if (-not $t.Count) { foreach ($a in @(Invoke-EpsGraph -Path "applications?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=appId" -All)) { $t += @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$($a.appId)'&$sel" -All) } }
     if ($t.Count -ne 1) { Write-Host $(if ($t.Count) { "$($t.Count) applications carry the InvardiaSupport tag - exactly one must. Remove the tag from the one that is not Invardia's, then run this again." } else { 'No application carries the InvardiaSupport tag: support is not enabled in this tenant yet (New-InvardiaSupportApp.ps1).' }) -ForegroundColor Red; exit 2 }
     $target = $t[0]
 } else {
-    $target = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$AppId'&$sel" -All)[0]
+    $target = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$AppId'&$sel" -All)[0]
     if (-not $target) { Write-Host "No enterprise application for app id $AppId in this tenant." -ForegroundColor Red; exit 2 }
 }
 Write-Host "Application: $($target.displayName) (app id $($target.appId))" -ForegroundColor Cyan
-$have = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$($epsSp.id)/appRoleAssignedTo" -All | Where-Object { "$($_.principalId)" -eq "$($target.id)" -and "$($_.appRoleId)" -eq $roleId })
+$have = @(Invoke-EpsGraph -Path "servicePrincipals/$($epsSp.id)/appRoleAssignedTo" -All | Where-Object { "$($_.principalId)" -eq "$($target.id)" -and "$($_.appRoleId)" -eq $roleId })
 if ($Remove) {
     if (-not $have.Count) { & $say 'not there' "$script:EpsApiAppRoleValue for $($target.displayName)" }
     elseif ($what) { & $say 'would remove' "$script:EpsApiAppRoleValue for $($target.displayName)" 'Yellow' }
     else {
-        foreach ($x in $have) { [void](Invoke-EpsGraph -Method DELETE -Path "v1.0/servicePrincipals/$($epsSp.id)/appRoleAssignedTo/$($x.id)") }
-        $still = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$($epsSp.id)/appRoleAssignedTo" -All | Where-Object { "$($_.principalId)" -eq "$($target.id)" -and "$($_.appRoleId)" -eq $roleId })
+        foreach ($x in $have) { [void](Invoke-EpsGraph -Method DELETE -Path "servicePrincipals/$($epsSp.id)/appRoleAssignedTo/$($x.id)") }
+        $still = @(Invoke-EpsGraph -Path "servicePrincipals/$($epsSp.id)/appRoleAssignedTo" -All | Where-Object { "$($_.principalId)" -eq "$($target.id)" -and "$($_.appRoleId)" -eq $roleId })
         if ($still.Count) { & $say 'refused' 'the assignment is still there' 'Red'; $failed = $true } else { & $say 'removed' "$script:EpsApiAppRoleValue for $($target.displayName) (read back) - its next token is refused" 'Green' }
     }
 } else {
     if ($have.Count) { & $say 'already there' "$script:EpsApiAppRoleValue for $($target.displayName)" }
     elseif ($what) { & $say 'would assign' "$script:EpsApiAppRoleValue to $($target.displayName)" 'Yellow' }
     else {
-        [void](Invoke-EpsGraph -Method POST -Path "v1.0/servicePrincipals/$($epsSp.id)/appRoleAssignedTo" -Body @{ principalId = $target.id; resourceId = $epsSp.id; appRoleId = $roleId })
-        $back = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$($epsSp.id)/appRoleAssignedTo" -All | Where-Object { "$($_.principalId)" -eq "$($target.id)" -and "$($_.appRoleId)" -eq $roleId })
+        [void](Invoke-EpsGraph -Method POST -Path "servicePrincipals/$($epsSp.id)/appRoleAssignedTo" -Body @{ principalId = $target.id; resourceId = $epsSp.id; appRoleId = $roleId })
+        $back = @(Invoke-EpsGraph -Path "servicePrincipals/$($epsSp.id)/appRoleAssignedTo" -All | Where-Object { "$($_.principalId)" -eq "$($target.id)" -and "$($_.appRoleId)" -eq $roleId })
         if ($back.Count) { & $say 'assigned' "$script:EpsApiAppRoleValue to $($target.displayName) (read back)" 'Green' } else { & $say 'refused' 'the assignment does not read back' 'Red'; $failed = $true }
     }
 }

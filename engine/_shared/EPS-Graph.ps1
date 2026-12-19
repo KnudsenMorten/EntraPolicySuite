@@ -9,6 +9,29 @@
 
 Set-StrictMode -Off
 $script:EpsGraphRoot = 'https://graph.microsoft.com'
+# GRAPH-BETA-1 (owner 2026-12-17: "you must always use beta graph api across all products, as many limitations across the whole ms
+# stack is limited on v1.0 ... only beta. for example authentication methods are only stored on beta and not on v1.0"): the ONE base
+# address of every Graph call EPS makes. Callers give the path WITHOUT a version ('users/<id>', 'identity/conditionalAccess/policies');
+# links in a body (@odata.id, members@odata.bind) are made with Get-EpsGraphUri. Only the monthly job that compares the two
+# versions' $metadata names the other version (internal/build/ca-baseline).
+$script:EpsGraphBase = "$script:EpsGraphRoot/beta"
+
+function Get-EpsGraphUri {
+    <# PURE. A Graph path -> the full address under the ONE base (beta). A full https address is kept as it is (a next page Graph
+       gave); a leading version a caller still wrote is taken off, so every call goes to the base. #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Path)
+    if ($Path -match '^https://') { return $Path }
+    "$($script:EpsGraphBase.TrimEnd('/'))/$(($Path.TrimStart('/')) -replace '^(?i)(v1\.0|beta)/', '')"
+}
+
+function Test-EpsGraphLinkOnBase {
+    <# PURE. GRAPH-BETA-1: $true = a stored Graph link (a delta link) is under the ONE base. A link taken before the move (another
+       version) is not: the caller drops it once and reads fresh - a delta token belongs to the version that gave it. #>
+    param([AllowEmptyString()][string]$Link)
+    if (-not "$Link".Trim()) { return $false }
+    if ($Link -notmatch '^https://') { return $true }
+    $Link.StartsWith("$($script:EpsGraphBase.TrimEnd('/'))/", [StringComparison]::OrdinalIgnoreCase)
+}
 
 function Get-EpsToken {
     param([Parameter(Mandatory)][string]$Resource)
@@ -118,7 +141,7 @@ function Invoke-EpsGraph {
     # without -Lookup is not sent again at all (the error is thrown). 429 (not taken) and the POSTs that only read or set a
     # whole list (Test-EpsGraphPostRepeatable) are retried as before.
     param([string]$Method = 'GET', [Parameter(Mandatory)][string]$Path, $Body, [switch]$All, [switch]$Eventual, [int]$MaxRetry = 6, [int]$MaxItems = 0, [scriptblock]$Lookup)
-    $uri = if ($Path -match '^https://') { $Path } else { "$script:EpsGraphRoot/$($Path.TrimStart('/'))" }
+    $uri = Get-EpsGraphUri -Path $Path
     $items = [System.Collections.Generic.List[object]]::new()
     $json = if ($null -ne $Body -and $Body -isnot [string]) { $Body | ConvertTo-Json -Depth 10 -Compress } else { $Body }
     $postOnce = $Method -eq 'POST' -and -not (Test-EpsGraphPostRepeatable -Path $Path -Body $json)
@@ -198,7 +221,7 @@ function Test-EpsGraphPostRepeatable {
 function Get-EpsCaPolicyByName {
     # 2.1.96 A-M2: the -Lookup of a CA policy create - the ONE policy with exactly this name, else $null
     param([Parameter(Mandatory)][string]$DisplayName)
-    $m = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies?$select=id,displayName,state' -All | Where-Object { "$($_.displayName)" -ceq $DisplayName })
+    $m = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/policies?$select=id,displayName,state' -All | Where-Object { "$($_.displayName)" -ceq $DisplayName })
     if ($m.Count -eq 1) { $m[0] } else { $null }
 }
 
@@ -215,7 +238,7 @@ function Get-EpsGraphNameFilter {
 function Get-EpsGroupsNamed {
     # the groups with this name, whatever its length (as Graph's own eq: upper and lower case are the same). -Select must hold displayName
     param([Parameter(Mandatory)][string]$Name, [string]$Select = 'id,displayName')
-    $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString((Get-EpsGraphNameFilter -Name $Name)))&`$select=$Select" -All)
+    $g = @(Invoke-EpsGraph -Path "groups?`$filter=$([uri]::EscapeDataString((Get-EpsGraphNameFilter -Name $Name)))&`$select=$Select" -All)
     if ($Name.Length -gt $script:EpsGraphNameFilterMax) { $g = @($g | Where-Object { "$($_.displayName)" -ieq $Name }) }
     $g
 }
@@ -239,7 +262,7 @@ function Get-EpsGroupByName {
 # ---- GROUP-SAME-NAME-1 (owner 2026-12-17: "Create makes a duplicate group each time"): several groups (or administrative units)
 # with one name is its own state, never "missing"; and the object id each create got is kept (eps.UplinkState 'made:...'), because
 # Microsoft Entra's search by name can miss an object for a while after it is made - a read BY ID does not ----------------------
-$script:EpsSameNameFix = 'keep one, delete the others in Microsoft Entra, then press Check the tenant again'
+$script:EpsSameNameFix = 'keep one, delete the others in Microsoft Entra'
 function Get-EpsSameNameText { param([int]$Count, [string]$Kind = 'group') "$Count $(if ($Kind -eq 'au') { 'administrative units' } else { 'groups' }) have this name" }   # PURE (the page and Get-EpsSameNameWhy read this text)
 
 function ConvertTo-EpsSameNameRow {
@@ -285,14 +308,14 @@ function Get-EpsGraphPageSize {
 function Get-EpsUsers {
     # Every user with the given fields, 999 per page (Graph's maximum for users; smaller after repeated failed runs).
     param([Parameter(Mandatory)][string[]]$Select, [string]$Filter)
-    $q = "v1.0/users?`$select=$($Select -join ',')&`$top=$(Get-EpsGraphPageSize)"
+    $q = "users?`$select=$($Select -join ',')&`$top=$(Get-EpsGraphPageSize)"
     if ($Filter) { $q += "&`$filter=$([uri]::EscapeDataString($Filter))&`$count=true" }
     Invoke-EpsGraph -Path $q -All -Eventual:([bool]$Filter)
 }
 
 function Get-EpsDevices {
     param([Parameter(Mandatory)][string[]]$Select, [string]$Filter)
-    $q = "v1.0/devices?`$select=$($Select -join ',')&`$top=$(Get-EpsGraphPageSize)"
+    $q = "devices?`$select=$($Select -join ',')&`$top=$(Get-EpsGraphPageSize)"
     if ($Filter) { $q += "&`$filter=$([uri]::EscapeDataString($Filter))&`$count=true" }
     Invoke-EpsGraph -Path $q -All -Eventual:([bool]$Filter)
 }
@@ -300,7 +323,7 @@ function Get-EpsDevices {
 function Get-EpsSkuPartNumbers {
     # skuId -> skuPartNumber for the tenant (one call per run; Teams_Room_Like reads it).
     $map = @{}
-    foreach ($s in (Invoke-EpsGraph -Path 'v1.0/subscribedSkus?$select=skuId,skuPartNumber' -All)) { $map[[string]$s.skuId] = [string]$s.skuPartNumber }
+    foreach ($s in (Invoke-EpsGraph -Path 'subscribedSkus?$select=skuId,skuPartNumber' -All)) { $map[[string]$s.skuId] = [string]$s.skuPartNumber }
     $map
 }
 
@@ -329,8 +352,8 @@ function Get-EpsEntraGroupMembers {
         $gid = $null
         $pin = if ($ConnectionString) { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $name } -Query "SELECT ObjectId FROM eps.GroupPin WHERE Source = 'Entra' AND Name = @n" }
         if ($pin) {
-            $g = try { Invoke-EpsGraph -Path "v1.0/groups/$([guid]$pin)?`$select=id,displayName" } catch { if ("$_" -match '-> 404') { $null } else { throw } }
-            if (-not $g) { & $note "group '$name': the pinned group $pin no longer exists - the rule leaves its tags as they are until its pin is cleared"; if ($null -ne $Refused) { [void]$Refused.Add($name) }; if ($null -ne $Gone) { [void]$Gone.Add($name) }; continue }
+            $g = try { Invoke-EpsGraph -Path "groups/$([guid]$pin)?`$select=id,displayName" } catch { if ("$_" -match '-> 404') { $null } else { throw } }
+            if (-not $g) { if ($null -eq $Gone) { & $note "group '$name': the pinned group $pin no longer exists - the rule leaves its tags as they are until its pin is cleared" }; if ($null -ne $Refused) { [void]$Refused.Add($name) }; if ($null -ne $Gone) { [void]$Gone.Add($name) }; continue }
             $gid = [string]$g.id
         } else {
             $groups = @(Get-EpsGroupsNamed -Name $name)
@@ -339,7 +362,8 @@ function Get-EpsEntraGroupMembers {
                 # 2.1.99 GROUP-MISSING-1 (owner 2026-12-07, internal: 3 old v1 rules on groups that do not exist held 89 tags on
                 # every run): a group that does not exist has no members - KNOWN, not unknown. Nobody is a member, and the run
                 # still says so by name on every run. Unknown stays for two groups with one name and a pinned group that is gone.
-                & $note "group '$name': no group in the tenant has this name - nobody is a member, so the rules that name it do not match (create the group, or change or delete the rule)"
+                # 2.1.147: a caller with -Gone names the group and its rules itself, in ONE line (Get-EpsMissingGroupLines)
+                if ($null -eq $Gone) { & $note "group '$name': no group in the tenant has this name - nobody is a member, so the rules that name it do not match (create the group, or change or delete the rule)" }
                 $out[$name] = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
                 if ($null -ne $Gone) { [void]$Gone.Add($name) }
                 continue
@@ -349,7 +373,7 @@ function Get-EpsEntraGroupMembers {
             if ($ConnectionString) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $name; o = [guid]$gid } -Query "IF NOT EXISTS (SELECT 1 FROM eps.GroupPin WHERE Source = 'Entra' AND Name = @n) INSERT INTO eps.GroupPin (Source, Name, ObjectId) VALUES ('Entra', @n, @o)" | Out-Null }
         }
         $set = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-        foreach ($m in (Invoke-EpsGraph -Path "v1.0/groups/$gid/members?`$select=id&`$top=999" -All)) { [void]$set.Add([string]$m.id) }
+        foreach ($m in (Invoke-EpsGraph -Path "groups/$gid/members?`$select=id&`$top=999" -All)) { [void]$set.Add([string]$m.id) }
         $out[$name] = $set
     }
     $out
@@ -359,11 +383,37 @@ function Set-EpsUserAttribute {
     # the hybrid worker, never here (Entra refuses it for a synced user).
     param([Parameter(Mandatory)][string]$UserId, [Parameter(Mandatory)][string]$Attribute, [AllowEmptyString()][AllowNull()][string]$Value)
     $v = if ([string]::IsNullOrEmpty($Value)) { $null } else { $Value }
-    [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/users/$UserId" -Body @{ onPremisesExtensionAttributes = @{ $Attribute = $v } })
+    [void](Invoke-EpsGraph -Method PATCH -Path "users/$UserId" -Body @{ onPremisesExtensionAttributes = @{ $Attribute = $v } })
 }
 
 function Set-EpsDeviceAttribute {
     param([Parameter(Mandatory)][string]$DeviceObjectId, [Parameter(Mandatory)][string]$Attribute, [AllowEmptyString()][AllowNull()][string]$Value)
     $v = if ([string]::IsNullOrEmpty($Value)) { $null } else { $Value }
-    [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/devices/$DeviceObjectId" -Body @{ extensionAttributes = @{ $Attribute = $v } })
+    [void](Invoke-EpsGraph -Method PATCH -Path "devices/$DeviceObjectId" -Body @{ extensionAttributes = @{ $Attribute = $v } })
+}
+
+function Read-EpsGraphListStrict {
+    # ENGINE (Graph beta, read only). 2.1.158: one list, page by page (the rule of Read-EpsTapList, EPS-AuthRegTap.ps1, which the jobs do not all
+    # load): EVERY page must have its "value" list (an empty one is fine) - an answer without it is thrown, never "none". A next page is
+    # followed only on Graph itself, and never twice. Graph's own errors go on as they are
+    param([Parameter(Mandatory)][string]$Path)
+    $items = [System.Collections.Generic.List[object]]::new(); $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal); $next = $Path
+    while ($next) {
+        if (-not $seen.Add($next)) { throw 'Graph gave the same page of a list twice - the list is not read' }
+        $o = Invoke-EpsGraph -Path $next
+        if (-not $o -or -not $o.PSObject.Properties['value'] -or $o.value -isnot [array]) { throw 'Graph answered a page without its list - the list is not read' }
+        foreach ($v in $o.value) { if ($null -ne $v) { $items.Add($v) } }
+        $next = "$($o.'@odata.nextLink')"
+        if ($next -and $next -notmatch '^https://graph\.microsoft\.com/') { throw 'Graph gave a next page on another address - the list is not read' }
+    }
+    $items.ToArray()
+}
+
+function Read-EpsGraphHeldRights {
+    # The Microsoft Graph application rights the service principal -ObjectId holds, by name, read strictly. Throws when any part is not read
+    param([Parameter(Mandatory)][string]$ObjectId)
+    $sp = @(Read-EpsGraphListStrict -Path "servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'&`$select=id,appRoles")[0]
+    if (-not "$($sp.id)" -or -not @($sp.appRoles).Count) { throw 'the list of Microsoft Graph rights could not be read' }
+    $byId = @{}; foreach ($r in @($sp.appRoles)) { $byId["$($r.id)"] = "$($r.value)" }
+    @(Read-EpsGraphListStrict -Path "servicePrincipals/$ObjectId/appRoleAssignments" | Where-Object { "$($_.resourceId)" -eq "$($sp.id)" } | ForEach-Object { $byId["$($_.appRoleId)"] } | Where-Object { $_ })
 }

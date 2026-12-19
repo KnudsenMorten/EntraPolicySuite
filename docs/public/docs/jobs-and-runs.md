@@ -27,7 +27,7 @@ The engine check starts in two ways:
 
 Schedules are read in the install's time zone (**Settings > General**, picked from a list), summer time included.
 
-The **Jobs** page lists the jobs by area - Tagging, Conditional Access, Identity reporting and Platform - with **Run now** next to each job's name. **Tagging** holds User tagging, Device tagging and the Tamper monitor; **Conditional Access** holds the CA Policy Analyzer, Conditional Access options and Named locations; **Identity reporting** holds the Identity report and Per-user sign-in methods; **Platform** holds every other job (Backup, Update, the Invardia support link and the rest). A job whose last real run failed says why, with **Open the run** and **Run again**.
+The **Jobs** page is one table: each job with what it does, its schedule, its next run, its last run and **Run now**. A job you cannot start by hand says **Runs by itself**. After **Run now** the row says **Started, waiting**, then shows the result by itself. The jobs stand by area - Tagging, EPS-assigned groups, Conditional Access, Identity reporting and Platform. Jobs of a feature that is switched off are folded under **Not in use**, and the job you never start or schedule yourself is under **Background jobs**. **Tagging** holds User tagging, Device tagging and the Tamper monitor; **EPS-assigned groups** holds Read the groups, Fill the groups, Switch policies to other groups and Group reports; **Conditional Access** holds the CA Policy Analyzer, Conditional Access options and Named locations; **Identity reporting** holds the Identity report and Per-user sign-in methods; **Platform** holds every other job (Backup, Update, the Invardia support link and the rest). A job whose last real run failed says why, with **Open the run** and **Run again**.
 
 ## What needs your attention
 
@@ -56,7 +56,7 @@ A new or changed user or device is tagged within minutes: **Also tag a user at o
 
 ## Run now: Preview or Write tags
 
-Next to each tagging job, an admin can ask for a run now:
+In the **Run now** column of each tagging job, an admin chooses who it runs on and asks for a run:
 
 - **Preview** computes every change and writes none. Use it on everyone after a rule change.
 - **Write tags ...** writes the changes. Choose **everyone**, a **saved scope**, or name the objects there and then.
@@ -91,12 +91,16 @@ A run never leaves the tenant half-tagged without saying so: a run that did not 
 
 **Operations > Guards** shows what a guard holds right now, the guard mode, the data quality checks and the state of each part after an update.
 
-A guard holds only a change that does not heal by itself, and only that part of it: a mass removal from a group a Conditional Access policy or an Intune assignment uses, emptying such a group, a mass removal across the tenant, a mass tag overwrite while Entra fills the groups from the tags, and a change to the break-glass group. Additions and every other change of the same run are written. Everything else is a warning: the run goes on, and the warning is shown here and in the daily Data quality alert mail.
+A guard holds only the part of a run that could lock people out: emptying a group a Conditional Access policy or an Intune assignment uses, a change to the break-glass group, and a mass tag overwrite while Entra fills the groups from the tags. A large removal from a group is written at once and said on the run page and in the daily mail. Additions and every other change of the same run are written. Everything else is a message: the run goes on, and it is shown here and in the daily Data quality alert mail.
+
+**Settings > Guards** has the tagging limits and one emergency brake, **Stop all writes** (off), and a SuperAdmin changes them there. 100 percent turns a tagging limit off. Always on, whatever is set: a group a policy uses is never emptied, and the break-glass accounts keep their tag, their groups and their exclusion.
+
+**After a release** every page shows it at once, and what was held runs right away by itself.
 
 - **A held change** is written to the audit trail and shown here; it is also mailed to the alert recipients - at most one *Action needed* mail a day, and only for a real hold. A SuperAdmin looks at the numbers and lets it through once, or you fix the cause.
 - **A tagging run that changes or clears many more tags than usual** - more than the overwrite limit (by default the larger of 100 and 1 % of the objects, over the last run) - depends on who fills your groups:
-  - **Entra fills the groups** (**EPS fills groups** is off, the default): Entra's dynamic groups follow the tags, so a changed or cleared tag can take a person out of a group a policy uses at once. The changed and cleared tags wait until a SuperAdmin lets the run through once; tags set where there was none are written. The run is shown as partly held, and an *Action needed* mail goes out (at most one a day).
-  - **EPS fills the groups**: the run writes its tags. A group removal that such a run causes is held by the removal stop of the group, as above.
+  - **Entra fills the groups** (Get Started, step **Who fills the groups**): Entra's dynamic groups follow the tags, so a changed or cleared tag can take a person out of a group a policy uses at once. The changed and cleared tags wait until a SuperAdmin lets the run through once; tags set where there was none are written. The run is shown as partly held, and an *Action needed* mail goes out (at most one a day).
+  - **EPS fills the groups**: the run writes its tags. A group removal that such a run causes is written too, and said on the run page; a group a policy uses is never emptied.
 - **A tagging run that changes much more than usual** in any other way - for example many tags set for the first time - runs and writes its tags. It gets one line: what moved, how much, against the last run, and what to check (the rules behind most of the changes and the settings changed before the run). The line is in the Data quality part of Guards and in the daily Data quality alert mail.
 - **A run a person asks for** that changes more objects than the mass-change limit needs a SuperAdmin: it waits until a SuperAdmin approves it. Scheduled runs never wait for this. When your SuperAdmin has switched it on, a SuperAdmin can also release that one run from here: only a run that makes exactly the held changes goes through.
 - **Strict mode** runs for 24 hours after an update that changed the engine: "Strict until (time) (release (version)): extra warnings only, limits unchanged". A run that reaches half of a limit runs as usual and gets one line - what moved, how much, against the usual number, after which release - and what to check. It is shown on the run page, in the Data quality part of Guards and in the daily Data quality alert mail; it never sends a mail of its own. A SuperAdmin can end it early. The header shows a short chip, "Strict · until (time)", or "Strict-mode warnings ended early"; hover it for the whole line. Updates are never stopped by a safety limit.
@@ -105,16 +109,15 @@ A guard holds only a change that does not heal by itself, and only that part of 
 
 | Guard | Kind |
 |---|---|
-| A mass removal from a group a policy uses (by default more than the larger of 50 members and 10 % of the group in 24 hours), or emptying such a group | Holds the removals until a SuperAdmin lets them through; the additions are written |
-| A mass removal across the tenant (by default more than 5 % of all users or devices in 24 hours) | Holds every removal from a group until a SuperAdmin releases the stop; the additions are written |
-| Mass tag overwrite while Entra fills the groups from the tags (**EPS fills groups** off, the default): more tags changed or cleared than the overwrite limit | Holds the changed and cleared tags until a SuperAdmin lets the run through once; tags set where there was none are written |
+| Emptying a group a policy uses | Holds the removals until a SuperAdmin lets them through; the additions are written |
+| Mass tag overwrite while Entra fills the groups from the tags: more tags changed or cleared than the overwrite limit | Holds the changed and cleared tags until a SuperAdmin lets the run through once; tags set where there was none are written |
 | A change to the break-glass group | Holds that change until a SuperAdmin lets it through |
-| A break-glass account that cannot be found in Entra | Until it is fixed in **Set up** on **Conditional Access > Policies**, step **Break-glass accounts**: holds removals from exclusion groups and the break-glass group, tag changes that take `Break_Glass_Account` away from anyone, new rules for the break-glass group and exclusion groups, and disabling or enabling accounts in Pro stale identities |
+| A break-glass account that cannot be found in Entra | Until it is fixed in **Get Started**, step **Break-glass accounts**: holds removals from exclusion groups and the break-glass group, tag changes that take `Break_Glass_Account` away from anyone, new rules for the break-glass group and exclusion groups, and disabling or enabling accounts in Pro stale identities |
 | A tag change on a break-glass account, or a break-glass tag for anyone else | Always refused, never released: tagging gives a break-glass account its break-glass tag and never changes or removes any of its tags; it never gives the break-glass tag to a user who is not in the break-glass list |
 | A new rule for the break-glass group that a break-glass account would not match, or for an exclusion group that would take a break-glass account out | Always refused, never released: change the rule so every break-glass account stays in the group |
 | The break-glass exclusion of a policy, the last SuperAdmin, two tag types on one attribute | Always refused, never released |
 | Mass tag overwrite while EPS fills the groups; and, either way, a run with many more tag changes than usual (for example many tags set for the first time) | A warning only: the run writes its tags |
-| A large addition to a group, a first fill, an addition to an exclude group | A warning only: written, audited and can be undone (a first fill waits when **Hold the first fill of a group for a review** is on) |
+| A large removal from a group, a large addition, a first fill, an addition to an exclude group | A message only: written, audited and can be undone |
 | A run's numbers far off its last three runs, and strict mode after an update | A warning only |
 | A person's Apply that changes more objects than the mass-change limit | Not a guard: a right - it needs a SuperAdmin |
 | Database, update, license, mail and support-link problems | Not a guard: alerts and the Jobs page |
@@ -135,7 +138,7 @@ Entra Policy Suite is made of parts. Each update names the parts it changed (an 
 | License | Update check, Invardia support link |
 | Hybrid worker | User tagging |
 | Engine check and schedules | The engine check |
-| Engine (everything else, Targeting included) | The engine check, Targeting membership |
+| Engine (everything else, Targeting included) | The engine check, Fill the groups |
 | Web app, Database | The engine check |
 | Pro features: common part, license optimization, MCP server, passkeys, policy as code, stale identities, Pro web pages | The engine check |
 

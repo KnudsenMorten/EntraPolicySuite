@@ -17,6 +17,12 @@ function Get-EpsWorkerStatus {
     [pscustomobject]@{ Alive = [bool]($w -and ([datetime]$w.LastSeenUtc) -ge $NowUtc.AddMinutes(-$AliveMinutes)); Worker = $w }
 }
 
+function Test-EpsWorkerSetUp {
+    # 2.1.147 (owner 2026-12-17): was a hybrid worker ever set up here? Without one no log or page names it. Not readable = yes (said, not hidden)
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try { [bool](Get-EpsWorkerStatus -ConnectionString $ConnectionString).Worker } catch { $true }
+}
+
 function Add-EpsWorkPackages {
     # The run's AD changes (Status Queued, already in eps.TagChange) -> one work package each, linked by ChangeId. With
     # -EnvironmentMap (P14) each package names the AD environment of its user, and only a worker of that environment

@@ -30,9 +30,9 @@ function Read-EpsOnboardWriteState {
     $d = Get-EpsOnboardingDefaults; $cat = Get-EpsCaTemplateCatalog
     $s = @{}
     if ($Action -eq 'strengths') {
-        $sp = Invoke-EpsOnboardingGraph -Path 'v1.0/policies/authenticationStrengthPolicies?$filter=policyType eq ''custom''' -All
+        $sp = Invoke-EpsOnboardingGraph -Path 'policies/authenticationStrengthPolicies?$filter=policyType eq ''custom''' -All
         $s.Strengths = @{}
-        foreach ($k in 'FIDO', 'WHfB') {
+        foreach ($k in (Get-EpsCustomStrengthKeys -Defaults $d)) {   # 2.1.152 PASSKEY-1: the passkey strengths too
             $nm = Get-EpsStrengthName -Key $k -Settings $Settings -Defaults $d -Catalog $cat
             $hit = if ($sp.Ok) { @($sp.Value | Where-Object { "$($_.displayName)" -eq $nm })[0] }
             $s.Strengths[$k] = @{ Found = $(if (-not $sp.Ok) { $null } else { [bool]$hit }); Id = $(if ($hit) { "$($hit.id)" }); Error = $sp.Error }
@@ -40,7 +40,7 @@ function Read-EpsOnboardWriteState {
     }
     if ($Action -in 'deniedcountries', 'trusted') {
         # inline GET (Test-EpsNoCaWrite: a Conditional Access URL stands only as the -Path of an Invoke-EpsGraph read)
-        $nl = try { @{ Ok = $true; Value = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All) } } catch { @{ Ok = $false; Error = (("$($_.Exception.Message)" -split '->')[-1]).Trim() } }
+        $nl = try { @{ Ok = $true; Value = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/namedLocations' -All) } } catch { @{ Ok = $false; Error = (("$($_.Exception.Message)" -split '->')[-1]).Trim() } }
         if ($nl.Ok) {
             $s.Locations = @{}
             foreach ($l in $nl.Value) {
@@ -55,7 +55,7 @@ function Read-EpsOnboardWriteState {
     if ($Action -eq 'breakglass') {
         $s.Accounts = @(foreach ($a in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT UserPrincipalName, DisplayName FROM eps.BreakGlassAccount WHERE Directory = 'Entra' AND Enabled = 1 ORDER BY UserPrincipalName")) {
             $upn = "$($a.UserPrincipalName)"
-            $u = Invoke-EpsOnboardingGraph -Path "v1.0/users/$([uri]::EscapeDataString($upn))?`$select=id,userPrincipalName"
+            $u = Invoke-EpsOnboardingGraph -Path "users/$([uri]::EscapeDataString($upn))?`$select=id,userPrincipalName"
             @{ Upn = $upn; DisplayName = $(if ($a.DisplayName -isnot [DBNull]) { "$($a.DisplayName)" }); Found = $(if ($u.Ok) { $true } elseif ($u.Error -match '(?i)404|not ?found|Request_ResourceNotFound|does not exist') { $false } else { $null }) }
         })
     }
@@ -75,7 +75,7 @@ function Wait-EpsNamedLocationLive {
     param([Parameter(Mandatory)][string]$Id, [scriptblock]$Until)
     $sw = [Diagnostics.Stopwatch]::StartNew(); $last = $null
     while ($true) {
-        $l = try { Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/namedLocations/$Id" } catch { if ("$($_.Exception.Message)" -match '(?i)-> 404|ResourceNotFound|Request_ResourceNotFound') { $null } else { throw } }
+        $l = try { Invoke-EpsGraph -Path "identity/conditionalAccess/namedLocations/$Id" } catch { if ("$($_.Exception.Message)" -match '(?i)-> 404|ResourceNotFound|Request_ResourceNotFound') { $null } else { throw } }
         if ($l -and "$($l.id)") { $last = $l; if (-not $Until -or (& $Until $l)) { return @{ Location = $l; Confirmed = $true } } }
         if ($sw.Elapsed.TotalSeconds -ge $script:EpsNamedLocationWaitSeconds) { return @{ Location = $last; Confirmed = $false } }
         Start-Sleep -Seconds $script:EpsNamedLocationStepSeconds
@@ -95,7 +95,7 @@ function Resolve-EpsNamedLocationCreated {
     if (-not $id) {
         $sw = [Diagnostics.Stopwatch]::StartNew()
         while (-not $id) {
-            $hit = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All | Where-Object { if ($CaseSensitive) { "$($_.displayName)" -ceq $Name } else { "$($_.displayName)" -eq $Name } })
+            $hit = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/namedLocations' -All | Where-Object { if ($CaseSensitive) { "$($_.displayName)" -ceq $Name } else { "$($_.displayName)" -eq $Name } })
             if ($hit.Count -eq 1) { $id = "$($hit[0].id)"; break }
             if ($hit.Count -gt 1) { throw "read back: $($hit.Count) named locations with this name" }
             if ($sw.Elapsed.TotalSeconds -ge $script:EpsNamedLocationWaitSeconds) { return @{ Id = $null; Location = $null; Confirmed = $false } }
@@ -104,6 +104,12 @@ function Resolve-EpsNamedLocationCreated {
     }
     $w = Wait-EpsNamedLocationLive -Id $id -Until $Until
     @{ Id = $id; Location = $w.Location; Confirmed = $w.Confirmed }
+}
+
+function Get-EpsStrengthRefusedText {
+    # PURE. 2.1.156: Microsoft Graph lists Policy.ReadWrite.ConditionalAccess (the engine holds it) as enough for every write of an
+    # authentication strength; where a tenant refuses it all the same, the one right that also covers it is given by name
+    ' (Microsoft refused it with the rights the engine has. A Global Administrator can give it one more right: .\Grant-EpsEnginePermissions.ps1 -GraphPermission Policy.ReadWrite.AuthenticationMethod - then do this again, and take the right away with the same command and -Remove)'
 }
 
 function Invoke-EpsOnboardChangeItems {
@@ -118,8 +124,8 @@ function Invoke-EpsOnboardChangeItems {
         try {
             switch ($Plan.action) {
                 'strengths' {
-                    [void](Invoke-EpsGraph -Method POST -Path 'v1.0/policies/authenticationStrengthPolicies' -Body $it.body)
-                    $back = @(Invoke-EpsGraph -Path "v1.0/policies/authenticationStrengthPolicies?`$filter=policyType eq 'custom'" -All | Where-Object { "$($_.displayName)" -eq "$($it.body.displayName)" })
+                    [void](Invoke-EpsGraph -Method POST -Path 'policies/authenticationStrengthPolicies' -Body $it.body)
+                    $back = @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies?`$filter=policyType eq 'custom'" -All | Where-Object { "$($_.displayName)" -eq "$($it.body.displayName)" })
                     if ($back.Count -ne 1) { throw "read back: $($back.Count) strengths with this name" }
                     $sid = "$($back[0].id)"
                     $have = @($back[0].allowedCombinations | ForEach-Object { "$_" } | Sort-Object); $want = @($it.body.allowedCombinations | Sort-Object)
@@ -127,8 +133,8 @@ function Invoke-EpsOnboardChangeItems {
                     $r.after = @{ id = $sid; allowedCombinations = $have }
                     if ($it.extra) {
                         # v1's 11 FIDO2 key models (E-CM L276-293)
-                        [void](Invoke-EpsGraph -Method POST -Path "v1.0/policies/authenticationStrengthPolicies/$sid/combinationConfigurations" -Body $it.extra)
-                        $cc = @(Invoke-EpsGraph -Path "v1.0/policies/authenticationStrengthPolicies/$sid/combinationConfigurations" -All)
+                        [void](Invoke-EpsGraph -Method POST -Path "policies/authenticationStrengthPolicies/$sid/combinationConfigurations" -Body $it.extra)
+                        $cc = @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies/$sid/combinationConfigurations" -All)
                         $ag = @($cc | ForEach-Object { @($_.allowedAAGUIDs) } | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object -Unique)
                         $miss = @($it.extra.allowedAAGUIDs | Where-Object { $ag -notcontains "$_".ToLowerInvariant() })
                         if ($miss.Count) { throw "read back: $($miss.Count) of the recommended key models are not allowed" }
@@ -141,12 +147,12 @@ function Invoke-EpsOnboardChangeItems {
                     $want = $it.body
                     $as = { param($l) if ($want.countriesAndRegions) { -not @($want.countriesAndRegions | Where-Object { @($l.countriesAndRegions) -notcontains $_ }).Count } else { @($l.ipRanges).Count -eq @($want.ipRanges).Count -and [bool]$l.isTrusted -eq [bool]$want.isTrusted } }   # (no GetNewClosure: it would not see the engine's functions; $want reaches it by scope)
                     if ($it.do -eq 'create') {
-                        $cr = Invoke-EpsGraph -Method POST -Path 'v1.0/identity/conditionalAccess/namedLocations' -Body $it.body
+                        $cr = Invoke-EpsGraph -Method POST -Path 'identity/conditionalAccess/namedLocations' -Body $it.body
                         # a read that fails AFTER the accepted write is "not confirmed yet", never a failure of the write
                         $w = try { Resolve-EpsNamedLocationCreated -Reply $cr -Name "$($it.body.displayName)" -Until $as } catch { @{ Id = (Get-EpsNamedLocationCreatedId $cr); Confirmed = $false } }
                         $wid = $w.Id
                     } else {
-                        [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.id)" -Body $it.body)
+                        [void](Invoke-EpsGraph -Method PATCH -Path "identity/conditionalAccess/namedLocations/$($it.id)" -Body $it.body)
                         $w = try { Wait-EpsNamedLocationLive -Id "$($it.id)" -Until $as } catch { @{ Confirmed = $false } }
                         $wid = "$($it.id)"
                     }
@@ -154,7 +160,7 @@ function Invoke-EpsOnboardChangeItems {
                         # the write was accepted: never "not changed" - done, not confirmed yet, and journaled (no `continue` here: inside a
                         # switch it would end only the switch)
                         $r.unconfirmed = $true
-                        $r.note = "$(if ($it.do -eq 'create') { 'created' } else { 'changed' }), could not be confirmed yet$(if ($wid) { " (id $wid)" }) - Entra shows it within minutes; Check the tenant again then"
+                        $r.note = "$(if ($it.do -eq 'create') { 'created' } else { 'changed' }), could not be confirmed yet$(if ($wid) { " (id $wid)" }) - Entra shows it within minutes"
                         $r.after = @{ id = $wid; confirmed = $false }
                     } else {
                         $l = $w.Location
@@ -176,10 +182,10 @@ function Invoke-EpsOnboardChangeItems {
                     $body.passwordProfile = [ordered]@{ forceChangePasswordNextSignIn = $true; password = (New-EpsBreakGlassPassword) }
                     # SEC-02-GRAPH (2.0.99): User.ReadWrite.All is held only while a feature that writes users is on - a create
                     # refused for that says the right and the grant line, never a bare 403
-                    try { [void](Invoke-EpsGraph -Method POST -Path 'v1.0/users' -Body $body) }
+                    try { [void](Invoke-EpsGraph -Method POST -Path 'users' -Body $body) }
                     catch { if ("$($_.Exception.Message)" -match '-> 403|Authorization_RequestDenied|Insufficient privileges') { throw 'the engine may not create users now - it holds User.ReadWrite.All only while user tagging, the tamper monitor or (Pro) the stale identity clean-up''s disable action is on. Grant it once with Grant-EpsEnginePermissions -GraphPermission User.ReadWrite.All (a Global Administrator), then run this again' }; throw }
                     $body.passwordProfile = $null; $body = $null
-                    $u = Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString("$($it.body.userPrincipalName)"))?`$select=id,userPrincipalName,accountEnabled"
+                    $u = Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString("$($it.body.userPrincipalName)"))?`$select=id,userPrincipalName,accountEnabled"
                     if (-not $u.id -or -not $u.accountEnabled) { throw 'read back: not there, or not enabled' }
                     $r.after = @{ id = "$($u.id)"; accountEnabled = [bool]$u.accountEnabled }
                     $r.result = 'done'
@@ -187,7 +193,7 @@ function Invoke-EpsOnboardChangeItems {
             }
         } catch {
             $r.result = 'failed'; $r.error = $(if ("$($_.Exception.Message)" -match '^the engine may not create users now') { "$($_.Exception.Message)" } else { (("$($_.Exception.Message)" -split '->')[-1]).Trim() })
-            if ($r.error -match '(?i)403|Authorization_RequestDenied|privilege') { $r.error += " (the engine needs $(switch ($Plan.action) { 'strengths' { 'Policy.ReadWrite.AuthenticationMethod' } 'breakglass' { 'User.ReadWrite.All' } default { 'Policy.ReadWrite.ConditionalAccess' } }) - run the install again to grant it)" }
+            if ($r.error -match '(?i)403|Authorization_RequestDenied|privilege') { $r.error += $(if ($Plan.action -eq 'strengths') { Get-EpsStrengthRefusedText } else { " (the engine needs $(if ($Plan.action -eq 'breakglass') { 'User.ReadWrite.All' } else { 'Policy.ReadWrite.ConditionalAccess' }) - run the install again to grant it)" }) }
         }
         & $Log $(if ($r.result -eq 'failed' -or $r.unconfirmed) { 'Warning' } else { 'Info' }) "  $($Plan.action) $($it.do) $($it.name): $($r.result)$(if ($r.error) { " - $($r.error)" })$(if ($r.note) { " - $($r.note)" })"
         $done.Add($r)
@@ -197,7 +203,7 @@ function Invoke-EpsOnboardChangeItems {
 
 function Get-EpsOnboardSettings {
     param([Parameter(Mandatory)][string]$ConnectionString)
-    $o = @{}; foreach ($n in 'CA.AuthStrengthFidoName', 'CA.AuthStrengthWhfbName', 'CA.DeniedCountriesLocationName') { $o[$n] = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $n -Default '')" }
+    $o = @{}; foreach ($n in 'CA.AuthStrengthFidoName', 'CA.AuthStrengthWhfbName', 'CA.DeniedCountriesLocationName', 'CA.PasskeyDeviceBoundAaguids') { $o[$n] = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $n -Default '')" }
     $o
 }
 
@@ -257,21 +263,21 @@ function Restore-EpsCaObjectItems {
                 $key = (ConvertTo-EpsNamedLocationShape -Location $it.body).key
                 $as = { param($l) (ConvertTo-EpsNamedLocationShape -Location $l).key -eq $key }   # (no GetNewClosure: it would not see ConvertTo-EpsNamedLocationShape; $key reaches it by scope)
                 if ($it.action -eq 'create') {
-                    $cr = Invoke-EpsGraph -Method POST -Path 'v1.0/identity/conditionalAccess/namedLocations' -Body $it.body
+                    $cr = Invoke-EpsGraph -Method POST -Path 'identity/conditionalAccess/namedLocations' -Body $it.body
                     $w = try { Resolve-EpsNamedLocationCreated -Reply $cr -Name "$($it.body.displayName)" -Until $as -CaseSensitive } catch { @{ Id = (Get-EpsNamedLocationCreatedId $cr); Confirmed = $false } }
                 } else {
-                    [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.currentId)" -Body $it.body)
+                    [void](Invoke-EpsGraph -Method PATCH -Path "identity/conditionalAccess/namedLocations/$($it.currentId)" -Body $it.body)
                     $w = try { Wait-EpsNamedLocationLive -Id "$($it.currentId)" -Until $as } catch { @{ Id = "$($it.currentId)"; Confirmed = $false } }
                     if (-not $w.Id) { $w.Id = "$($it.currentId)" }
                 }
                 if (-not $w.Confirmed) { $r.unconfirmed = $true; $r.note = "could not be confirmed yet$(if ($w.Id) { " (id $($w.Id))" }) - Entra shows it within minutes" }
             } else {
-                if ($it.action -eq 'create') { [void](Invoke-EpsGraph -Method POST -Path 'v1.0/policies/authenticationStrengthPolicies' -Body $it.body) }
+                if ($it.action -eq 'create') { [void](Invoke-EpsGraph -Method POST -Path 'policies/authenticationStrengthPolicies' -Body $it.body) }
                 else {
-                    if ($it.body) { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/policies/authenticationStrengthPolicies/$($it.currentId)" -Body $it.body) }
-                    if ($it.combinations) { [void](Invoke-EpsGraph -Method POST -Path "v1.0/policies/authenticationStrengthPolicies/$($it.currentId)/updateAllowedCombinations" -Body @{ allowedCombinations = @($it.combinations) }) }
+                    if ($it.body) { [void](Invoke-EpsGraph -Method PATCH -Path "policies/authenticationStrengthPolicies/$($it.currentId)" -Body $it.body) }
+                    if ($it.combinations) { [void](Invoke-EpsGraph -Method POST -Path "policies/authenticationStrengthPolicies/$($it.currentId)/updateAllowedCombinations" -Body @{ allowedCombinations = @($it.combinations) }) }
                 }
-                $back = @(Invoke-EpsGraph -Path "v1.0/policies/authenticationStrengthPolicies?`$filter=policyType eq 'custom'" -All | Where-Object { "$($_.displayName)" -ceq "$($it.displayName)" })
+                $back = @(Invoke-EpsGraph -Path "policies/authenticationStrengthPolicies?`$filter=policyType eq 'custom'" -All | Where-Object { "$($_.displayName)" -ceq "$($it.displayName)" })
                 if ($back.Count -ne 1) { throw "read back: $($back.Count) strengths with this name" }
                 $want = @(if ($it.action -eq 'create') { $it.body.allowedCombinations } elseif ($it.combinations) { $it.combinations } else { $back[0].allowedCombinations })
                 if ((@($back[0].allowedCombinations | ForEach-Object { "$_" } | Sort-Object -Unique) -join ',') -ne (@($want | ForEach-Object { "$_" } | Sort-Object -Unique) -join ',')) { throw 'read back: its allowed combinations are not as in the backup' }
@@ -279,7 +285,7 @@ function Restore-EpsCaObjectItems {
             $r.result = 'done'; $r.text = $(if ($it.action -eq 'create') { 'made again' } else { 'put back: ' + (@($it.changes) -join '; ') }) + $(if ($r.note) { " - $($r.note)" })
         } catch {
             $r.text = (("$($_.Exception.Message)" -split '->')[-1]).Trim()
-            if ($r.text -match '(?i)403|Authorization_RequestDenied|privilege') { $r.text += " (the engine needs $(if ($it.kind -eq 'namedLocation') { 'Policy.ReadWrite.ConditionalAccess' } else { 'Policy.ReadWrite.AuthenticationMethod' }) - run the install again to grant it)" }
+            if ($r.text -match '(?i)403|Authorization_RequestDenied|privilege') { $r.text += $(if ($it.kind -eq 'namedLocation') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' } else { Get-EpsStrengthRefusedText }) }
         }
         & $Log $(if ($r.result -eq 'failed') { 'Warning' } else { 'Info' }) "  restore $($it.kind) $($it.action) $($it.displayName): $($r.result)$(if ($r.result -eq 'failed') { " - $($r.text)" })"
         $done.Add($r)
@@ -298,8 +304,8 @@ function Invoke-EpsCaObjectRestore {
     $b = Get-EpsCaObjectBackupItems -ConnectionString $ConnectionString -BackupId $BackupId -ObjectIds $ObjectIds
     if (-not $b) { return @{ Result = 'refused'; Reason = 'no such backup (it may have been removed by the retention)'; Items = @() } }
     if (-not $b.Rows.Count) { return @{ Result = 'refused'; Reason = 'the backup holds none of these named locations or strengths'; Items = @() } }
-    $nl = try { @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All) } catch { return @{ Result = 'failed'; Reason = "the named locations could not be read: $((("$($_.Exception.Message)") -split '->')[-1].Trim())"; Items = @() } }
-    $st = try { @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/authenticationStrength/policies' -All) } catch { return @{ Result = 'failed'; Reason = "the authentication strengths could not be read: $((("$($_.Exception.Message)") -split '->')[-1].Trim())"; Items = @() } }
+    $nl = try { @(Invoke-EpsGraph -Path 'identity/conditionalAccess/namedLocations' -All) } catch { return @{ Result = 'failed'; Reason = "the named locations could not be read: $((("$($_.Exception.Message)") -split '->')[-1].Trim())"; Items = @() } }
+    $st = try { @(Invoke-EpsGraph -Path 'identity/conditionalAccess/authenticationStrength/policies' -All) } catch { return @{ Result = 'failed'; Reason = "the authentication strengths could not be read: $((("$($_.Exception.Message)") -split '->')[-1].Trim())"; Items = @() } }
     $plan = Get-EpsCaObjectRestorePlan -Backup $b.Rows -Current @{ NamedLocations = $nl; AuthStrengths = $st }
     $todo = @($plan.items | Where-Object { $_.ok -and $_.action -in 'create', 'patch' })
     if (-not $todo.Count) { return @{ Result = 'refused'; Reason = 'nothing to put back: ' + (@($plan.items | ForEach-Object { "$($_.displayName) ($($_.reason))" }) -join '; '); Items = @($plan.items) } }
@@ -464,7 +470,7 @@ function Invoke-EpsServiceTagJob {
     # 2.1.106: no source read = nothing written, nothing deleted (as before), and the run names eps-src-0105 (not eps-run-0102)
     if (-not $src.Api -and -not $src.Static) { $out.Failed = $tags.Count; $out.SourceUnread = $true; $out.Codes = @($script:EpsServiceTagUnreadCode); return $out }
     # inline GET (Test-EpsNoCaWrite: a Conditional Access URL stands only as the -Path of an Invoke-EpsGraph read)
-    $locs = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All)
+    $locs = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/namedLocations' -All)
     # 2.1.110 NL-ID-1 (owner 2026-12-09 "can you fix it", eps-rule-0106 name-taken): the id each location had when Entra Policy Suite
     # last wrote or matched it - matched by id first, then by name; on a name clash the one a policy uses, else the oldest
     $stored = @{}; try { foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Tag, LocationId FROM eps.NamedLocationId')) { $stored["$($r.Tag)".ToLowerInvariant()] = "$($r.LocationId)" } } catch { & $Log 'Warning' "the stored named-location ids could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - matched by name" }
@@ -480,7 +486,7 @@ function Invoke-EpsServiceTagJob {
         # 2.1.110 NL-ID-1: which ONE of them is Entra Policy Suite's (Select-EpsNamedLocationTarget); the others are duplicates - a
         # warning and "Remove duplicate ..." on the Named locations page, never a failure of the run
         if (($cur.Count -gt 1 -or ("$($stored[$k])" -and @($cur | Where-Object { "$($_.id)" -ine "$($stored[$k])" }).Count)) -and $null -eq $usedBy) {
-            $usedBy = try { Get-EpsNamedLocationUse -Policies @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies' -All) } catch { & $Log 'Warning' "  the Conditional Access policies could not be read to see which location they use ($((("$($_.Exception.Message)") -split "`n")[0]))"; 'unread' }
+            $usedBy = try { Get-EpsNamedLocationUse -Policies @(Invoke-EpsGraph -Path 'identity/conditionalAccess/policies' -All) } catch { & $Log 'Warning' "  the Conditional Access policies could not be read to see which location they use ($((("$($_.Exception.Message)") -split "`n")[0]))"; 'unread' }
         }
         $sel = Select-EpsNamedLocationTarget -Name $name -Locations $locs -StoredId "$($stored[$k])" -UsedBy $(if ($usedBy -is [hashtable]) { $usedBy } else { @{} }) -UseUnread:($usedBy -eq 'unread')
         if ($sel.Refused) { & $Log 'Warning' "  $name`: $($sel.Refused) - none is changed"; $out.Failed++; $fails.Add(@{ Tag = $tag; Kind = 'name-taken'; Text = "$($sel.Refused)" }); continue }
@@ -508,11 +514,11 @@ function Invoke-EpsServiceTagJob {
             $nRanges = $ch.Prefixes.Count
             $as = { param($l) @($l.ipRanges).Count -eq $nRanges }
             if ($cur.Count) {
-                [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/identity/conditionalAccess/namedLocations/$($cur[0].id)" -Body $body)
+                [void](Invoke-EpsGraph -Method PATCH -Path "identity/conditionalAccess/namedLocations/$($cur[0].id)" -Body $body)
                 $w = try { Wait-EpsNamedLocationLive -Id "$($cur[0].id)" -Until $as } catch { @{ Location = $null; Confirmed = $false } }
                 $l = if ($w.Location) { $w.Location } else { [pscustomobject]@{ id = "$($cur[0].id)" } }
             } else {
-                $cr = Invoke-EpsGraph -Method POST -Path 'v1.0/identity/conditionalAccess/namedLocations' -Body $body
+                $cr = Invoke-EpsGraph -Method POST -Path 'identity/conditionalAccess/namedLocations' -Body $body
                 $w = try { Resolve-EpsNamedLocationCreated -Reply $cr -Name $name -Until $as } catch { @{ Id = (Get-EpsNamedLocationCreatedId $cr); Location = $null; Confirmed = $false } }
                 $l = if ($w.Location) { $w.Location } elseif ($w.Id) { [pscustomobject]@{ id = "$($w.Id)" } } else { $null }
             }
@@ -575,19 +581,19 @@ function Remove-EpsNamedLocationDuplicate {
     $it = @{ id = $pl.Id }
     try {
         $loc = $null
-        try { $loc = Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.id)" } catch { if ("$_" -match '(?i)404|ResourceNotFound|not found') { return @{ Result = 'refused'; Reason = 'the duplicate is not in the tenant any more - nothing to remove' } }; throw }
+        try { $loc = Invoke-EpsGraph -Path "identity/conditionalAccess/namedLocations/$($it.id)" } catch { if ("$_" -match '(?i)404|ResourceNotFound|not found') { return @{ Result = 'refused'; Reason = 'the duplicate is not in the tenant any more - nothing to remove' } }; throw }
         if ("$($loc.displayName)" -cne "$($pl.Name)") { return @{ Result = 'changed'; Reason = "it is named $($loc.displayName) in the tenant now - not removed" } }
-        $kept = $null; try { $kept = Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/namedLocations/$($pl.KeptId)" } catch { $kept = $null }
+        $kept = $null; try { $kept = Invoke-EpsGraph -Path "identity/conditionalAccess/namedLocations/$($pl.KeptId)" } catch { $kept = $null }
         if (-not $kept) { return @{ Result = 'refused'; Reason = 'the location Entra Policy Suite keeps is not in the tenant now - run the named-locations job first; the duplicate is not removed' } }
-        $use = Get-EpsNamedLocationUse -Policies @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies' -All)
+        $use = Get-EpsNamedLocationUse -Policies @(Invoke-EpsGraph -Path 'identity/conditionalAccess/policies' -All)
         $now = @($use["$($it.id)".ToLowerInvariant()] | Where-Object { $_ })
         if ($now.Count) { return @{ Result = 'refused'; Reason = "a Conditional Access policy uses it now: $($now -join ', ') - not removed" } }
         $bk = New-EpsJournalParameters -Actor $Actor -Entity 'NamedLocation' -Key "$($pl.Name)" -Action 'Backup' -Before ($loc | ConvertTo-Json -Compress -Depth 8) -After ([ordered]@{ before = 'remove duplicate'; kept = "$($pl.KeptId)"; reason = $Reason } | ConvertTo-Json -Compress)
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $bk -Query (Get-EpsJournalSql))
         & $Log 'Info' "remove the duplicate named location $($pl.Name) ($($it.id)), requested by $Actor"
-        [void](Invoke-EpsGraph -Method DELETE -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.id)")
+        [void](Invoke-EpsGraph -Method DELETE -Path "identity/conditionalAccess/namedLocations/$($it.id)")
         $gone = $false
-        try { [void](Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/namedLocations/$($it.id)") } catch { if ("$_" -match '(?i)404|ResourceNotFound|not found') { $gone = $true } else { throw } }
+        try { [void](Invoke-EpsGraph -Path "identity/conditionalAccess/namedLocations/$($it.id)") } catch { if ("$_" -match '(?i)404|ResourceNotFound|not found') { $gone = $true } else { throw } }
         if (-not $gone) { return @{ Result = 'failed'; Text = 'read back: the duplicate is still there'; Reason = 'read back: still there' } }
         $rest = @(@(@(Get-EpsNamedLocationRows -ConnectionString $ConnectionString) | Where-Object { $_.tag -eq $pl.Tag })[0].duplicates | Where-Object { $_ -and "$($_.id)" -ine "$($it.id)" })
         $p = @{ t = "$($pl.Tag)"; d = $(if ($rest.Count) { ConvertTo-Json -InputObject @($rest) -Compress -Depth 4 } else { [DBNull]::Value }) } + (New-EpsJournalParameters -Actor $Actor -Entity 'NamedLocation' -Key "$($pl.Name)" -Action 'Delete' -Before (@{ id = "$($it.id)" } | ConvertTo-Json -Compress) -After ([ordered]@{ deleted = $true; kept = "$($pl.KeptId)"; reason = $Reason } | ConvertTo-Json -Compress))

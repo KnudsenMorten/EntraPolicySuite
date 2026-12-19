@@ -1,0 +1,21 @@
+{
+  "version": "2.1.155",
+  "date": "2026-12-18",
+  "type": "fix-only",
+  "summary": "A missing permission no longer stops an update, the image update job has a new version, and a passkey policy stays protected on undo and edit.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "Updates are not stopped by a missing permission",
+      "text": "A missing permission no longer stops an update; it is shown as a warning."
+    },
+    {
+      "title": "A new version of the image update job",
+      "text": "The job that keeps the Microsoft image up to date has a new version. If an update cannot finish, it puts the released image back."
+    },
+    {
+      "title": "Passkey policies stay protected on undo and edit",
+      "text": "Undo of a change, and an edit that takes the registration-based group out of a passkey policy, are refused while an MFA policy that is on still leaves that group out. Nobody is left without MFA."
+    }
+  ]
+}

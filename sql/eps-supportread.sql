@@ -63,7 +63,7 @@ WHERE s.Name LIKE N'update-%'
      N'Targeting.Membership.ResumeMaxMinutes', N'Targeting.Membership.PartitionAbove', N'Targeting.Report.CaPilot.Schedule',
      N'Targeting.Report.CaGuidanceGaps.Schedule', N'Targeting.Report.CaWrongTargeting.Schedule', N'Targeting.Report.CaBreakGlass.Schedule',
      N'Targeting.Report.IntunePilot.Schedule', N'Targeting.Report.IntuneUnassigned.Schedule', N'Targeting.Report.CoverageGap.Schedule',
-     N'ProPolicyCode.Provider', N'GetStarted.ImportNotNeeded', N'GetStarted.WebAppCaConfirmed')
+     N'ProPolicyCode.Provider', N'GetStarted.ImportNotNeeded', N'GetStarted.BreakGlassLater', N'GetStarted.WebAppCaConfirmed')
 ORDER BY s.Name;
 GO
 CREATE OR ALTER VIEW [epssupportread].[v_licence]

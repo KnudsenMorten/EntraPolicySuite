@@ -285,15 +285,6 @@
           "recorded": "owner 2026-11-05: \"Yes, tenant-wide\", \"No, always grant\" (REQUIREMENTS CA-GROUPS)"
         },
         {
-          "id": "engine.ffada1208a",
-          "kind": "graph",
-          "right": "Policy.ReadWrite.AuthenticationMethod",
-          "when": "always",
-          "feature": "get started: the two authentication strengths the templates use, on a SuperAdmin's request",
-          "approval": "owner 2026-11-09, Invardia rights review: approved",
-          "recorded": "owner 2026-11-05 ~14:25Z: \"Yes, grant it\" (REQUIREMENTS P7)"
-        },
-        {
           "id": "engine.79e6ea220a",
           "kind": "graph",
           "right": "User.ReadWrite.All",
@@ -414,6 +405,18 @@
           "feature": "the identity report checks its upload landed",
           "approval": "owner 2026-11-09, Invardia rights review: approved",
           "recorded": "NO RECORDED APPROVAL (a customer script, Initialize-EpsLogAnalytics)"
+        },
+        {
+          "id": "engine.b10886b4ef",
+          "kind": "azure",
+          "right": "Reader",
+          "scope": "each break-glass alarm rule and the alarm's action group",
+          "when": "feature",
+          "condition": "the customer ran Deploy-EpsAzureMonitorAlerts (it grants this right on each alarm rule and on the action group ag-eps-alarm, one role assignment per resource; a rule added or rebuilt on a later run gets its own then)",
+          "featureKey": "breakGlassAlarm",
+          "feature": "Security > Break-glass reads the break-glass alarm, read only: ARM GET of each alarm rule and of the action group ag-eps-alarm (its recipients) - deployed or missing per rule. Nothing else in the resource group is readable with it; no alert history is read",
+          "approval": "Invardia 2026-12-18 (revised the same day, replacing Monitoring Reader on the resource group): the built-in Reader role for the engine identity, scoped to EXACTLY the alarm's own resources, granted by Deploy-EpsAzureMonitorAlerts",
+          "recorded": "Invardia 2026-12-18 via the coordinator: \"NO Monitoring Reader. Use the built-in Reader role (acdd72a7-3385-48ef-bd42-f606fba81ae7), scoped to EXACTLY the alarm's own resources: each eps-bga-* (and the other eps-*) scheduledQueryRule and the action group ag-eps-alarm. One role assignment per resource, granted by Deploy-EpsAzureMonitorAlerts.ps1 after it deploys them\""
         }
       ]
     },
@@ -886,6 +889,71 @@
       ]
     }
   ],
+  "perChangeRights": {
+    "_about": "2.1.157 (Invardia ruling 2026-12-18): rights granted to an identity for ONE prepared change only - recorded by a SuperAdmin on Pending changes (Add-EpsTgtWriteGrant: one change, at most 240 minutes - DeviceManagementScripts.ReadWrite.All at most 60 - used once), removed after the change, NEVER standing. Kept OUT of identities[].rights on purpose: the install and the update never grant a row here, and the rights check never reports one as missing. 'when' is always 'per-change'.",
+    "rights": [
+      {
+        "identity": "id-eps-engine",
+        "kind": "graph",
+        "right": "UserAuthMethod-TAP.ReadWrite.All",
+        "_about": "From Microsoft's documentation, not proven live: learn.microsoft.com/en-us/graph/api/authentication-post-temporaryaccesspassmethods?view=graph-rest-beta (listed under higher privileged; narrower than the right to change every sign-in method: passes only)",
+        "when": "per-change",
+        "feature": "Temporary Access Pass: the passes of ONE prepared change (bulk for a registration wave's missing people, or one break-glass account), sealed to the asking browser's one-time key",
+        "grantedBy": "granted for the one change (support / install script), then recorded on Pending changes by a SuperAdmin; removed after the change",
+        "approval": "owner: yes to a bulk TAP for the passkey rollout; Invardia security design and per-change ruling 2026-12-18"
+      },
+      {
+        "identity": "id-eps-engine",
+        "kind": "graph",
+        "right": "Policy.ReadWrite.AuthenticationMethod",
+        "_about": "From Microsoft's documentation: learn.microsoft.com/en-us/graph/api/authenticationmethodspolicy-update?view=graph-rest-beta (the only right listed). Granted for one change: not proven live",
+        "when": "per-change",
+        "feature": "Sign-in method settings, ONE prepared change: Authentication registration, registration waves and the passkey strengths",
+        "grantedBy": "granted for the one change (support / install script), then recorded on Pending changes by a SuperAdmin; removed after the change",
+        "approval": "Invardia decision (b) 2026-12-18 (security for the owner): never standing, per change only; the row agreed for 2.1.157 the same day"
+      },
+      {
+        "identity": "id-eps-engine",
+        "kind": "graph",
+        "right": "DeviceManagementConfiguration.ReadWrite.All",
+        "_about": "From Microsoft's documentation, not proven live: learn.microsoft.com/en-us/graph/api/intune-deviceconfig-devicecompliancepolicy-assign?view=graph-rest-beta (compliance policies), intune-shared-devicemanagementscript-assign (platform scripts; their assignments are read with the same right or its read-only form, intune-devices-devicemanagementscriptassignment-list); no page read for the other kinds",
+        "when": "per-change",
+        "feature": "Intune, ONE prepared change: link a group to (or take it off) a configuration, security, compliance or Windows update policy or a platform script; the optional [INV] Intune baseline creates its compliance, configuration and feature update policies and assigns them",
+        "grantedBy": "granted for the one change (Grant-EpsEnginePermissions.ps1, or support), then recorded on Pending changes by a SuperAdmin; removed after the change",
+        "approval": "Invardia security decision 2026-12-19: for ONE prepared change, recorded by a SuperAdmin, used once, removed afterwards, never standing"
+      },
+      {
+        "identity": "id-eps-engine",
+        "kind": "graph",
+        "right": "DeviceManagementScripts.ReadWrite.All",
+        "_about": "From Microsoft's documentation, not proven live: learn.microsoft.com/en-us/graph/api/ intune-devices-devicehealthscript-assign and intune-devices-devicecustomattributeshellscript-assign (only this right), both view=graph-rest-beta. Platform scripts use DeviceManagementConfiguration.ReadWrite.All since 2.1.158. Shell scripts: no page found, not proven live",
+        "when": "per-change",
+        "feature": "Intune, ONE prepared change: link a group to (or take it off) a remediation, a shell script or a custom attribute script",
+        "grantedBy": "granted for the one change (Grant-EpsEnginePermissions.ps1, or support), then recorded on Pending changes by a SuperAdmin; removed after the change",
+        "approval": "Invardia security decision 2026-12-19: for ONE prepared change, recorded by a SuperAdmin, used once, removed afterwards, never standing"
+      },
+      {
+        "identity": "id-eps-engine",
+        "kind": "graph",
+        "right": "DeviceManagementServiceConfig.ReadWrite.All",
+        "_about": "From Microsoft's documentation, not proven live: learn.microsoft.com/en-us/graph/api/intune-onboarding-deviceenrollmentconfiguration-assign?view=graph-rest-beta (enrollment configurations; no page read for Autopilot profiles and notification templates)",
+        "when": "per-change",
+        "feature": "Intune, ONE prepared change: link a group to (or take it off) an enrollment configuration or a Windows Autopilot deployment profile; the optional [INV] Intune baseline creates its notification template, enrollment and Autopilot profiles",
+        "grantedBy": "granted for the one change (Grant-EpsEnginePermissions.ps1, or support), then recorded on Pending changes by a SuperAdmin; removed after the change",
+        "approval": "Invardia security decision 2026-12-19: for ONE prepared change, recorded by a SuperAdmin, used once, removed afterwards, never standing"
+      },
+      {
+        "identity": "id-eps-engine",
+        "kind": "graph",
+        "right": "DeviceManagementApps.ReadWrite.All",
+        "_about": "From Microsoft's documentation, not proven live: learn.microsoft.com/en-us/graph/api/intune-apps-mobileapp-assign?view=graph-rest-beta (apps; no page read for app protection and app configuration policies)",
+        "when": "per-change",
+        "feature": "Intune, ONE prepared change: link a group to (or take it off) an app, an app protection or an app configuration policy; the optional [INV] Intune baseline creates its app protection policies",
+        "grantedBy": "granted for the one change (Grant-EpsEnginePermissions.ps1, or support), then recorded on Pending changes by a SuperAdmin; removed after the change",
+        "approval": "Invardia security decision 2026-12-19: for ONE prepared change, recorded by a SuperAdmin, used once, removed afterwards, never standing"
+      }
+    ]
+  },
   "proposedRights": {
     "_about": "2.1.104 part C: rights the CODE is built for but that are NOT approved and NOT granted - the owner's word first (framework SEC-DEVIATION-1 point 2, RIGHTS-1.3). Nothing in the install or the update grants them; the feature stays behind its switch, off. When the owner approves, each moves into its identity's rights with when=feature and a featureKey, and the optional component is added.",
     "rights": []
@@ -926,6 +994,14 @@
       "what": "Sends the identity report's rows to your Log Analytics workspace.",
       "switches": [ { "setting": "IdentityReport.LogAnalytics.Enabled", "on": "true" } ],
       "script": { "name": "Initialize-EpsLogAnalytics.ps1", "arguments": "" }
+    },
+    {
+      "key": "breakGlassAlarm",
+      "title": "Break-glass alarm in Azure Monitor",
+      "what": "Alerts the trusted admins when a break-glass account signs in, signs in the wrong way, acts, or gets a sign-in method added or removed. Security > Break-glass shows its rules and recipients.",
+      "switches": [],
+      "alsoOnWhen": "breakGlassAlarm",
+      "script": { "name": "Deploy-EpsAzureMonitorAlerts.ps1", "arguments": "-InputFile <the downloaded alarm inputs>" }
     },
     {
       "key": "hybridWorker",
@@ -1022,6 +1098,18 @@
   "extraHeld": {
     "_note": "Rights an identity HOLDS at an install that are not in its list: REPORTED, never removed by the product itself (owner 2026-11-09 \"i have not approved any removal of graph rights ... then we can talk about clean-up later\"); a removal only on the owner's own word.",
     "internal": [],
+    "retiring": [
+      {
+        "identity": "id-eps-engine",
+        "right": "Policy.ReadWrite.AuthenticationMethod",
+        "kind": "graph",
+        "formerId": "engine.ffada1208a",
+        "since": "2.1.156",
+        "replacement": "a write grant for that one change (Pending changes) - Authentication registration, registration waves and the passkey strengths. The other authentication strengths need no such right: Microsoft Graph lists Policy.ReadWrite.ConditionalAccess, which the engine holds, as enough for them (from Microsoft's documentation, not proven live)",
+        "removedWhen": "2.1.156 removes it nowhere: an install that holds it keeps it and every install and update run says so. While it is held, a change granted on its own proves nothing (one assignment per identity and right), so the removal is a later, separate step that a SuperAdmin starts",
+        "approval": "Invardia decision (b) 2026-12-18 (security for the owner), the removal part replaced the same day: 2.1.156 removes the right nowhere; the owner's rule RIGHTS-WARN-1 2026-12-18: never remove a right before its replacement is proven working at that install"
+      }
+    ],
     "removed": [
       {
         "install": "internal",

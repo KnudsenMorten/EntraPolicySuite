@@ -130,7 +130,7 @@ function Invoke-EpsAppApiRequest {
     if (-not $t.trusted) { return (& $deny 401 'not signed in' "token: $($t.reason)") }
     $actor = $t.identity
     $role = Get-EpsApiAppRole -ConnectionString $cs -AppId $t.appId
-    if (-not $role) { return (& $deny 403 'refused' 'the application is not on the API list (Security.ApiApps / Security.SupportApp)' $actor) }
+    if (-not $role) { return (& $deny 403 'refused' 'the application is not on the API list (Settings > Security)' $actor) }
     if (-not (Test-EpsAppApiRate -AppId $t.appId)) { return (& $deny 429 'too many requests - wait a minute' "over $script:EpsAppApiPerMinute requests a minute" $actor) }
     if ("$($Request.Body)".Length -gt $script:EpsAppApiMaxBody) { return (& $deny 413 'the body is too large' "body over $script:EpsAppApiMaxBody bytes" $actor) }
     $body = $null

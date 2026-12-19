@@ -43,7 +43,7 @@ To change it, use **Up** / **Down** (one place within the tag type) or **Priorit
 
 **Test run** (on the Rules page) tries the rules on the people you pick: a list of users or devices, the members of a group, the users in an OU, a filter or a saved scope - for all tag types or the ones you choose. **Test** writes nothing; **Apply to these only** writes the tags of exactly those people. The engine runs it; the page follows it until it has run.
 
-**Tagging > Test runs** shows each run: how many tags would change per tag value and per rule, and per person every tag as it is now and as the rules want it, with the rule that decided it. Open a person to see the whole decision: every rule that was evaluated, top down, and each condition's real value against the rule's target.
+**Tagging > Rules > Test runs** shows each run: how many tags would change per tag value and per rule, and per person every tag as it is now and as the rules want it, with the rule that decided it. Open a person to see the whole decision: every rule that was evaluated, top down, and each condition's real value against the rule's target.
 
 When a test of all tag types looks right, a SuperAdmin can **Go live**: the same rules run once on everyone. Go live is refused when the rules changed after the test (test again first), and the mass-change guard still holds a run that changes too much. The scheduled tagging runs go on as before.
 

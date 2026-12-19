@@ -20,6 +20,7 @@ $script:EpsAuditActions = @(
     'run.supersede'                 # 2.1.97 V1-ORDER-RESTORE: the engine closed a held tagging run as superseded - the dry run after the v1 order restore needs no mass change (nothing written)
     'run.ack'                       # 2.1.90 UX-A: an Admin marks a failed / held / stuck run as seen - it no longer counts as needing attention (the engine writes eps.Run.AckedBy)
     'queue.stage', 'queue.commit', 'queue.discard', 'queue.discard-all'   # the commit queue (owner 2026-10-31, PIM's setup)
+    'pending.cancel', 'pending.retry', 'pending.approve', 'pending.refuse'   # 2.1.151 PENDING-QUEUE-1: Pending changes - cancel a waiting change (engine), try a failed request again (a new signed request)
     'mail.test.request'             # "Send a test mail" (the engine sends it as its own identity)
     'setting.change'                # a setting saved (or refused) on the Settings page; the journal row is in the ConfigChange table
     'license.claim.again'           # INSTALL-PRO (2.0.86): a SuperAdmin's "Claim again" on the Licence page (the licence is written by the update job only)
@@ -37,6 +38,8 @@ $script:EpsAuditActions = @(
     'onboarding.check', 'breakglass.change'   # GET-STARTED (2.0.28): the engine checks the onboarding steps (reads only); the break-glass list edited (EPS data)
     'breakglass.reuse.keep', 'breakglass.reuse.replace'   # 2.1.131 BG-REUSE-1: a break-glass sign-in name now used by another user - keep the stored account (Admin) / use the new one (SuperAdmin, no reason box, mailed); EPS data only
     'breakglass.gone.closed'        # 2.1.147 BG-GONE-1: the engine closes the finding of an account that works again or is off the list (job)
+    'breakglass.view'               # 2.1.152 BREAKGLASS-PAGE-1 (review A6): Security > Break-glass was read (a READ mark, at most one an hour per person)
+    'breakglass.tap.request'        # 2.1.152 BREAKGLASS-PAGE-1: a SuperAdmin asks for a Temporary Access Pass for ONE break-glass account (journal: user, lifetime, issuer)
     'breakglass.reuse.superseded'   # 2.1.131 BG-REUSE-1 (review A MEDIUM): the tamper monitor closes such a finding the account no longer matches (job)
     'onboarding.strengths', 'onboarding.deniedcountries', 'onboarding.trusted', 'onboarding.breakglass'   # GET-STARTED phase 2 (2.0.82, V1-PARITY P7-P9): a SuperAdmin's creates, the engine writes them (EPS-OnboardWrite.ps1)
     'ca.policy.stage'               # CA-LIFECYCLE (2.0.27): a SuperAdmin moves ONE adopted policy ONE stage - the engine's one Conditional Access write
@@ -135,6 +138,14 @@ $script:EpsAuditActions = @(
     'targeting.move.back', 'targeting.compare.export'
     # 2.1.135 owner decision e8f81315 A: a SuperAdmin's one approval of the non-managed users per install; the private notice mail
     'groups.nonmanaged.approve', 'mail.nonmanaged'
+    # 2.1.152 INTUNE-BASELINE-1: the [INV] Intune baseline - its view and plan (a READ mark), Check the tenant (reads), the deploy (a prepared change)
+    'intune.baseline.view', 'intune.baseline.check', 'intune.baseline.deploy'
+    # 2.1.152 AUTHREG-1: Authentication registration - its view and preview (a READ mark), Read the tenant (reads), Apply EPS settings (a prepared change)
+    'authreg.view', 'authreg.check', 'authreg.deploy',
+    # 2.1.153 AUTHREG-WAVES-1: a registration wave saved / started / ended, registration-based groups made
+    'authreg.wave.save', 'authreg.wave.start', 'authreg.wave.end', 'authreg.reggroup.create',
+    # 2.1.156 AUTHREG-TAP-1: Temporary Access Pass - the view (a READ mark), prepare (a change that waits for its grant), make the passes, the one read of the sealed passes
+    'authreg.tap.view', 'authreg.tap.prepare', 'authreg.tap.issue', 'authreg.tap.read'
 )
 
 function Get-EpsAuditActions { $script:EpsAuditActions }
@@ -150,6 +161,17 @@ function Remove-EpsAuditSecrets {
         elseif ($x -is [System.Collections.IList]) { foreach ($i in $x) { & $walk $i } } }
     & $walk $o
     $o
+}
+
+function ConvertTo-EpsPlainWho {
+    <# PURE. 2.1.147 (owner 2026-12-17: "why do you ref internal code"): a stored name as a customer reads it - a support change is "Invardia
+       support", never with what support wrote in brackets after it; a decision note "(owner 2026-..)" is left out. Only what is SHOWN or
+       exported: the stored audit text is never changed. The web page does the same (app.js plainText). #>
+    param([AllowNull()][AllowEmptyString()][string]$Text)
+    if (-not $Text -or ($Text.IndexOf('Invardia Support', [StringComparison]::OrdinalIgnoreCase) -lt 0 -and $Text.IndexOf('(owner ', [StringComparison]::OrdinalIgnoreCase) -lt 0)) { return $Text }
+    $t = $Text -replace '\s*\(owner (?:via Invardia )?\d{4}-\d\d-\d\d[^()]*\)', ''
+    $t = $t -creplace '\bInvardia Support(?: app)?\s*\([^()]*\)', 'Invardia support'
+    $t -creplace '(^|\bby )Invardia Support app$', '$1Invardia support'
 }
 
 function Write-EpsAuditEvent {

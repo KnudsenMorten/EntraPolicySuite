@@ -4,9 +4,9 @@
 #   graph to understand the optins per field" / "consider a discovery process monthly to get available options per field
 #   via graph".
 #
-#   * engine/ca/graph-enums.json - the value set of every field with a known set, as Graph v1.0 documents it (shipped,
+#   * engine/ca/graph-enums.json - the value set of every field with a known set, as Graph documents it (shipped,
 #     pinned by tests/Test-EpsCaEdit.ps1); the form's fall-back.
-#   * the CaOptions job (monthly, automatic; Run now) - reads Graph v1.0's $metadata (the EnumType members of those fields,
+#   * the CaOptions job (monthly, automatic; Run now) - reads Graph beta's $metadata (the EnumType members of those fields,
 #     and the condition set's properties) and the tenant's lists (authentication strengths, named locations, terms of use,
 #     role definitions) into eps.CaGraphOption. READS only. A value Graph has and the catalog has not = "new from Graph".
 #   * the web app (SQL only): the form's options (Get-EpsCaEditOptions) and the picker's instant search of the names EPS
@@ -16,7 +16,7 @@
 
 Set-StrictMode -Off
 $script:EpsCaEnumCatalogFile = Join-Path (Split-Path -Parent $PSScriptRoot) 'ca\graph-enums.json'
-$script:EpsCaMetadataUri = 'https://graph.microsoft.com/v1.0/$metadata'
+$script:EpsCaMetadataPath = '$metadata'   # GRAPH-BETA-1: under the ONE Graph base (beta) - the values beta accepts are the ones EPS writes
 $script:EpsCaTenantFields = [ordered]@{ authStrength = 'tenant.authStrength'; location = 'tenant.location'; termsOfUse = 'tenant.termsOfUse'; role = 'tenant.role' }
 $script:EpsCaPickKinds = @('user', 'group', 'role', 'location', 'application', 'authStrength')
 
@@ -75,15 +75,15 @@ function Read-EpsCaTenantOptions {
     $note = { param($m) if ($null -ne $Notes) { $Notes.Add($m) } }
     $rows = [System.Collections.Generic.List[object]]::new(); $read = [System.Collections.Generic.List[string]]::new()
     $add = { param($kind, $id, $name, $detail) if ($id) { $rows.Add(@{ Field = $script:EpsCaTenantFields[$kind]; Value = [string]$id; Label = [string]$name; Detail = $(if ($detail) { [string]$detail }); Source = 'tenant'; InCatalog = $true }) } }
-    try { foreach ($s in @(Invoke-EpsGraph -Path 'v1.0/policies/authenticationStrengthPolicies?$select=id,displayName,policyType' -All)) { & $add 'authStrength' $s.id $s.displayName $s.policyType }; $read.Add('authStrength') }
+    try { foreach ($s in @(Invoke-EpsGraph -Path 'policies/authenticationStrengthPolicies?$select=id,displayName,policyType' -All)) { & $add 'authStrength' $s.id $s.displayName $s.policyType }; $read.Add('authStrength') }
     catch { & $note "authentication strengths could not be read: $($_.Exception.Message)" }
-    try { foreach ($l in @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All)) { & $add 'location' $l.id $l.displayName $(if ($l.'@odata.type') { "$($l.'@odata.type')" -replace '^#microsoft\.graph\.', '' }) }; $read.Add('location') }
+    try { foreach ($l in @(Invoke-EpsGraph -Path 'identity/conditionalAccess/namedLocations' -All)) { & $add 'location' $l.id $l.displayName $(if ($l.'@odata.type') { "$($l.'@odata.type')" -replace '^#microsoft\.graph\.', '' }) }; $read.Add('location') }
     catch { & $note "named locations could not be read: $($_.Exception.Message)" }
     # a policy names a directory role by its TEMPLATE id (built-in roles: the same as the id)
-    try { foreach ($r in @(Invoke-EpsGraph -Path 'v1.0/roleManagement/directory/roleDefinitions?$select=id,displayName,templateId,isBuiltIn' -All)) { & $add 'role' $(if ($r.templateId) { $r.templateId } else { $r.id }) $r.displayName $(if ($r.isBuiltIn) { 'built-in' } else { 'custom' }) }; $read.Add('role') }
+    try { foreach ($r in @(Invoke-EpsGraph -Path 'roleManagement/directory/roleDefinitions?$select=id,displayName,templateId,isBuiltIn' -All)) { & $add 'role' $(if ($r.templateId) { $r.templateId } else { $r.id }) $r.displayName $(if ($r.isBuiltIn) { 'built-in' } else { 'custom' }) }; $read.Add('role') }
     catch { & $note "directory roles could not be read: $($_.Exception.Message)" }
     # terms of use need Agreement.Read.All, which the engine does not hold: tried, and said when refused
-    try { foreach ($a in @(Invoke-EpsGraph -Path 'v1.0/identityGovernance/termsOfUse/agreements?$select=id,displayName' -All)) { & $add 'termsOfUse' $a.id $a.displayName $null }; $read.Add('termsOfUse') }
+    try { foreach ($a in @(Invoke-EpsGraph -Path 'identityGovernance/termsOfUse/agreements?$select=id,displayName' -All)) { & $add 'termsOfUse' $a.id $a.displayName $null }; $read.Add('termsOfUse') }
     catch { & $note "terms of use could not be read (the engine holds no Agreement.Read.All; a policy's terms of use are kept as they are and editable in Advanced (JSON)): $($_.Exception.Message)" }
     @{ Rows = @($rows); Read = @($read) }
 }
@@ -112,7 +112,7 @@ COMMIT;
 
 function Invoke-EpsCaOptionsDiscovery {
     <#
-      The CaOptions job (monthly, automatic; Run now): Graph v1.0's $metadata -> the value set of every field the Edit
+      The CaOptions job (monthly, automatic; Run now): Graph beta's $metadata -> the value set of every field the Edit
       form offers, and the tenant's lists -> eps.CaGraphOption. READS the tenant only. Returns @{ Ok; MetadataRead;
       NewFromGraph; NotInGraph; MissingTypes; UnknownConditions; Tenant (field -> count); Notes }.
     #>
@@ -121,10 +121,10 @@ function Invoke-EpsCaOptionsDiscovery {
     $cat = Get-EpsCaEnumCatalog
     $opt = $null
     try {
-        $r = Invoke-EpsHttpRead 'GET' $script:EpsCaMetadataUri @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://graph.microsoft.com')"; Accept = 'application/xml' } $null
+        $r = Invoke-EpsHttpRead 'GET' (Get-EpsGraphUri -Path $script:EpsCaMetadataPath) @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://graph.microsoft.com')"; Accept = 'application/xml' } $null
         if ($r.Status -ge 400) { throw "Graph `$metadata -> $($r.Status)" }
         $opt = Get-EpsCaOptionRows -Catalog $cat -Metadata (ConvertFrom-EpsGraphMetadata -Xml ([string]$r.Body))
-        & $Log 'Info' "Graph v1.0 `$metadata read: $(@($opt.Rows).Count) values for $(@($cat.fields | Where-Object { $_.enumType }).Count) fields"
+        & $Log 'Info' "Graph beta `$metadata read: $(@($opt.Rows).Count) values for $(@($cat.fields | Where-Object { $_.enumType }).Count) fields"
     } catch { $notes.Add("Graph's `$metadata could not be read - the form keeps the shipped catalog: $($_.Exception.Message)") }
     $ten = Read-EpsCaTenantOptions -Notes $notes
     $rows = @(); if ($opt) { $rows += @($opt.Rows) }; $rows += @($ten.Rows)
@@ -238,12 +238,12 @@ function Search-EpsCaTenantDirectory {
     $names = @{}
     $put = { param($k, $id, $n, $d) if ($id) { $names["$k|$("$id".ToLowerInvariant())"] = @{ Kind = $k; Name = [string]$n; Detail = $(if ($d) { [string]$d }) } } }
     switch ($Kind) {
-        'user' { foreach ($u in @((Invoke-EpsGraph -Path "v1.0/users?`$filter=startswith(displayName,'$e') or startswith(userPrincipalName,'$e')&`$select=id,displayName,userPrincipalName&`$top=$Top").value)) { & $put 'user' $u.id $u.displayName $u.userPrincipalName } }
-        'group' { foreach ($g in @((Invoke-EpsGraph -Path "v1.0/groups?`$filter=startswith(displayName,'$e')&`$select=id,displayName,membershipRule&`$top=$Top").value)) { & $put 'group' $g.id $g.displayName $g.membershipRule } }
-        'application' { foreach ($s in @((Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=startswith(displayName,'$e')&`$select=appId,displayName&`$top=$Top").value)) { & $put 'application' $s.appId $s.displayName $null } }
-        'role' { foreach ($r in @(Invoke-EpsGraph -Path 'v1.0/roleManagement/directory/roleDefinitions?$select=id,displayName,templateId' -All | Where-Object { "$($_.displayName)" -like "$Text*" } | Select-Object -First $Top)) { & $put 'role' $(if ($r.templateId) { $r.templateId } else { $r.id }) $r.displayName $null } }
-        'location' { foreach ($l in @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All | Where-Object { "$($_.displayName)" -like "*$Text*" } | Select-Object -First $Top)) { & $put 'location' $l.id $l.displayName $null } }
-        'authStrength' { foreach ($s in @(Invoke-EpsGraph -Path 'v1.0/policies/authenticationStrengthPolicies?$select=id,displayName,policyType' -All | Where-Object { "$($_.displayName)" -like "*$Text*" } | Select-Object -First $Top)) { & $put 'authStrength' $s.id $s.displayName $s.policyType } }
+        'user' { foreach ($u in @((Invoke-EpsGraph -Path "users?`$filter=startswith(displayName,'$e') or startswith(userPrincipalName,'$e')&`$select=id,displayName,userPrincipalName&`$top=$Top").value)) { & $put 'user' $u.id $u.displayName $u.userPrincipalName } }
+        'group' { foreach ($g in @((Invoke-EpsGraph -Path "groups?`$filter=startswith(displayName,'$e')&`$select=id,displayName,membershipRule&`$top=$Top").value)) { & $put 'group' $g.id $g.displayName $g.membershipRule } }
+        'application' { foreach ($s in @((Invoke-EpsGraph -Path "servicePrincipals?`$filter=startswith(displayName,'$e')&`$select=appId,displayName&`$top=$Top").value)) { & $put 'application' $s.appId $s.displayName $null } }
+        'role' { foreach ($r in @(Invoke-EpsGraph -Path 'roleManagement/directory/roleDefinitions?$select=id,displayName,templateId' -All | Where-Object { "$($_.displayName)" -like "$Text*" } | Select-Object -First $Top)) { & $put 'role' $(if ($r.templateId) { $r.templateId } else { $r.id }) $r.displayName $null } }
+        'location' { foreach ($l in @(Invoke-EpsGraph -Path 'identity/conditionalAccess/namedLocations' -All | Where-Object { "$($_.displayName)" -like "*$Text*" } | Select-Object -First $Top)) { & $put 'location' $l.id $l.displayName $null } }
+        'authStrength' { foreach ($s in @(Invoke-EpsGraph -Path 'policies/authenticationStrengthPolicies?$select=id,displayName,policyType' -All | Where-Object { "$($_.displayName)" -like "*$Text*" } | Select-Object -First $Top)) { & $put 'authStrength' $s.id $s.displayName $s.policyType } }
     }
     $names
 }

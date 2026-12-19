@@ -149,7 +149,7 @@
       "target": "Entra",
       "action": "grant",
       "object": "id-eps-engine",
-      "permission": "Microsoft Graph application: User.Read.All and Device.Read.All (read only); User.ReadWrite.All only while user tagging, the tamper monitor or the stale identity clean-up's disable action is on, Device.ReadWrite.All once device tagging is on (kept when a feature is switched off - a right is never removed by itself); GroupMember.Read.All, Organization.Read.All, AuditLog.Read.All, Policy.Read.All (read only), RoleManagement.Read.Directory (read only), DeviceManagementManagedDevices.Read.All (read only: the identity report's Intune devices), Application.Read.All (read only), Policy.ReadWrite.ConditionalAccess (on a SuperAdmin's request only), Group.ReadWrite.All and AdministrativeUnit.ReadWrite.All (the groups the Conditional Access policies use, on a SuperAdmin's request only), Policy.ReadWrite.AuthenticationMethod (the two authentication strengths v1 creates, on a SuperAdmin's request only), PrivilegedEligibilitySchedule.Read.AzureADGroup and PrivilegedAssignmentSchedule.Read.AzureADGroup (read only: admins through PIM for Groups in the identity report), UserAuthenticationMethod.Read.All (read only: the per-user sign-in methods, cached per user), DeviceManagementConfiguration.Read.All, DeviceManagementApps.Read.All, DeviceManagementServiceConfig.Read.All and DeviceManagementScripts.Read.All (read only: the Targeting pages' Intune policies, apps, scripts, profiles and their assignments)",
+      "permission": "Microsoft Graph application: User.Read.All and Device.Read.All (read only); User.ReadWrite.All only while user tagging, the tamper monitor or the stale identity clean-up's disable action is on, Device.ReadWrite.All once device tagging is on (kept when a feature is switched off - a right is never removed by itself); GroupMember.Read.All, Organization.Read.All, AuditLog.Read.All, Policy.Read.All (read only), RoleManagement.Read.Directory (read only), DeviceManagementManagedDevices.Read.All (read only: the identity report's Intune devices), Application.Read.All (read only), Policy.ReadWrite.ConditionalAccess (on a SuperAdmin's request only), Group.ReadWrite.All and AdministrativeUnit.ReadWrite.All (the groups the Conditional Access policies use, on a SuperAdmin's request only), PrivilegedEligibilitySchedule.Read.AzureADGroup and PrivilegedAssignmentSchedule.Read.AzureADGroup (read only: admins through PIM for Groups in the identity report), UserAuthenticationMethod.Read.All (read only: the per-user sign-in methods, cached per user), DeviceManagementConfiguration.Read.All, DeviceManagementApps.Read.All, DeviceManagementServiceConfig.Read.All and DeviceManagementScripts.Read.All (read only: the Targeting pages' Intune policies, apps, scripts, profiles and their assignments)",
       "scope": "the tenant",
       "why": "write the tags on users and devices, read group members and licences for the rules, read the audit log to say who changed a watched tag (the tamper monitor), read application names for the CA documentation (Application.Read.All), and write a Conditional Access policy only when a SuperAdmin asks for it, after seeing the change, with a reason - deploy a template, save an edit or a copy, move a stage, promote or roll back a version, put a policy back from a backup, delete policies that are off (Policy.ReadWrite.ConditionalAccess; leave it out with -ExcludeGraphRole Policy.ReadWrite.ConditionalAccess and these changes are refused by the tenant)",
       "undo": "remove the app role assignments of id-eps-engine"
@@ -265,6 +265,24 @@
     }
   ],
   "parameters": [
+    {
+      "name": "CheckVault",
+      "required": false,
+      "default": false,
+      "help": "only checks whether the install's Key Vault can be proven to be its own, prints the proof point by point, and ends; nothing is created or changed. Exit code 0: proven, or every point holds; 2: a point is missing or could not be read"
+    },
+    {
+      "name": "AcceptOwnVault",
+      "required": false,
+      "default": "",
+      "help": "only for an install that stopped before its first job and was started by a setup before 2.1.139: the name of its Key Vault. Setup takes the vault as its own only when every point of the proof holds (see -CheckVault); your name, the time and the proof go into the setup log, and setup does not ask again. Network rules you put on the vault stay"
+    },
+    {
+      "name": "VaultConfirmationTicket",
+      "required": false,
+      "default": "",
+      "help": "only with -AcceptOwnVault or -CheckVault, when Azure can no longer say who made the Key Vault: the number of the ticket (SUP-2026-00000) that holds the written confirmation Invardia accepted. It is written to the setup log"
+    },
     {
       "name": "TenantId",
       "required": true,

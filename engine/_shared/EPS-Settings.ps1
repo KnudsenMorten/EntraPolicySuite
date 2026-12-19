@@ -17,9 +17,13 @@ $script:EpsSettingConfirmWhen = 'on', 'off', 'value', 'widen', 'narrow', 'raise'
 function Get-EpsSettingsCatalog {
     param([string]$Path = (Join-Path (Split-Path -Parent $PSScriptRoot) 'settings\catalog.json'), [switch]$Reload)
     if ($Reload -or -not $script:EpsSettingsCatalog -or $script:EpsSettingsCatalog.Path -ne $Path) {
-        $c = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
-        $byKey = @{}; foreach ($s in @($c.settings)) { $byKey[$s.key] = $s }
-        $script:EpsSettingsCatalog = @{ Path = $Path; Catalog = $c; ByKey = $byKey }
+        $readSettings = {
+            $c = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+            $byKey = @{}; foreach ($s in @($c.settings)) { $byKey[$s.key] = $s }
+            @{ Path = $Path; Catalog = $c; ByKey = $byKey }
+        }
+        # 2.1.150: in the web app ONE copy for all its workers (EPS-SqlStore.ps1 Get-EpsSharedRead)
+        $script:EpsSettingsCatalog = if (-not $Reload -and $global:EpsWebShared -is [System.Collections.IDictionary]) { Get-EpsSharedRead -SharedKey 'settings.catalog' -SharedStamp $Path -SharedBuild $readSettings } else { & $readSettings }
     }
     $script:EpsSettingsCatalog
 }
@@ -37,7 +41,8 @@ function Test-EpsSettingsCatalog {
         if ($seen[$k]) { "'$k': listed twice" }; $seen[$k] = 1
         if (-not $s.label) { "${k}: no label" }
         if ($groups -notcontains $s.group) { "${k}: group '$($s.group)' is not in the groups list" }
-        if ($k.Split('.')[0] -ne $s.group) { "${k}: the group is not the key's feature ($($s.group))" }
+        # 2.1.148: the tagging limits and the one brake stand under Guards, whatever their key starts with
+        if ($k.Split('.')[0] -ne $s.group -and -not ($s.group -eq 'Guard' -and $k -match '^(User|Device)Tagging\.Guard\.|^Targeting\.Membership\.Freeze$')) { "${k}: the group is not the key's feature ($($s.group))" }
         if ($script:EpsSettingTypes -notcontains $s.type) { "${k}: type '$($s.type)' is unknown" }
         if ($s.role -notin 'Admin', 'SuperAdmin') { "${k}: role must be Admin or SuperAdmin" }
         # 2.1.145: docUrl is the in-app "Read more on invardia.com" link - present only for a key the public catalog publishes
@@ -115,6 +120,41 @@ function ConvertTo-EpsSettingValue {
     & $bad "unknown type '$($Entry.type)'"
 }
 
+function Set-EpsSettingsViewWords {
+    <# PURE. 2.1.147 (owner 2026-12-17: "i have set eps-assigned but why do we have another group targetting methd"): CA.GroupType is the ONE
+       choice of who fills the groups. The older scripts' CA.GroupTargetingMethod is never a second one: its row is hidden (still in the
+       answer, its value untouched); only a Manual_* value changes anything (Get-EpsGroupMethodFor), so only that is said - as a
+       sentence under the choice. And the names behind the chosen template numbers, so the page never shows bare numbers. #>
+    param([object[]]$Rows = @())
+    $of = { param($k) @($Rows | Where-Object { $_ -and $_.key -eq $k })[0] }
+    $m = & $of 'CA.GroupTargetingMethod'; $g = & $of 'CA.GroupType'
+    if ($m) {
+        $m.hidden = $true; $m.shownWith = 'CA.GroupType'
+        $v = if (Get-Command ConvertTo-EpsCaTargetingMethod -ErrorAction SilentlyContinue) { ConvertTo-EpsCaTargetingMethod "$($m.value)" } else { "$($m.value)" }
+        if ($g -and $v -like 'Manual_*') { $g.note = "Your groups are filled by hand: one set per $(if ($v -eq 'Manual_Assignment_Simple') { 'user type' } else { 'policy' })." }
+    }
+    # the overwrite limits of tagging: while Entra Policy Suite fills the groups a run over them only warns (Get-EpsTagOverwriteHold)
+    $fg = & $of 'Targeting.Membership.EpsFillsGroups'; $fills = $fg -and "$(if ($fg.isSet) { $fg.value } else { $fg.default })".Trim() -eq 'true'
+    foreach ($x in $Rows) { if ($x -and $x.limit -and $x.limit.kind -eq 'overwrites') { $x.warnOnly = [bool]$fills } }
+    $t = & $of 'CA.ManagedTemplates'
+    if ($t -and "$($t.value)".Trim() -and (Get-Command Get-EpsCaTemplateCatalog -ErrorAction SilentlyContinue)) {
+        $n = [ordered]@{}
+        try { $by = (Get-EpsCaTemplateCatalog).ById; foreach ($id in @("$($t.value)" | ConvertFrom-Json)) { if ($by["$id"]) { $n["$id"] = "$($by["$id"].name)" } } } catch { }
+        $t.pickNames = $n
+    }
+}
+
+function Get-EpsSettingGetStartedSteps {
+    <# PURE. key -> @{ step; title } for every setting a Get Started step sets (the steps' own lists, EPS-Wizard.ps1 $script:EpsWizardSteps; the GetStarted.*
+       answers by their step). Without the steps loaded: the GetStarted.* keys and the tagging modes by their known steps. #>
+    $m = @{}
+    $steps = Get-Variable -Name EpsWizardSteps -Scope Script -ValueOnly -ErrorAction SilentlyContinue
+    foreach ($st in @($steps)) { foreach ($k in @(@($st.settings) + @($st.later) | Where-Object { $_ })) { if (-not $m.ContainsKey("$k")) { $m["$k"] = @{ step = "$($st.key)"; title = "$($st.title)" } } } }
+    if (-not $m.Count) { foreach ($k in 'UserTagging.Mode', 'DeviceTagging.Mode') { $m[$k] = @{ step = 'tagmode'; title = 'Tagging mode' } } }
+    if (-not $m.ContainsKey('Names.Chosen')) { $m['Names.Chosen'] = @{ step = 'names'; title = 'Names' } }
+    $m
+}
+
 function Get-EpsSettingsView {
     # the Settings page: every catalog entry with its current value, plus any stored setting the catalog does not know
     # (shown read-only, so nothing is hidden)
@@ -124,6 +164,7 @@ function Get-EpsSettingsView {
     $at = { param($d) if ($d -is [datetime]) { [datetime]::SpecifyKind($d, 'Utc').ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'") } }
     # EPS PRO: a Pro feature's settings (proFeature) are listed only when the licence enables that feature
     $proOn = @{}
+    $gsStep = Get-EpsSettingGetStartedSteps
     $rows = foreach ($s in @($cat.Catalog.settings)) {
         if ($s.proFeature) {
             if (-not $proOn.ContainsKey("$($s.proFeature)")) { $proOn["$($s.proFeature)"] = [bool]((Get-Command Test-EpsProFeature -ErrorAction SilentlyContinue) -and (Test-EpsProFeature -ConnectionString $ConnectionString -Feature "$($s.proFeature)").Enabled -eq $true) }
@@ -134,12 +175,16 @@ function Get-EpsSettingsView {
         $dflt = $s.default; if (-not $r -and (Get-Command Get-EpsInstallAwareDefault -ErrorAction SilentlyContinue)) { $ia = Get-EpsInstallAwareDefault -ConnectionString $ConnectionString -Name $s.key -Stored $stored; if ($null -ne $ia) { $dflt = $ia } }
         [ordered]@{ key = $s.key; group = $s.group; label = $s.label; type = $s.type; values = $s.values; valueLabels = $s.valueLabels; min = $s.min; max = $s.max; maxLength = $s.maxLength
             maxItems = $s.maxItems; itemHint = $s.itemHint; default = $dflt; role = $s.role; editable = ($s.editable -ne $false); setBy = $s.setBy; pick = $s.pick
-            active = ($s.active -ne $false); confirm = @($s.confirm | Where-Object { $_ }); info = $s.info
+            note = $s.note; limit = $s.limit; limitLabel = $s.limitLabel; hidden = $false; shownWith = $null; pickNames = $null; warnOnly = $null
+            active = ($s.active -ne $false); page = ($s.page -ne $false); confirm = @($s.confirm | Where-Object { $_ }); info = $s.info
+            # 2.1.150 (coordinator): a setting Get Started sets and the page does not list says "Set in Get Started", with the step - no Use default there
+            setIn = $(if ($s.page -eq $false -and $gsStep[$s.key]) { $gsStep[$s.key] })
             # WRITE-RIGHT-BEFORE-SAVE-1 (2.1.104): the value that writes in the tenant and the permission it needs - the page asks
             # GET /api/settings/<key>/write-right before it saves that value
             writeRight = $(if (Get-Command Get-EpsSettingWriteRightInfo -ErrorAction SilentlyContinue) { Get-EpsSettingWriteRightInfo -Key $s.key })
             value = $(if ($r) { $r.Value } else { $null }); isSet = [bool]$r; updatedAtUtc = $(if ($r) { & $at $r.UpdatedAtUtc }); updatedBy = $(if ($r) { $r.UpdatedBy }) }
     }
+    Set-EpsSettingsViewWords -Rows @($rows)
     $unknown = foreach ($k in @($stored.Keys | Sort-Object)) { if (-not $cat.ByKey[$k]) { $r = $stored[$k]; [ordered]@{ key = $k; value = $r.Value; updatedAtUtc = (& $at $r.UpdatedAtUtc); updatedBy = $r.UpdatedBy } } }
     $usedGroups = @($rows | ForEach-Object { $_.group } | Select-Object -Unique)
     @{ groups = @($cat.Catalog.groups | Where-Object { $usedGroups -contains $_.id -or $_.id -notlike 'Pro*' }); rows = @($rows); unknown = @($unknown) }

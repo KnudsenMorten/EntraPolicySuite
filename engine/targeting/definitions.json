@@ -158,6 +158,17 @@
       ]
     },
     {
+      "id": "CA091",
+      "package": "CA",
+      "purpose": "Pilot rings for CA091",
+      "cumulative": true,
+      "members": [
+        "CA091_Pilot1",
+        "CA091_Pilot2",
+        "CA091_Pilot3"
+      ]
+    },
+    {
       "id": "CA099",
       "package": "CA",
       "purpose": "Pilot rings for CA099",
@@ -166,6 +177,17 @@
         "CA099_Pilot1",
         "CA099_Pilot2",
         "CA099_Pilot3"
+      ]
+    },
+    {
+      "id": "CA092",
+      "package": "CA",
+      "purpose": "Pilot rings for CA092",
+      "cumulative": true,
+      "members": [
+        "CA092_Pilot1",
+        "CA092_Pilot2",
+        "CA092_Pilot3"
       ]
     },
     {
@@ -235,6 +257,17 @@
       ]
     },
     {
+      "id": "CA106",
+      "package": "CA",
+      "purpose": "Pilot rings for CA106",
+      "cumulative": true,
+      "members": [
+        "CA106_Pilot1",
+        "CA106_Pilot2",
+        "CA106_Pilot3"
+      ]
+    },
+    {
       "id": "CA105",
       "package": "CA",
       "purpose": "Pilot rings for CA105",
@@ -243,6 +276,17 @@
         "CA105_Pilot1",
         "CA105_Pilot2",
         "CA105_Pilot3"
+      ]
+    },
+    {
+      "id": "CA107",
+      "package": "CA",
+      "purpose": "Pilot rings for CA107",
+      "cumulative": true,
+      "members": [
+        "CA107_Pilot1",
+        "CA107_Pilot2",
+        "CA107_Pilot3"
       ]
     },
     {
@@ -312,6 +356,17 @@
       ]
     },
     {
+      "id": "CA156",
+      "package": "CA",
+      "purpose": "Pilot rings for CA156",
+      "cumulative": true,
+      "members": [
+        "CA156_Pilot1",
+        "CA156_Pilot2",
+        "CA156_Pilot3"
+      ]
+    },
+    {
       "id": "CA155",
       "package": "CA",
       "purpose": "Pilot rings for CA155",
@@ -320,6 +375,39 @@
         "CA155_Pilot1",
         "CA155_Pilot2",
         "CA155_Pilot3"
+      ]
+    },
+    {
+      "id": "CA157",
+      "package": "CA",
+      "purpose": "Pilot rings for CA157",
+      "cumulative": true,
+      "members": [
+        "CA157_Pilot1",
+        "CA157_Pilot2",
+        "CA157_Pilot3"
+      ]
+    },
+    {
+      "id": "CA215",
+      "package": "CA",
+      "purpose": "Pilot rings for CA215",
+      "cumulative": true,
+      "members": [
+        "CA215_Pilot1",
+        "CA215_Pilot2",
+        "CA215_Pilot3"
+      ]
+    },
+    {
+      "id": "CA214",
+      "package": "CA",
+      "purpose": "Pilot rings for CA214",
+      "cumulative": true,
+      "members": [
+        "CA214_Pilot1",
+        "CA214_Pilot2",
+        "CA214_Pilot3"
       ]
     },
     {
@@ -477,6 +565,28 @@
       ]
     },
     {
+      "id": "CA264",
+      "package": "CA",
+      "purpose": "Pilot rings for CA264",
+      "cumulative": true,
+      "members": [
+        "CA264_Pilot1",
+        "CA264_Pilot2",
+        "CA264_Pilot3"
+      ]
+    },
+    {
+      "id": "CA263",
+      "package": "CA",
+      "purpose": "Pilot rings for CA263",
+      "cumulative": true,
+      "members": [
+        "CA263_Pilot1",
+        "CA263_Pilot2",
+        "CA263_Pilot3"
+      ]
+    },
+    {
       "id": "CA250",
       "package": "CA",
       "purpose": "Pilot rings for CA250",
@@ -631,6 +741,28 @@
       ]
     },
     {
+      "id": "CA306",
+      "package": "CA",
+      "purpose": "Pilot rings for CA306",
+      "cumulative": true,
+      "members": [
+        "CA306_Pilot1",
+        "CA306_Pilot2",
+        "CA306_Pilot3"
+      ]
+    },
+    {
+      "id": "CA305",
+      "package": "CA",
+      "purpose": "Pilot rings for CA305",
+      "cumulative": true,
+      "members": [
+        "CA305_Pilot1",
+        "CA305_Pilot2",
+        "CA305_Pilot3"
+      ]
+    },
+    {
       "id": "CA300",
       "package": "CA",
       "purpose": "Pilot rings for CA300",
@@ -694,6 +826,28 @@
         "CA304_Pilot1",
         "CA304_Pilot2",
         "CA304_Pilot3"
+      ]
+    },
+    {
+      "id": "CA356",
+      "package": "CA",
+      "purpose": "Pilot rings for CA356",
+      "cumulative": true,
+      "members": [
+        "CA356_Pilot1",
+        "CA356_Pilot2",
+        "CA356_Pilot3"
+      ]
+    },
+    {
+      "id": "CA355",
+      "package": "CA",
+      "purpose": "Pilot rings for CA355",
+      "cumulative": true,
+      "members": [
+        "CA355_Pilot1",
+        "CA355_Pilot2",
+        "CA355_Pilot3"
       ]
     },
     {
@@ -906,6 +1060,17 @@
       ]
     },
     {
+      "id": "CA511",
+      "package": "CA",
+      "purpose": "Pilot rings for CA511",
+      "cumulative": true,
+      "members": [
+        "CA511_Pilot1",
+        "CA511_Pilot2",
+        "CA511_Pilot3"
+      ]
+    },
+    {
       "id": "CA506",
       "package": "CA",
       "purpose": "Pilot rings for CA506",
@@ -914,6 +1079,17 @@
         "CA506_Pilot1",
         "CA506_Pilot2",
         "CA506_Pilot3"
+      ]
+    },
+    {
+      "id": "CA512",
+      "package": "CA",
+      "purpose": "Pilot rings for CA512",
+      "cumulative": true,
+      "members": [
+        "CA512_Pilot1",
+        "CA512_Pilot2",
+        "CA512_Pilot3"
       ]
     },
     {
@@ -1016,6 +1192,17 @@
       ]
     },
     {
+      "id": "CA538",
+      "package": "CA",
+      "purpose": "Pilot rings for CA538",
+      "cumulative": true,
+      "members": [
+        "CA538_Pilot1",
+        "CA538_Pilot2",
+        "CA538_Pilot3"
+      ]
+    },
+    {
       "id": "CA545",
       "package": "CA",
       "purpose": "Pilot rings for CA545",
@@ -1024,6 +1211,17 @@
         "CA545_Pilot1",
         "CA545_Pilot2",
         "CA545_Pilot3"
+      ]
+    },
+    {
+      "id": "CA539",
+      "package": "CA",
+      "purpose": "Pilot rings for CA539",
+      "cumulative": true,
+      "members": [
+        "CA539_Pilot1",
+        "CA539_Pilot2",
+        "CA539_Pilot3"
       ]
     },
     {
@@ -1148,6 +1346,17 @@
       ]
     },
     {
+      "id": "CA559",
+      "package": "CA",
+      "purpose": "Pilot rings for CA559",
+      "cumulative": true,
+      "members": [
+        "CA559_Pilot1",
+        "CA559_Pilot2",
+        "CA559_Pilot3"
+      ]
+    },
+    {
       "id": "CA556",
       "package": "CA",
       "purpose": "Pilot rings for CA556",
@@ -1156,6 +1365,17 @@
         "CA556_Pilot1",
         "CA556_Pilot2",
         "CA556_Pilot3"
+      ]
+    },
+    {
+      "id": "CA560",
+      "package": "CA",
+      "purpose": "Pilot rings for CA560",
+      "cumulative": true,
+      "members": [
+        "CA560_Pilot1",
+        "CA560_Pilot2",
+        "CA560_Pilot3"
       ]
     },
     {
@@ -1236,6 +1456,17 @@
       ]
     },
     {
+      "id": "CA607",
+      "package": "CA",
+      "purpose": "Pilot rings for CA607",
+      "cumulative": true,
+      "members": [
+        "CA607_Pilot1",
+        "CA607_Pilot2",
+        "CA607_Pilot3"
+      ]
+    },
+    {
       "id": "CA604",
       "package": "CA",
       "purpose": "Pilot rings for CA604",
@@ -1244,6 +1475,17 @@
         "CA604_Pilot1",
         "CA604_Pilot2",
         "CA604_Pilot3"
+      ]
+    },
+    {
+      "id": "CA608",
+      "package": "CA",
+      "purpose": "Pilot rings for CA608",
+      "cumulative": true,
+      "members": [
+        "CA608_Pilot1",
+        "CA608_Pilot2",
+        "CA608_Pilot3"
       ]
     },
     {
@@ -1346,6 +1588,17 @@
       ]
     },
     {
+      "id": "CA757",
+      "package": "CA",
+      "purpose": "Pilot rings for CA757",
+      "cumulative": true,
+      "members": [
+        "CA757_Pilot1",
+        "CA757_Pilot2",
+        "CA757_Pilot3"
+      ]
+    },
+    {
       "id": "CA756",
       "package": "CA",
       "purpose": "Pilot rings for CA756",
@@ -1354,6 +1607,39 @@
         "CA756_Pilot1",
         "CA756_Pilot2",
         "CA756_Pilot3"
+      ]
+    },
+    {
+      "id": "CA758",
+      "package": "CA",
+      "purpose": "Pilot rings for CA758",
+      "cumulative": true,
+      "members": [
+        "CA758_Pilot1",
+        "CA758_Pilot2",
+        "CA758_Pilot3"
+      ]
+    },
+    {
+      "id": "CA802",
+      "package": "CA",
+      "purpose": "Pilot rings for CA802",
+      "cumulative": true,
+      "members": [
+        "CA802_Pilot1",
+        "CA802_Pilot2",
+        "CA802_Pilot3"
+      ]
+    },
+    {
+      "id": "CA801",
+      "package": "CA",
+      "purpose": "Pilot rings for CA801",
+      "cumulative": true,
+      "members": [
+        "CA801_Pilot1",
+        "CA801_Pilot2",
+        "CA801_Pilot3"
       ]
     },
     {
@@ -1497,6 +1783,29 @@
       "source": "v1 Entra_Policy_Suite_locked.config"
     },
     {
+      "id": "Admins_External_PasskeyDeviceBound_All",
+      "package": "CA",
+      "purpose": "Target users for the external admins who must sign in with a device-bound passkey",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Persona": "Admins-External",
+        "Method": "PasskeyDeviceBound",
+        "Scope": "All"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"External_Admin_AD_Synced_PasskeyDeviceBound\",\"External_Admin_AD_Synced_FIDO\",\"External_Admin_Cloud_PasskeyDeviceBound\",\"External_Admin_Cloud_FIDO\"])",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "Admins_External_MFA_All",
       "package": "CA",
       "purpose": "Target Users for Entra-CA-Admins-External-Req-MFA",
@@ -1577,6 +1886,29 @@
       "source": "v1 Entra_Policy_Suite_locked.config"
     },
     {
+      "id": "Admins_Internal_PasskeyDeviceBound_All",
+      "package": "CA",
+      "purpose": "Target users for the internal admins who must sign in with a device-bound passkey",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Persona": "Admins-Internal",
+        "Method": "PasskeyDeviceBound",
+        "Scope": "All"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Internal_Admin_AD_Synced_PasskeyDeviceBound\",\"Internal_Admin_AD_Synced_FIDO\",\"Internal_Admin_Cloud_PasskeyDeviceBound\",\"Internal_Admin_Cloud_FIDO\"])",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "Admins_Internal_MFA_All",
       "package": "CA",
       "purpose": "Target Users for Entra-CA-Admins-Internal-Req-MFA",
@@ -1655,6 +1987,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "v1 Entra_Policy_Suite_locked.config"
+    },
+    {
+      "id": "AppSystem_Test_Users_PasskeyDeviceBound_All",
+      "package": "CA",
+      "purpose": "Target users for the app system test users who must sign in with a device-bound passkey",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Persona": "AppSystem-Test-Users",
+        "Method": "PasskeyDeviceBound",
+        "Scope": "All"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"AppSystem_Test_User_AD_Synced_PasskeyDeviceBound\",\"AppSystem_Test_User_AD_Synced_FIDO\",\"AppSystem_Test_User_Cloud_PasskeyDeviceBound\",\"AppSystem_Test_User_Cloud_FIDO\"])",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "AppSystem_Test_Users_MFA_All",
@@ -1791,6 +2146,29 @@
       "source": "v1 Entra_Policy_Suite_locked.config"
     },
     {
+      "id": "BreakGlassAccounts_Mobile_All",
+      "package": "CA",
+      "purpose": "Target users for the break-glass accounts who sign in with a passkey on a trusted admin's phone (CA091 / CA092)",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Persona": "BreakGlassAccounts",
+        "Method": "Mobile",
+        "Scope": "All"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Break_Glass_Account_AD_Synced_Mobile\",\"Break_Glass_Account_AD_Synced_MFA\",\"Break_Glass_Account_Cloud_Mobile\",\"Break_Glass_Account_Cloud_MFA\"])",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "BreakGlassAccounts_MFA_All",
       "package": "CA",
       "purpose": "Target Users for Entra-CA-BreakGlassAccounts-Req-MFA",
@@ -1924,6 +2302,29 @@
       "source": "v1 Entra_Policy_Suite_locked.config"
     },
     {
+      "id": "ServiceAccounts_PasskeyDeviceBound_All",
+      "package": "CA",
+      "purpose": "Target users for the service accounts who must sign in with a device-bound passkey",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Persona": "ServiceAccounts",
+        "Method": "PasskeyDeviceBound",
+        "Scope": "All"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Service_Account_AD_Synced_PasskeyDeviceBound\",\"Service_Account_AD_Synced_FIDO\",\"Service_Account_Cloud_PasskeyDeviceBound\",\"Service_Account_Cloud_FIDO\"])",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "ServiceAccounts_MFA_All",
       "package": "CA",
       "purpose": "Target Users for Entra-CA-ServiceAccounts-Req-MFA",
@@ -2029,6 +2430,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "v1 Entra_Policy_Suite_locked.config"
+    },
+    {
+      "id": "Shared_Device_Users_PasskeySynced_All",
+      "package": "CA",
+      "purpose": "Target users for the shared device users who must sign in with a passkey",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Persona": "Shared-Device-Users",
+        "Method": "PasskeySynced",
+        "Scope": "All"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Shared_Device_User_AD_Synced_PasskeySynced\",\"Shared_Device_User_AD_Synced_FIDO\",\"Shared_Device_User_AD_Synced_WHfB\",\"Shared_Device_User_Cloud_PasskeySynced\",\"Shared_Device_User_Cloud_FIDO\",\"Shared_Device_User_Cloud_WHfB\"])",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "Shared_Device_Users_MFA_All",
@@ -2165,6 +2589,29 @@
       "source": "v1 Entra_Policy_Suite_locked.config"
     },
     {
+      "id": "Shared_Mail_Users_PasskeySynced_All",
+      "package": "CA",
+      "purpose": "Target users for the shared mailbox users who must sign in with a passkey",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Persona": "Shared-Mail-Users",
+        "Method": "PasskeySynced",
+        "Scope": "All"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Shared_Mail_User_AD_Synced_PasskeySynced\",\"Shared_Mail_User_AD_Synced_FIDO\",\"Shared_Mail_User_AD_Synced_WHfB\",\"Shared_Mail_User_Cloud_PasskeySynced\",\"Shared_Mail_User_Cloud_FIDO\",\"Shared_Mail_User_Cloud_WHfB\"])",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "Shared_Mail_Users_MFA_All",
       "package": "CA",
       "purpose": "Target Users for Entra-CA-Shared-Mail-Users-Req-MFA",
@@ -2258,7 +2705,8 @@
       },
       "policyRef": null,
       "groupTypes": [
-        "Dynamic"
+        "Dynamic",
+        "Assigned"
       ],
       "names": {
         "Dynamic": "Entra-SSPR-Registration-Dynamic"
@@ -2268,6 +2716,72 @@
       "fixedRule": "(user.objectId -ne null) and (user.accountEnabled -eq true) and (user.displayName -ne \"On-Premises Directory Synchronization Service Account\") and ((user.extensionAttribute7 -in [\"Internal_User_AD_Synced_MFA\",\"Internal_User_Cloud_MFA\",\"External_User_AD_Synced_MFA\",\"External_User_Cloud_MFA\",\"NonManaged_User_AD_Synced_MFA\",\"NonManaged_User_Cloud_MFA\",\"Internal_Admin_AD_Synced_MFA\",\"Internal_Admin_Cloud_MFA\",\"External_Admin_AD_Synced_MFA\",\"External_Admin_Cloud_MFA\",\"AppSystem_Test_User_AD_Synced_MFA\",\"AppSystem_Test_User_Cloud_MFA\",\"Guest_MFA\",\"Teams_Room_AD_Synced_MFA\",\"Teams_Room_Cloud_MFA\",\"Shared_Device_User_AD_Synced_MFA\",\"Shared_Device_User_Cloud_MFA\",\"Shared_Mail_User_AD_Synced_MFA\",\"Shared_Mail_User_Cloud_MFA\",\"Service_Account_AD_Synced_MFA\",\"Service_Account_Cloud_MFA\",\"Break_Glass_Account_AD_Synced_MFA\",\"Break_Glass_Account_Cloud_MFA\"]) or (user.extensionAttribute7 -eq null)) or (user.userType -eq \"Guest\")",
       "basis": "attributes",
       "source": "v1 Entra_Policy_Suite_locked.config"
+    },
+    {
+      "id": "Registration_PasskeyDeviceBound_All",
+      "package": "CA",
+      "purpose": "Registration of a device-bound passkey (admins, app test users, break-glass accounts)",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Product": "Registration",
+        "Level": "PasskeyDeviceBound"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.objectId -ne null) and (user.accountEnabled -eq true) and (user.displayName -ne \"On-Premises Directory Synchronization Service Account\") and (user.extensionAttribute7 -in [\"Internal_Admin_AD_Synced_PasskeyDeviceBound\",\"Internal_Admin_AD_Synced_FIDO\",\"Internal_Admin_Cloud_PasskeyDeviceBound\",\"Internal_Admin_Cloud_FIDO\",\"External_Admin_AD_Synced_PasskeyDeviceBound\",\"External_Admin_AD_Synced_FIDO\",\"External_Admin_Cloud_PasskeyDeviceBound\",\"External_Admin_Cloud_FIDO\",\"AppSystem_Test_User_AD_Synced_PasskeyDeviceBound\",\"AppSystem_Test_User_AD_Synced_FIDO\",\"AppSystem_Test_User_Cloud_PasskeyDeviceBound\",\"AppSystem_Test_User_Cloud_FIDO\",\"Break_Glass_Account_AD_Synced_PasskeyDeviceBound\",\"Break_Glass_Account_AD_Synced_FIDO\",\"Break_Glass_Account_AD_Synced_Mobile\",\"Break_Glass_Account_Cloud_PasskeyDeviceBound\",\"Break_Glass_Account_Cloud_FIDO\",\"Break_Glass_Account_Cloud_Mobile\"])",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (registration per level, owner 2026-12-18)"
+    },
+    {
+      "id": "Registration_PasskeySynced_All",
+      "package": "CA",
+      "purpose": "Registration of a passkey, synced allowed (users, shared device and shared mailbox users)",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Product": "Registration",
+        "Level": "PasskeySynced"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.objectId -ne null) and (user.accountEnabled -eq true) and (user.displayName -ne \"On-Premises Directory Synchronization Service Account\") and (user.extensionAttribute7 -in [\"Internal_User_AD_Synced_PasskeySynced\",\"Internal_User_Cloud_PasskeySynced\",\"External_User_AD_Synced_PasskeySynced\",\"External_User_Cloud_PasskeySynced\",\"NonManaged_User_AD_Synced_PasskeySynced\",\"NonManaged_User_Cloud_PasskeySynced\",\"Shared_Device_User_AD_Synced_PasskeySynced\",\"Shared_Device_User_AD_Synced_FIDO\",\"Shared_Device_User_AD_Synced_WHfB\",\"Shared_Device_User_Cloud_PasskeySynced\",\"Shared_Device_User_Cloud_FIDO\",\"Shared_Device_User_Cloud_WHfB\",\"Shared_Mail_User_AD_Synced_PasskeySynced\",\"Shared_Mail_User_AD_Synced_FIDO\",\"Shared_Mail_User_AD_Synced_WHfB\",\"Shared_Mail_User_Cloud_PasskeySynced\",\"Shared_Mail_User_Cloud_FIDO\",\"Shared_Mail_User_Cloud_WHfB\"])",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (registration per level, owner 2026-12-18)"
+    },
+    {
+      "id": "Registration_MFA_All",
+      "package": "CA",
+      "purpose": "Registration of MFA (the transition, until a passkey)",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Product": "Registration",
+        "Level": "MFA"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.objectId -ne null) and (user.accountEnabled -eq true) and (user.displayName -ne \"On-Premises Directory Synchronization Service Account\") and ((user.extensionAttribute7 -in [\"Internal_User_AD_Synced_MFA\",\"Internal_User_Cloud_MFA\",\"External_User_AD_Synced_MFA\",\"External_User_Cloud_MFA\",\"NonManaged_User_AD_Synced_MFA\",\"NonManaged_User_Cloud_MFA\",\"Internal_Admin_AD_Synced_MFA\",\"Internal_Admin_Cloud_MFA\",\"External_Admin_AD_Synced_MFA\",\"External_Admin_Cloud_MFA\",\"AppSystem_Test_User_AD_Synced_MFA\",\"AppSystem_Test_User_Cloud_MFA\",\"Guest_MFA\",\"Teams_Room_AD_Synced_MFA\",\"Teams_Room_Cloud_MFA\",\"Shared_Device_User_AD_Synced_MFA\",\"Shared_Device_User_Cloud_MFA\",\"Shared_Mail_User_AD_Synced_MFA\",\"Shared_Mail_User_Cloud_MFA\",\"Service_Account_AD_Synced_MFA\",\"Service_Account_Cloud_MFA\",\"Break_Glass_Account_AD_Synced_MFA\",\"Break_Glass_Account_Cloud_MFA\"]) or (user.extensionAttribute7 -eq null)) or (user.userType -eq \"Guest\")",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (registration per level, owner 2026-12-18)"
     },
     {
       "id": "Teams_Rooms_All",
@@ -2321,6 +2835,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "v1 Entra_Policy_Suite_locked.config"
+    },
+    {
+      "id": "Teams_Rooms_PasskeySynced_All",
+      "package": "CA",
+      "purpose": "Target users for the Teams rooms who must sign in with a passkey",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Prod",
+      "dims": {
+        "Persona": "Teams-Rooms",
+        "Method": "PasskeySynced",
+        "Scope": "All"
+      },
+      "policyRef": null,
+      "groupTypes": [
+        "Dynamic",
+        "Assigned"
+      ],
+      "assignmentMode": "AutoReport",
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Teams_Room_AD_Synced_PasskeySynced\",\"Teams_Room_AD_Synced_FIDO\",\"Teams_Room_AD_Synced_WHfB\",\"Teams_Room_Cloud_PasskeySynced\",\"Teams_Room_Cloud_FIDO\",\"Teams_Room_Cloud_WHfB\"])",
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "Teams_Rooms_MFA_All",
@@ -4359,6 +4896,28 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA091_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA091-BreakGlassAccounts-RegisterSecurityInfo-AnyPlatform-TAP-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA091",
+        "Persona": "BreakGlassAccounts",
+        "PolicyName": "RegisterSecurityInfo-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Allow"
+      },
+      "policyRef": "CA091",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA098_Pilot",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA098-BreakGlassAccounts",
@@ -4389,6 +4948,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA091_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA091-BreakGlassAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA091",
+        "Persona": "BreakGlassAccounts"
+      },
+      "policyRef": "CA091",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\",\"Break_Glass_Account_Req_Mobile_Pilot2\",\"Break_Glass_Account_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\",\"Break_Glass_Account_Req_Mobile_Pilot2\",\"Break_Glass_Account_Req_MFA_Pilot2\",\"Break_Glass_Account_Req_Mobile_Pilot3\",\"Break_Glass_Account_Req_MFA_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA098_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA098-BreakGlassAccounts",
@@ -4413,6 +4999,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA091_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA091-BreakGlassAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA091",
+        "Persona": "BreakGlassAccounts"
+      },
+      "policyRef": "CA091",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA091",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA098_Pilot2",
@@ -4441,6 +5050,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA091_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA091-BreakGlassAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA091",
+        "Persona": "BreakGlassAccounts"
+      },
+      "policyRef": "CA091",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA091",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA098_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA098-BreakGlassAccounts",
@@ -4467,6 +5099,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA091_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA091-BreakGlassAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA091",
+        "Persona": "BreakGlassAccounts"
+      },
+      "policyRef": "CA091",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA091",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA099_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA099-BreakGlassAccounts-AllApps-AnyPlatform-FIDO-Enforce",
@@ -4490,6 +5145,28 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA092_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA092-BreakGlassAccounts-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA092",
+        "Persona": "BreakGlassAccounts",
+        "PolicyName": "AllApps-AnyPlatform-PasskeyDeviceBound-Enforce"
+      },
+      "policyRef": "CA092",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA099_Pilot",
@@ -4522,6 +5199,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA092_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA092-BreakGlassAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA092",
+        "Persona": "BreakGlassAccounts"
+      },
+      "policyRef": "CA092",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\",\"Break_Glass_Account_Req_Mobile_Pilot2\",\"Break_Glass_Account_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\",\"Break_Glass_Account_Req_Mobile_Pilot2\",\"Break_Glass_Account_Req_MFA_Pilot2\",\"Break_Glass_Account_Req_Mobile_Pilot3\",\"Break_Glass_Account_Req_MFA_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA099_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA099-BreakGlassAccounts",
@@ -4546,6 +5250,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA092_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA092-BreakGlassAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA092",
+        "Persona": "BreakGlassAccounts"
+      },
+      "policyRef": "CA092",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA092",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA099_Pilot2",
@@ -4574,6 +5301,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA092_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA092-BreakGlassAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA092",
+        "Persona": "BreakGlassAccounts"
+      },
+      "policyRef": "CA092",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA092",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA099_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA099-BreakGlassAccounts",
@@ -4598,6 +5348,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA092_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA092-BreakGlassAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA092",
+        "Persona": "BreakGlassAccounts"
+      },
+      "policyRef": "CA092",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA092",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA100_Excluded",
@@ -5232,6 +6005,28 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA106_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA106-Admins-Internal-RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA106",
+        "Persona": "Admins-Internal",
+        "PolicyName": "RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow"
+      },
+      "policyRef": "CA106",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA104_Pilot",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA104-Admins",
@@ -5262,6 +6057,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA106_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA106-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA106",
+        "Persona": "Admins-Internal"
+      },
+      "policyRef": "CA106",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot2\",\"Internal_Admin_Req_FIDO_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot2\",\"Internal_Admin_Req_FIDO_Pilot2\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot3\",\"Internal_Admin_Req_FIDO_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA104_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA104-Admins",
@@ -5286,6 +6108,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA106_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA106-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA106",
+        "Persona": "Admins-Internal"
+      },
+      "policyRef": "CA106",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA106",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA104_Pilot2",
@@ -5314,6 +6159,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA106_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA106-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA106",
+        "Persona": "Admins-Internal"
+      },
+      "policyRef": "CA106",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA106",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA104_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA104-Admins",
@@ -5340,6 +6208,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA106_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA106-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA106",
+        "Persona": "Admins-Internal"
+      },
+      "policyRef": "CA106",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA106",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA105_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA105-Admins-Internal-AllApps-AnyPlatform-FIDO-Enforce",
@@ -5363,6 +6254,28 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA107_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA107-Admins-Internal-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA107",
+        "Persona": "Admins-Internal",
+        "PolicyName": "AllApps-AnyPlatform-PasskeyDeviceBound-Enforce"
+      },
+      "policyRef": "CA107",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA105_Pilot",
@@ -5395,6 +6308,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA107_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA107-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA107",
+        "Persona": "Admins-Internal"
+      },
+      "policyRef": "CA107",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot2\",\"Internal_Admin_Req_FIDO_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot2\",\"Internal_Admin_Req_FIDO_Pilot2\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot3\",\"Internal_Admin_Req_FIDO_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA105_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA105-Admins",
@@ -5419,6 +6359,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA107_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA107-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA107",
+        "Persona": "Admins-Internal"
+      },
+      "policyRef": "CA107",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA107",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA105_Pilot2",
@@ -5447,6 +6410,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA107_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA107-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA107",
+        "Persona": "Admins-Internal"
+      },
+      "policyRef": "CA107",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA107",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA105_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA105-Admins",
@@ -5471,6 +6457,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA107_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA107-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA107",
+        "Persona": "Admins-Internal"
+      },
+      "policyRef": "CA107",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA107",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA150_Excluded",
@@ -6105,6 +7114,28 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA156_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA156-Admins-External-RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA156",
+        "Persona": "Admins-External",
+        "PolicyName": "RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow"
+      },
+      "policyRef": "CA156",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA154_Pilot",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA154-Admins",
@@ -6135,6 +7166,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA156_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA156-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA156",
+        "Persona": "Admins-External"
+      },
+      "policyRef": "CA156",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\",\"External_Admin_Req_PasskeyDeviceBound_Pilot2\",\"External_Admin_Req_FIDO_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\",\"External_Admin_Req_PasskeyDeviceBound_Pilot2\",\"External_Admin_Req_FIDO_Pilot2\",\"External_Admin_Req_PasskeyDeviceBound_Pilot3\",\"External_Admin_Req_FIDO_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA154_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA154-Admins",
@@ -6159,6 +7217,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA156_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA156-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA156",
+        "Persona": "Admins-External"
+      },
+      "policyRef": "CA156",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA156",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA154_Pilot2",
@@ -6187,6 +7268,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA156_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA156-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA156",
+        "Persona": "Admins-External"
+      },
+      "policyRef": "CA156",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA156",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA154_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA154-Admins",
@@ -6213,6 +7317,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA156_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA156-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA156",
+        "Persona": "Admins-External"
+      },
+      "policyRef": "CA156",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA156",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA155_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA155-Admins-External-AllApps-AnyPlatform-FIDO-Enforce",
@@ -6236,6 +7363,28 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA157_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA157-Admins-External-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA157",
+        "Persona": "Admins-External",
+        "PolicyName": "AllApps-AnyPlatform-PasskeyDeviceBound-Enforce"
+      },
+      "policyRef": "CA157",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA155_Pilot",
@@ -6268,6 +7417,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA157_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA157-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA157",
+        "Persona": "Admins-External"
+      },
+      "policyRef": "CA157",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\",\"External_Admin_Req_PasskeyDeviceBound_Pilot2\",\"External_Admin_Req_FIDO_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\",\"External_Admin_Req_PasskeyDeviceBound_Pilot2\",\"External_Admin_Req_FIDO_Pilot2\",\"External_Admin_Req_PasskeyDeviceBound_Pilot3\",\"External_Admin_Req_FIDO_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA155_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA155-Admins",
@@ -6292,6 +7468,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA157_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA157-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA157",
+        "Persona": "Admins-External"
+      },
+      "policyRef": "CA157",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA157",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA155_Pilot2",
@@ -6320,6 +7519,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA157_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA157-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA157",
+        "Persona": "Admins-External"
+      },
+      "policyRef": "CA157",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA157",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA155_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA155-Admins",
@@ -6346,6 +7568,79 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA157_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA157-Admins",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA157",
+        "Persona": "Admins-External"
+      },
+      "policyRef": "CA157",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA157",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
+      "id": "CA215_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA215-Users-Internal-AllApps-AnyPlatform-PasskeySynced-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA215",
+        "Persona": "Users-Internal",
+        "PolicyName": "AllApps-AnyPlatform-PasskeySynced-Enforce"
+      },
+      "policyRef": "CA215",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA215-Users-Internal-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA214_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA214-Users-Internal-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA214",
+        "Persona": "Users-Internal",
+        "PolicyName": "RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "policyRef": "CA214",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA214-Users-Internal-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA200_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA200-Users-Internal-AllApps-AnyPlatform-MFA-Enforce",
@@ -6366,6 +7661,66 @@
       },
       "assignmentMode": "Manual",
       "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA215_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA215-Users-Internal",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA215",
+        "Persona": "Users-Internal"
+      },
+      "policyRef": "CA215",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "names": {
+        "Dynamic": "Entra-CA-CA215-Users-Internal-Pilot-Dynamic"
+      },
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\",\"Internal_User_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\",\"Internal_User_Req_MFA_Pilot2\",\"Internal_User_Req_MFA_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA214_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA214-Users-Internal",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA214",
+        "Persona": "Users-Internal"
+      },
+      "policyRef": "CA214",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "names": {
+        "Dynamic": "Entra-CA-CA214-Users-Internal-Pilot-Dynamic"
+      },
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\",\"Internal_User_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\",\"Internal_User_Req_MFA_Pilot2\",\"Internal_User_Req_MFA_Pilot3\"])"
+      },
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
@@ -6401,6 +7756,58 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA215_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA215-Users-Internal",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA215",
+        "Persona": "Users-Internal"
+      },
+      "policyRef": "CA215",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA215-Users-Internal-Pilot1-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA215",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA214_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA214-Users-Internal",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA214",
+        "Persona": "Users-Internal"
+      },
+      "policyRef": "CA214",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA214-Users-Internal-Pilot1-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA214",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA200_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA200-Users-Internal",
@@ -6427,6 +7834,58 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA215_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA215-Users-Internal",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA215",
+        "Persona": "Users-Internal"
+      },
+      "policyRef": "CA215",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA215-Users-Internal-Pilot2-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA215",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA214_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA214-Users-Internal",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA214",
+        "Persona": "Users-Internal"
+      },
+      "policyRef": "CA214",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA214-Users-Internal-Pilot2-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA214",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA200_Pilot2",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA200-Users-Internal",
@@ -6447,6 +7906,58 @@
       "assignmentMode": "Manual",
       "ringSet": "CA200",
       "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA215_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA215-Users-Internal",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA215",
+        "Persona": "Users-Internal"
+      },
+      "policyRef": "CA215",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA215-Users-Internal-Pilot3-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA215",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA214_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA214-Users-Internal",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA214",
+        "Persona": "Users-Internal"
+      },
+      "policyRef": "CA214",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA214-Users-Internal-Pilot3-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA214",
+      "ring": 3,
       "designedRule": null,
       "fixedRule": null,
       "basis": "attributes",
@@ -8150,6 +9661,56 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA264_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA264-Users-Internal-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA264",
+        "Persona": "Users-Internal-Developers",
+        "PolicyName": "AllApps-AnyPlatform-PasskeySynced-Enforce"
+      },
+      "policyRef": "CA264",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA264-Users-Internal-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA263_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA263-Users-Internal-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA263",
+        "Persona": "Users-Internal-Developers",
+        "PolicyName": "RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "policyRef": "CA263",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA263-Users-Internal-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA250_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA250-Users-Internal-Developers-AllApps-AnyPlatform-MFA-Enforce",
@@ -8170,6 +9731,66 @@
       },
       "assignmentMode": "Manual",
       "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA264_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA264-Users-Internal-Developers",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA264",
+        "Persona": "Users-Internal-Developers"
+      },
+      "policyRef": "CA264",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "names": {
+        "Dynamic": "Entra-CA-CA264-Users-Internal-Developers-Pilot-Dynamic"
+      },
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\",\"Internal_Developer_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\",\"Internal_Developer_Req_MFA_Pilot2\",\"Internal_Developer_Req_MFA_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA263_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA263-Users-Internal-Developers",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA263",
+        "Persona": "Users-Internal-Developers"
+      },
+      "policyRef": "CA263",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "names": {
+        "Dynamic": "Entra-CA-CA263-Users-Internal-Developers-Pilot-Dynamic"
+      },
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\",\"Internal_Developer_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\",\"Internal_Developer_Req_MFA_Pilot2\",\"Internal_Developer_Req_MFA_Pilot3\"])"
+      },
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
@@ -8205,6 +9826,58 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA264_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA264-Users-Internal-Developers",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA264",
+        "Persona": "Users-Internal-Developers"
+      },
+      "policyRef": "CA264",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA264-Users-Internal-Developers-Pilot1-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA264",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA263_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA263-Users-Internal-Developers",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA263",
+        "Persona": "Users-Internal-Developers"
+      },
+      "policyRef": "CA263",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA263-Users-Internal-Developers-Pilot1-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA263",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA250_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA250-Users-Internal-Developers",
@@ -8231,6 +9904,58 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA264_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA264-Users-Internal-Developers",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA264",
+        "Persona": "Users-Internal-Developers"
+      },
+      "policyRef": "CA264",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA264-Users-Internal-Developers-Pilot2-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA264",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA263_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA263-Users-Internal-Developers",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA263",
+        "Persona": "Users-Internal-Developers"
+      },
+      "policyRef": "CA263",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA263-Users-Internal-Developers-Pilot2-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA263",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA250_Pilot2",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA250-Users-Internal-Developers",
@@ -8251,6 +9976,58 @@
       "assignmentMode": "Manual",
       "ringSet": "CA250",
       "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA264_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA264-Users-Internal-Developers",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA264",
+        "Persona": "Users-Internal-Developers"
+      },
+      "policyRef": "CA264",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA264-Users-Internal-Developers-Pilot3-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA264",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA263_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA263-Users-Internal-Developers",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA263",
+        "Persona": "Users-Internal-Developers"
+      },
+      "policyRef": "CA263",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA263-Users-Internal-Developers-Pilot3-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA263",
+      "ring": 3,
       "designedRule": null,
       "fixedRule": null,
       "basis": "attributes",
@@ -9954,6 +11731,56 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA306_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA306-Users-External-AllApps-AnyPlatform-PasskeySynced-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA306",
+        "Persona": "Users-External",
+        "PolicyName": "AllApps-AnyPlatform-PasskeySynced-Enforce"
+      },
+      "policyRef": "CA306",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA306-Users-External-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA305_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA305-Users-External-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA305",
+        "Persona": "Users-External",
+        "PolicyName": "RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "policyRef": "CA305",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA305-Users-External-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA300_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA300-Users-External-AllApps-AnyPlatform-MFA-Enforce",
@@ -9974,6 +11801,66 @@
       },
       "assignmentMode": "Manual",
       "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA306_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA306-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA306",
+        "Persona": "Users-External"
+      },
+      "policyRef": "CA306",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "names": {
+        "Dynamic": "Entra-CA-CA306-Users-External-Pilot-Dynamic"
+      },
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\",\"External_User_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\",\"External_User_Req_MFA_Pilot2\",\"External_User_Req_MFA_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA305_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA305-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA305",
+        "Persona": "Users-External"
+      },
+      "policyRef": "CA305",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "names": {
+        "Dynamic": "Entra-CA-CA305-Users-External-Pilot-Dynamic"
+      },
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\",\"External_User_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\",\"External_User_Req_MFA_Pilot2\",\"External_User_Req_MFA_Pilot3\"])"
+      },
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
@@ -10009,6 +11896,58 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA306_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA306-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA306",
+        "Persona": "Users-External"
+      },
+      "policyRef": "CA306",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA306-Users-External-Pilot1-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA306",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA305_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA305-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA305",
+        "Persona": "Users-External"
+      },
+      "policyRef": "CA305",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA305-Users-External-Pilot1-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA305",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA300_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA300-Users-External",
@@ -10035,6 +11974,58 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA306_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA306-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA306",
+        "Persona": "Users-External"
+      },
+      "policyRef": "CA306",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA306-Users-External-Pilot2-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA306",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA305_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA305-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA305",
+        "Persona": "Users-External"
+      },
+      "policyRef": "CA305",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA305-Users-External-Pilot2-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA305",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA300_Pilot2",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA300-Users-External",
@@ -10055,6 +12046,58 @@
       "assignmentMode": "Manual",
       "ringSet": "CA300",
       "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA306_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA306-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA306",
+        "Persona": "Users-External"
+      },
+      "policyRef": "CA306",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA306-Users-External-Pilot3-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA306",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA305_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA305-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA305",
+        "Persona": "Users-External"
+      },
+      "policyRef": "CA305",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA305-Users-External-Pilot3-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA305",
+      "ring": 3,
       "designedRule": null,
       "fixedRule": null,
       "basis": "attributes",
@@ -10694,6 +12737,56 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA356_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA356-Users-External-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA356",
+        "Persona": "Users-External-Developers",
+        "PolicyName": "AllApps-AnyPlatform-PasskeySynced-Enforce"
+      },
+      "policyRef": "CA356",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA356-Users-External-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA355_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA355-Users-External-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA355",
+        "Persona": "Users-External-Developers",
+        "PolicyName": "RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "policyRef": "CA355",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA355-Users-External-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA350_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA350-Users-External-Developers-AllApps-AnyPlatform-MFA-Enforce",
@@ -10714,6 +12807,66 @@
       },
       "assignmentMode": "Manual",
       "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA356_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA356-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA356",
+        "Persona": "Users-External-Developers"
+      },
+      "policyRef": "CA356",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "names": {
+        "Dynamic": "Entra-CA-CA356-Users-External-Developers-Pilot-Dynamic"
+      },
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\",\"External_Developer_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\",\"External_Developer_Req_MFA_Pilot2\",\"External_Developer_Req_MFA_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA355_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA355-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA355",
+        "Persona": "Users-External-Developers"
+      },
+      "policyRef": "CA355",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "names": {
+        "Dynamic": "Entra-CA-CA355-Users-External-Developers-Pilot-Dynamic"
+      },
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\",\"External_Developer_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\",\"External_Developer_Req_MFA_Pilot2\",\"External_Developer_Req_MFA_Pilot3\"])"
+      },
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
@@ -10749,6 +12902,58 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA356_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA356-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA356",
+        "Persona": "Users-External-Developers"
+      },
+      "policyRef": "CA356",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA356-Users-External-Developers-Pilot1-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA356",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA355_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA355-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA355",
+        "Persona": "Users-External-Developers"
+      },
+      "policyRef": "CA355",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA355-Users-External-Developers-Pilot1-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA355",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA350_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA350-Users-External",
@@ -10775,6 +12980,58 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA356_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA356-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA356",
+        "Persona": "Users-External-Developers"
+      },
+      "policyRef": "CA356",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA356-Users-External-Developers-Pilot2-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA356",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA355_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA355-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA355",
+        "Persona": "Users-External-Developers"
+      },
+      "policyRef": "CA355",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA355-Users-External-Developers-Pilot2-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA355",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA350_Pilot2",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA350-Users-External",
@@ -10795,6 +13052,58 @@
       "assignmentMode": "Manual",
       "ringSet": "CA350",
       "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA356_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA356-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA356",
+        "Persona": "Users-External-Developers"
+      },
+      "policyRef": "CA356",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA356-Users-External-Developers-Pilot3-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA356",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA355_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA355-Users-External",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA355",
+        "Persona": "Users-External-Developers"
+      },
+      "policyRef": "CA355",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA355-Users-External-Developers-Pilot3-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA355",
+      "ring": 3,
       "designedRule": null,
       "fixedRule": null,
       "basis": "attributes",
@@ -12939,6 +15248,28 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA511_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA511-Shared-Device-Users-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA511",
+        "Persona": "Shared-Device-Users",
+        "PolicyName": "RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "policyRef": "CA511",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA505_Pilot",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA505-Shared-Device-Users",
@@ -12969,6 +15300,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA511_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA511-Shared-Device-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA511",
+        "Persona": "Shared-Device-Users"
+      },
+      "policyRef": "CA511",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\",\"Shared_Device_User_Req_PasskeySynced_Pilot2\",\"Shared_Device_User_Req_FIDO_Pilot2\",\"Shared_Device_User_Req_WHfB_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\",\"Shared_Device_User_Req_PasskeySynced_Pilot2\",\"Shared_Device_User_Req_FIDO_Pilot2\",\"Shared_Device_User_Req_WHfB_Pilot2\",\"Shared_Device_User_Req_PasskeySynced_Pilot3\",\"Shared_Device_User_Req_FIDO_Pilot3\",\"Shared_Device_User_Req_WHfB_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA505_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA505-Shared-Device-Users",
@@ -12993,6 +15351,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA511_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA511-Shared-Device-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA511",
+        "Persona": "Shared-Device-Users"
+      },
+      "policyRef": "CA511",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA511",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA505_Pilot2",
@@ -13021,6 +15402,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA511_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA511-Shared-Device-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA511",
+        "Persona": "Shared-Device-Users"
+      },
+      "policyRef": "CA511",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA511",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA505_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA505-Shared-Device-Users",
@@ -13047,6 +15451,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA511_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA511-Shared-Device-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA511",
+        "Persona": "Shared-Device-Users"
+      },
+      "policyRef": "CA511",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA511",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA506_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA506-Shared-Device-Users-AllApps-TrustedLocations-FIDO-Enforce",
@@ -13070,6 +15497,28 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA512_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA512-Shared-Device-Users-AllApps-TrustedLocations-PasskeySynced-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA512",
+        "Persona": "Shared-Device-Users",
+        "PolicyName": "AllApps-TrustedLocations-PasskeySynced-Enforce"
+      },
+      "policyRef": "CA512",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA506_Pilot",
@@ -13102,6 +15551,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA512_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA512-Shared-Device-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA512",
+        "Persona": "Shared-Device-Users"
+      },
+      "policyRef": "CA512",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\",\"Shared_Device_User_Req_PasskeySynced_Pilot2\",\"Shared_Device_User_Req_FIDO_Pilot2\",\"Shared_Device_User_Req_WHfB_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\",\"Shared_Device_User_Req_PasskeySynced_Pilot2\",\"Shared_Device_User_Req_FIDO_Pilot2\",\"Shared_Device_User_Req_WHfB_Pilot2\",\"Shared_Device_User_Req_PasskeySynced_Pilot3\",\"Shared_Device_User_Req_FIDO_Pilot3\",\"Shared_Device_User_Req_WHfB_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA506_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA506-Shared-Device-Users",
@@ -13126,6 +15602,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA512_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA512-Shared-Device-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA512",
+        "Persona": "Shared-Device-Users"
+      },
+      "policyRef": "CA512",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA512",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA506_Pilot2",
@@ -13154,6 +15653,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA512_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA512-Shared-Device-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA512",
+        "Persona": "Shared-Device-Users"
+      },
+      "policyRef": "CA512",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA512",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA506_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA506-Shared-Device-Users",
@@ -13178,6 +15700,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA512_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA512-Shared-Device-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA512",
+        "Persona": "Shared-Device-Users"
+      },
+      "policyRef": "CA512",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA512",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA507_Excluded",
@@ -14211,6 +16756,28 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA538_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA538-Teams-Rooms-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA538",
+        "Persona": "Teams-Rooms",
+        "PolicyName": "RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "policyRef": "CA538",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA544_Pilot",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA544-Teams-Rooms",
@@ -14241,6 +16808,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA538_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA538-Teams-Rooms",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA538",
+        "Persona": "Teams-Rooms"
+      },
+      "policyRef": "CA538",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\",\"Teams_Room_Req_PasskeySynced_Pilot2\",\"Teams_Room_Req_FIDO_Pilot2\",\"Teams_Room_Req_WHfB_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\",\"Teams_Room_Req_PasskeySynced_Pilot2\",\"Teams_Room_Req_FIDO_Pilot2\",\"Teams_Room_Req_WHfB_Pilot2\",\"Teams_Room_Req_PasskeySynced_Pilot3\",\"Teams_Room_Req_FIDO_Pilot3\",\"Teams_Room_Req_WHfB_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA544_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA544-Teams-Rooms",
@@ -14265,6 +16859,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA538_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA538-Teams-Rooms",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA538",
+        "Persona": "Teams-Rooms"
+      },
+      "policyRef": "CA538",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA538",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA544_Pilot2",
@@ -14293,6 +16910,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA538_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA538-Teams-Rooms",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA538",
+        "Persona": "Teams-Rooms"
+      },
+      "policyRef": "CA538",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA538",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA544_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA544-Teams-Rooms",
@@ -14319,6 +16959,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA538_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA538-Teams-Rooms",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA538",
+        "Persona": "Teams-Rooms"
+      },
+      "policyRef": "CA538",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA538",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA545_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA545-Teams-Rooms-AllApps-TrustedLocations-FIDO-Enforce",
@@ -14342,6 +17005,28 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA539_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA539-Teams-Rooms-AllApps-TrustedLocations-PasskeySynced-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA539",
+        "Persona": "Teams-Rooms",
+        "PolicyName": "AllApps-TrustedLocations-PasskeySynced-Enforce"
+      },
+      "policyRef": "CA539",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA545_Pilot",
@@ -14374,6 +17059,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA539_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA539-Teams-Rooms",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA539",
+        "Persona": "Teams-Rooms"
+      },
+      "policyRef": "CA539",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\",\"Teams_Room_Req_PasskeySynced_Pilot2\",\"Teams_Room_Req_FIDO_Pilot2\",\"Teams_Room_Req_WHfB_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\",\"Teams_Room_Req_PasskeySynced_Pilot2\",\"Teams_Room_Req_FIDO_Pilot2\",\"Teams_Room_Req_WHfB_Pilot2\",\"Teams_Room_Req_PasskeySynced_Pilot3\",\"Teams_Room_Req_FIDO_Pilot3\",\"Teams_Room_Req_WHfB_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA545_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA545-Teams-Rooms",
@@ -14398,6 +17110,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA539_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA539-Teams-Rooms",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA539",
+        "Persona": "Teams-Rooms"
+      },
+      "policyRef": "CA539",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA539",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA545_Pilot2",
@@ -14426,6 +17161,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA539_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA539-Teams-Rooms",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA539",
+        "Persona": "Teams-Rooms"
+      },
+      "policyRef": "CA539",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA539",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA545_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA545-Teams-Rooms",
@@ -14450,6 +17208,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA539_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA539-Teams-Rooms",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA539",
+        "Persona": "Teams-Rooms"
+      },
+      "policyRef": "CA539",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA539",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA546_Excluded",
@@ -15749,6 +18530,28 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA559_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA559-Shared-Mail-Users-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA559",
+        "Persona": "Shared-Mail-Users",
+        "PolicyName": "RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "policyRef": "CA559",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA555_Pilot",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA555-Shared-Mail-Users",
@@ -15779,6 +18582,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA559_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA559-Shared-Mail-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA559",
+        "Persona": "Shared-Mail-Users"
+      },
+      "policyRef": "CA559",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\",\"Shared_Mail_User_Req_PasskeySynced_Pilot2\",\"Shared_Mail_User_Req_FIDO_Pilot2\",\"Shared_Mail_User_Req_WHfB_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\",\"Shared_Mail_User_Req_PasskeySynced_Pilot2\",\"Shared_Mail_User_Req_FIDO_Pilot2\",\"Shared_Mail_User_Req_WHfB_Pilot2\",\"Shared_Mail_User_Req_PasskeySynced_Pilot3\",\"Shared_Mail_User_Req_FIDO_Pilot3\",\"Shared_Mail_User_Req_WHfB_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA555_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA555-Shared-Mail-Users",
@@ -15803,6 +18633,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA559_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA559-Shared-Mail-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA559",
+        "Persona": "Shared-Mail-Users"
+      },
+      "policyRef": "CA559",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA559",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA555_Pilot2",
@@ -15831,6 +18684,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA559_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA559-Shared-Mail-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA559",
+        "Persona": "Shared-Mail-Users"
+      },
+      "policyRef": "CA559",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA559",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA555_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA555-Shared-Mail-Users",
@@ -15857,6 +18733,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA559_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA559-Shared-Mail-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA559",
+        "Persona": "Shared-Mail-Users"
+      },
+      "policyRef": "CA559",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA559",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA556_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA556-Shared-Mail-Users-AllApps-TrustedLocations-FIDO-Enforce",
@@ -15880,6 +18779,28 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA560_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA560-Shared-Mail-Users-AllApps-TrustedLocations-PasskeySynced-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA560",
+        "Persona": "Shared-Mail-Users",
+        "PolicyName": "AllApps-TrustedLocations-PasskeySynced-Enforce"
+      },
+      "policyRef": "CA560",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA556_Pilot",
@@ -15912,6 +18833,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA560_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA560-Shared-Mail-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA560",
+        "Persona": "Shared-Mail-Users"
+      },
+      "policyRef": "CA560",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\",\"Shared_Mail_User_Req_PasskeySynced_Pilot2\",\"Shared_Mail_User_Req_FIDO_Pilot2\",\"Shared_Mail_User_Req_WHfB_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\",\"Shared_Mail_User_Req_PasskeySynced_Pilot2\",\"Shared_Mail_User_Req_FIDO_Pilot2\",\"Shared_Mail_User_Req_WHfB_Pilot2\",\"Shared_Mail_User_Req_PasskeySynced_Pilot3\",\"Shared_Mail_User_Req_FIDO_Pilot3\",\"Shared_Mail_User_Req_WHfB_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA556_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA556-Shared-Mail-Users",
@@ -15936,6 +18884,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA560_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA560-Shared-Mail-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA560",
+        "Persona": "Shared-Mail-Users"
+      },
+      "policyRef": "CA560",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA560",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA556_Pilot2",
@@ -15964,6 +18935,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA560_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA560-Shared-Mail-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA560",
+        "Persona": "Shared-Mail-Users"
+      },
+      "policyRef": "CA560",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA560",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA556_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA556-Shared-Mail-Users",
@@ -15988,6 +18982,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA560_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA560-Shared-Mail-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA560",
+        "Persona": "Shared-Mail-Users"
+      },
+      "policyRef": "CA560",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA560",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA557_Excluded",
@@ -16755,6 +19772,28 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA607_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA607-ServiceAccounts-RegisterSecurityInfo-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA607",
+        "Persona": "ServiceAccounts",
+        "PolicyName": "RegisterSecurityInfo-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Allow"
+      },
+      "policyRef": "CA607",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA603_Pilot",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA603-ServiceAccounts",
@@ -16785,6 +19824,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA607_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA607-ServiceAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA607",
+        "Persona": "ServiceAccounts"
+      },
+      "policyRef": "CA607",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\",\"Service_Account_Req_PasskeyDeviceBound_Pilot2\",\"Service_Account_Req_FIDO_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\",\"Service_Account_Req_PasskeyDeviceBound_Pilot2\",\"Service_Account_Req_FIDO_Pilot2\",\"Service_Account_Req_PasskeyDeviceBound_Pilot3\",\"Service_Account_Req_FIDO_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA603_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA603-ServiceAccounts",
@@ -16809,6 +19875,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA607_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA607-ServiceAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA607",
+        "Persona": "ServiceAccounts"
+      },
+      "policyRef": "CA607",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA607",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA603_Pilot2",
@@ -16837,6 +19926,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA607_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA607-ServiceAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA607",
+        "Persona": "ServiceAccounts"
+      },
+      "policyRef": "CA607",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA607",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA603_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA603-ServiceAccounts",
@@ -16863,6 +19975,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA607_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA607-ServiceAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA607",
+        "Persona": "ServiceAccounts"
+      },
+      "policyRef": "CA607",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA607",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA604_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA604-ServiceAccounts-AllApps-AnyPlatform-TrustedLocations-FIDO-Enforce",
@@ -16886,6 +20021,28 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA608_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA608-ServiceAccounts-AllApps-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA608",
+        "Persona": "ServiceAccounts",
+        "PolicyName": "AllApps-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Enforce"
+      },
+      "policyRef": "CA608",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA604_Pilot",
@@ -16918,6 +20075,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA608_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA608-ServiceAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA608",
+        "Persona": "ServiceAccounts"
+      },
+      "policyRef": "CA608",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\",\"Service_Account_Req_PasskeyDeviceBound_Pilot2\",\"Service_Account_Req_FIDO_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\",\"Service_Account_Req_PasskeyDeviceBound_Pilot2\",\"Service_Account_Req_FIDO_Pilot2\",\"Service_Account_Req_PasskeyDeviceBound_Pilot3\",\"Service_Account_Req_FIDO_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA604_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA604-ServiceAccounts",
@@ -16942,6 +20126,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA608_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA608-ServiceAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA608",
+        "Persona": "ServiceAccounts"
+      },
+      "policyRef": "CA608",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA608",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA604_Pilot2",
@@ -16970,6 +20177,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA608_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA608-ServiceAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA608",
+        "Persona": "ServiceAccounts"
+      },
+      "policyRef": "CA608",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA608",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA604_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA604-ServiceAccounts",
@@ -16994,6 +20224,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA608_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA608-ServiceAccounts",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA608",
+        "Persona": "ServiceAccounts"
+      },
+      "policyRef": "CA608",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA608",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA605_Excluded",
@@ -18027,6 +21280,28 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA757_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA757-AppSystem-Test-Users-RegisterSecurityInfo-TrustedLocations-PasskeyDeviceBound-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA757",
+        "Persona": "AppSystem-Test-Users",
+        "PolicyName": "RegisterSecurityInfo-TrustedLocations-PasskeyDeviceBound-Allow"
+      },
+      "policyRef": "CA757",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA755_Pilot",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA755-AppSystem-Test-Users",
@@ -18057,6 +21332,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA757_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA757-AppSystem-Test-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA757",
+        "Persona": "AppSystem-Test-Users"
+      },
+      "policyRef": "CA757",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot2\",\"AppSystem_Test_User_Req_FIDO_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot2\",\"AppSystem_Test_User_Req_FIDO_Pilot2\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot3\",\"AppSystem_Test_User_Req_FIDO_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA755_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA755-AppSystem-Test-Users",
@@ -18081,6 +21383,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA757_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA757-AppSystem-Test-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA757",
+        "Persona": "AppSystem-Test-Users"
+      },
+      "policyRef": "CA757",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA757",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA755_Pilot2",
@@ -18109,6 +21434,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA757_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA757-AppSystem-Test-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA757",
+        "Persona": "AppSystem-Test-Users"
+      },
+      "policyRef": "CA757",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA757",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA755_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA755-AppSystem-Test-Users",
@@ -18135,6 +21483,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA757_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA757-AppSystem-Test-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA757",
+        "Persona": "AppSystem-Test-Users"
+      },
+      "policyRef": "CA757",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA757",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA756_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA756-AppSystem-Test-Users-AllApps-TrustedLocations-FIDO-Enforce",
@@ -18158,6 +21529,28 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA758_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA758-AppSystem-Test-Users-AllApps-TrustedLocations-PasskeyDeviceBound-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA758",
+        "Persona": "AppSystem-Test-Users",
+        "PolicyName": "AllApps-TrustedLocations-PasskeyDeviceBound-Enforce"
+      },
+      "policyRef": "CA758",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA756_Pilot",
@@ -18190,6 +21583,33 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA758_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA758-AppSystem-Test-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA758",
+        "Persona": "AppSystem-Test-Users"
+      },
+      "policyRef": "CA758",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot2\",\"AppSystem_Test_User_Req_FIDO_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot2\",\"AppSystem_Test_User_Req_FIDO_Pilot2\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot3\",\"AppSystem_Test_User_Req_FIDO_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA756_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA756-AppSystem-Test-Users",
@@ -18214,6 +21634,29 @@
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA758_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA758-AppSystem-Test-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA758",
+        "Persona": "AppSystem-Test-Users"
+      },
+      "policyRef": "CA758",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA758",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
     },
     {
       "id": "CA756_Pilot2",
@@ -18242,6 +21685,29 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA758_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA758-AppSystem-Test-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA758",
+        "Persona": "AppSystem-Test-Users"
+      },
+      "policyRef": "CA758",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA758",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
       "id": "CA756_Pilot3",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA756-AppSystem-Test-Users",
@@ -18268,6 +21734,79 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA758_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA758-AppSystem-Test-Users",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA758",
+        "Persona": "AppSystem-Test-Users"
+      },
+      "policyRef": "CA758",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "assignmentMode": "Manual",
+      "ringSet": "CA758",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "EPS 2.1.152 (passkey, owner 2026-12-18)"
+    },
+    {
+      "id": "CA802_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA802-Users-NonManaged-AllApps-AnyPlatform-PasskeySynced-Enforce",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA802",
+        "Persona": "Users-NonManaged",
+        "PolicyName": "AllApps-AnyPlatform-PasskeySynced-Enforce"
+      },
+      "policyRef": "CA802",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA802-Users-NonManaged-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA801_Excluded",
+      "package": "CA",
+      "purpose": "Excluded Users for Policy CA801-Users-NonManaged-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow",
+      "target": "User",
+      "role": "Exclude",
+      "lifecycle": "Prod",
+      "dims": {
+        "PolicyRef": "CA801",
+        "Persona": "Users-NonManaged",
+        "PolicyName": "RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "policyRef": "CA801",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA801-Users-NonManaged-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA800_Excluded",
       "package": "CA",
       "purpose": "Excluded Users for Policy CA800-Users-NonManaged-AllApps-AnyPlatform-MFA-Enforce",
@@ -18288,6 +21827,66 @@
       },
       "assignmentMode": "Manual",
       "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA802_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA802-Users-NonManaged",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA802",
+        "Persona": "Users-NonManaged"
+      },
+      "policyRef": "CA802",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "names": {
+        "Dynamic": "Entra-CA-CA802-Users-NonManaged-Pilot-Dynamic"
+      },
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\",\"NonManaged_User_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\",\"NonManaged_User_Req_MFA_Pilot2\",\"NonManaged_User_Req_MFA_Pilot3\"])"
+      },
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA801_Pilot",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA801-Users-NonManaged",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot",
+      "dims": {
+        "PolicyRef": "CA801",
+        "Persona": "Users-NonManaged"
+      },
+      "policyRef": "CA801",
+      "groupTypes": [
+        "Dynamic"
+      ],
+      "names": {
+        "Dynamic": "Entra-CA-CA801-Users-NonManaged-Pilot-Dynamic"
+      },
+      "assignmentMode": null,
+      "designedRule": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\"])",
+      "stageRules": {
+        "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\"])",
+        "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\"])",
+        "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\",\"NonManaged_User_Req_MFA_Pilot2\"])",
+        "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\",\"NonManaged_User_Req_MFA_Pilot2\",\"NonManaged_User_Req_MFA_Pilot3\"])"
+      },
       "fixedRule": null,
       "basis": "attributes",
       "source": "groups.json (v1 CAnnn.ps1)"
@@ -18323,6 +21922,58 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA802_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA802-Users-NonManaged",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA802",
+        "Persona": "Users-NonManaged"
+      },
+      "policyRef": "CA802",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA802-Users-NonManaged-Pilot1-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA802",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA801_Pilot1",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA801-Users-NonManaged",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot1",
+      "dims": {
+        "PolicyRef": "CA801",
+        "Persona": "Users-NonManaged"
+      },
+      "policyRef": "CA801",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA801-Users-NonManaged-Pilot1-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA801",
+      "ring": 1,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA800_Pilot1",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA800-Users-NonManaged",
@@ -18349,6 +22000,58 @@
       "source": "groups.json (v1 CAnnn.ps1)"
     },
     {
+      "id": "CA802_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA802-Users-NonManaged",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA802",
+        "Persona": "Users-NonManaged"
+      },
+      "policyRef": "CA802",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA802-Users-NonManaged-Pilot2-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA802",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA801_Pilot2",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA801-Users-NonManaged",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot2",
+      "dims": {
+        "PolicyRef": "CA801",
+        "Persona": "Users-NonManaged"
+      },
+      "policyRef": "CA801",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA801-Users-NonManaged-Pilot2-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA801",
+      "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
       "id": "CA800_Pilot2",
       "package": "CA",
       "purpose": "Pilot Users for Entra-CA-CA800-Users-NonManaged",
@@ -18369,6 +22072,58 @@
       "assignmentMode": "Manual",
       "ringSet": "CA800",
       "ring": 2,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA802_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA802-Users-NonManaged",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA802",
+        "Persona": "Users-NonManaged"
+      },
+      "policyRef": "CA802",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA802-Users-NonManaged-Pilot3-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA802",
+      "ring": 3,
+      "designedRule": null,
+      "fixedRule": null,
+      "basis": "attributes",
+      "source": "groups.json (v1 CAnnn.ps1)"
+    },
+    {
+      "id": "CA801_Pilot3",
+      "package": "CA",
+      "purpose": "Pilot Users for Entra-CA-CA801-Users-NonManaged",
+      "target": "User",
+      "role": "Include",
+      "lifecycle": "Pilot3",
+      "dims": {
+        "PolicyRef": "CA801",
+        "Persona": "Users-NonManaged"
+      },
+      "policyRef": "CA801",
+      "groupTypes": [
+        "Assigned"
+      ],
+      "names": {
+        "Assigned": "Entra-CA-CA801-Users-NonManaged-Pilot3-Assigned"
+      },
+      "assignmentMode": "Manual",
+      "ringSet": "CA801",
+      "ring": 3,
       "designedRule": null,
       "fixedRule": null,
       "basis": "attributes",

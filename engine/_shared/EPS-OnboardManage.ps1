@@ -37,7 +37,7 @@ function Get-EpsStrengthName {
     # the strength's name: the setting (v1's custom config, imported), else the name the template library ships
     param([Parameter(Mandatory)][string]$Key, [hashtable]$Settings = @{}, $Defaults, $Catalog)
     $def = $Defaults.authStrengths[$Key]
-    $n = "$($Settings[$def.setting])".Trim()
+    $n = if ($def -and "$($def.setting)") { "$($Settings[$def.setting])".Trim() } else { '' }   # 2.1.152 PASSKEY-1: the passkey strengths have no setting (yet) - the library's name
     if (-not $n) { $n = "$($Catalog.authStrengthDefaults[$Key])" }
     $n
 }
@@ -71,18 +71,21 @@ function Get-EpsOnboardPlan {
     if ($Action -notin $script:EpsOnboardActions) { return (& $no "'$Action' is not something Get started creates ($($script:EpsOnboardActions -join ', '))") }
     switch ($Action) {
         'strengths' {
-            $keys = if (@($Names | Where-Object { $_ }).Count) { @($Names) } else { @('FIDO', 'WHfB') }
+            $keys = if (@($Names | Where-Object { $_ }).Count) { @($Names) } else { @('FIDO', 'WHfB') }   # 2.1.152: the passkey strengths only by name - the deploy of a template that needs one asks for it
             foreach ($k in $keys) {
                 $def = $Defaults.authStrengths[$k]
-                if (-not $def) { $items.Add(@{ name = "$k"; do = 'refused'; detail = 'not one of the two strengths (FIDO, WHfB)' }); continue }
+                if (-not $def -or $def.builtIn) { $items.Add(@{ name = "$k"; do = 'refused'; detail = "not one of the strengths Entra Policy Suite creates ($((Get-EpsCustomStrengthKeys -Defaults $Defaults) -join ', '))" }); continue }
                 $nm = Get-EpsStrengthName -Key $k -Settings $Settings -Defaults $Defaults -Catalog $Catalog
                 $st = $State.Strengths[$k]
                 if ($null -eq $st -or $null -eq $st.Found) { $items.Add(@{ name = $nm; do = 'refused'; detail = 'not read yet - Check now first' }); continue }
                 if ($st.Found) { $items.Add(@{ name = $nm; do = 'skip'; detail = 'in the tenant - a strength is only created, never changed (change it in Entra if it differs)' }); continue }
                 $body = [ordered]@{ displayName = $nm; description = "$($def.description)"; allowedCombinations = @($def.allowedCombinations) }
                 $extra = $null
-                if ($def.fido2AllowedAAGUIDs) { $extra = [ordered]@{ '@odata.type' = '#microsoft.graph.fido2CombinationConfiguration'; appliesToCombinations = @('fido2'); allowedAAGUIDs = @($def.fido2AllowedAAGUIDs) } }
-                $items.Add(@{ name = $nm; do = 'create'; detail = "$(@($def.allowedCombinations) -join ' + ')$(if ($extra) { "; FIDO2 limited to $(@($def.fido2AllowedAAGUIDs).Count) recommended key models" })"; body = $body; extra = $extra; key = $k })
+                $ag = @($def.fido2AllowedAAGUIDs | Where-Object { $_ })
+                # 2.1.152 PASSKEY-1: the device-bound passkey strength takes the key models of setting CA.PasskeyDeviceBoundAaguids (empty = the shipped list)
+                if ($k -eq 'PasskeyDeviceBound') { $own = @("$($Settings['CA.PasskeyDeviceBoundAaguids'])" -split '[,;\s]+' | Where-Object { $_ -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' } | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique); if ($own.Count) { $ag = $own } }
+                if ($ag.Count) { $extra = [ordered]@{ '@odata.type' = '#microsoft.graph.fido2CombinationConfiguration'; appliesToCombinations = @('fido2'); allowedAAGUIDs = @($ag) } }
+                $items.Add(@{ name = $nm; do = 'create'; detail = "$(@($def.allowedCombinations) -join ' + ')$(if ($extra) { "; FIDO2 limited to $(@($ag).Count) key models" })"; body = $body; extra = $extra; key = $k })
             }
         }
         'deniedcountries' {
@@ -132,7 +135,7 @@ function Get-EpsOnboardPlan {
         }
         'breakglass' {
             $acc = @($State.Accounts)
-            if (-not $acc.Count) { return (& $no 'no break-glass account in Entra Policy Suite''s list - add them in Conditional Access > Set up > Break-glass accounts first') }
+            if (-not $acc.Count) { return (& $no 'no break-glass account in Entra Policy Suite''s list - add them in Get Started > Break-glass accounts first') }
             $want = @($Names | Where-Object { $_ } | ForEach-Object { "$_".Trim().ToLowerInvariant() })
             foreach ($a in $acc) {
                 $upn = "$($a.Upn)".Trim().ToLowerInvariant()
@@ -167,7 +170,10 @@ function Get-EpsOnboardPreviewState {
     $found = { param($k) switch ($st["$k".ToLowerInvariant()]) { 'missing' { $false } { $_ -in 'ok', 'check' } { $true } default { $null } } }
     $acc = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT UserPrincipalName, DisplayName FROM eps.BreakGlassAccount WHERE Directory = 'Entra' AND Enabled = 1 ORDER BY UserPrincipalName" | ForEach-Object {
         @{ Upn = "$($_.UserPrincipalName)"; DisplayName = $(if ($_.DisplayName -isnot [DBNull]) { "$($_.DisplayName)" }); Found = (& $found "breakglass|account:$("$($_.UserPrincipalName)")") } })
-    @{ Strengths = @{ FIDO = @{ Found = (& $found 'auth|strength:FIDO') }; WHfB = @{ Found = (& $found 'auth|strength:WHfB') } }
+    # 2.1.152 PASSKEY-1: the passkey strengths too - the check says 'info' while one is missing (only the passkey templates need it)
+    $sg = @{ FIDO = @{ Found = (& $found 'auth|strength:FIDO') }; WHfB = @{ Found = (& $found 'auth|strength:WHfB') } }
+    foreach ($k in 'PasskeyDeviceBound', 'PasskeyRegister', 'BreakGlassTap', 'BreakGlassPhone') { $v = $st["auth|strength:$k".ToLowerInvariant()]; $sg[$k] = @{ Found = $(if ($v -in 'missing', 'info') { $false } elseif ($v -in 'ok', 'check') { $true } else { $null }) } }
+    @{ Strengths = $sg
        Denied = @{ Found = (& $found 'locations|denied'); Countries = $null; Differs = ($st['locations|denied'] -eq 'check') }
        Locations = $null; Accounts = $acc }
 }

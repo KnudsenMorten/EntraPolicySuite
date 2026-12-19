@@ -4,7 +4,7 @@ Before you write rules, decide which tags you need. A **tag type** is one tag En
 
 ## The shipped tag types
 
-Dynamic groups and Conditional Access policies read their attributes.
+Entra dynamic groups and Conditional Access policies read their attributes.
 
 | Tag type | Applies to | Attribute | What it says |
 |---|---|---|---|

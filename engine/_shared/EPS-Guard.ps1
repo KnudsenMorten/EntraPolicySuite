@@ -57,8 +57,9 @@ function Test-EpsMassChangeGuard {
     $objects = [int]$Summary.Objects
     # a scoped run's percent limits come from the TENANT (the last full run), never from the scope's own size
     $base = if ($Scoped) { [math]::Max($objects, $TenantObjects) } else { $objects }
-    $limitChanges = [math]::Max([double]$s.MaxChanges, [math]::Ceiling($base * $s.MaxChangesPercent / 100))
-    $limitOverwrites = [math]::Max([double]$s.MaxOverwrites, [math]::Ceiling($base * $s.MaxOverwritesPercent / 100))
+    # (2.1.148 LIMITS-OFF-1: 100 percent = off, whatever the number)
+    $limitChanges = if ($s.MaxChangesPercent -ge 100) { [double][int]::MaxValue } else { [math]::Max([double]$s.MaxChanges, [math]::Ceiling($base * $s.MaxChangesPercent / 100)) }
+    $limitOverwrites = if ($s.MaxOverwritesPercent -ge 100) { [double][int]::MaxValue } else { [math]::Max([double]$s.MaxOverwrites, [math]::Ceiling($base * $s.MaxOverwritesPercent / 100)) }
     $prevChanges = if ($Previous) { [int]$Previous.Planned } else { 0 }
     $prevOverwrites = if ($Previous) { [int]$Previous.Overwrites } else { 0 }
     $changes = [int]$Summary.Changes; $overwrites = [int]$Summary.Overwrites
@@ -132,7 +133,7 @@ function Get-EpsTagMassChangeWarning {
 # GUARD-1 (framework GUARD-1.2-1.6): every trip -> a mail (opt-out Guard.Mail.Enabled), the audit (guard.event.trip; guard.trip before 2.1.145), the Guards
 # view, ActiveGuards on the heartbeat and the Kind 'guard' record (Uplink.Guard.Enabled, ON by default since 2.1.107 - owner
 # 2026-12-08); a SuperAdmin releases ONE held run's exact plan (the plan hash),
-# behind Guard.Release.Enabled - ON by default since 2.1.110 (decision 6dc8f69b, AUTO-DECIDE-1 "release a held run, yes").
+# a SuperAdmin's, always (decision 6dc8f69b, AUTO-DECIDE-1 "release a held run, yes"; 2.1.148: no setting of its own).
 # GUARD-STRICT v2 (§12.11b, rewritten 2026-12-09 on the owner's words "Kill these guards that block my business"): the engine
 # hash of the code that RUNS; for 24 h after a release whose engine hash changed, Strict only WARNS - every guard keeps the
 # CONFIGURED limit, and a change that reaches half of it (max(1, floor(configured x 0.5))) is an ANOMALY: one plain line (what
@@ -164,17 +165,16 @@ $script:EpsNeverReleasable = @(
 # is changed (framework "change rule"); shown on the Guards view and handed to Invardia
 # 2.1.119 BLOCKERS-VS-ANOMALIES v2 (framework 12.21's CLOSED hold list; owner GUARD-BUSINESS-1 2026-12-09) SUPERSEDES the 2.1.104
 # list ('Tagging mass change' and 'a large add, a first fill' as BLOCK + APPROVE; 'mass wipe holds the membership writes'): only a
-# mass removal from a group a policy uses, emptying such a group (and the tenant-wide mass removal - removals only), break-glass
+# run that would empty a group a policy uses (2.1.148: a large removal holds nothing any more), a mass tag overwrite, break-glass
 # and the last SuperAdmin hold; each holds only the dangerous part. Everything else warns.
 $script:EpsGuardClasses = @(
-    [ordered]@{ guard = 'Targeting: a mass removal from a group a policy uses (by default more than the larger of 50 and 10 % of its members in 24 hours), or emptying such a group'; class = 'BLOCK + APPROVE'; why = 'People fall out of a Conditional Access policy or an Intune assignment at once - damage that does not heal by itself. Only the removals wait; additions and every other write go on.' }
-    [ordered]@{ guard = 'Targeting: a mass removal across the tenant (by default more than 5 % of all users or devices in 24 hours)'; class = 'BLOCK + APPROVE'; why = 'Many people fall out of their groups at once. Only the removals wait until a SuperAdmin releases the stop; additions go on.' }
+    [ordered]@{ guard = 'Targeting: a run that would empty a group a policy uses'; class = 'BLOCK + APPROVE'; why = 'People fall out of a Conditional Access policy or an Intune assignment at once - damage that does not heal by itself. Only the removals wait; additions and every other write go on.' }
     # 2.1.119 review D M1: blocker (a) while Entra's dynamic groups follow the tags (EPS fills groups off, the default)
     [ordered]@{ guard = 'Mass tag overwrite (user / device tagging) while Entra fills the groups from tags (EPS fills groups is off, the default) - more tags changed or cleared than the overwrite limit (by default the larger of 100 and 1 % of the objects, over the last run)'; class = 'BLOCK + APPROVE'; why = 'Entra''s dynamic groups follow the tags, so people fall out of the groups Conditional Access and Intune use at once. Only the changed and cleared tags wait until a SuperAdmin lets the run through once; tags set where there was none are written.' }
     [ordered]@{ guard = 'Break-glass: a change to the break-glass group'; class = 'BLOCK + APPROVE'; why = 'A change there can lock every administrator out. It waits until a SuperAdmin lets it through.' }
     [ordered]@{ guard = 'The break-glass exclusion of a Conditional Access policy, removing the last SuperAdmin'; class = 'BLOCK (never released)'; why = 'A lock-out cannot be undone safely.' }
     [ordered]@{ guard = 'Mass tag overwrite (user / device tagging) while EPS fills the groups; and, either way, a run with many more tag changes than usual (for example many first-time tags)'; class = 'WARNING'; why = 'The run goes on and writes its tags; one line in Data quality and the daily Data quality alert mail. While EPS fills the groups, a group removal a tag change causes is held by the Targeting removal stops above; tags set where there was none take no one out of a group.' }
-    [ordered]@{ guard = 'Targeting: a large addition, a first fill, an addition to an exclude group'; class = 'WARNING'; why = 'Written, audited and can be undone; a line on the run page. A first fill waits only when Hold the first fill of a group for a review is switched on.' }
+    [ordered]@{ guard = 'Targeting: a large removal, a large addition, a first fill, an addition to an exclude group'; class = 'WARNING'; why = 'Written, audited and can be undone; a line on the run page. A first fill waits only when Hold the first fill of a group for a review is switched on.' }
     [ordered]@{ guard = 'A run''s key numbers off the median of its last 3 runs; strict mode after an engine release'; class = 'WARNING'; why = 'Anomaly detection: never blocks; one daily Data quality alert mail.' }
     [ordered]@{ guard = 'A person''s Apply or undo that changes more objects than the mass-change limit (500 by default)'; class = 'NOT A GUARD'; why = 'A right: it needs a SuperAdmin. Scheduled runs never wait for it.' }
     [ordered]@{ guard = 'Database, update, licence, mail, uplink failures'; class = 'NOT A GUARD'; why = 'Telemetry alerts and the Jobs page - never a hold.' })
@@ -196,7 +196,7 @@ function Get-EpsStrictGuardSettings {
     $eff = @{}; $rows = [System.Collections.Generic.List[object]]::new()
     foreach ($k in @($Defaults.Keys)) {
         $c = if ($null -ne $Configured[$k]) { [double]$Configured[$k] } else { [double]$Defaults[$k] }
-        $e = Get-EpsStrictLimit -Configured $c
+        $e = if ("$k" -like '*Percent' -and $c -ge 100) { $c } else { Get-EpsStrictLimit -Configured $c }   # 100 = off stays off
         $eff[$k] = $e; $rows.Add([ordered]@{ key = "$k"; configured = $c; effective = $e })
     }
     @{ Settings = $eff; Rows = @($rows); Text = (@($rows | ForEach-Object { "$($_.key) $($_.configured) -> $($_.effective)" }) -join ', ') }
@@ -383,10 +383,9 @@ function Get-EpsPlanHash {
 }
 
 function Test-EpsGuardReleaseRequest {
-    <# PURE. GUARD-1.6 on the ENGINE side: a release request is honoured only when the switch is on, it asks an Apply, the signer
+    <# PURE. GUARD-1.6 on the ENGINE side: a release request is honoured only when it asks an Apply, the signer
        is a SuperAdmin NOW and it names a run and a 64-hex plan hash. -> '' (ok) or the refusal text #>
-    param($Scope, [string]$Mode, [string]$Role, [bool]$Enabled)
-    if (-not $Enabled) { return 'releasing a guard from the Guards view is not switched on (Guard.Release.Enabled) - nothing runs' }
+    param($Scope, [string]$Mode, [string]$Role)
     $gr = if ($Scope -is [System.Collections.IDictionary]) { $Scope['GuardRelease'] } else { $Scope.GuardRelease }
     if (-not $gr) { return 'not a guard release' }
     if ($Mode -ne 'Apply') { return 'a guard release is an Apply run' }
@@ -452,7 +451,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Guar
     if ($step -and $step.Mail -and -not $recorded) { $lines.Add("guard trip ${gid}: NO mail - its mail limit could not be kept (fail closed); the Guards view shows the hold") }
     elseif ($step -and $step.Mail) {
         $on = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Guard.Mail.Enabled' -Default 'true')" -ne 'false' } catch { $true }   # 2.1.109: ON by default (owner decision 72c8f69b, 2026-12-08 "B) Both on"); was off since 2.1.104
-        if (-not $on) { $lines.Add("guard trip ${gid}: no mail (Guard.Mail.Enabled is off)") }
+        if (-not $on) { $lines.Add("guard trip ${gid}: no mail (guard mails are switched off)") }
         else {
             $m = Send-EpsGuardTripMail -ConnectionString $ConnectionString -Record $Record -Trips ([int]$step.Row.trips) -Repeat $step.Repeat -Strict $Strict
             $lines.Add("guard trip ${gid}: mail $(if ($m.Sent) { 'sent' } else { "not sent ($($m.Reason))" })")
@@ -515,7 +514,7 @@ function Get-EpsActiveGuards {
     $out = [System.Collections.Generic.List[object]]::new()
     try {
         foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query @"
-SELECT j.Job, x.RunId, x.Status, x.StartedAtUtc, x.HeldReason, CASE WHEN x.Scope IS NULL THEN 0 ELSE 1 END AS Scoped
+SELECT j.Job, x.RunId, x.Status, x.StartedAtUtc, x.HeldReason, CASE WHEN x.Scope IS NULL THEN 0 ELSE 1 END AS Scoped, x.Scope AS RunScope
 FROM (VALUES (N'UserTagging'), (N'DeviceTagging')) AS j(Job)
 CROSS APPLY (SELECT TOP (1) RunId, Status, StartedAtUtc, HeldReason, Scope FROM eps.Run WHERE Job = j.Job AND Mode = N'Apply' AND Status IN (N'Succeeded', N'PartlyFailed', N'Held') ORDER BY StartedAtUtc DESC) AS x
 WHERE x.Status = N'Held'
@@ -524,16 +523,15 @@ WHERE x.Status = N'Held'
             $tr = Get-EpsGuardTripRow -ConnectionString $ConnectionString -GuardId $gid
             $ph = if ($tr -and "$($tr.runId)" -eq "$($r.RunId)" -and "$($tr.planHash)" -match '^[0-9a-f]{64}$') { "$($tr.planHash)" } else { '' }
             $out.Add(@{ Id = $gid; Kind = 'tagging'; Job = "$($r.Job)"; Outcome = 'held'; Severity = 'warning'; SinceUtc = $r.StartedAtUtc; Text = "$($r.HeldReason)"; Count = 1
-                        RunId = "$($r.RunId)"; PlanHash = $ph; Scoped = [bool][int]$r.Scoped; Releasable = [bool]($ph -and -not [int]$r.Scoped) })
+                        RunId = "$($r.RunId)"; PlanHash = $ph; Scoped = [bool][int]$r.Scoped; Scope = $(if ($r.RunScope -is [string]) { "$($r.RunScope)" } else { '' }); Releasable = [bool]$ph })   # 2.1.148: a run on some people is let through as it was held - the same people, the same plan
         }
     } catch { if ($Strict) { throw } }
     try {
-        foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Kind, COUNT(*) AS N, MIN(RaisedAtUtc) AS SinceUtc, MAX(Reason) AS Reason FROM eps.TgtStop WHERE ReleasedAtUtc IS NULL AND Status = N'Open' GROUP BY Kind")) {
+        foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Kind, COUNT(*) AS N, MIN(RaisedAtUtc) AS SinceUtc, MAX(Reason) AS Reason FROM eps.TgtStop WHERE ReleasedAtUtc IS NULL AND Status = N'Open' AND (Kind = N'BreakGlass' OR (Scope = N'Group' AND Kind = N'group' AND Reason LIKE N'%leave it empty%')) GROUP BY Kind")) {
             $k = ("$($s.Kind)".ToLowerInvariant() -replace '[^a-z0-9-]', '')
             if (-not $k) { continue }
-            $wipe = $k -eq 'masswipe'
-            # 2.1.119 BLOCKERS-VS-ANOMALIES v2: a tenant stop holds the REMOVALS only (additions go on) - 'held', no longer 'halted'
-            $out.Add(@{ Id = "eps.targeting.$k"; Kind = 'targeting'; Job = 'TargetingMembership'; Outcome = 'held'; Severity = $(if ($wipe) { 'critical' } else { 'warning' })
+            # 2.1.148 LIMITS-GONE-1: only the two holds there are; one an earlier version left open is closed by the update and never shown
+            $out.Add(@{ Id = "eps.targeting.$k"; Kind = 'targeting'; Job = 'TargetingMembership'; Outcome = 'held'; Severity = 'warning'
                         SinceUtc = $s.SinceUtc; Text = "$($s.Reason)"; Count = [int]$s.N; RunId = ''; PlanHash = ''; Scoped = $false; Releasable = $false })
         }
     } catch { if ($Strict) { throw } }
@@ -790,7 +788,7 @@ SELECT Job, RunId, StartedAtUtc, Objects, Planned, Applied, Failed FROM (
     $gw = @(foreach ($r in @(try { Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ h = [int](0 - [math]::Abs($StrictHours)) } -Query @"
 SELECT TOP (50) RunId, Job, StartedAtUtc, GuardWarning FROM (
   SELECT RunId, Job, StartedAtUtc, CASE WHEN ISJSON(SummaryJson) = 1 THEN JSON_VALUE(SummaryJson, '$.GuardWarning') END AS GuardWarning
-  FROM eps.Run WHERE Job IN (N'UserTagging', N'DeviceTagging') AND Mode = N'Apply' AND StartedAtUtc > DATEADD(hour, @h, SYSUTCDATETIME())
+  FROM eps.Run WHERE Job IN (N'UserTagging', N'DeviceTagging', N'TargetingMembership') AND Mode = N'Apply' AND StartedAtUtc > DATEADD(hour, @h, SYSUTCDATETIME())
 ) x WHERE x.GuardWarning IS NOT NULL ORDER BY StartedAtUtc DESC
 "@ } catch { @() })) {
         if (-not $r -or -not "$($r.GuardWarning)".Trim()) { continue }
@@ -821,7 +819,7 @@ function Send-EpsDataQualityMail {
         $rows += @(foreach ($a in $sa) { [pscustomobject]@{ Job = "$($a.Job)"; Number = 'After a release (strict mode)'; Now = ''; Expected = ''; Change = ''; Why = "$($a.Line)"; 'What to do' = "Check $($a.Check)" } })
         $rows += @(foreach ($a in $gw) { [pscustomobject]@{ Job = "$($a.Job)"; Number = 'Mass change (the run went on)'; Now = ''; Expected = ''; Change = ''; Why = "$($a.Line)"; 'What to do' = "Check $($a.Check)" } })
         $cause = @(foreach ($j in @($rep.Causes.Keys)) { foreach ($c in @($rep.Causes[$j])) { "$j`: $($c.Entity) $($c.EntityKey) ($($c.Action)) by $($c.Actor) at $(([datetime]$c.AtUtc).ToString('yyyy-MM-dd HH:mm'))Z" } }) | Select-Object -First 5
-        $sum = "$(if (@($rep.Anomalies).Count) { "$(@($rep.Anomalies).Count) number(s) of the newest runs are outside the range of the last 3 runs. " })$(if ($sa.Count) { "$($sa.Count) run(s) reached half of a limit after a release that changed engine code (strict mode: extra warnings only, limits unchanged). " })$(if ($gw.Count) { "$($gw.Count) tagging run(s) changed much more than usual and went on. " })Nothing was held - this is a check, not a guard.$(if ($cause.Count) { ' Most significant changes before the run: ' + ($cause -join '; ') + '.' } elseif (@($rep.Anomalies).Count) { ' No setting or rule was changed between the runs.' })"
+        $sum = "$(if (@($rep.Anomalies).Count) { "$(@($rep.Anomalies).Count) number(s) of the newest runs are outside the range of the last 3 runs. " })$(if ($sa.Count) { "$($sa.Count) run(s) reached half of a limit after a release that changed engine code (strict mode: extra warnings only, limits unchanged). " })$(if ($gw.Count) { "$($gw.Count) run(s) changed much more than usual and went on. " })Nothing was held - this is a check, not a guard.$(if ($cause.Count) { ' Most significant changes before the run: ' + ($cause -join '; ') + '.' } elseif (@($rep.Anomalies).Count) { ' No setting or rule was changed between the runs.' })"
         $html = New-EpsMailBody -Summary $sum -Rows $rows -Columns 'Job', 'Number', 'Now', 'Expected', 'Change', 'Why', 'What to do' -WhatToDo 'Each row says why the number points to bad data and what to do. Open the Guards view to see the run and the changes named.' -ButtonText 'Open Guards' -ButtonPage 'guards' `
             -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId }
         $m = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What 'Data quality alert' -Severity 'Warning') -Html $html -PrefType 'runs' -Severity 'warning'   # 2.1.142 MAIL-2

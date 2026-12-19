@@ -11,6 +11,7 @@
       "separator": "_",
       "altSeparators": ["-"],
       "template": "{Prefix}_{Product}_{PolicyRef}_{Target}_{Dimensions...}_{Lifecycle}_{Role}_{GroupType}",
+      "policyRefAfter": "Persona",
       "allowedGroupTypes": ["Dynamic", "Assigned"],
       "baseClauses": {
         "User": [ { "attr": "user.accountEnabled", "op": "-eq", "value": true } ],
@@ -23,7 +24,8 @@
         { "id": "Product", "name": "Product", "slot": "Product", "appliesTo": "User", "position": 0, "shownInName": true, "defaultColumn": false,
           "values": [
             { "id": "CA", "display": "Conditional Access", "token": "CA", "default": true },
-            { "id": "SSPR", "display": "Self-service password reset and MFA registration", "token": "SSPR" } ] },
+            { "id": "SSPR", "display": "Self-service password reset and MFA registration", "token": "SSPR" },
+            { "id": "Registration", "display": "Sign-in method registration (one group per level, 2.1.152)", "token": "Registration" } ] },
         { "id": "PolicyRef", "name": "Policy", "slot": "PolicyRef", "appliesTo": "User", "position": 0, "shownInName": true, "defaultColumn": true, "optional": true,
           "pattern": "CA\\d{3}", "values": [] },
         { "id": "Target", "name": "Target", "slot": "Target", "appliesTo": "User", "position": 0, "shownInName": false, "defaultColumn": true,
@@ -58,7 +60,10 @@
             { "id": "Pwd", "display": "Password", "token": "Req_Pwd", "aliases": ["Req-Pwd"],"matchValues": ["Pwd"] },
             { "id": "MFA", "display": "MFA", "token": "Req_MFA", "aliases": ["Req-MFA"],"matchValues": ["MFA"] },
             { "id": "FIDO", "display": "FIDO2 / passkey", "token": "Req_FIDO", "aliases": ["Req-FIDO"],"matchValues": ["FIDO"] },
-            { "id": "WHfB", "display": "Windows Hello for Business", "token": "Req_WHfB", "aliases": ["Req-WHfB"],"matchValues": ["WHfB"] } ] },
+            { "id": "WHfB", "display": "Windows Hello for Business", "token": "Req_WHfB", "aliases": ["Req-WHfB"],"matchValues": ["WHfB"] },
+            { "id": "PasskeyDeviceBound", "display": "Passkey (device-bound only)", "token": "Req_PasskeyDeviceBound", "aliases": ["Req-PasskeyDeviceBound"], "matchValues": ["PasskeyDeviceBound", "FIDO"] },
+            { "id": "Mobile", "display": "Break-glass: phone passkey (quick access)", "token": "Req_Mobile", "aliases": ["Req-Mobile"], "matchValues": ["Mobile", "MFA"] },
+            { "id": "PasskeySynced", "display": "PasskeySynced", "token": "Req_PasskeySynced", "aliases": ["Req-PasskeySynced"], "matchValues": ["PasskeySynced", "FIDO", "WHfB"] } ] },
         { "id": "Source", "name": "Identity source", "slot": "Dimensions", "appliesTo": "User", "position": 4, "shownInName": false, "defaultColumn": false,
           "values": [
             { "id": "AD_Synced", "display": "Synced from AD", "token": "", "matchValues": ["AD_Synced"] },
@@ -67,6 +72,11 @@
           "values": [
             { "id": "All", "display": "All", "token": "All" },
             { "id": "Registration", "display": "Registration", "token": "Registration" } ] },
+        { "id": "Level", "name": "Registration level", "slot": "Dimensions", "appliesTo": "User", "position": 6, "shownInName": true, "defaultColumn": false, "requiresProduct": "Registration",
+          "values": [
+            { "id": "PasskeyDeviceBound", "display": "Passkey, device-bound only", "token": "PasskeyDeviceBound" },
+            { "id": "PasskeySynced", "display": "Passkey, synced allowed", "token": "PasskeySynced" },
+            { "id": "MFA", "display": "MFA (transition)", "token": "MFA" } ] },
         { "id": "Lifecycle", "name": "Lifecycle", "slot": "Lifecycle", "appliesTo": "User", "position": 0, "shownInName": true, "defaultColumn": true,
           "values": [
             { "id": "Pilot1", "display": "Pilot 1", "token": "Pilot1", "ring": 1, "matchValues": ["_pilot1"] },

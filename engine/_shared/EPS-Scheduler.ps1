@@ -55,7 +55,7 @@ function Get-EpsDefaultJobSchedule {
         # strength, and the tagging configuration, stored once a day (the newest 30 kept); reads the tenant only
         [pscustomobject]@{ Job = 'Backup';         Schedule = 'daily 00:30'; AcaJobName = 'caj-eps-backup';    Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
         # CA-EDIT-PICKERS (owner 2026-11-05: "consider a discovery process monthly to get available options per field via
-        # graph"): Graph v1.0's $metadata + the tenant's lists -> the Edit form's options (EPS-CaOptions.ps1); reads only
+        # graph"): Graph beta's $metadata + the tenant's lists -> the Edit form's options (EPS-CaOptions.ps1); reads only
         [pscustomobject]@{ Job = 'CaOptions';      Schedule = 'monthly 1 04:00'; AcaJobName = 'caj-eps-caoptions'; Implemented = $true; EnabledDefault = $true; TimeoutSeconds = 604800 }
         # 2.1.103 DEFAULTS-ON-1 (owner 2026-12-07 "eps have become useless, since everything is turned off my default
         # everywhere"): EnabledDefault = on unless a person switched it off - the tagging jobs (their modes stay Preview), the
@@ -838,7 +838,7 @@ function Get-EpsConvergeStartDecision {
     if (-not $Installed) { return @{ Start = $false; Say = $false; Reason = "$v was not installed by an update run - the daily update run converges" } }
     if ($AlreadyStarted) { return @{ Start = $false; Say = $false; Reason = "the converge run for $v was already started (once per version)" } }
     if ($UpdateRunning) { return @{ Start = $false; Say = $true; Reason = "the converge run for $v waits: an update run runs now (the next engine check decides again)" } }
-    if ($RollHeld) { return @{ Start = $false; Say = $true; Reason = "the converge run for $v waits: a held roll is retried first (ROLL-RETRY-1)" } }
+    if ($RollHeld) { return @{ Start = $false; Say = $true; Reason = "the converge run for $v waits: a held roll is retried first" } }
     @{ Start = $true; Say = $true; Reason = "$(Get-EpsConvergeReasonPrefix -Version $v) the first update run on the newly installed version installs nothing and converges the jobs, the support query state and the database setup definition" }
 }
 
@@ -1425,7 +1425,8 @@ function Invoke-EpsTick {
             if (-not $master) { return (Get-EpsSwitchedOffText -Key 'Platform.JobsEnabled') }   # 2.1.90 UX-C: plain words, no setting key
             if (-not $r.Enabled) { return 'the job is switched off' }
             # every feature is off until the customer switches it on - except a job whose default is on (the uplink, inert without its key)
-            if (-not $NoFeatureCheck -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$job.Enabled" -Default $(if ($enDef[$job]) { 'true' } else { 'false' }))" -ne 'true') { return (Get-EpsSwitchedOffText -Key "$job.Enabled") }
+            # (2.1.148: the switch job runs what a person asked for and confirmed - it has no switch of its own)
+            if (-not $NoFeatureCheck -and $job -ne 'TargetingSwitch' -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "$job.Enabled" -Default $(if ($enDef[$job]) { 'true' } else { 'false' }))" -ne 'true') { return (Get-EpsSwitchedOffText -Key "$job.Enabled") }
             if ($parallel[$job]) { return $null }   # several executions side by side: the guard is per monitor (below)
             $running = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = @j AND Status = 'Running'"
             $dispatched = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(RequestId) FROM eps.JobRequest WHERE Job = @j AND Status IN ('Dispatched', 'Running')"
@@ -1532,7 +1533,7 @@ COMMIT;
                 if (-not (Get-Command Get-EpsUpdateNowAlreadyDecision -ErrorAction SilentlyContinue) -or $ns -lt 1) { return ($ns -gt 0) }
                 $runsSince = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $sr.LastAt } -Query "SELECT TOP (5) Status, HeldReason FROM eps.Run WHERE Job = 'Update' AND StartedAtUtc >= @t ORDER BY StartedAtUtc DESC")
                 $updRun = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = 'Update' AND Status = 'Running' AND StartedAtUtc > DATEADD(HOUR, -6, SYSUTCDATETIME())") -gt 0
-                [bool](Get-EpsUpdateNowAlreadyDecision -Version $v -Starts $ns -LastStartUtc $sr.LastAt -Runs $runsSince -UpdateRunning $updRun -NowUtc $NowUtc).Already
+                [bool](Get-EpsUpdateNowAlreadyDecision -Version $v -Starts $ns -LastStartUtc $sr.LastAt -Runs $runsSince -UpdateRunning $updRun -NowUtc $NowUtc -LaneOff:([bool](-not $updatesOn -and $script:EpsSecurityLaneLive))).Already
             }
             # UPDATE-NOW-FORCE-1 (review rounds 1 H1 + 5 U1/U4/U5 + 6 V1): the ORDER'S STATE ROW is the arbiter. Open = the tick
             # saw / started it (the starts counted there); claimed = an update run took it (from then on the RUN reports, while it
@@ -1592,7 +1593,12 @@ COMMIT;
                     $iv = if (Test-Path -LiteralPath $vf) { (Get-Content -LiteralPath $vf -Raw).Trim() } else { '' }
                     # a Pro install's check sends its licence: the tick reads only its text (eps_schedule: SELECT(Id, LicenceText), 2.0.98)
                     $licRead = { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT LicenceText FROM eps.License WHERE Id = 1' }
-                    $un = Invoke-EpsUpdateExpediteCheck -ConnectionString $ConnectionString -InstalledVersion $iv -NowUtc $NowUtc -AlreadyStarted $already -GetLicence $licRead -AlreadyForced $alreadyForced -UpdateRunning $updRunning
+                    # 2.1.150 SEC-15MIN-1: a version an earlier check found is no security release is not read again (its release waits for the
+                    # nightly window; the check's own words in the tick's record, the last 2 days)
+                    $featSeen = { param($v) $p = '%' + ($v -replace '[\[\]%_]', '') + ' is not a security release: the nightly run takes it%'; [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ p = $p } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = 'Tick' AND StartedAtUtc > DATEADD(DAY, -2, SYSUTCDATETIME()) AND SummaryJson LIKE @p") -gt 0 }
+                    # 2.1.158 SECURITY-LANE-1: with 'Install new versions' off the judgement is another one, so its words are too
+                    if (-not $updatesOn -and $script:EpsSecurityLaneLive) { $featSeen = { param($v) $p = '%' + ($v -replace '[\[\]%_]', '') + ' is no signed security release: not installed while%'; [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ p = $p } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = 'Tick' AND StartedAtUtc > DATEADD(DAY, -2, SYSUTCDATETIME()) AND SummaryJson LIKE @p") -gt 0 } }
+                    $un = Invoke-EpsUpdateExpediteCheck -UpdatesOff:(-not $updatesOn) -ConnectionString $ConnectionString -InstalledVersion $iv -NowUtc $NowUtc -AlreadyStarted $already -GetLicence $licRead -AlreadyForced $alreadyForced -UpdateRunning $updRunning -FeatureSeen $featSeen
                 }
             } catch { $un = $null }
             # 2.1.135: every due check that read Invardia's update signal says so in Runs - one UpdateSignal decision with the HTTP
@@ -1603,13 +1609,18 @@ COMMIT;
             # (its message: EPS_UPDATE_MODE=Force + the version + raisedAt; it confirms the order with Invardia itself, claims
             # it on the state row, and only then cancels the running work and the queue), and nothing else starts in this check
             $fd = if ($un) { $un.Force } else { $null }
+            # 2.1.158 SECURITY-LANE-1 (framework UPDATE-NOW point 6 as clarified 2026-12-19): a release with the signed security lane passes the
+            # 'Install new versions' switch, and only that switch - all jobs off and the Update job off still stop it ($blocked)
+            $laneNow = [bool]($script:EpsSecurityLaneLive -and $un -and $un.SecurityLane -is [bool] -and $un.SecurityLane)
+            # (an urgent update passes it only when the signed release is at least the version it names: ForceLane)
+            $forceLane = [bool]($script:EpsSecurityLaneLive -and $un -and $un.ForceLane -is [bool] -and $un.ForceLane)
             # review round 3 E L7: nothing in this step may fail the tick
             try {
                 # round 6 V2 / V3: a FINAL goes out as an update run to Invardia (the same path the update job reports on) - the
                 # state row keeps its words and whether it went out: one that did not is sent again ONCE by a later check
                 $sendFinal = {
                     param($st)
-                    if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Enabled' -Default 'true')" -ne 'true') { [void](Set-EpsForceState -ConnectionString $ConnectionString -Old $st.Raw -New "force-final:$($st.Version)|$($st.RaisedAt)|$($st.FinalKind)|off|$($st.Text)" -Exists $true); return ' (the Invardia support link is switched off at this install (Uplink.Enabled) - nothing leaves, by the customer''s choice)' }
+                    if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Enabled' -Default 'true')" -ne 'true') { [void](Set-EpsForceState -ConnectionString $ConnectionString -Old $st.Raw -New "force-final:$($st.Version)|$($st.RaisedAt)|$($st.FinalKind)|off|$($st.Text)" -Exists $true); return ' (the Invardia support link is switched off at this install - nothing leaves, by the customer''s choice)' }
                     $sr = try { if ($ForceReport) { & $ForceReport @{ Version = $st.Version; RaisedAt = $st.RaisedAt; Kind = $st.FinalKind; Words = $st.Text; Installed = $RunningVersion } } else { Send-EpsForceFinalReport -ConnectionString $ConnectionString -Version $st.Version -RaisedAt $st.RaisedAt -Kind $st.FinalKind -Words $st.Text -InstalledVersion $RunningVersion } } catch { @{ Ok = $false; Reason = "$($_.Exception.Message)" } }
                     $next = if ($sr.Ok) { 'sent' } elseif ($st.Sent -eq 'pending') { 'retry' } else { 'lost' }
                     [void](Set-EpsForceState -ConnectionString $ConnectionString -Old $st.Raw -New "force-final:$($st.Version)|$($st.RaisedAt)|$($st.FinalKind)|$next|$($st.Text)" -Exists $true)
@@ -1661,12 +1672,15 @@ COMMIT;
                     $blockedLong = (-not $handled) -and $st0.Kind -eq 'open' -and $st0.FirstSeenUtc -and [datetime]$st0.FirstSeenUtc -lt $NowUtc.AddHours(-2) -and -not $fbox.Final
                     if ($blockedLong -and -not $fd.Done) {
                         # (2.1.82 AL2 L5: the words quote what really blocks it now - the guard's own reason when the order could start, else the signal's)
-                        $realBlock = if ($fd.Start) { "$(& $blocked 'Update')" } else { '' }
+                        $realBlock = if ($fd.Start) { "$(& $blocked 'Update' $forceLane)" } else { '' }
                         if (-not "$realBlock".Trim()) { $realBlock = "$($fd.Reason)" }
                         $fbox.GaveUp = $true; $fbox.Reason = "blocked since $((ConvertTo-EpsForceUtcText $st0.FirstSeenUtc)) by: $realBlock"
                     }
                     elseif (-not $handled -and $fd.Start) {
-                        $why = & $blocked 'Update'
+                        $why = & $blocked 'Update' $forceLane
+                        # 2.1.158: the signed release could not be read and only 'Install new versions' stands in the way: the order is not closed on
+                        # that - the next check judges it again (the 2 hours an order may wait still hold)
+                        $judgeLater = [bool]($script:EpsSecurityLaneLive -and $why -and -not $updatesOn -and $un.LaneUnread -is [bool] -and $un.LaneUnread -and -not (& $blocked 'Update' $true))
                         if ("$why" -match 'overlap guard') {
                             # round 6 V4: for the force only a RUN counts as running (never a request), and never one dated in the future
                             $runRows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ n = $NowUtc } -Query "SELECT TOP (5) RunId, StartedAtUtc FROM eps.Run WHERE Job = N'Update' AND Status = N'Running' AND EndedAtUtc IS NULL AND StartedAtUtc <= @n ORDER BY StartedAtUtc")
@@ -1682,7 +1696,8 @@ COMMIT;
                         # review rounds 2 R2 + 3 E L3 (Invardia, framework UPDATE-NOW point 6, "build A" 2026-11-30): a force NEVER overrides
                         # the customer's own updates-off switch, nor runs a job this install cannot run - one final; only a temporary
                         # block (a live update run) waits
-                        if ($why -and "$why" -match 'no schedule row|not in this release') { $fbox.GaveUp = $true; $fbox.Reason = "this install cannot run the update job ($why)" }
+                        if ($judgeLater) { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'Skipped'; Reason = "the signed release could not be read now - the urgent update to $($fd.Version) is judged again at the next check" }); $handled = $true }
+                        elseif ($why -and "$why" -match 'no schedule row|not in this release') { $fbox.GaveUp = $true; $fbox.Reason = "this install cannot run the update job ($why)" }
                         elseif ($why -and "$why" -notmatch 'overlap guard|update hold') { $fbox.GaveUp = $true; $fbox.Reason = "updates are switched off at this install ($why)" }
                         elseif ($why) { $decisions.Add(@{ Job = 'ForceUpdate'; Action = 'Skipped'; Reason = "$why (the urgent update to $($fd.Version) waits)" }); $handled = $true }
                         else {
@@ -1783,7 +1798,7 @@ COMMIT;
             $updOff = $r.Job -eq 'Update' -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Update.Enabled' -Default 'true')".Trim() -ne 'true'
             $why = & $blocked $r.Job $updOff
             if ($why) { $decisions.Add(@{ Job = $r.Job; Action = 'Skipped'; Reason = $why }); continue }
-            $decisions.Add((& $start $r.Job $(if ($updOff) { "$($due.Reason) - report only: updates are switched off (Update.Enabled)" } else { $due.Reason }) $false))
+            $decisions.Add((& $start $r.Job $(if ($updOff) { "$($due.Reason) - report only: updates are switched off" } else { $due.Reason }) $false))
         }
         # 2-opt-out. 2.1.125: the support link switched off -> its job starts ONCE for the last report (Telemetry enabled false);
         # only the feature check is skipped - the master switch, the job's own switch and the overlap guard still hold it
@@ -1912,7 +1927,7 @@ COMMIT;
             if ($un -and $un.Checked -and -not $forceStarted) {
                 if (-not $un.Start) { $decisions.Add(@{ Job = 'UpdateNow'; Action = 'NotDue'; Reason = "$($un.Reason)" }) }
                 else {
-                    $why = & $blocked 'Update'
+                    $why = & $blocked 'Update' $laneNow
                     # ~~SEC-PATCH-PIPELINE-1 G3/G5 + 2.1.92 SEC-AUTO-UPDATE-1: an IMAGE-ONLY head started the update job's SHORT mode
                     # (EPS_UPDATE_MODE=ImageOnly), past the switches~~ DROPPED 2.1.141 (SHARED-METHOD-1 v2, re-walk 2026-12-14 point 1):
                     # the shared image-update job swaps images on its own 15-minute check; update now starts the normal update only
@@ -1939,7 +1954,8 @@ COMMIT;
                 $ur = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (30) Status, HeldReason, StartedAtUtc, EndedAtUtc FROM eps.Run WHERE Job = 'Update' AND ISNULL(HeldReason, N'') NOT LIKE N'%converge run on ring %' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for an urgent update from Invardia support%' AND ISNULL(HeldReason, N'') NOT LIKE N'stalled: died with no progress - closed for the forced update%' AND ISNULL(HeldReason, N'') NOT LIKE N'urgent update: NOT acted on by this run%' AND ISNULL(HeldReason, N'') NOT LIKE N'forced update: NOT acted on by this run%' ORDER BY StartedAtUtc DESC")
                 $rr = Get-EpsRollRetryDecision -Runs $ur -NowUtc $NowUtc
                 if ($rr.Start) {
-                    $why = & $blocked 'Update'
+                    # 2.1.158: a security release that waited while 'Install new versions' is off is tried again as any other (the run checks the lane again)
+                    $why = & $blocked 'Update' ([bool](-not $updatesOn -and $script:EpsSecurityLaneLive -and $script:EpsLaneOffMark -and "$($ur[0].HeldReason)".Contains($script:EpsLaneOffMark)))
                     if ($why) { $decisions.Add(@{ Job = 'RollRetry'; Action = 'Skipped'; Reason = "$why (the held update waits)" }) }
                     else { $d = & $start 'Update' "roll retry: $($rr.Reason)" $false; $d.Job = 'RollRetry'; $decisions.Add($d) }
                 } elseif ("$($rr.Reason)" -match 'next one from|repeat failure') { $decisions.Add(@{ Job = 'RollRetry'; Action = 'NotDue'; Reason = "$($rr.Reason)" }) }
@@ -1994,7 +2010,10 @@ COMMIT;
                 }
                 $cd = Get-EpsConvergeStartDecision -RunningVersion $cv -Installed $cvInstalled -AlreadyStarted ($cvStarted -gt 0) -UpdateRunning $cvUpdRunning -RollHeld $cvRollHeld
                 if ($cd.Start) {
-                    $why = & $blocked 'Update'
+                    # 2.1.158: a version the signed lane brought in while 'Install new versions' is off gets its one Converge run too
+                    $cvLane = $false
+                    if (-not $updatesOn -and $script:EpsSecurityLaneLive -and $script:EpsLaneOffMark) { $cvLane = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ p = "%updated % -> $cv on ring %" } -Query "SELECT TOP (1) HeldReason FROM eps.Run WHERE Job = N'Update' AND Status = N'Succeeded' AND EndedAtUtc IS NOT NULL AND HeldReason LIKE @p ORDER BY EndedAtUtc DESC")".Contains($script:EpsLaneOffMark) }
+                    $why = & $blocked 'Update' $cvLane
                     if ($why) { $decisions.Add(@{ Job = 'Converge'; Action = 'Skipped'; Reason = "$why (the converge run for $cv waits)" }) }
                     else { $d = & $start 'Update' $cd.Reason $false @{ EPS_UPDATE_MODE = 'Converge' }; $d.Job = 'Converge'; $d.Mode = 'Converge'; $decisions.Add($d) }
                 } elseif ($cd.Say) { $decisions.Add(@{ Job = 'Converge'; Action = 'NotDue'; Reason = "$($cd.Reason)" }) }

@@ -11,7 +11,7 @@ The scripts are never changed by the import. They keep running until you switch 
 | `Identity_Tagging.csv` and `Identity_Tagging_AccountInfo.csv` | User rules, in the file's order. Rows with the same ConditionGroup become one rule with its conditions joined by AND. |
 | `Device_Tagging.csv` | Device rules |
 | The attribute per tag type in the user tagging script | The tag types and their extension attributes |
-| `Entra_Policy_Suite_custom.config` | Settings (group targeting method, authentication strength names, the denied-countries location name), the break-glass accounts and the administrative units |
+| `Entra_Policy_Suite_custom.config` | Settings (who fills the groups, authentication strength names, the denied-countries location name), the break-glass accounts and the administrative units |
 | `Entra_Policy_Suite_locked.config` | The target groups the Conditional Access templates use |
 | `EntraNamedLocations_AzureNetworkServiceTags.csv` | The service tag list |
 

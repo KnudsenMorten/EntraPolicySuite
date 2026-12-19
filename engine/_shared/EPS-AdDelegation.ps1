@@ -55,7 +55,7 @@ function Get-EpsAdDelegationPlan {
     $sid = $Directory.GetGroupSid($groupName)
     if ($sid) {
         $others = @($Directory.GetGroupMemberSids($groupName) | Where-Object { $_ -ne $gmsaSid })
-        if ($others.Count) { throw "refused: $groupName has other members than the gMSA ($($others.Count)) - it must hold the gMSA only (HYBRID-AD-1)" }
+        if ($others.Count) { throw "refused: $groupName has other members than the gMSA ($($others.Count)) - it must hold the gMSA only" }
         if (-not $Remove -and -not @($Directory.GetGroupMemberSids($groupName) | Where-Object { $_ -eq $gmsaSid }).Count) { [pscustomobject]@{ OU = $groupName; Attribute = '(member)'; AttributeGuid = [guid]::Empty; Sid = $gmsaSid; Action = 'addmember'; Kind = 'Group'; ObjectClass = '' } }
     } elseif ($Remove) { return } else {
         [pscustomobject]@{ OU = $groupName; Attribute = '(group)'; AttributeGuid = [guid]::Empty; Sid = $gmsaSid; Action = 'creategroup'; Kind = 'Group'; ObjectClass = '' }

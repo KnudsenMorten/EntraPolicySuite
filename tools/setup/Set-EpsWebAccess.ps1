@@ -46,8 +46,8 @@ $signedIn = Connect-EpsSetupSignIn -TenantId "$TenantId"   # INSTALL-HANDOFF che
 # SETUP-APPONLY-1 (2026-12-03):a Support-app session signs in as an APPLICATION - Graph /me answers 400 for an
 # app-only token, so the actor is the sign-in the ONE check verified (the recorded Support app's name), never /me
 $me = if ("$($signedIn.PrincipalType)" -eq 'Application') { "$($signedIn.Upn)" }
-      else { (Invoke-EpsGraph -Path 'v1.0/me?$select=userPrincipalName').userPrincipalName }
-$user = @(Invoke-EpsGraph -Path "v1.0/users?`$filter=userPrincipalName eq '$($upn.Replace("'", "''"))'&`$select=id,userPrincipalName,accountEnabled" -All)[0]
+      else { (Invoke-EpsGraph -Path 'me?$select=userPrincipalName').userPrincipalName }
+$user = @(Invoke-EpsGraph -Path "users?`$filter=userPrincipalName eq '$($upn.Replace("'", "''"))'&`$select=id,userPrincipalName,accountEnabled" -All)[0]
 if (-not $user) { throw "no user $upn in this tenant" }
 Write-Host "$upn ($($user.id)) becomes $Role in the Entra Policy Suite web app - by $me, reason: $Reason" -ForegroundColor Cyan
 if ($what) { Write-Host "`nWhatIf: nothing was changed." -ForegroundColor Cyan; return }

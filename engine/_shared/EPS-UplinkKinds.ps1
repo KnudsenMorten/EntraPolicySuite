@@ -166,7 +166,7 @@ function Send-EpsUplinkEdgeHeartbeat {
           [string]$Endpoint = $script:EpsUplinkEndpoint, [datetime]$NowUtc = [datetime]::UtcNow, $RunStartedUtc)
     try {
         if ("$([Environment]::GetEnvironmentVariable('EPS_UPLINK_HB_EDGE'))".Trim() -match '^(?i)(0|off|false|no)$') { return @{ Sent = $false; Reason = 'edge heartbeat switched off (EPS_UPLINK_HB_EDGE)' } }
-        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Enabled' -Default 'true')" -ne 'true') { return @{ Sent = $false; Reason = 'the support link is off (Uplink.Enabled)' } }
+        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Enabled' -Default 'true')" -ne 'true') { return @{ Sent = $false; Reason = 'the support link is off' } }
         # HB-EDGE-1 limits (a failed read of the last edge = none known: the 2xx rule and Invardia's rate limit still hold)
         $lastEdge = try { ConvertFrom-EpsUplinkTime "$((Get-EpsUplinkState -ConnectionString $ConnectionString)['heartbeat.edge'])" } catch { $null }
         $gate = Get-EpsEdgeHeartbeatGate -Edge $Edge -NowUtc $NowUtc -RunStartedUtc $RunStartedUtc -LastEdgeUtc $lastEdge
@@ -293,6 +293,15 @@ function New-EpsUplinkSetupRecord {
         # is sent. Only keys in Invardia's shape, at most 50; none known = the key is left out (never an empty guess)
         $fk = @(Get-EpsSetupFeatureKeys -Features $Facts.Features -SupportQueryOn:([bool]$Facts.SupportQueryOn))
         if ($null -ne $Facts.Features) { $o.Permissions.features = $fk }
+        # 2.1.157 (framework RIGHTS-1 point 10, live at Invardia 2026-12-18): the rights recorded for ONE change that is in progress - the
+        # engine's name, the right, until when. Left out when there is none; only rights on EPS's own fixed list, a window of at most 24 h
+        $pcg = [System.Collections.Generic.List[object]]::new()
+        foreach ($g in @($Facts.PerChange | Where-Object { $_ })) {
+            $u = ConvertFrom-EpsUplinkTime "$(if ($g.UntilUtc -is [datetime]) { $g.UntilUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) } else { $g.UntilUtc })"
+            if (@($Facts.PerChangeAllowed) -cnotcontains "$($g.RightName)" -or -not $u -or $u -le $NowUtc -or $u -gt $NowUtc.AddHours(24) -or $pcg.Count -ge 20) { continue }
+            $pcg.Add([ordered]@{ identity = 'id-eps-engine'; right = "$($g.RightName)"; untilUtc = (ConvertTo-EpsUplinkIso $u) })
+        }
+        if ($pcg.Count) { $o.Permissions.perChangeGrants = @($pcg) }
         $o.MissingIds = @($ids)
     }
     $ctl = [System.Collections.Generic.List[object]]::new()
@@ -406,7 +415,7 @@ function Get-EpsSetupRecordHash {
     # PURE. What "a change of state" means for the setup record: every id with its state / value / count (times left out)
     param([Parameter(Mandatory)][System.Collections.IDictionary]$Record)
     $parts = @(@($Record.GetStarted) | ForEach-Object { "s:$($_.step)=$($_.state)" }) + @(@($Record.Findings) | ForEach-Object { "f:$($_.id)=$($_.severity)/$($_.count)" }) +
-             @(@($Record.Controls) | ForEach-Object { "c:$($_.id)=$($_.state)/$($_.value)" }) + @(if ($Record.Permissions) { "p:$($Record.Permissions.expected)/$($Record.Permissions.missing)/$($Record.Permissions.extra)" }) + @(@($Record.MissingIds) | ForEach-Object { "m:$_" }) +
+             @(@($Record.Controls) | ForEach-Object { "c:$($_.id)=$($_.state)/$($_.value)" }) + @(if ($Record.Permissions) { "p:$($Record.Permissions.expected)/$($Record.Permissions.missing)/$($Record.Permissions.extra)" }) + @(if ($Record.Permissions) { @($Record.Permissions.perChangeGrants) | Where-Object { $_ } | ForEach-Object { "g:$($_.right)=$($_.untilUtc)" } }) + @(@($Record.MissingIds) | ForEach-Object { "m:$_" }) +
              @(@($Record.Endpoints) | Where-Object { $_ } | ForEach-Object { "e:$($_.kind)=$($_.url)" }) + @(if ($Record.ResourceGroup) { "rg:$($Record.ResourceGroup)" })   # 2.1.142: a new address / group = a change
     $b = [Text.Encoding]::UTF8.GetBytes(($parts | Sort-Object) -join '|')
     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($b)).Substring(0, 16).ToLowerInvariant()
@@ -418,6 +427,14 @@ function Test-EpsSetupDue {
     if (-not $Last -or "$($Last.hash)" -ne $Hash) { return $true }
     $at = ConvertFrom-EpsUplinkTime "$($Last.sentUtc)"
     -not $at -or ($NowUtc - $at).TotalHours -ge ($script:EpsSetupRepeatHours - 0.25)
+}
+
+function Get-EpsUplinkPerChangeGrants {
+    <# SQL READ. 2.1.157, exact since 2.1.158: the rights recorded for ONE change, each while its grant is valid AND the change still waits or
+       runs. A change that ended in any way (made, failed, refused, cancelled, expired, sent but not confirmed) takes its grant out; the same
+       right granted for another change that goes on stays, until THAT grant ends. A database without these tables = none. #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try { @(Get-EpsPerChangeGrantsNow -ConnectionString $ConnectionString) } catch { @() }   # (EPS-TgtSwitch.ps1, loaded by every engine job: the one rule, also for a right left behind)
 }
 
 function Get-EpsUplinkSetupFacts {
@@ -432,7 +449,10 @@ function Get-EpsUplinkSetupFacts {
     # 'supportQuery' that proves the switch to Invardia; a failed read = off (never claimed)
     $sqOn = if (Get-Command Get-EpsSupportQueryFeatureOn -ErrorAction SilentlyContinue) { try { [bool](Get-EpsSupportQueryFeatureOn -Enabled "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.SupportQuery.Enabled' -Default 'true')") } catch { $false } } else { $false }
     # 2.1.142 ENDPOINTS: the same addresses and resource group as the heartbeat's (EPS_WEB_URL / EPS_RESOURCE_GROUP of the job)
-    @{ WizardSteps = $ws; SetupSteps = @($SetupSteps); LiveRights = $lrs; ExpectedRights = $exp; Features = $feat; SupportQueryOn = $sqOn
+    # (the names come from the rights list itself - perChangeRights - as the count above: the job that sends this loads no install code)
+    $pca = try { @((Get-Content -LiteralPath (Join-Path (Split-Path -Parent $PSScriptRoot) 'rights\eps-rights.json') -Raw | ConvertFrom-Json -Depth 30).perChangeRights.rights | ForEach-Object { "$($_.right)" } | Where-Object { $_ }) } catch { @() }
+    $pch = Get-EpsUplinkPerChangeGrants -ConnectionString $ConnectionString
+    @{ WizardSteps = $ws; SetupSteps = @($SetupSteps); LiveRights = $lrs; ExpectedRights = $exp; Features = $feat; SupportQueryOn = $sqOn; PerChange = $pch; PerChangeAllowed = $pca
        Endpoints = $(if (Get-Command Get-EpsUplinkOwnEndpoints -ErrorAction SilentlyContinue) { @(Get-EpsUplinkOwnEndpoints) } else { @() }); ResourceGroup = "$env:EPS_RESOURCE_GROUP"
        Controls =(Get-EpsUplinkSetupControls -ConnectionString $ConnectionString -Edition $Edition -LicenceState $LicenceState -SetupSteps @($SetupSteps) -NowUtc $NowUtc) }
 }
@@ -446,7 +466,7 @@ function Invoke-EpsUplinkSetupSend {
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][scriptblock]$Post, [string]$Version, [hashtable]$State = @{}, [datetime]$NowUtc = [datetime]::UtcNow)
     try {
-        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Setup.Enabled' -Default 'true')" -ne 'true') { return @{ Sent = $false; Reason = 'setup report off (Uplink.Setup.Enabled)' } }
+        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Uplink.Setup.Enabled' -Default 'true')" -ne 'true') { return @{ Sent = $false; Reason = 'the setup report is switched off' } }
         $cat = Get-EpsSetupCatalog
         if (-not $cat) { return @{ Sent = $false; Reason = 'setup report: the closed lists (engine/uplink/setup-catalog.json) are not readable - nothing sent' } }
         # the cycle's own heartbeat read of the setup steps when it sent one; else read now

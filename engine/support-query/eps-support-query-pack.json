@@ -77,7 +77,7 @@
     {
       "name": "config.summary",
       "view": "v_settings",
-      "viewSha256": "a7e78634ac47bb767bf0c26046d1b09ec3cc99937cd887fb66ed4508f056362c",
+      "viewSha256": "6980748581324bb0211127b1db61dae0ae0190e3e601f80703f7fceff5397d4c",
       "consent": "metadata",
       "columns": [
         "Name",

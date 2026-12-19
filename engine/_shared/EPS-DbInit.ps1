@@ -579,9 +579,9 @@ function Get-EpsSupportAppPrincipals {
     $take = { param($rows) foreach ($x in @($rows | Where-Object { "$($_.id)" })) { $hit["$($x.id)".ToLowerInvariant()] = @{ Id = "$($x.id)"; AppId = "$($x.appId)" } } }
     $ids = [System.Collections.Generic.List[string]]::new()
     foreach ($a in "$($Ctx.SupportSeed.AppId)", $(if (Test-EpsSignedInApp $Ctx.Person) { "$($Ctx.Person.Sid)" })) { if ("$a" -match '^[0-9a-fA-F-]{36}$') { $ids.Add("$a") } }
-    & $take (Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&$sel" -All)
-    foreach ($a in @(Invoke-EpsGraph -Path "v1.0/applications?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=appId" -All)) { if ("$($a.appId)") { $ids.Add("$($a.appId)") } }
-    foreach ($a in @($ids | Select-Object -Unique)) { & $take (Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$a'&$sel" -All) }
+    & $take (Invoke-EpsGraph -Path "servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&$sel" -All)
+    foreach ($a in @(Invoke-EpsGraph -Path "applications?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=appId" -All)) { if ("$($a.appId)") { $ids.Add("$($a.appId)") } }
+    foreach ($a in @($ids | Select-Object -Unique)) { & $take (Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$a'&$sel" -All) }
     @($hit.Values)
 }
 
@@ -589,7 +589,7 @@ function Test-EpsSupportAppOwnsGroup {
     # A DIRECT owner of the group? Read from the app's side (ownedObjects): Microsoft Graph's own list of a group's owners leaves
     # service principals out (documented on GET /groups/{id}/owners, v1.0), so it would always read "no". Throws on a refused read.
     param([Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$GroupId)
-    @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$PrincipalId/ownedObjects?`$select=id" -All | Where-Object { "$($_.id)" -eq $GroupId }).Count -gt 0
+    @(Invoke-EpsGraph -Path "servicePrincipals/$PrincipalId/ownedObjects?`$select=id" -All | Where-Object { "$($_.id)" -eq $GroupId }).Count -gt 0
 }
 
 function Get-EpsSupportGroupAccess {
@@ -639,13 +639,13 @@ function Assert-EpsSupportNotSqlAdmin {
         if (@($sps | Where-Object { "$($a.sid)" -in $_.Id, $_.AppId }).Count) { throw "Setup stopped: the Invardia Support app is the administrator of the SQL server '$($n.SqlServer)'. It must never be that. $none Make a group that holds $($n.DbInitIdentity) the SQL server's administrator, then run setup again." }
         $grp = $null
         if ("$($a.principalType)" -in 'Group', '') {
-            $grp = try { Invoke-EpsGraph -Path "v1.0/groups/$($a.sid)?`$select=id,displayName,isAssignableToRole" } catch { if (Test-EpsGraphNotFound $_) { $null } else { & $unknown "the SQL admin group '$($a.login)'" "the group could not be read ($(& $one $_))"; return } }
+            $grp = try { Invoke-EpsGraph -Path "groups/$($a.sid)?`$select=id,displayName,isAssignableToRole" } catch { if (Test-EpsGraphNotFound $_) { $null } else { & $unknown "the SQL admin group '$($a.login)'" "the group could not be read ($(& $one $_))"; return } }
         }
         if (-not $grp) { if ($isApp) { throw (Get-EpsDbStepsAppLine -Job $n.DbInitJob -Identity $n.DbInitIdentity) }; return }
         $g = @{ ObjectId = "$($grp.id)"; Name = "$($grp.displayName)" }
         if ($Ctx.ReplaceSqlAdminGroup -and $grp.isAssignableToRole -ne $true) {
             $old = $g.ObjectId; $g = $null
-            $new = try { @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$($n.SqlAdminGroup)".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole" -All | Where-Object { "$($_.id)" -ne $old -and $_.isAssignableToRole -eq $true })[0] } catch { & $unknown "the SQL admin group '$($n.SqlAdminGroup)'" "the group could not be read ($(& $one $_))"; return }
+            $new = try { @(Invoke-EpsGraph -Path "groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$($n.SqlAdminGroup)".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole" -All | Where-Object { "$($_.id)" -ne $old -and $_.isAssignableToRole -eq $true })[0] } catch { & $unknown "the SQL admin group '$($n.SqlAdminGroup)'" "the group could not be read ($(& $one $_))"; return }
             if ($new) { $g = @{ ObjectId = "$($new.id)"; Name = "$($new.displayName)" } }
         }
     } elseif ($Ctx.SqlAdminGroup -and $Ctx.SqlAdminGroup.ObjectId) { $g = $Ctx.SqlAdminGroup }
@@ -667,7 +667,7 @@ function Remove-EpsSupportGroupOwner {
         $sp = @(Get-EpsSupportAppPrincipals -Ctx $Ctx)[0]
         if (-not $sp) { throw 'the app was not found in the directory' }
         if (-not (Test-EpsSupportAppOwnsGroup -PrincipalId $sp.Id -GroupId $GroupId)) { return '' }
-        Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method DELETE -Path "v1.0/groups/$GroupId/owners/$($sp.Id)/`$ref") }
+        Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method DELETE -Path "groups/$GroupId/owners/$($sp.Id)/`$ref") }
         $left = Test-EpsSupportAppOwnsGroup -PrincipalId $sp.Id -GroupId $GroupId
         foreach ($w in 10, 20, 30) { if (-not $left) { break }; Start-Sleep -Seconds $(if ($null -ne $script:EpsRetrySeconds) { $script:EpsRetrySeconds } else { $w }); $left = Test-EpsSupportAppOwnsGroup -PrincipalId $sp.Id -GroupId $GroupId }
     } catch { throw "Setup stopped: it could not be made sure that the Invardia Support app is not an owner of the new SQL admin group '$Name' ($((("$($_.Exception.Message)") -split "`n")[0])). $fix" }
@@ -679,7 +679,7 @@ function Find-EpsSqlAdminGroup {
     # The group by its standard name (grp-eps-sql-admins); several with that name = refused (never a guess).
     param([Parameter(Mandatory)]$Ctx)
     $name = $Ctx.Names.SqlAdminGroup
-    $g = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$name".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole,description" -All)   # 2.1.96: quoted + URL-encoded
+    $g = @(Invoke-EpsGraph -Path "groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$name".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole,description" -All)   # 2.1.96: quoted + URL-encoded
     if ($g.Count -gt 1) { throw "$($g.Count) groups are named $name - say which with -SqlAdminGroupId" }
     if ($g.Count) { return @{ ObjectId = "$($g[0].id)"; Name = "$($g[0].displayName)"; RoleAssignable = ($g[0].isAssignableToRole -eq $true); Description = "$($g[0].description)" } }
     $null
@@ -722,7 +722,7 @@ function Get-EpsPimGroupMaxAssignment {
     # an ISO 8601 duration such as P180D) - read when the caller may read it, else the default P180D.
     param([Parameter(Mandatory)][string]$GroupId)
     try {
-        $a = @(Invoke-EpsGraph -Path "v1.0/policies/roleManagementPolicyAssignments?`$filter=scopeId eq '$GroupId' and scopeType eq 'Group' and roleDefinitionId eq 'member'&`$expand=policy(`$expand=rules)" -All)
+        $a = @(Invoke-EpsGraph -Path "policies/roleManagementPolicyAssignments?`$filter=scopeId eq '$GroupId' and scopeType eq 'Group' and roleDefinitionId eq 'member'&`$expand=policy(`$expand=rules)" -All)
         $d = "$(@(@($a | ForEach-Object { $_.policy.rules }) | Where-Object { "$($_.id)" -eq 'Expiration_Admin_Assignment' })[0].maximumDuration)"
         if ($d -match '^P') { return $d }
     } catch { }
@@ -749,20 +749,20 @@ function Test-EpsGroupMember {
     param([Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$GroupId, [ValidateSet('servicePrincipals', 'users', 'groups')][string]$Collection = 'servicePrincipals')
     $gid = "$GroupId".ToLowerInvariant()
     $r = $null; $ok = $false
-    try { $r = Invoke-EpsGraph -Method POST -Path "v1.0/$Collection/$PrincipalId/checkMemberGroups" -Body @{ groupIds = @($GroupId) }; $ok = $true } catch { $ok = $false }
+    try { $r = Invoke-EpsGraph -Method POST -Path "$Collection/$PrincipalId/checkMemberGroups" -Body @{ groupIds = @($GroupId) }; $ok = $true } catch { $ok = $false }
     if ($ok) {
         $ids = @(@(if ($null -ne $r -and $null -ne $r.value) { $r.value } else { $r }) | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() })
         return ($ids -contains $gid)
     }
-    @(Invoke-EpsGraph -Path "v1.0/$Collection/$PrincipalId/memberOf?`$select=id" -All | Where-Object { "$($_.id)".ToLowerInvariant() -eq $gid }).Count -gt 0
+    @(Invoke-EpsGraph -Path "$Collection/$PrincipalId/memberOf?`$select=id" -All | Where-Object { "$($_.id)".ToLowerInvariant() -eq $gid }).Count -gt 0
 }
 
 function Find-EpsSupportAppPrincipal {
     # The Invardia Support app's service principal in this tenant (the InvardiaSupport tag - Set-EpsApiAuth's rule): exactly
     # one, else $null. Reads only.
     $sel = '$select=id,appId,displayName,tags'
-    $t = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&$sel" -All)
-    if (-not $t.Count) { foreach ($a in @(Invoke-EpsGraph -Path "v1.0/applications?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=appId" -All)) { $t += @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($a.appId)'&$sel" -All) } }
+    $t = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&$sel" -All)
+    if (-not $t.Count) { foreach ($a in @(Invoke-EpsGraph -Path "applications?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=appId" -All)) { $t += @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$($a.appId)'&$sel" -All) } }
     if ($t.Count -eq 1) { $t[0] } else { $null }
 }
 
@@ -788,11 +788,11 @@ function Add-EpsSqlAdminMember {
     $isIn = { Test-EpsGroupMember -PrincipalId $sp -GroupId $GroupId -Collection $Collection }
     if (& $isIn) { return 'already a member' }
     $how = $null; $refRefused = $null
-    try { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method POST -Path "v1.0/groups/$GroupId/members/`$ref" -Body @{ '@odata.id' = "https://graph.microsoft.com/v1.0/directoryObjects/$sp" }) }; $how = 'added (members/$ref)' }
+    try { Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method POST -Path "groups/$GroupId/members/`$ref" -Body @{ '@odata.id' = (Get-EpsGraphUri -Path "directoryObjects/$sp") }) }; $how = 'added (members/$ref)' }
     catch { if ("$_" -match '(?i)already exist') { $how = 'added (members/$ref)' } else { $refRefused = (("$($_.Exception.Message)") -split "`n")[0] } }
     if (-not $how) {
         # an ACTIVE PIM-for-Groups member assignment (the caller needs PrivilegedAssignmentSchedule.ReadWrite.AzureADGroup)
-        $pim = { param($exp) Invoke-EpsGraph -Method POST -Path 'v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests' -Body @{
+        $pim = { param($exp) Invoke-EpsGraph -Method POST -Path 'identityGovernance/privilegedAccess/group/assignmentScheduleRequests' -Body @{
             accessId = 'member'; principalId = $sp; groupId = $GroupId; action = 'adminAssign'
             justification = "Entra Policy Suite $(if ($By -eq 'update') { 'update job' } else { 'setup' }): $Who in the SQL admin group (framework 4.5)"
             scheduleInfo = @{ startDateTime = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); expiration = $exp } } }
@@ -823,7 +823,7 @@ function Get-EpsPimMemberSchedule {
     # The principal's ACTIVE PIM-for-Groups member assignment in the group (framework §4.5 G3 read-back / G4): $null when
     # there is none (a direct member, or not a member); else @{ Permanent; End }.
     param([Parameter(Mandatory)][string]$GroupId, [Parameter(Mandatory)][string]$PrincipalId)
-    $i = @(Invoke-EpsGraph -Path "v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleInstances?`$filter=groupId eq '$GroupId' and principalId eq '$PrincipalId'" -All | Where-Object { "$($_.accessId)" -eq 'member' })
+    $i = @(Invoke-EpsGraph -Path "identityGovernance/privilegedAccess/group/assignmentScheduleInstances?`$filter=groupId eq '$GroupId' and principalId eq '$PrincipalId'" -All | Where-Object { "$($_.accessId)" -eq 'member' })
     if (-not $i.Count) { return $null }
     $ends = @($i | ForEach-Object {
         $e = $_.endDateTime
@@ -847,7 +847,7 @@ function Update-EpsSqlAdminMemberRenewal {
         if (-not $s) { return @{ State = 'none'; Text = "$Who is a direct member (no PIM-for-Groups assignment to renew)" } }
         if ($s.Permanent) { return @{ State = 'permanent'; Text = "$Who holds a permanent PIM-for-Groups member assignment" } }
         if ($s.End -gt $NowUtc.AddDays($Days)) { return @{ State = 'ok'; End = $s.End; Text = "$Who's time-limited PIM-for-Groups member assignment ends $($s.End.ToString('yyyy-MM-dd HH:mm'))Z - renewed when it is within $Days days" } }
-        $req = { param($action, $exp) Invoke-EpsGraph -Method POST -Path 'v1.0/identityGovernance/privilegedAccess/group/assignmentScheduleRequests' -Body @{
+        $req = { param($action, $exp) Invoke-EpsGraph -Method POST -Path 'identityGovernance/privilegedAccess/group/assignmentScheduleRequests' -Body @{
             accessId = 'member'; principalId = $PrincipalId; groupId = $GroupId; action = $action
             justification = "Entra Policy Suite update job: renew $Who in the SQL admin group (framework 4.5 G4)"
             scheduleInfo = @{ startDateTime = $NowUtc.ToString('yyyy-MM-ddTHH:mm:ssZ'); expiration = $exp } } }
@@ -907,7 +907,7 @@ function Invoke-EpsSqlAdminGroupConverge {
     $a = if ($srv) { $srv.properties.administrators }
     if (-not $a -or -not "$($a.sid)") { $lines.Add("no SQL server admin to converge ($(if ($srv) { 'the server names no Entra admin' } else { "no server $($n.SqlServer)" }))"); return @{ Ok = $true; Lines = @($lines); MissingRoles = $missing } }
     if ("$($a.principalType)" -notin 'Group', '') { $lines.Add("the SQL server's Entra admin is $($a.login) ($($a.principalType)), not a group - nothing to converge (making grp-eps-sql-admins the admin is a setup step)"); return @{ Ok = $true; Lines = @($lines); MissingRoles = $missing } }
-    $g = Invoke-EpsGraph -Path "v1.0/groups/$($a.sid)?`$select=id,displayName,isAssignableToRole"
+    $g = Invoke-EpsGraph -Path "groups/$($a.sid)?`$select=id,displayName,isAssignableToRole"
     $finding = $null
     if ($g.isAssignableToRole -ne $true) { $finding = "FINDING (framework §4.5 G1): $($g.displayName) is not role-assignable - replacing it with a role-assignable group is an owner decision, not done by this run"; $lines.Add($finding) }
     $mi = Invoke-EpsArm -Path "$rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n.DbInitIdentity)" -ApiVersion $script:EpsApi.mi -AllowNotFound
@@ -1008,16 +1008,16 @@ function Invoke-EpsSqlAdminGroupReplace {
     $a = if ($s) { $s.properties.administrators }
     if (-not $a -or -not "$($a.sid)") { return @{ State = 'none'; Text = 'no SQL server admin to replace (a new server gets a role-assignable group when it is made)' } }
     if ("$($a.principalType)" -notin 'Group', '') { return @{ State = 'refused'; Text = "the SQL server's admin is $($a.login) ($($a.principalType)), not a group - this step replaces a group only (moving a person / application admin is your own step)" } }
-    $old = Invoke-EpsGraph -Path "v1.0/groups/$($a.sid)?`$select=id,displayName,isAssignableToRole,description"
+    $old = Invoke-EpsGraph -Path "groups/$($a.sid)?`$select=id,displayName,isAssignableToRole,description"
     if ($old.isAssignableToRole -eq $true) { return @{ State = 'done'; Text = "$($old.displayName) is role-assignable - nothing to replace" } }
     $name = $n.SqlAdminGroup
     # the replacement an earlier run made: role-assignable, the standard name, not the old group
-    $new = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$name".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole,description" -All | Where-Object { "$($_.id)" -ne "$($old.id)" -and $_.isAssignableToRole -eq $true })[0]
+    $new = @(Invoke-EpsGraph -Path "groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$name".Replace("'", "''"))'"))&`$select=id,displayName,isAssignableToRole,description" -All | Where-Object { "$($_.id)" -ne "$($old.id)" -and $_.isAssignableToRole -eq $true })[0]
     # OWN-RESOURCE-1 (2.1.139): found by its name only - it is the one an earlier run made when it says so; else nothing is moved into it
     if ($new -and ("$($new.description)" -notlike 'Entra Policy Suite: the Azure SQL server admin*' -or ("$($new.description)" -match 'Install: [0-9a-z]+\.' -and -not "$($new.description)".Contains((Get-EpsSqlAdminGroupMark -Ctx $Ctx))))) { throw "the security group '$name' ($($new.id)) $($script:EpsOwnStopText): its description does not say that this install made it. Nothing was changed. Rename it, then run setup again." }
     # SQLADMIN-SUPPORT-NEVER-1 (2.1.147): who would be copied is read BEFORE the first write. The Invardia Support app is left out;
     # a group in the old group that holds it would bring it along, so that stops; and the app not looked up = stopped for everybody
-    $mem = @(Invoke-EpsGraph -Path "v1.0/groups/$($old.id)/members?`$select=id,displayName" -All | ForEach-Object {
+    $mem = @(Invoke-EpsGraph -Path "groups/$($old.id)/members?`$select=id,displayName" -All | ForEach-Object {
         $t = "$($_.'@odata.type')"; @{ Id = "$($_.id)"; Who = $(if ("$($_.displayName)") { "$($_.displayName)" } else { "$($_.id)" }); Collection = $(if ($t -like '*user') { 'users' } elseif ($t -like '*group') { 'groups' } else { 'servicePrincipals' }) } })
     $leftOut = $false
     try {
@@ -1030,12 +1030,12 @@ function Invoke-EpsSqlAdminGroupReplace {
     $oldName = "$($old.displayName)"
     if ($oldName -eq $name) {
         $oldName = "$name-old"
-        [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/groups/$($old.id)" -Body @{ displayName = $oldName; description = "Entra Policy Suite: the previous SQL server admin group (not role-assignable), replaced by a role-assignable $name - kept, never deleted" })
+        [void](Invoke-EpsGraph -Method PATCH -Path "groups/$($old.id)" -Body @{ displayName = $oldName; description = "Entra Policy Suite: the previous SQL server admin group (not role-assignable), replaced by a role-assignable $name - kept, never deleted" })
     }
     if (-not $new) {
-        $new = Invoke-EpsGraph -Method POST -Path 'v1.0/groups' -Body @{ displayName = $name; mailEnabled = $false; mailNickname = "$name-ra"; securityEnabled = $true; isAssignableToRole = $true
+        $new = Invoke-EpsGraph -Method POST -Path 'groups' -Body @{ displayName = $name; mailEnabled = $false; mailNickname = "$name-ra"; securityEnabled = $true; isAssignableToRole = $true
             description = "Entra Policy Suite: the Azure SQL server admin (role-assignable). Members: the database setup job identity only. $(Get-EpsSqlAdminGroupMark -Ctx $Ctx)" } -Lookup { Get-EpsGroupByName -DisplayName $name -MailNickname "$name-ra" }   # 2.1.96 A-M2
-        [void](Invoke-EpsWithRetry { Invoke-EpsGraph -Path "v1.0/groups/$($new.id)?`$select=id" })
+        [void](Invoke-EpsWithRetry { Invoke-EpsGraph -Path "groups/$($new.id)?`$select=id" })
         $Ctx.SqlGroupMadeNow = "$($new.id)"
         [void](Remove-EpsSupportGroupOwner -Ctx $Ctx -GroupId "$($new.id)" -Name $name)
     }
@@ -1061,7 +1061,7 @@ function Invoke-EpsSqlAdminGroupReplace {
     $since = Get-EpsGroupMembersAddedUtc -Description "$($new.description)"
     if ($added -or -not $since) {
         $since = $NowUtc
-        [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/groups/$($new.id)" -Body @{ description = "Entra Policy Suite: the Azure SQL server admin (role-assignable). $($script:EpsMembersAddedTag) $($since.ToString('yyyy-MM-ddTHH:mm:ssZ'))." })
+        [void](Invoke-EpsGraph -Method PATCH -Path "groups/$($new.id)" -Body @{ description = "Entra Policy Suite: the Azure SQL server admin (role-assignable). $($script:EpsMembersAddedTag) $($since.ToString('yyyy-MM-ddTHH:mm:ssZ'))." })
     }
     $ready = $since.AddHours($script:EpsSqlAdminMoveWaitHours)
     if ($NowUtc -lt $ready) {
@@ -1082,9 +1082,9 @@ function Get-EpsSqlAdminReplacePlan {
     $a = if ($s) { $s.properties.administrators }
     if (-not $a -or -not "$($a.sid)") { return 'replace the SQL admin group: no server admin yet - nothing to replace' }
     if ("$($a.principalType)" -notin 'Group', '') { return "replace the SQL admin group: the admin is $($a.login) ($($a.principalType)), not a group - not this step" }
-    $old = Invoke-EpsGraph -Path "v1.0/groups/$($a.sid)?`$select=id,displayName,isAssignableToRole"
+    $old = Invoke-EpsGraph -Path "groups/$($a.sid)?`$select=id,displayName,isAssignableToRole"
     if ($old.isAssignableToRole -eq $true) { return "replace the SQL admin group: $($old.displayName) is role-assignable - nothing to replace" }
-    $new = @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$($n.SqlAdminGroup)".Replace("'", "''"))'"))&`$select=id,isAssignableToRole,description" -All | Where-Object { "$($_.id)" -ne "$($old.id)" -and $_.isAssignableToRole -eq $true })[0]
+    $new = @(Invoke-EpsGraph -Path "groups?`$filter=$([uri]::EscapeDataString("displayName eq '$("$($n.SqlAdminGroup)".Replace("'", "''"))'"))&`$select=id,isAssignableToRole,description" -All | Where-Object { "$($_.id)" -ne "$($old.id)" -and $_.isAssignableToRole -eq $true })[0]
     $since = if ($new) { Get-EpsGroupMembersAddedUtc -Description "$($new.description)" }
     if ($since -and $NowUtc -ge $since.AddHours($script:EpsSqlAdminMoveWaitHours)) { return "replace the SQL admin group: MOVE the server's admin from $($old.displayName) to $($n.SqlAdminGroup) (members in it since $($since.ToString('yyyy-MM-dd HH:mm'))Z), start $($n.DbInitJob) at once, move back if it cannot sign in (framework §4.5 G3a)" }
     "replace the SQL admin group: rename $($old.displayName) to '$($old.displayName)-old' (kept), $(if ($new) { "use the role-assignable $($n.SqlAdminGroup) an earlier run made" } else { "make a role-assignable $($n.SqlAdminGroup)" }), copy the members (never the Invardia Support app); the admin moves on a run 24 h after the members are in (framework §4.5 G3a)"
@@ -1112,7 +1112,7 @@ function Initialize-EpsSqlAdminGroup {
         if ($a -and "$($a.sid)") {
             if ("$($a.principalType)" -notin 'Group', '') { $res = @{ Use = $false; Why = "the SQL server's Entra admin is $($a.login) ($($a.principalType)), not a group - the database steps run as you; make $($n.SqlAdminGroup) the admin to stop that" } }
             else {
-                $g = try { Invoke-EpsGraph -Path "v1.0/groups/$($a.sid)?`$select=id,displayName,isAssignableToRole" } catch { $null }
+                $g = try { Invoke-EpsGraph -Path "groups/$($a.sid)?`$select=id,displayName,isAssignableToRole" } catch { $null }
                 if (-not $g) { $res = @{ Use = $false; Why = "the SQL server's Entra admin $($a.login) is not a group - the database steps run as you" } }
                 else {
                     $how = Add-EpsDbInitToGroup -Ctx $Ctx -GroupId "$($g.id)"
@@ -1131,11 +1131,11 @@ function Initialize-EpsSqlAdminGroup {
                 # RoleManagement.ReadWrite.Directory) can change its members, so a Groups / User Administrator cannot take
                 # over the database. Said explicitly, never left to a default. Adding a member then needs that right; the
                 # §4.5 point 5 order names it when refused.
-                $c = Invoke-EpsGraph -Method POST -Path 'v1.0/groups' -Body @{ displayName = $n.SqlAdminGroup; mailEnabled = $false; mailNickname = $n.SqlAdminGroup; securityEnabled = $true; isAssignableToRole = $true
+                $c = Invoke-EpsGraph -Method POST -Path 'groups' -Body @{ displayName = $n.SqlAdminGroup; mailEnabled = $false; mailNickname = $n.SqlAdminGroup; securityEnabled = $true; isAssignableToRole = $true
                     description = "Entra Policy Suite: the Azure SQL server admin. Members: the database setup job identity only. $(Get-EpsSqlAdminGroupMark -Ctx $Ctx)" } -Lookup { Get-EpsGroupByName -DisplayName $n.SqlAdminGroup -MailNickname $n.SqlAdminGroup }   # 2.1.96 A-M2
                 $grp = @{ ObjectId = "$($c.id)"; Name = "$($c.displayName)"; RoleAssignable = $true }
                 Add-EpsMade -Ctx $Ctx -Id "/groups/$($c.id)"
-                [void](Invoke-EpsWithRetry { Invoke-EpsGraph -Path "v1.0/groups/$($grp.ObjectId)?`$select=id" })
+                [void](Invoke-EpsWithRetry { Invoke-EpsGraph -Path "groups/$($grp.ObjectId)?`$select=id" })
                 $Ctx.SqlGroupMadeNow = "$($c.id)"
                 $ownNote = Remove-EpsSupportGroupOwner -Ctx $Ctx -GroupId "$($c.id)" -Name $grp.Name   # SQLADMIN-SUPPORT-NEVER-1
             }

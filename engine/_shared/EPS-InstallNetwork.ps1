@@ -1592,11 +1592,11 @@ function Invoke-EpsRetireOldEnvStep {
     }
     $dom = "$($old.properties.defaultDomain)".ToLowerInvariant()
     if ($dom -and $Ctx.Web.AppObjectId) {
-        $reg = Invoke-EpsGraph -Path "v1.0/applications/$($Ctx.Web.AppObjectId)?`$select=web"
+        $reg = Invoke-EpsGraph -Path "applications/$($Ctx.Web.AppObjectId)?`$select=web"
         $keep = @(@($reg.web.redirectUris) | Where-Object { $_ -and "$_".ToLowerInvariant() -notlike "*.$dom/*" })
         $logout = if ("$($reg.web.logoutUrl)".ToLowerInvariant() -like "*.$dom/*") { "https://$($Ctx.Web.Fqdn)/.auth/logout" } else { "$($reg.web.logoutUrl)" }   # 2.1.35: Microsoft's built-in sign-in signs out at /.auth/logout
         if ($keep.Count -ne @($reg.web.redirectUris | Where-Object { $_ }).Count -or $logout -ne "$($reg.web.logoutUrl)") {
-            [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/applications/$($Ctx.Web.AppObjectId)" -Body @{ web = @{ redirectUris = $keep; logoutUrl = $logout; implicitGrantSettings = @{ enableIdTokenIssuance = $false; enableAccessTokenIssuance = $false } } })
+            [void](Invoke-EpsGraph -Method PATCH -Path "applications/$($Ctx.Web.AppObjectId)" -Body @{ web = @{ redirectUris = $keep; logoutUrl = $logout; implicitGrantSettings = @{ enableIdTokenIssuance = $false; enableAccessTokenIssuance = $false } } })
         }
     }
     [void](Invoke-EpsArm -Method DELETE -Path $oldId -ApiVersion $script:EpsApi.aca -AllowNotFound)

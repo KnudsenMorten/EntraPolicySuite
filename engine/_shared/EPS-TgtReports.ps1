@@ -11,7 +11,7 @@ Set-StrictMode -Off
 $script:EpsTgtReports = [ordered]@{
     'ca-pilot'          = @{ Package = 'CA'; Title = 'Conditional Access policies in pilot'; Flag = 'an include group is in Pilot1, Pilot2 or Pilot3' }
     'ca-guidance-gaps'  = @{ Package = 'CA'; Title = 'Conditional Access guidance gaps'; Flag = 'a Minimum or Recommended policy is off, report-only or still in pilot' }
-    'ca-wrong-targeting' = @{ Package = 'CA'; Title = 'Conditional Access wrong targeting'; Flag = 'a linked group has a type that is not allowed, is unmanaged, or is a Dynamic group whose Assigned twin is ready to switch' }
+    'ca-wrong-targeting' = @{ Package = 'CA'; Title = 'Conditional Access wrong targeting'; Flag = 'a linked group has a type that is not allowed, is unmanaged, or is an Entra dynamic group whose EPS-assigned group is ready to switch' }
     'ca-breakglass'     = @{ Package = 'CA'; Title = 'Conditional Access break-glass exclusions'; Flag = 'an enabled or report-only policy does not exclude the break-glass group or accounts' }
     'intune-pilot'      = @{ Package = 'Intune'; Title = 'Intune objects in pilot'; Flag = 'an include group is in Pilot1, Pilot2 or Pilot3' }
     'intune-unassigned' = @{ Package = 'Intune'; Title = 'Intune objects without assignments'; Flag = 'a policy, profile, baseline or app has no assignment' }
@@ -101,7 +101,7 @@ function Get-EpsTgtReportRows {
                 $find = [System.Collections.Generic.List[string]]::new()
                 if (-not $g -or $g.Unmanaged -eq $true) { $find.Add('unmanaged group') }
                 elseif ("$($g.GroupType)" -notin $allowed) { $find.Add("group type $($g.GroupType) is not allowed for CA") }
-                if ($g -and "$($g.GroupType)" -eq 'Dynamic' -and $Data.TwinParity -and "$($Data.TwinParity["$($g.ObjectId)".ToLowerInvariant()])" -eq 'green') { $find.Add('its Assigned twin is green - ready to switch') }
+                if ($g -and "$($g.GroupType)" -eq 'Dynamic' -and $Data.TwinParity -and "$($Data.TwinParity["$($g.ObjectId)".ToLowerInvariant()])" -eq 'green') { $find.Add('its EPS-assigned group is green - ready to switch') }
                 if ($find.Count) { $rows.Add([pscustomobject]@{ Policy = $(if ($p) { "$($p.DisplayName)" } else { "$($l.TargetName)" }); Group = $(if ($g) { "$($g.DisplayName)" } else { "$($l.ObjectId)" }); Role = "$($l.Role)"; GroupType = $(if ($g) { "$($g.GroupType)" } else { '' }); Finding = ($find -join '; ') }) }
             }
         }
@@ -166,7 +166,6 @@ function Get-EpsTgtReportData {
         Links = & $q 'SELECT ObjectId, TargetKind, TargetId, TargetName, TargetType, Role, FilterId, FilterMode, Intent FROM eps.TgtLinkSnap'
         Groups = & $q 'SELECT ObjectId, DisplayName, DefinitionId, PackageId, GroupType, Lifecycle, Role, Target, Dims, MemberCount, Unmanaged FROM eps.TgtGroupSnap'
         Intune = @(& $q 'SELECT ObjectId, Name, ObjectType, Platform, LastModifiedUtc, Readable FROM eps.TgtIntuneSnap' | Where-Object { -not (Test-EpsTgtIntuneDefault "$($_.ObjectId)") })   # 2.1.146: never Microsoft's own defaults
-        AllowedTypes = @{ CA = @("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.AllowedTypes.CA' -Default 'Dynamic,Assigned')" -split '\s*,\s*' | Where-Object { $_ }) }
     }
     # a Dynamic group's twin parity by counts (the member-level parity is the switch preview's)
     $tp = @{}; $pfx = @{}

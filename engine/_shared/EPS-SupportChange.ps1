@@ -578,7 +578,7 @@ function Test-EpsSupportAccessAddSession {
 # -> @{ Found; Id; Upn; UserType }; a person that is not there = @{ Found = $false }; any other error throws
 $script:EpsResolveSupportPrincipal = { param($principal)
     try {
-        $u = Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString($principal))?`$select=id,userPrincipalName,userType"
+        $u = Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString($principal))?`$select=id,userPrincipalName,userType"
         @{ Found = $true; Id = "$($u.id)"; Upn = "$($u.userPrincipalName)"; UserType = "$($u.userType)" }
     } catch { if (Test-EpsGraphNotFound $_) { @{ Found = $false } } else { throw } } }
 

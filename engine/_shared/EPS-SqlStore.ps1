@@ -9,6 +9,45 @@
 
 Set-StrictMode -Off
 
+# ---- 2.1.150 (2026-12-17: a customer's web app stood at its 1 GiB, 14 users) - read-only content held ONCE per web process -----
+# The web app answers in 4 workers (Start-EpsWeb.ps1), each its own runspace; each kept its own copy of the same shipped content
+# (the Targeting definitions, the CA templates, the settings catalog, the group defaults), of the Targeting content read from SQL
+# and of the built Targeting lists - measured about 33 MiB a worker. In the web process these are kept in ONE table all workers
+# share ($global:EpsWebShared['ReadOnly'], made by Start-EpsWeb.ps1): one worker builds, the others take the same object. A value
+# kept here is never changed by a reader - and never piped through Select-Object, which writes a type name into each object (2.1.150: "Collection was modified") (the content is shared per process and never changed - EPS-TgtModel.ps1). Outside the
+# web process there is no such table: the caller keeps its own copy as before (Test-EpsSharedRead says which; a caller that may run without this file loaded checks $global:EpsWebShared itself).
+$script:EpsSharedReadMax = 32   # entries; more = the table is emptied first (a key per kind of content, a stamp per version)
+function Test-EpsSharedRead { $global:EpsWebShared -is [System.Collections.IDictionary] -and $global:EpsWebShared['ReadOnly'] -is [System.Collections.IDictionary] }
+function Get-EpsSharedRead {
+    # the value kept under -SharedKey while its stamp is -SharedStamp; $null = none. With -SharedBuild: built when missing - by ONE
+    # worker at a time (the others wait for it and take its copy), kept when not $null. Names are long on purpose: the build block
+    # runs in the caller's scope and sees the caller's variables
+    param([Parameter(Mandatory)][string]$SharedKey, [string]$SharedStamp = '', [scriptblock]$SharedBuild)
+    $esrTable = if ($global:EpsWebShared -is [System.Collections.IDictionary]) { $global:EpsWebShared['ReadOnly'] }
+    if ($esrTable -isnot [System.Collections.IDictionary]) { if ($SharedBuild) { return (& $SharedBuild) }; return $null }   # not the web app
+    $esrHit = $esrTable[$SharedKey]
+    if ($esrHit -and $esrHit.Stamp -ceq $SharedStamp) { return $esrHit.Value }
+    if (-not $SharedBuild) { return $null }
+    [System.Threading.Monitor]::Enter($esrTable.SyncRoot)
+    try {
+        $esrHit = $esrTable[$SharedKey]
+        if ($esrHit -and $esrHit.Stamp -ceq $SharedStamp) { return $esrHit.Value }
+        $esrValue = & $SharedBuild
+        if ($null -ne $esrValue) { Set-EpsSharedRead -SharedKey $SharedKey -SharedStamp $SharedStamp -Value $esrValue }
+        return $esrValue
+    } finally { [System.Threading.Monitor]::Exit($esrTable.SyncRoot) }
+}
+function Set-EpsSharedRead {
+    param([Parameter(Mandatory)][string]$SharedKey, [string]$SharedStamp = '', $Value)
+    $esrTable = if ($global:EpsWebShared -is [System.Collections.IDictionary]) { $global:EpsWebShared['ReadOnly'] }
+    if ($esrTable -isnot [System.Collections.IDictionary]) { return }
+    [System.Threading.Monitor]::Enter($esrTable.SyncRoot)
+    try {
+        if (-not $esrTable.ContainsKey($SharedKey) -and $esrTable.Count -ge $script:EpsSharedReadMax) { $esrTable.Clear() }
+        $esrTable[$SharedKey] = @{ Stamp = $SharedStamp; Value = $Value }
+    } finally { [System.Threading.Monitor]::Exit($esrTable.SyncRoot) }
+}
+
 # ---- 2.1.90 UX-C (owner 2026-12-05 "messages is not customer fiendly"): a switched-off feature in plain words ----------------
 # Every refusal "X is off" names the feature and where to switch it on - never the setting key (UserTagging.Enabled). The
 # names come from the shipped settings catalog (engine/settings/catalog.json, read once; without it the key's own words).
@@ -42,7 +81,8 @@ function Get-EpsJobDisplayName {
     param([Parameter(Mandatory)][string]$Job)
     $names = @{ UserTagging = 'User tagging'; DeviceTagging = 'Device tagging'; IdentityReport = 'Identity report'; NamedLocations = 'Named locations (Azure service tags)'
         TamperMonitor = 'Tamper monitor'; PolicyDeploy = 'Policy deploy'; CAPolicyAnalyzer = 'CA Policy Analyzer'; Config = 'Configuration changes'; Uplink = 'Invardia support link'
-        Update = 'Update check'; Backup = 'Backup'; CaOptions = 'Conditional Access options from Graph'; SignInMethods = 'Sign-in methods'; TargetingSync = 'Targeting read' }
+        Update = 'Update check'; Backup = 'Backup'; CaOptions = 'Conditional Access options'; SignInMethods = 'Sign-in methods'; Wake = 'Start waiting work'
+        TargetingSync = 'Read the groups'; TargetingMembership = 'Fill the groups'; TargetingReports = 'Group reports'; TargetingSwitch = 'Switch policies to other groups' }
     if ($names.ContainsKey($Job)) { return $names[$Job] }
     $Job -creplace '([a-z])([A-Z])', '$1 $2'
 }
@@ -457,6 +497,22 @@ $script:EpsRunItems = $null
 function Reset-EpsRunItems {
     # a new run's item list (the job's start)
     $script:EpsRunItems = [ordered]@{ Total = 0; Kinds = [ordered]@{}; Names = [System.Collections.Generic.List[string]]::new(); More = 0 }
+}
+
+# ---- 2.1.148 (owner 2026-12-17: "no progress" / "improve the gui"): how far ONE person's request is ---------------------------------
+# The Config job starts it per request; the code that works through a list says its step and its count. It stands in the request's own
+# StatusText while the request runs ("Creating groups: 80 of 215"), which the web app reads anyway; the answer replaces it at the end.
+$script:EpsRequestProgress = $null
+function Start-EpsRequestProgress { param([string]$ConnectionString, [string]$RequestId) $script:EpsRequestProgress = @{ Cs = $ConnectionString; Id = $RequestId; At = [datetime]::MinValue; Step = '' } }
+function Stop-EpsRequestProgress { $script:EpsRequestProgress = $null }
+function Write-EpsRequestProgress {
+    # at most one write per 3 seconds, but every new step and the last count at once. Never throws, and does nothing outside a request
+    param([Parameter(Mandatory)][string]$Step, [int]$Done = 0, [int]$Total = 0)
+    $p = $script:EpsRequestProgress; if (-not $p -or -not $p.Id -or $Total -lt 1) { return }
+    $now = [datetime]::UtcNow
+    if ($p.Step -ceq $Step -and $Done -lt $Total -and ($now - $p.At).TotalSeconds -lt 3) { return }
+    $p.At = $now; $p.Step = $Step
+    try { [void](Invoke-EpsSql -ConnectionString $p.Cs -NonQuery -Parameters @{ id = [guid]$p.Id; t = "$($Step): $([math]::Min($Done, $Total)) of $Total" } -Query "UPDATE eps.JobRequest SET StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id AND Status = N'Running'") } catch { }
 }
 
 function Add-EpsRunItem {

@@ -1,0 +1,21 @@
+{
+  "version": "2.1.156",
+  "date": "2026-12-18",
+  "type": "security",
+  "summary": "The image update job waits instead of rolling back when a proof run has not finished, and new installations no longer get a standing right to change sign-in method settings.",
+  "new": [],
+  "fixes": [
+    {
+      "title": "The image update job waits for its proof",
+      "text": "The image update job waits instead of rolling back when a proof run has not finished. After 24 hours without a run it keeps the new image and shows a warning."
+    },
+    {
+      "title": "No standing right for sign-in method settings",
+      "text": "New installations do not get the right to change sign-in method settings. Registration, registration waves and the passkey strengths ask for it for one change at a time. The other authentication strengths work as before."
+    },
+    {
+      "title": "An existing right is kept",
+      "text": "An installation that has the right from an earlier version keeps it. New installations do not get it. Pending changes shows the commands that give the right for one change and take it away again."
+    }
+  ]
+}

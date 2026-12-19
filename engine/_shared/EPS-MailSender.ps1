@@ -197,9 +197,9 @@ function Get-EpsMailSenderState {
     # READ-ONLY: what Exchange and Graph say for the sender and the identity
     param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$Sender, [Parameter(Mandatory)][string]$AppId, [Parameter(Mandatory)][string]$ObjectId)
     $exo = { param($c, $p = @{}) try { @(Invoke-EpsExchangeCommand -TenantId $TenantId -Cmdlet $c -Parameters $p -All) } catch { if ("$_" -match '404|couldn''t be found') { @() } else { throw } } }
-    $graphSp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'&`$select=id,appRoles" -All)[0]
+    $graphSp = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '00000003-0000-0000-c000-000000000000'&`$select=id,appRoles" -All)[0]
     $mailSend = @($graphSp.appRoles | Where-Object { $_.value -eq 'Mail.Send' })[0].id
-    $mine = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$ObjectId/appRoleAssignments" -All | Where-Object { $_.resourceId -eq $graphSp.id -and $_.appRoleId -eq $mailSend })
+    $mine = @(Invoke-EpsGraph -Path "servicePrincipals/$ObjectId/appRoleAssignments" -All | Where-Object { $_.resourceId -eq $graphSp.id -and $_.appRoleId -eq $mailSend })
     $oc = @(& $exo 'Get-OrganizationConfig')[0]
     @{
         Mailbox = @(& $exo 'Get-Mailbox' @{ Identity = $Sender })[0]
@@ -219,8 +219,8 @@ function Invoke-EpsMailSenderPlan {
     # Applies the steps; "already exists" = done; dehydrated / not-yet-materialised = bounded retries.
     param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$ObjectId, [Parameter(Mandatory)]$Plan, [int]$RetrySeconds = 60, [int]$MaxWaitSeconds = 1800)
     foreach ($s in $Plan.Steps) {
-        if ($s.Cmdlet -eq 'Graph:RemoveMailSend') { [void](Invoke-EpsGraph -Method DELETE -Path "v1.0/servicePrincipals/$ObjectId/appRoleAssignments/$($s.Parameters.AssignmentId)"); continue }
-        if ($s.Cmdlet -eq 'Graph:AddMailSend') { [void](Invoke-EpsGraph -Method POST -Path "v1.0/servicePrincipals/$ObjectId/appRoleAssignments" -Body @{ principalId = $ObjectId; resourceId = $s.Parameters.ResourceId; appRoleId = $s.Parameters.AppRoleId }); continue }
+        if ($s.Cmdlet -eq 'Graph:RemoveMailSend') { [void](Invoke-EpsGraph -Method DELETE -Path "servicePrincipals/$ObjectId/appRoleAssignments/$($s.Parameters.AssignmentId)"); continue }
+        if ($s.Cmdlet -eq 'Graph:AddMailSend') { [void](Invoke-EpsGraph -Method POST -Path "servicePrincipals/$ObjectId/appRoleAssignments" -Body @{ principalId = $ObjectId; resourceId = $s.Parameters.ResourceId; appRoleId = $s.Parameters.AppRoleId }); continue }
         $sw = [Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             try { [void](Invoke-EpsExchangeCommand -TenantId $TenantId -Cmdlet $s.Cmdlet -Parameters $s.Parameters); break }

@@ -58,7 +58,7 @@ function Grant-EpsUplinkKeyAccess {
 # SEC-02-GRAPH (owner e48f195e, 2026-11-07, 2.0.99): READ users and devices always; the WRITE rights only while a feature
 # that writes is on ($script:EpsEngineGraphWriteRoles, Get-EpsGraphWriteNeed) - granted / removed by the install's graph step
 $script:EpsEngineGraphWriteRoles = @('User.ReadWrite.All', 'Device.ReadWrite.All')
-$script:EpsEngineGraphRoles = @('User.Read.All', 'Device.Read.All', 'GroupMember.Read.All', 'Organization.Read.All', 'AuditLog.Read.All', 'Policy.Read.All', 'RoleManagement.Read.Directory', 'DeviceManagementManagedDevices.Read.All', 'Application.Read.All', 'Policy.ReadWrite.ConditionalAccess', 'Group.ReadWrite.All', 'AdministrativeUnit.ReadWrite.All', 'Policy.ReadWrite.AuthenticationMethod', 'PrivilegedEligibilitySchedule.Read.AzureADGroup', 'PrivilegedAssignmentSchedule.Read.AzureADGroup', 'UserAuthenticationMethod.Read.All', 'DeviceManagementConfiguration.Read.All', 'DeviceManagementApps.Read.All', 'DeviceManagementServiceConfig.Read.All', 'DeviceManagementScripts.Read.All')   # DeviceManagement*.Read.All: TARGETING PACKAGES (2.1.94), the Intune policies / apps / scripts / enrollment profiles and their assignments + filters, READ ONLY, 'always' (owner 2026-12-06 decision, RIGHTS-1 pt 8; writes stay per-operation delegated, never standing)   # PrivilegedEligibility/AssignmentSchedule.Read.AzureADGroup: the identity report's admins through PIM for Groups; UserAuthenticationMethod.Read.All: the per-user sign-in methods, as SI - all READ ONLY (owner 2026-11-09 direct: 'Both, as SI (Recommended)')   # Policy.ReadWrite.AuthenticationMethod: GET-STARTED phase 2 (2.0.82, V1-PARITY P7), the two authentication strengths v1 creates - on a SuperAdmin's request only (owner 2026-11-05 ~14:25Z 'Yes, grant it', framework §4.3 owner exception). Group.ReadWrite.All + AdministrativeUnit.ReadWrite.All: CA-GROUPS (2.0.81), the groups the policies use and their administrative units - created and changed only from a SuperAdmin's request, applied by the engine (owner 2026-11-05: 'Yes, Group.ReadWrite.All')   # Policy.ReadWrite.ConditionalAccess: CA-LIFECYCLE, the stage buttons - a SuperAdmin moves ONE adopted policy ONE stage, applied by the engine from his request; nothing else writes a policy (owner 2026-11-03: 'Write on approval')   # Application.Read.All: application names in the CA documentation, READ ONLY (owner 2026-11-01: "Grant Application.Read.All")   # Policy + RoleManagement: the CA Policy Analyzer, READ ONLY (it never writes a policy); DeviceManagementManagedDevices: the identity report's Intune devices, read only (owner 2026-10-31: "Yes, add both")   # AuditLog: the tamper monitor's "who"
+$script:EpsEngineGraphRoles = @('User.Read.All', 'Device.Read.All', 'GroupMember.Read.All', 'Organization.Read.All', 'AuditLog.Read.All', 'Policy.Read.All', 'RoleManagement.Read.Directory', 'DeviceManagementManagedDevices.Read.All', 'Application.Read.All', 'Policy.ReadWrite.ConditionalAccess', 'Group.ReadWrite.All', 'AdministrativeUnit.ReadWrite.All', 'PrivilegedEligibilitySchedule.Read.AzureADGroup', 'PrivilegedAssignmentSchedule.Read.AzureADGroup', 'UserAuthenticationMethod.Read.All', 'DeviceManagementConfiguration.Read.All', 'DeviceManagementApps.Read.All', 'DeviceManagementServiceConfig.Read.All', 'DeviceManagementScripts.Read.All')   # DeviceManagement*.Read.All: TARGETING PACKAGES (2.1.94), the Intune policies / apps / scripts / enrollment profiles and their assignments + filters, READ ONLY, 'always' (owner 2026-12-06 decision, RIGHTS-1 pt 8; writes stay per-operation delegated, never standing)   # PrivilegedEligibility/AssignmentSchedule.Read.AzureADGroup: the identity report's admins through PIM for Groups; UserAuthenticationMethod.Read.All: the per-user sign-in methods, as SI - all READ ONLY (owner 2026-11-09 direct: 'Both, as SI (Recommended)')   # ~~Policy.ReadWrite.AuthenticationMethod (2.0.82)~~ - not a standing right since 2.1.156: every sign-in method write is granted for that one change ($script:EpsEngineRetiredGraphRoles below). Group.ReadWrite.All + AdministrativeUnit.ReadWrite.All: CA-GROUPS (2.0.81), the groups the policies use and their administrative units - created and changed only from a SuperAdmin's request, applied by the engine (owner 2026-11-05: 'Yes, Group.ReadWrite.All')   # Policy.ReadWrite.ConditionalAccess: CA-LIFECYCLE, the stage buttons - a SuperAdmin moves ONE adopted policy ONE stage, applied by the engine from his request; nothing else writes a policy (owner 2026-11-03: 'Write on approval')   # Application.Read.All: application names in the CA documentation, READ ONLY (owner 2026-11-01: "Grant Application.Read.All")   # Policy + RoleManagement: the CA Policy Analyzer, READ ONLY (it never writes a policy); DeviceManagementManagedDevices: the identity report's Intune devices, read only (owner 2026-10-31: "Yes, add both")   # AuditLog: the tamper monitor's "who"
 # framework §4.5 SQL-ADMIN-GROUP G5 (Invardia, DECIDED 2026-11-05; the owner: "both setup and upd"): the UPDATER identity's
 # Graph application roles - exactly these three, granted by THIS setup code, kept by the update job (it converges and
 # renews the database setup identity's membership of the role-assignable SQL admin group through PIM for Groups, G2-G4).
@@ -79,6 +79,50 @@ function Get-EpsEngineGraphRoles {
     # the engine's Graph roles minus any the approver left out (-ExcludeGraphRole): a role not approved is never granted;
     # the feature that needs it reports its data as unavailable (e.g. Teams_Room_Like without Organization.Read.All)
     param($Ctx) @($script:EpsEngineGraphRoles | Where-Object { @($Ctx.ExcludeGraphRoles) -notcontains $_ })
+}
+
+# ---- 2.1.156 RETIRED-RIGHT: a standing right this version no longer lists - KEPT where an install holds it, removed nowhere ----
+# Security lane, Invardia decision (b) 2026-12-18, changed the same day: Policy.ReadWrite.AuthenticationMethod is no longer a
+# STANDING engine right. The install does not grant it; a change of the authentication methods policy (Authentication registration,
+# registration waves; the passkey strengths as in 2.1.155) waits on Pending changes for a write grant for that ONE change. The other
+# strengths are written as in 2.1.155: Microsoft Graph takes Policy.ReadWrite.ConditionalAccess for them. The owner's rule (RIGHTS-WARN-1): "never remove a right before its replacement is proven
+# working at that install" - and while the old grant is held, a change proves nothing (Graph keeps ONE assignment per identity and
+# right: the old grant does the work). So this version removes it nowhere: an install that holds it keeps it, and a line says so.
+$script:EpsEngineRetiredGraphRoles = @(
+    @{ Right = 'Policy.ReadWrite.AuthenticationMethod'; Since = '2.1.156' }
+)
+# The Graph rights a person (or Invardia support) grants the engine for ONE prepared change and takes away after it: a FIXED list,
+# asked for BY NAME only (Grant-EpsEnginePermissions.ps1 -GraphPermission <name>, and -Remove). Never granted or removed by the
+# install, by the update or by a run of that script that names no right.
+# (2.1.157: + the pass right and the four Intune write rights - the same names as engine/rights/eps-rights.json perChangeRights, held by a test)
+$script:EpsEnginePerChangeGraphRoles = @('Policy.ReadWrite.AuthenticationMethod', 'UserAuthMethod-TAP.ReadWrite.All', 'DeviceManagementConfiguration.ReadWrite.All', 'DeviceManagementScripts.ReadWrite.All', 'DeviceManagementServiceConfig.ReadWrite.All', 'DeviceManagementApps.ReadWrite.All')
+
+function Get-EpsRetiredRightPlan {
+    <# PURE. Per retired right, from -Held = the Graph rights the engine holds now ($null = not read):
+       Action: keep (held) | none (not held) | unknown (rights not read). NEVER a removal. -> rows @{ Right; Action; Warn; Line } #>
+    param($Held, [object[]]$Retired = $script:EpsEngineRetiredGraphRoles)
+    foreach ($r in @($Retired | Where-Object { $_ })) {
+        $nm = "$($r.Right)"
+        if ($null -eq $Held) { [pscustomobject]@{ Right = $nm; Action = 'unknown'; Warn = $true; Line = "WARNING $nm is no longer a standing right (each change is granted on its own since $($r.Since)); the engine's rights could not be read - nothing is removed" }; continue }
+        if (@($Held) -notcontains $nm) { [pscustomobject]@{ Right = $nm; Action = 'none'; Warn = $false; Line = "$nm is not held (each change is granted on its own since $($r.Since))" }; continue }
+        [pscustomobject]@{ Right = $nm; Action = 'keep'; Warn = $true; Line = "WARNING $nm is no longer a standing right (each change is granted on its own since $($r.Since)), but this installation still has it and it is KEPT - this version removes it nowhere, and nothing is stopped" }
+    }
+}
+
+function Invoke-EpsRetiredRightsCheck {
+    <# The update job, EVERY run (as the updater identity: Graph READ + ARM read): reads whether the engine still holds a retired
+       right and SAYS that it is kept. It removes nothing and never throws. -> @{ Lines; Rows } #>
+    param([Parameter(Mandatory)][string]$TenantId, [Parameter(Mandatory)][string]$SubscriptionId, [Parameter(Mandatory)][string]$ResourceGroup)
+    try {
+        $n = Resolve-EpsInstallNames -TenantId $TenantId -SubscriptionId $SubscriptionId -ResourceGroup $ResourceGroup
+        $mi = Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$($n.EngineIdentity)" -ApiVersion $script:EpsApi.mi -AllowNotFound
+        $held = $null
+        if ("$($mi.properties.principalId)") {
+            $held = @(Read-EpsGraphHeldRights -ObjectId "$($mi.properties.principalId)")   # 2.1.158: every page with its list, else not read
+        }
+    } catch { $held = $null }
+    $rows = @(Get-EpsRetiredRightPlan -Held $held)
+    @{ Lines = @($rows | ForEach-Object Line); Rows = $rows; Held = $held }
 }
 $script:EpsExchangeAppId = '00000002-0000-0ff1-ce00-000000000000'      # Office 365 Exchange Online
 $script:EpsExchangeRecipientAdminRole = '31392ffb-586c-42d1-9346-e59415a2cc4e'   # Entra role template: Exchange Recipient Administrator
@@ -179,7 +223,7 @@ function Test-EpsInstallPreflight {
         } catch { $az = $null }
     }
     $en = $null
-    if (-not $isApp) { try { $en = @(& $Graph 'v1.0/me/transitiveMemberOf/microsoft.graph.directoryRole?$select=roleTemplateId' | ForEach-Object { "$($_.roleTemplateId)" }) } catch { $en = $null } }
+    if (-not $isApp) { try { $en = @(& $Graph 'me/transitiveMemberOf/microsoft.graph.directoryRole?$select=roleTemplateId' | ForEach-Object { "$($_.roleTemplateId)" }) } catch { $en = $null } }
     $rv = Get-EpsInstallRoleVerdict -AzureRoles $az -EntraRoles $en -Scope $(if ($RgOnly) { "resource group $ResourceGroup" } else { 'the subscription' }) -IsApplication $isApp
     # quotas: only for what this run would CREATE (an existing environment / server needs none)
     $rows = [System.Collections.Generic.List[object]]::new()
@@ -879,21 +923,21 @@ function Grant-EpsAppRoles {
     # app roles of a resource app (Graph, Exchange) to a managed identity: read what it has, add only what is missing
     # (a duplicate POST answers 400), read back.
     param([Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$ResourceAppId, [Parameter(Mandatory)][string[]]$Roles)
-    $sp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$ResourceAppId'&`$select=id,appRoles" -All)[0]
+    $sp = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$ResourceAppId'&`$select=id,appRoles" -All)[0]
     if (-not $sp) { throw "the tenant has no service principal for $ResourceAppId" }
     $byValue = @{}; foreach ($r in $sp.appRoles) { $byValue[[string]$r.value] = [string]$r.id }
-    $have = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$PrincipalId/appRoleAssignments" -All | Where-Object { $_.resourceId -eq $sp.id } | ForEach-Object { [string]$_.appRoleId })
+    $have = @(Invoke-EpsGraph -Path "servicePrincipals/$PrincipalId/appRoleAssignments" -All | Where-Object { $_.resourceId -eq $sp.id } | ForEach-Object { [string]$_.appRoleId })
     $added = @()
     foreach ($role in $Roles) {
         $rid = $byValue[$role]; if (-not $rid) { throw "app role '$role' does not exist on $ResourceAppId" }
         if ($have -contains $rid) { continue }
-        try { [void](Invoke-EpsGraph -Method POST -Path "v1.0/servicePrincipals/$PrincipalId/appRoleAssignments" -Body @{ principalId = $PrincipalId; resourceId = $sp.id; appRoleId = $rid }) }
+        try { [void](Invoke-EpsGraph -Method POST -Path "servicePrincipals/$PrincipalId/appRoleAssignments" -Body @{ principalId = $PrincipalId; resourceId = $sp.id; appRoleId = $rid }) }
         catch { if ("$_" -notmatch '(?i)already exists') { throw } }   # a re-run after a read that lagged: it is there
         $added += $role
     }
     # Graph is eventually consistent (found live 2026-10-30): a read right after the grant can miss it - poll the read-back
     for ($try = 0; $try -lt 9; $try++) {
-        $now = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$PrincipalId/appRoleAssignments" -All | Where-Object { $_.resourceId -eq $sp.id } | ForEach-Object { [string]$_.appRoleId })
+        $now = @(Invoke-EpsGraph -Path "servicePrincipals/$PrincipalId/appRoleAssignments" -All | Where-Object { $_.resourceId -eq $sp.id } | ForEach-Object { [string]$_.appRoleId })
         $missing = @($Roles | Where-Object { $now -notcontains $byValue[$_] })
         if (-not $missing.Count) { break }
         Start-Sleep -Seconds $(if ($script:EpsGraphReadBackSeconds -ne $null) { $script:EpsGraphReadBackSeconds } else { 15 })
@@ -908,10 +952,10 @@ function Get-EpsUndeclaredAppRoles {
     # about removing permissions now ... then we can talk about clean-up later" (via Invardia; 2.0.106's removal withdrawn
     # in 2.0.107). Returns the role names.
     param([Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$ResourceAppId, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Keep)
-    $sp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$ResourceAppId'&`$select=id,appRoles" -All)[0]
+    $sp = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$ResourceAppId'&`$select=id,appRoles" -All)[0]
     if (-not $sp) { throw "the tenant has no service principal for $ResourceAppId" }
     $byId = @{}; foreach ($r in $sp.appRoles) { $byId[[string]$r.id] = [string]$r.value }
-    @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$PrincipalId/appRoleAssignments" -All | Where-Object { $_.resourceId -eq $sp.id -and $Keep -notcontains $byId[[string]$_.appRoleId] } |
+    @(Invoke-EpsGraph -Path "servicePrincipals/$PrincipalId/appRoleAssignments" -All | Where-Object { $_.resourceId -eq $sp.id -and $Keep -notcontains $byId[[string]$_.appRoleId] } |
         ForEach-Object { $n = $byId[[string]$_.appRoleId]; if ($n) { $n } else { "app role $($_.appRoleId)" } })
 }
 
@@ -959,7 +1003,7 @@ function Get-EpsSupportSqlStandingProof {
     $guid = '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
     $appId = "$($Ctx.SupportSeed.AppId)".Trim().ToLowerInvariant()
     $sp = try {
-        if ($appId -match $guid) { @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$appId'&`$select=id,appId" -All)[0] }
+        if ($appId -match $guid) { @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$appId'&`$select=id,appId" -All)[0] }
         else { $x = Find-EpsSupportAppPrincipal; if ($x) { $appId = "$($x.appId)".Trim().ToLowerInvariant() }; $x }
     } catch { & $add 'unknown' "the Invardia Support app could not be looked up in the directory ($(& $one $_.Exception.Message))"; return (& $verdict) }
     if (-not $sp -or "$($sp.id)" -notmatch $guid) { & $add 'ok' 'the Invardia Support app is not in this tenant - it holds no SQL right here'; return (& $verdict) }
@@ -1193,7 +1237,7 @@ function Test-EpsInstallStep {
         'environment'   { if (& $has "$rg/providers/Microsoft.App/managedEnvironments/$($n.Environment)" $script:EpsApi.aca) { @{ Action = 'exists'; Detail = $n.Environment } } else { @{ Action = 'create'; Detail = "$($n.Environment) (Consumption)" } } }
         'queues'        { if (& $has "$rg/providers/Microsoft.Storage/storageAccounts/$($n.Storage)" $script:EpsApi.st) { @{ Action = 'update'; Detail = "$($n.Storage) (queues + who may send / read checked$(& $keeps storage "$rg/providers/Microsoft.Storage/storageAccounts/$($n.Storage)" $script:EpsApi.st))" } } else { @{ Action = 'create'; Detail = "$($n.Storage) (no shared key) + one queue per work job; the tick may send, the engine read" } } }
         'jobs'          { @{ Action = 'run'; Detail = ((Get-EpsJobBodies -Ctx $Ctx -Image "$($n.Registry).azurecr.io/$($n.Image):$($Ctx.Version)") | ForEach-Object { $_.Name }) -join ', ' } }
-        'jobstarter'    { @{ Action = 'run'; Detail = "remove role '$($n.JobStarterRole)' if an older install made it; read back: $($n.TickIdentity) holds no role on $($n.ResourceGroup)" } }
+        'jobstarter'    { @{ Action = 'run'; Detail = "remove role '$($n.JobStarterRole)' if an older install made it - only once a job started by its queue has run successfully here (else it stays, with a warning); read back: $($n.TickIdentity) holds no other role on $($n.ResourceGroup)" } }
         'graph'         { @{ Action = 'run'; Detail = "$($n.EngineIdentity): $((Get-EpsEngineGraphRoles -Ctx $Ctx) -join ', ')$(if (@($Ctx.ExcludeGraphRoles).Count) { ' (left out, not approved: ' + (@($Ctx.ExcludeGraphRoles) -join ', ') + ')' }); $($n.UpdaterIdentity): $($script:EpsUpdaterGraphRoles -join ', ') (framework §4.5 G5: the SQL admin group's membership through PIM for Groups), $($script:EpsUpdaterOwnerGraphRole) (SECAUDIT-1a: it owns the web app registration - only what it owns)" } }
         'exchange'      { @{ Action = 'run'; Detail = "$($n.EngineIdentity): Exchange.ManageAsApp + Entra role Exchange Recipient Administrator - only while user tagging, the identity report or a mailbox condition is on (when off: kept if held, nothing removed)" } }
         'webregistration' { $a = try { Find-EpsWebAppRegistration -Tag "eps-install-$($n.Suffix)" } catch { $null }; if ($a) { @{ Action = 'update'; Detail = "$($a.displayName) ($($a.appId)): api://, scope $($script:EpsWeb.Scope), consents, federated credential for $($n.WebIdentity)" } } else { @{ Action = 'create'; Detail = "app registration '$($n.WebAppRegistration)' (single tenant, code flow, no secret, assignment required, you assigned)" } } }
@@ -1239,6 +1283,34 @@ function Invoke-EpsInstallStep {
     }
 }
 
+function Test-EpsJobStarterRetireProof {
+    <# PURE. RIGHTS-WARN-1 (owner 2026-12-18, relayed by Invardia: "never remove a right before its replacement is proven working at
+       that install"): may an older install's job-starter role (the tick's right to start jobs, replaced by queue-started jobs since
+       2.0.9) go? -Jobs = the install's Container Apps jobs as ARM read them; -Executions = job name -> its executions ($null = they
+       could not be read). Proven only when (a) at least one queue-started (Event) work job has a SUCCEEDED execution that its queue
+       started (not one a person started by hand with its own variables), and (b) no queue-started job has a scale rule without its
+       identity, an unproven-trigger mark (ACA-WRITE-API-1) or runs that could not be read. Otherwise the role stays.
+       -> @{ Ok; Why; Proven (job names); Gaps } #>
+    param([object[]]$Jobs = @(), [hashtable]$Executions = @{})
+    $ev = @($Jobs | Where-Object { $_ -and "$($_.properties.configuration.triggerType)" -eq 'Event' })
+    if (-not $ev.Count) { return @{ Ok = $false; Why = 'no queue-started work job could be read at this install'; Proven = @(); Gaps = @() } }
+    $gaps = [System.Collections.Generic.List[string]]::new(); $proven = [System.Collections.Generic.List[string]]::new()
+    foreach ($j in $ev) {
+        $nm = "$($j.name)"
+        if (@(Get-EpsTriggerIdentityGap -Job $j).Count) { $gaps.Add("$nm (its queue scale rule carries no identity)"); continue }
+        if (Get-EpsTriggerMark -Job $j) { $gaps.Add("$nm (its queue trigger is not proven yet)"); continue }
+        if (-not $Executions.ContainsKey($nm) -or $null -eq $Executions[$nm]) { $gaps.Add("$nm (its runs could not be read)"); continue }
+        $own = @(@($j.properties.template.containers) | Where-Object { $_ } | ForEach-Object { $_.env } | Where-Object { $_ } | ForEach-Object { "$($_.name)" })
+        $good = @(@($Executions[$nm]) | Where-Object {
+            $_ -and "$($_.properties.status)" -eq 'Succeeded' -and
+            -not @(@($_.properties.template.containers) | Where-Object { $_ } | ForEach-Object { $_.env } | Where-Object { $_ -and $own -notcontains "$($_.name)" }).Count })
+        if ($good.Count) { $proven.Add($nm) }
+    }
+    if ($gaps.Count) { return @{ Ok = $false; Why = "not proven at this install: $($gaps -join '; ')"; Proven = @($proven); Gaps = @($gaps) } }
+    if (-not $proven.Count) { return @{ Ok = $false; Why = 'no work job has a successful run started by its queue at this install yet'; Proven = @(); Gaps = @() } }
+    @{ Ok = $true; Why = "a job started by its queue ran successfully here ($($proven -join ', ')), and every queue-started job carries its proven trigger"; Proven = @($proven); Gaps = @() }
+}
+
 function Invoke-EpsInstallStepCore {
     # The step's change. Idempotent: ARM PUT, read-before-add grants, IF NOT EXISTS SQL.
     param([Parameter(Mandatory)][string]$Id, [Parameter(Mandatory)]$Ctx)
@@ -1263,7 +1335,7 @@ function Invoke-EpsInstallStepCore {
         if (-not $Ctx.Web.ClientId -or -not $Ctx.Web.AppObjectId -or -not $Ctx.Web.SpId) {
             $a = Find-EpsWebAppRegistration -Tag "eps-install-$($n.Suffix)"
             if (-not $a) { throw 'the web sign-in registration is missing - run the webregistration step (resume from it)' }
-            $sp0 = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($a.appId)'&`$select=id" -All)[0]
+            $sp0 = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$($a.appId)'&`$select=id" -All)[0]
             $Ctx.Web.ClientId = [string]$a.appId; $Ctx.Web.AppObjectId = [string]$a.id; $Ctx.Web.SpId = [string]$sp0.id
         }
         if (-not $Ctx.Web.KeyId) {
@@ -1377,10 +1449,10 @@ function Invoke-EpsInstallStepCore {
             # to rename groups) never stops the install - it is said, and the next run tries again.
             if ("$($admin.principalType)" -in 'Group', '' -and "$($admin.login)" -eq $n.LegacySqlAdminGroup -and "$($admin.sid)" -match '^[0-9a-fA-F-]{36}$') {
                 try {
-                    $grp = Invoke-EpsGraph -Path "v1.0/groups/$($admin.sid)?`$select=id,displayName"
+                    $grp = Invoke-EpsGraph -Path "groups/$($admin.sid)?`$select=id,displayName"
                     if ("$($grp.displayName)" -ceq $n.LegacySqlAdminGroup) {
-                        Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method PATCH -Path "v1.0/groups/$($admin.sid)" -Body @{ displayName = $n.SqlAdminGroup }) }
-                        [void](Wait-EpsGraphDisplayName -Path "v1.0/groups/$($admin.sid)" -Want $n.SqlAdminGroup)
+                        Invoke-EpsWithRetry { [void](Invoke-EpsGraph -Method PATCH -Path "groups/$($admin.sid)" -Body @{ displayName = $n.SqlAdminGroup }) }
+                        [void](Wait-EpsGraphDisplayName -Path "groups/$($admin.sid)" -Want $n.SqlAdminGroup)
                         if (-not $Ctx.Renamed) { $Ctx.Renamed = [System.Collections.Generic.List[string]]::new() }
                         $Ctx.Renamed.Add("group '$($n.LegacySqlAdminGroup)' -> '$($n.SqlAdminGroup)' (the SQL server's Entra admin, same object)")
                     }
@@ -1547,7 +1619,7 @@ function Invoke-EpsInstallStepCore {
             Add-EpsRoleAssignment -Scope $sq -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueProcessor)" -PrincipalId $Ctx.Identities.SupportReadIdentity.PrincipalId
             Add-EpsRoleAssignment -Scope $sq -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueReader)" -PrincipalId $Ctx.Identities.SupportReadIdentity.PrincipalId
             if ($Ctx.SupportSeed -and "$($Ctx.SupportSeed.AppId)" -match '^[0-9a-f-]{36}$') {
-                $ssp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals?`$filter=appId eq '$($Ctx.SupportSeed.AppId)'&`$select=id" -All)[0]
+                $ssp = @(Invoke-EpsGraph -Path "servicePrincipals?`$filter=appId eq '$($Ctx.SupportSeed.AppId)'&`$select=id" -All)[0]
                 $sqSend = Test-EpsSupportQuerySenderWanted -Level "$($Ctx.SupportSeed.Level)"
                 if ($ssp.id -and $sqSend -eq $true) { Add-EpsRoleAssignment -Scope $sq -RoleDefinitionId "$sub/providers/Microsoft.Authorization/roleDefinitions/$($script:EpsRole.QueueSender)" -PrincipalId "$($ssp.id)" }
                 elseif ($ssp.id -and $sqSend -eq $false) { if (Remove-EpsSupportQuerySender -Scope $sq -PrincipalId "$($ssp.id)") { Write-Host "  note     support access none: the Invardia Support app's Message Sender on the support query queue removed" -ForegroundColor Yellow } }
@@ -1656,13 +1728,32 @@ function Invoke-EpsInstallStepCore {
             # IN-VNET-1 point 3 (a re-run deletes nothing that is not there): the old role is READ first and removed only when an
             # older install still has it - a new install / a resume sends no DELETE at all
             $defPath = "$rg/providers/Microsoft.Authorization/roleDefinitions/$defName"
+            $jsKept = ''; $jsNote = $null
             if (Invoke-EpsArm -Path $defPath -ApiVersion $script:EpsApi.rbac -AllowNotFound) {
+              # RIGHTS-WARN-1 (owner 2026-12-18, relayed by Invardia: never remove a right before its replacement is proven working at
+              # that install): the role goes ONLY after a read-back proves the replacement - a job started by its queue ran successfully
+              # here (Test-EpsJobStarterRetireProof); otherwise it STAYS and the step says why (a warning, never a stop)
+              $jsJobs = try { @(Get-EpsArmList -Path "$rg/providers/Microsoft.App/jobs" -ApiVersion $script:EpsApi.acajob -AllowNotFound) } catch { @() }
+              $jsEx = @{}
+              foreach ($jj in @($jsJobs | Where-Object { $_ -and "$($_.properties.configuration.triggerType)" -eq 'Event' })) {
+                  $jsEx["$($jj.name)"] = try { , @(Get-EpsArmList -Path "$rg/providers/Microsoft.App/jobs/$($jj.name)/executions" -ApiVersion $script:EpsApi.acajob -AllowNotFound) } catch { $null }
+              }
+              $jsPf = Test-EpsJobStarterRetireProof -Jobs $jsJobs -Executions $jsEx
+              if (-not $jsPf.Ok) {
+                $jsKept = "WARNING the old role '$($n.JobStarterRole)' STAYS on $($n.TickIdentity): $($jsPf.Why) - it is removed by a later setup run once that is proven (it is never removed before its replacement works)"
+                Write-Warning $jsKept
+              } else {
+                $jsNote = "the old role '$($n.JobStarterRole)' removed after the read-back: $($jsPf.Why)"
                 $all = @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac))
                 foreach ($a in $all | Where-Object { "$($_.properties.roleDefinitionId)" -like "*/roleDefinitions/$defName" }) { [void](Invoke-EpsArm -Method DELETE -Path $a.id -ApiVersion $script:EpsApi.rbac -AllowNotFound) }
                 [void](Invoke-EpsArm -Method DELETE -Path $defPath -ApiVersion $script:EpsApi.rbac -AllowNotFound)
+              }
             }
-            $left = @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac) | Where-Object { $_.properties.principalId -eq $tick -and "$($_.properties.scope)" -eq $rg })
+            # (a role kept above is the only one the tick may still hold - said by the warning; any OTHER role is still refused, S4)
+            $left = @(@(Get-EpsArmList -Path "$rg/providers/Microsoft.Authorization/roleAssignments" -ApiVersion $script:EpsApi.rbac) | Where-Object { $_.properties.principalId -eq $tick -and "$($_.properties.scope)" -eq $rg -and -not ($jsKept -and "$($_.properties.roleDefinitionId)" -like "*/roleDefinitions/$defName") })
             if ($left.Count) { throw "the tick still holds $($left.Count) role assignment(s) on $($n.ResourceGroup) - it must hold none (S4)" }
+            if ($jsKept) { return @{ Note = $jsKept } }
+            if ($jsNote) { return @{ Note = $jsNote } }
         }
         'graph'    {
             & $loadMi; [void](Grant-EpsAppRoles -PrincipalId $Ctx.Identities.EngineIdentity.PrincipalId -ResourceAppId '00000003-0000-0000-c000-000000000000' -Roles (Get-EpsEngineGraphRoles -Ctx $Ctx))
@@ -1707,12 +1798,23 @@ function Invoke-EpsInstallStepCore {
             if ($Ctx.Identities.UpdaterIdentity.PrincipalId) { [void](Grant-EpsAppRoles -PrincipalId $Ctx.Identities.UpdaterIdentity.PrincipalId -ResourceAppId '00000003-0000-0000-c000-000000000000' -Roles @($script:EpsUpdaterGraphRoles + $script:EpsUpdaterOwnerGraphRole)) }
             # IDENTITY-MOVE-1 line 2: a Graph role outside the list is REPORTED, never removed (owner 2026-11-09: "i have
             # not approved any removal of graph rights" - ADD-ONLY; clean-up is a later, separate owner decision)
-            foreach ($who in @(@{ Id = $eng; Name = $n.EngineIdentity; Keep = @($script:EpsEngineGraphRoles) + @($script:EpsEngineGraphWriteRoles) }
+            # 2.1.156 RETIRED-RIGHT (RIGHTS-WARN-1): a right this version no longer lists is KEPT where the install holds it, and said -
+            # removed nowhere, never a stop
+            $retNote = [System.Collections.Generic.List[string]]::new()
+            if ($eng -and @($script:EpsEngineRetiredGraphRoles).Count) {
+                # (assigned INSIDE the try: an empty list returned from a try block would arrive as $null = 'not read')
+                $retHeld = $null; try { $retHeld = @(Get-EpsUndeclaredAppRoles -PrincipalId $eng -ResourceAppId '00000003-0000-0000-c000-000000000000' -Keep (@($script:EpsEngineGraphRoles) + @($script:EpsEngineGraphWriteRoles))) } catch { $retHeld = $null }
+                foreach ($row in @(Get-EpsRetiredRightPlan -Held $retHeld | Where-Object Action -ne 'none')) { Write-Host "  note     $($row.Line)" -ForegroundColor Yellow; $retNote.Add($row.Line) }
+            }
+            foreach ($who in @(@{ Id = $eng; Name = $n.EngineIdentity; Keep = @($script:EpsEngineGraphRoles) + @($script:EpsEngineGraphWriteRoles) + @($script:EpsEngineRetiredGraphRoles | ForEach-Object { "$($_.Right)" }) }
                                @{ Id = $Ctx.Identities.UpdaterIdentity.PrincipalId; Name = $n.UpdaterIdentity; Keep = @($script:EpsUpdaterGraphRoles) + @($script:EpsUpdaterOwnerGraphRole) })) {
                 if (-not $who.Id) { continue }
                 $ex = @(Get-EpsUndeclaredAppRoles -PrincipalId $who.Id -ResourceAppId '00000003-0000-0000-c000-000000000000' -Keep $who.Keep)
                 if ($ex.Count) { Write-Host "  note     $($who.Name) also holds $($ex -join ', ') (not in its list; kept - nothing is removed)" -ForegroundColor Yellow }
             }
+            # 2.1.148: Microsoft's own apps the Conditional Access templates name, as the signed-in administrator; never stops the setup
+            if (Get-Command Add-EpsTemplateApps -ErrorAction SilentlyContinue) { foreach ($ar in @(Add-EpsTemplateApps)) { Write-Host "  note     $($ar.What): $($ar.Status)$(if ($ar.Reason) { " - $($ar.Reason)" })" -ForegroundColor $(if ($ar.Status -eq 'not added') { 'Yellow' } else { 'Gray' }) } }
+            if ($retNote.Count) { return @{ Note = ($retNote -join ' | ') } }   # 2.1.156 RETIRED-RIGHT: kept or removed, it is said
         }
         'exchange' {
             & $loadMi
@@ -1746,9 +1848,9 @@ function Invoke-EpsInstallStepCore {
                 if (Get-Command Get-EpsTagRoleState -ErrorAction SilentlyContinue) {
                     try { $tst = Get-EpsTagRoleState -TenantId $Ctx.TenantId; $tagGroup = -not (Get-EpsTagRolePlan -AppId "$($Ctx.Identities.EngineIdentity.ClientId)" -ObjectId $p -State $tst).Steps.Count } catch { $tagGroup = $false }
                 }
-                $have = @(Invoke-EpsGraph -Path "v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$p' and roleDefinitionId eq '$($script:EpsExchangeRecipientAdminRole)'" -All)
+                $have = @(Invoke-EpsGraph -Path "roleManagement/directory/roleAssignments?`$filter=principalId eq '$p' and roleDefinitionId eq '$($script:EpsExchangeRecipientAdminRole)'" -All)
                 if ($tagGroup) { Write-Host "  note     the engine writes the tag attributes through the Exchange role group '$($script:EpsTagRole.Group)' - the Entra role Exchange Recipient Administrator is not granted$(if ($have.Count) { ' (still held: remove it with Initialize-EpsExchangeTagRole.ps1 -RemoveRecipientAdministrator)' })" -ForegroundColor Yellow }
-                elseif (-not $have.Count) { [void](Invoke-EpsGraph -Method POST -Path 'v1.0/roleManagement/directory/roleAssignments' -Body @{ principalId = $p; roleDefinitionId = $script:EpsExchangeRecipientAdminRole; directoryScopeId = '/' }) }
+                elseif (-not $have.Count) { [void](Invoke-EpsGraph -Method POST -Path 'roleManagement/directory/roleAssignments' -Body @{ principalId = $p; roleDefinitionId = $script:EpsExchangeRecipientAdminRole; directoryScopeId = '/' }) }
             } elseif ($need.Known) {
                 # RIGHTS-1.7 point 5, option A (Invardia ruling 2026-11-09): not needed = reported, kept if held - nothing is removed
                 Write-Host "  note     the Exchange rights are not needed now ($($need.Why)) - kept if held; nothing is removed (RIGHTS-1.7)" -ForegroundColor Yellow
@@ -2101,6 +2203,16 @@ function Invoke-EpsInstall {
         if ($deployMark.Line) { Write-Host "  $($deployMark.Line)" -ForegroundColor $(if ($deployMark.Line -like 'WARNING*') { 'Yellow' } else { 'Gray' }) }
     }
     try {
+    # 2.1.148 DELIVERY-CONTRACT-1 rule 11: the setup script asks for it - a Key Vault that is already there is proven to be the
+    # install's own before the first step, so a stop leaves nothing half done (the steps that write to it ask again)
+    if ($Ctx.ProveVaultFirst -and -not $WhatIf) {
+        try { [void](Confirm-EpsOwnVault -Ctx $Ctx) }
+        catch {
+            $vm = "$($_.Exception.Message)"; $vs = [pscustomobject]@{ Id = 'vaultproof'; Title = 'Check: the Key Vault is this install''s own' }
+            $vw = $vm.StartsWith('EPS-WAITING: '); & $OnStep @{ Step = $vs; State = $(if ($vw) { 'waiting' } else { 'failed' }); Message = $(if ($vw) { $vm.Substring(13) } else { $vm }) }
+            throw
+        }
+    }
     foreach ($s in Get-EpsInstallSteps -Private:([bool]$Ctx.Network.Private)) {
         if ($done.Contains($s.Id)) { & $OnStep @{ Step = $s; State = 'skipped'; Message = 'already done (resume)' }; continue }
         # IN-VNET-1 point 3: a private-network step whose whole result Azure already shows (read back through ARM) is skipped -

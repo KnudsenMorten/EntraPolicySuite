@@ -19,40 +19,40 @@ Set-StrictMode -Off
 # (Off / Preview / Live); 'introduced' = the release that first shipped the step (built for 2.1.89, first released in
 # 2.1.92) - the daily mail's 14-day hold for existing installs (Get-EpsGetStartedMailSteps)
 # 2.1.146 (DESIGN 15.2b, owner 2026-12-17: "dont put things in get started which is not needed or will be enabled later"): seven steps in Get
-# Started; 'module' = the step belongs to a module's "Set up" card (the same form and the same save) and counts only there. 'needed' = used
+# Started (2.1.148: eight, with the break-glass accounts); 'module' = the step belongs to a module's "Set up" card (the same form and the same save) and counts only there. 'needed' = used
 # before anything else in the module. A module not set up is no fault: no red, no count outside its own card, no mail. The keys are the closed list of engine/uplink/setup-catalog.json
 $script:EpsWizardSteps = @(
     [ordered]@{ key = 'access';     title = 'Access';                                   required = $true; introduced = '2.1.92'
                 what = 'Who may use Entra Policy Suite: at least two named SuperAdmins (so one can stand in for the other), and the Admins and Readers.'; settings = @(); checks = @() }
     [ordered]@{ key = 'tenant';     title = 'Tenant and rights';                        required = $true
-                what = 'This install''s names and time zone, and the rights the engine always needs in your tenant (read by "Check the tenant").'; settings = @('Platform.EnvironmentName', 'Platform.TenantName', 'Platform.TimeZone'); checks = @('rights') }
+                what = 'This install''s names and time zone, and the rights the engine always needs in your tenant.'; settings = @('Platform.EnvironmentName', 'Platform.TenantName', 'Platform.TimeZone'); checks = @('rights') }
+    # 2.1.148 (owner, live 2026-12-17: "whre can i dfine the breakglass, i dont see it" / "it should be in the get started or settings"): here, not in
+    # the module's Set up - tagging, the groups and every policy use the list. 'later' = the "Not now" of a SuperAdmin: the step is then a recommendation
+    [ordered]@{ key = 'breakglass'; title = 'Break-glass accounts';                     required = $true; introduced = '2.1.148'; later = 'GetStarted.BreakGlassLater'
+                what = 'Your emergency accounts, for when nobody else can sign in. Put at least two on the list. No Conditional Access policy is turned on without them.'; settings = @(); checks = @('breakglass') }
     [ordered]@{ key = 'mail';       title = 'Mail sender and alert recipients';         required = $true
                 what = 'Who the alert mails come from and who gets them.'; settings = @('Mail.Mode', 'Mail.Sender', 'Mail.ProbeMailbox', 'Mail.Recipients', 'Mail.SmtpServer', 'Mail.SmtpPort', 'Mail.SmtpUseTls', 'Mail.SmtpUser', 'Mail.SmtpCredentialSecret'); checks = @('mail')
                 fills = [ordered]@{ sender = 'Mail.Sender'; recipients = 'Mail.Recipients' } }
     [ordered]@{ key = 'webca';      title = 'Conditional Access for this app';          required = $true; introduced = '2.1.92'
                 what = 'Sign-in to Entra Policy Suite is protected by your own Conditional Access policy (multifactor authentication, a compliant device). Confirm it once you have it.'; settings = @('GetStarted.WebAppCaConfirmed'); checks = @() }
     [ordered]@{ key = 'mode';       title = 'Who fills the groups';                     required = $true
-                what = 'Policies and Intune assignments point at groups. Entra Policy Suite fills them from the tags (EPS-assigned), or Microsoft Entra fills them from a rule (Entra dynamic). No group is made here.'; settings = @('CA.GroupType'); decide = @('CA.GroupType'); checks = @()
-                defaults = [ordered]@{ 'CA.GroupType' = 'EpsAssigned' } }
+                what = 'Policies and Intune assignments point at groups. Entra Policy Suite fills them from the tags (EPS-assigned), or Microsoft Entra fills them from a rule (Entra dynamic). No group is made here.'; settings = @('CA.GroupType', 'Intune.GroupType'); decide = @('CA.GroupType', 'Intune.GroupType'); checks = @()
+                labels = [ordered]@{ 'CA.GroupType' = 'Conditional Access'; 'Intune.GroupType' = 'Intune' }
+                defaults = [ordered]@{ 'CA.GroupType' = 'EpsAssigned'; 'Intune.GroupType' = 'EpsAssigned' } }
     [ordered]@{ key = 'names';      title = 'Names';                                    required = $true; introduced = '2.1.146'
-                what = 'How the names of new groups and policies start. Groups and policies you have keep their names.'; settings = @(); checks = @() }
+                what = 'New groups and policies start with EPS_, unless you change it here. Groups and policies you have keep their names.'; settings = @(); checks = @() }
     [ordered]@{ key = 'modules';    title = 'Modules';                                  required = $true; introduced = '2.1.146'
                 what = 'What you want to use. Each module has its own Set up; one that is off asks you nothing. You can change this later, here or in Settings.'
-                settings = @('UserTagging.Enabled', 'DeviceTagging.Enabled', 'CA.Monitoring.Enabled', 'TargetingSwitch.Enabled', 'IdentityReport.Enabled')
-                decide = @('UserTagging.Enabled', 'DeviceTagging.Enabled', 'CA.Monitoring.Enabled', 'TargetingSwitch.Enabled', 'IdentityReport.Enabled')
-                labels = [ordered]@{ 'CA.Monitoring.Enabled' = 'Conditional Access'; 'TargetingSwitch.Enabled' = 'Intune' }; checks = @()
-                notes = [ordered]@{ 'TargetingSwitch.Enabled' = 'Also switches on moving the Conditional Access policies you have to the new groups. Creating Conditional Access groups and deploying policies work without it.' }
+                settings = @('UserTagging.Enabled', 'DeviceTagging.Enabled', 'CA.Monitoring.Enabled', 'IdentityReport.Enabled')
+                decide = @('UserTagging.Enabled', 'DeviceTagging.Enabled', 'CA.Monitoring.Enabled', 'IdentityReport.Enabled')
+                labels = [ordered]@{ 'CA.Monitoring.Enabled' = 'Conditional Access' }; checks = @()
                 # the switch -> the module, for the work after Get Started (Get-EpsWizardNext: an offer in a fixed order, never a step)
-                setup = [ordered]@{ 'UserTagging.Enabled' = 'tagging'; 'DeviceTagging.Enabled' = 'tagging'; 'CA.Monitoring.Enabled' = 'ca'; 'TargetingSwitch.Enabled' = 'intune' } }
+                setup = [ordered]@{ 'UserTagging.Enabled' = 'tagging'; 'DeviceTagging.Enabled' = 'tagging'; 'CA.Monitoring.Enabled' = 'ca' } }
     # ---- Conditional Access: Set up
-    [ordered]@{ key = 'breakglass'; title = 'Break-glass accounts';                     required = $false; module = 'ca'; needed = $true
-                what = 'The emergency accounts every Conditional Access policy must leave out. No policy is deployed without them.'; settings = @(); checks = @('breakglass', 'rights-ca') }
     [ordered]@{ key = 'auth';       title = 'Authentication methods and strengths';     required = $false; module = 'ca'
-                what = 'The FIDO2 and Windows Hello authentication strengths. Needed only when a policy you deploy uses one.'; settings = @('CA.AuthStrengthFidoName', 'CA.AuthStrengthWhfbName'); checks = @('auth') }
+                what = 'The FIDO2 and Windows Hello authentication strengths. Needed only when a policy you deploy uses one.'; settings = @('CA.AuthStrengthFidoName', 'CA.AuthStrengthWhfbName'); checks = @('auth', 'rights-ca') }
     [ordered]@{ key = 'locations';  title = 'Named locations';                          required = $false; module = 'ca'
                 what = 'The denied-countries location, your trusted office addresses and the Azure service tags. Needed only when a policy you deploy uses one.'; settings = @('CA.DeniedCountriesLocationName', 'NamedLocations.Enabled', 'NamedLocations.Region'); checks = @('locations') }
-    [ordered]@{ key = 'templates';  title = 'Templates that need an input';             required = $false; module = 'ca'
-                what = 'Templates that ship without a value only you can give.'; settings = @(); checks = @('templates') }
     # ---- Tagging: Set up
     [ordered]@{ key = 'tags';       title = 'Tag attributes and rules';                 required = $false; module = 'tagging'; needed = $true
                 what = 'Whether something else already writes these tags, which extension attribute holds which tag, the tagging rules, and the accounts tagging leaves alone.'; settings = @('GetStarted.OldVersionTags', 'GetStarted.OldVersionTaggingStopped', 'UserTagging.ExcludeObjects', 'DeviceTagging.ExcludeObjects', 'TamperMonitor.AutoRestore'); checks = @('tags', 'rights-tagging')
@@ -75,17 +75,26 @@ function Get-EpsWizardNext {
     <# PURE. The work after Get Started, in the owner's order (2026-12-17: "a) tagging b) create au's for groups c) create groups d) assign roups to
        target"): four lines, each with its state in words and where it is done. Guidance only: nothing here is required, counted or red.
        -> @({ n; key; title; state (none | some | done | off); text; links = @({ module; label; href; text }) }) #>
-    param([object[]]$Modules = @(), [hashtable]$Settings = @{}, [bool]$TagHold, [int]$UnitsHave = 0, [int]$UnitsKnown = 0, [int]$GroupsHave = 0, [int]$GroupsKnown = -1, [int]$Policies = 0, [int]$Assignments = 0)
+    param([object[]]$Modules = @(), [hashtable]$Settings = @{}, [bool]$TagHold, [int]$UnitsHave = 0, [int]$UnitsKnown = 0, [int]$GroupsHave = 0, [int]$GroupsKnown = -1, [int]$Policies = 0, [int]$Assignments = 0, [int]$BreakGlassUntagged = 0, [int]$BreakGlassUnread = 0)
     $mod = Get-EpsWizardModuleState -Settings $Settings; $tag = @($Modules | Where-Object { $_.key -eq 'tagging' })[0]
     $t = if (-not $mod.tagging) { @('off', 'Tagging is off here. That is fine when something else writes the tags.') }
          elseif ($TagHold) { @('off', 'Something else writes the tags. Entra Policy Suite reads them, so you can go on.') }
          elseif ($tag -and $tag.done -ge $tag.total) { @('done', 'done') } elseif ($tag -and $tag.done -gt 0) { @('some', "$($tag.done) of $($tag.total)") } else { @('none', 'not started') }
+    # 2.1.148 (owner, live 2026-12-17): never "done" while a break-glass account on the list has no break-glass tag yet, or is too new to know.
+    # "Run tagging now" = the Jobs page's own run, offered while user tagging is Live (in Preview a run writes no tag)
+    $bgRun = $null
+    if ($mod.users -and -not $TagHold -and ($BreakGlassUntagged + $BreakGlassUnread) -gt 0) {
+        $bgN = if ($BreakGlassUntagged) { $BreakGlassUntagged } else { $BreakGlassUnread }; $live = "$($Settings['UserTagging.Mode'])".Trim() -eq 'Apply'
+        $bgT = "$bgN $(if ($BreakGlassUntagged) { "break-glass account$(if ($bgN -eq 1) { ' has' } else { 's have' }) no break-glass tag yet" } else { "new break-glass account$(if ($bgN -eq 1) { ' is' } else { 's are' }) not read yet" })$(if (-not $live) { ' (tagging is in Preview and writes no tag)' })"
+        $t = @('some', $(if ($t[0] -eq 'done') { $bgT } else { "$($t[1]). $bgT" }))
+        if ($live) { $bgRun = [ordered]@{ module = 'tagging'; label = 'Run tagging now'; href = ''; run = 'UserTagging'; text = '' } }
+    }
     # -GroupsKnown -1 = how many are needed is not known (the count alone is said)
     $made = { param($have, $known) if ($have -lt 1) { 'none', 'not started' } elseif ($known -lt 0) { 'some', "$have created" } elseif ($have -ge $known) { 'done', 'done' } else { 'some', "$have of $known" } }
     # only the Conditional Access groups are in administrative units
     $u = if ($mod.ca) { @(& $made $UnitsHave $UnitsKnown) } else { @('off', 'Only the Conditional Access groups use them.') }; $gh = if ($mod.intune -and -not $mod.ca) { '#targeting/intune' } else { '#targeting/ca' }; $g = @(& $made $GroupsHave $GroupsKnown)
     $n = { param($c, $one, $many) if ($c -lt 1) { 'not started' } elseif ($c -eq 1) { "1 $one" } else { "$c $many" } }
-    @([ordered]@{ n = 1; key = 'tag'; title = 'Tag your users'; state = $t[0]; text = $t[1]; links = @([ordered]@{ module = 'tagging'; label = 'Set up tagging'; href = '#setup/tagging'; text = '' }) }
+    @([ordered]@{ n = 1; key = 'tag'; title = 'Tag your users'; state = $t[0]; text = $t[1]; links = @(@($bgRun; [ordered]@{ module = 'tagging'; label = 'Set up tagging'; href = '#setup/tagging'; text = '' }) | Where-Object { $_ }) }
       [ordered]@{ n = 2; key = 'units'; title = 'Create the administrative units for the groups'; state = $u[0]; text = $u[1]; links = @([ordered]@{ module = 'ca'; label = 'Open Groups'; href = '#targeting/ca'; text = '' }) }
       [ordered]@{ n = 3; key = 'groups'; title = 'Create the groups'; state = $g[0]; text = $g[1]; links = @([ordered]@{ module = ''; label = 'Open Groups'; href = $gh; text = '' }) }
       [ordered]@{ n = 4; key = 'assign'; title = 'Assign the groups to their targets'; state = $(if ($Policies + $Assignments) { 'some' } else { 'none' }); text = ''
@@ -95,11 +104,11 @@ function Get-EpsWizardNext {
 
 function Get-EpsWizardModuleState {
     # PURE. The stored settings -> @{ ca; tagging; intune; users; devices } = on: the existing switches, no second store. A switch never stored
-    # has its catalog default; tagging whose Mode was stored as Apply without the switch is off (Get-EpsInstallAwareDefault's rule)
+    # has its catalog default. Intune has no switch (2.1.148): it is there, and does nothing until a person assigns a group; tagging whose Mode was stored as Apply without the switch is off (Get-EpsInstallAwareDefault's rule)
     param([hashtable]$Settings = @{})
     $on = { param($k, $d) $v = "$($Settings[$k])".Trim(); if ($v) { $v -eq 'true' } else { $d } }
     $u = & $on 'UserTagging.Enabled' ("$($Settings['UserTagging.Mode'])".Trim() -ne 'Apply'); $d = & $on 'DeviceTagging.Enabled' ("$($Settings['DeviceTagging.Mode'])".Trim() -ne 'Apply')
-    @{ ca = (& $on 'CA.Monitoring.Enabled' $true); tagging = ($u -or $d); intune = (& $on 'TargetingSwitch.Enabled' $false); users = $u; devices = $d }
+    @{ ca = (& $on 'CA.Monitoring.Enabled' $true); tagging = ($u -or $d); intune = $true; users = $u; devices = $d }
 }
 function Get-EpsWizardStepList { @($script:EpsWizardSteps) }
 
@@ -117,7 +126,7 @@ function Get-EpsWizardSteps {
       data on every call - a step is never ticked by hand.
       2.1.146: every step of the list, the modules' too ('module'); a step of a module that is off is 'na'. n = its place in
       Get Started, or in its module's Set up. Facts.InUse (this install chose its groups before 2.1.146) = not asked for
-      modules, nor whether v1 tags; who fills the groups and the names are recommended there, not required (2.1.147).
+      modules, nor whether v1 tags; who fills the groups is recommended there, not required (2.1.147).
     #>
     param([Parameter(Mandatory)][hashtable]$Facts)
     $s = if ($Facts.Settings) { $Facts.Settings } else { @{} }
@@ -125,7 +134,7 @@ function Get-EpsWizardSteps {
     $isSet = { param($k) $s.ContainsKey($k) }
     $chk = { param($k) if (-not $Facts.Checked) { 'unknown' } else { $v = "$($Facts.Checks[$k])"; if ($v) { $v } else { 'unknown' } } }
     $fine = { param($k) (& $chk $k) -in 'ok', 'info', 'check' }
-    $notChecked = 'not read from the tenant yet - press "Check the tenant"'
+    $notChecked = 'not read from the tenant yet'
     $count = @{}; $mod = Get-EpsWizardModuleState -Settings $s
     foreach ($st in $script:EpsWizardSteps) {
         $mk = "$($st.module)"; $count[$mk] = 1 + [int]$count[$mk]; $n = $count[$mk]
@@ -152,22 +161,28 @@ function Get-EpsWizardSteps {
             'breakglass' {
                 $bg = [int]$Facts.BreakGlass
                 $gone = @($Facts.BreakGlassGone | Where-Object { $_ })   # 2.1.147 BG-GONE-1: the open findings - whatever the last tenant check said
-                if ($bg -lt 1) { $why = 'no break-glass account in the list' }
-                elseif ($gone.Count) { $why = "$($gone.Count) break-glass account$(if ($gone.Count -eq 1) { ' does' } else { 's do' }) not work in Entra: $($gone -join ', ')" }
-                elseif ((& $chk 'breakglass') -eq 'missing') { $why = 'a break-glass account in the list is not in the tenant, or a policy does not leave them out' }
-                elseif ((& $chk 'rights-ca') -eq 'missing') { $why = 'the engine misses a right Conditional Access needs' }
-                $done = -not $why
+                # done = two that work, so one can stand in for the other. What a policy does with them is a finding of the check, never this step's "open"
+                $done = ($bg - $gone.Count) -ge 2
+                if (-not $done) {
+                    $why = if ($gone.Count) { "$($gone.Count) break-glass account$(if ($gone.Count -eq 1) { ' does' } else { 's do' }) not work in Entra: $($gone -join ', ')" }
+                           elseif ($bg -lt 1) { 'no break-glass account on the list - add at least two' } else { '1 break-glass account on the list - add one more, so one can stand in for the other' }
+                    $later = (& $val "$($st.later)" 'false') -eq 'true'
+                    if ($Facts.InUse -or $later) { $req = $false }
+                    if ($later) { $why += $(if ($bg -lt 1) { '. You chose "Not now": no Conditional Access policy is deployed, and tagging cannot tell your emergency accounts from other users' } else { '. You chose "Not now": if this one account fails, nobody can stand in' }) }
+                }
             }
-            'auth' { $done = & $fine 'auth'; if (-not $done) { $why = $(if (-not $Facts.Checked) { $notChecked } else { 'an authentication strength the templates name is missing' }) } }
+            'auth' {
+                $done = (& $fine 'auth') -and (& $chk 'rights-ca') -ne 'missing'
+                if (-not $done) { $why = $(if (-not $Facts.Checked) { $notChecked } elseif ((& $chk 'rights-ca') -eq 'missing') { 'the engine misses a right Conditional Access needs' } else { 'an authentication strength the templates name is missing' }) }
+            }
             # 2.1.147: done only when the choice itself is saved - what the Groups page and every deployment ask for. An install in use confirms it
             # once: recommended, never required (no red, no count in the menu, no mail)
             'mode' {
-                $done = [bool](& $val 'CA.GroupType' '')
+                $caT = & $val 'CA.GroupType' ''; $done = [bool]$caT -and [bool](& $val 'Intune.GroupType' $caT)   # no row of its own yet: the one choice of before counts for both
                 if (-not $done) { if ($Facts.InUse) { $req = $false; $why = 'confirm once who fills the groups. What fits your groups is filled in; Save & next is enough' } else { $why = 'choose EPS-assigned or Entra dynamic' } }
             }
             'names' {
-                $done = (& $val 'Names.Chosen' 'false') -eq 'true'
-                if (-not $done) { if ($Facts.InUse) { $req = $false; $why = "confirm once how new names start. $(if ("$($Facts.NameRoot)") { $Facts.NameRoot } else { 'EPS_' }) is filled in; Save & next is enough" } else { $why = 'keep EPS_ or choose another start' } }
+                $done = $true   # 2.1.148 (owner 2026-12-17): EPS_ counts as chosen; the step only offers the change
             }
             'modules' { $done = [bool]$Facts.InUse -or -not @($st.decide | Where-Object { -not (& $isSet $_) }).Count; if (-not $done) { $why = 'choose what you want to use' } }
             'locations' { $done = & $fine 'locations'; if (-not $done) { $why = $(if (-not $Facts.Checked) { $notChecked } else { 'the denied-countries location is missing' }) } }
@@ -190,16 +205,16 @@ function Get-EpsWizardSteps {
                 if ([int]$Facts.Workers -gt 0) { $done = $true }
                 elseif ($Facts.AdSynced -eq $false) { $na = $true; $done = $true; $why = 'Not needed - no AD-synced users in this tenant' }
                 elseif ($Facts.AdSynced -eq $true) { $why = 'your tenant has AD-synced users, but no hybrid worker has reported (their tags are not written in AD until one runs)' }
-                elseif ((& $chk 'hybrid') -eq 'info') { $na = $true; $done = $true }
-                else { $why = 'no hybrid worker has reported (AD-synced users get their tags once one runs)' }
+                else { $na = $true; $done = $true; $why = 'Only needed when your users are synced from AD' }   # 2.1.147: not read yet = never asked for
             }
-            'templates' { $done = & $fine 'templates'; if (-not $done) { $why = $(if (-not $Facts.Checked) { $notChecked } else { 'a template you use needs a value only you can give' }) } }
             'webca' { $done = (& $val 'GetStarted.WebAppCaConfirmed' 'false') -eq 'true'; if (-not $done) { $why = 'confirm that a Conditional Access policy protects the sign-in to this app' } }
         }
         if ($mk -and -not $mod[$mk]) { $na = $true; $done = $true; $req = $false; $why = 'Not needed - this module is off' }
         [ordered]@{ key = $st.key; n = $n; module = $mk; needed = [bool]($st.needed -or $req); title = $st.title; what = $st.what; required = $req
             state = $(if ($na) { 'na' } elseif ($done) { 'done' } else { 'open' }); done = [bool]$done; why = $why
             settings = @($st.settings); checks = @($st.checks); decide = @($st.decide | Where-Object { $_ }); introduced = "$($st.introduced)"; pairs = @($st.pairs | Where-Object { $_ })
+            # 2.1.148: the setting behind the step's "Not now", and what it holds (the page never names a setting key itself)
+            later = $(if ($st.later) { [ordered]@{ setting = "$($st.later)"; on = ((& $val "$($st.later)" 'false') -eq 'true'); stored = $(if (& $isSet "$($st.later)") { "$($s["$($st.later)"])" } else { $null }) } } else { $null })
             # GETSTARTED-WIZARD-1: a tenant-check finding (by its item id, or its prefix) -> the setting of THIS step's card
             # its fix fills (the page never names a setting key itself)
             fills = $(if ($st.fills) { $st.fills } else { [ordered]@{} })
@@ -231,8 +246,10 @@ function Get-EpsWizardFacts {
     $ses = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (1) State, AccessLevel, MaxUntilUtc, CAST(CASE WHEN State = 'open' AND MaxUntilUtc > SYSUTCDATETIME() THEN 1 ELSE 0 END AS BIT) AS Active FROM eps.SupportEvent ORDER BY SupportEventId DESC")[0]
     $old = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT CASE WHEN EXISTS (SELECT 1 FROM eps.Run WHERE StartedAtUtc < ISNULL((SELECT MIN(AppliedAtUtc) FROM eps.SchemaVersion WHERE ProductVersion = N'2.1.146'), '9999-12-31')) THEN 1 ELSE 0 END")
     $use = [bool]($old -eq 1 -and ("$($set['CA.GroupType'])".Trim() -or "$($set['CA.GroupTargetingMethod'])".Trim()))
+    # 2.1.148: the break-glass accounts in use without their tag, and those too new to know (an account that does not work is its own finding)
+    $bgSt = if (Get-Command Get-EpsBreakGlassTagState -ErrorAction SilentlyContinue) { @((Get-EpsBreakGlassTagState -ConnectionString $ConnectionString).Values | Where-Object { $_.InUse -and -not $_.Gone }) } else { @() }
     @{ InUse = $use
-       NameRoot = $(if ($use -and "$($set['Names.Chosen'])" -ne 'true' -and (Get-Command Get-EpsNameRoot -ErrorAction SilentlyContinue)) { "$((Get-EpsNameRoot -ConnectionString $ConnectionString).Root)" } else { '' })   # 2.1.147: what the Names step has filled in
+       BreakGlassUntagged = @($bgSt | Where-Object { $_.TagLevel -eq 'bad' }).Count; BreakGlassUnread = @($bgSt | Where-Object { $_.TagLevel -eq 'unknown' }).Count
        Settings = $set; Checked = [bool]$ob.CheckedAtUtc; CheckedAtUtc = $ob.CheckedAtUtc; Checks = $checks
        SuperAdmins = [int](& $q "SELECT COUNT(*) FROM eps.WebAccess WHERE Role = 'SuperAdmin'")
        Admins = [int](& $q "SELECT COUNT(*) FROM eps.WebAccess WHERE Role = 'Admin'")
@@ -330,7 +347,7 @@ SELECT (SELECT COUNT(*) FROM eps.TgtGroupSnap WHERE LEFT(DisplayName, LEN(@c)) =
     $units = @(if ($mods.ca -and (Get-Command Get-EpsWantedUnits -ErrorAction SilentlyContinue)) { Get-EpsWantedUnits -ConnectionString $ConnectionString })
     $sum.oldTagHold = Test-EpsOldTagHold -Tags "$($f.Settings['GetStarted.OldVersionTags'])" -Stopped "$($f.Settings['GetStarted.OldVersionTaggingStopped'])"
     $sum.intuneOn = [bool]$mods.intune
-    $sum.next = @(Get-EpsWizardNext -Modules $sum.modules -Settings $f.Settings -TagHold $sum.oldTagHold -UnitsHave $(if ($null -ne $uReady) { $uReady } else { @($units | Where-Object { $_.State -eq 'ready' }).Count }) -UnitsKnown 3 -GroupsHave $have -GroupsKnown $known -Policies ([int]$c.Policies) -Assignments ([int]$c.Assignments))
+    $sum.next = @(Get-EpsWizardNext -Modules $sum.modules -Settings $f.Settings -TagHold $sum.oldTagHold -UnitsHave $(if ($null -ne $uReady) { $uReady } else { @($units | Where-Object { $_.State -eq 'ready' }).Count }) -UnitsKnown 3 -GroupsHave $have -GroupsKnown $known -Policies ([int]$c.Policies) -Assignments ([int]$c.Assignments) -BreakGlassUntagged ([int]$f.BreakGlassUntagged) -BreakGlassUnread ([int]$f.BreakGlassUnread))
     $sum.checkedAtUtc = $(if ($f.CheckedAtUtc -is [datetime]) { [datetime]::SpecifyKind($f.CheckedAtUtc, 'Utc').ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") })
     $sum.access = [ordered]@{ superAdmins = $f.SuperAdmins; admins = $f.Admins; needed = 2 }
     $sum.support = [ordered]@{ level = $f.SupportLevel; levelAtUtc = $(if ($f.SupportLevelAtUtc -is [datetime]) { [datetime]::SpecifyKind($f.SupportLevelAtUtc, 'Utc').ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") })
@@ -355,10 +372,10 @@ function Get-EpsNamesView {
     <# SQL READ. Get Started > Names: the start saved now, and real names for -Root in the chosen mode, from the name builder a create uses
        -> [ordered]@{ ok; reason; root; saved; chosen; mode; rows = @({ what; name }) }. Changes nothing. #>
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Root)
-    $now = if (Get-Command Get-EpsNameRoot -ErrorAction SilentlyContinue) { Get-EpsNameRoot -ConnectionString $ConnectionString } else { @{ Root = 'EPS_'; Chosen = ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Names.Chosen' -Default 'false')" -eq 'true') } }
+    $now = if (Get-Command Get-EpsNameRoot -ErrorAction SilentlyContinue) { Get-EpsNameRoot -ConnectionString $ConnectionString } else { @{ Root = 'EPS_'; Chosen = $true; Saved = ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Names.Chosen' -Default 'false')" -eq 'true') } }
     $t = Test-EpsNameRoot -Root $(if ("$Root".Trim()) { $Root } else { "$($now.Root)" })
     $mode = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.GroupType' -Default '')".Trim()
-    $out = [ordered]@{ ok = $t.Ok; reason = $t.Reason; root = $t.Root; saved = "$($now.Root)"; chosen = [bool]$now.Chosen; mode = $mode; rows = @() }
+    $out = [ordered]@{ ok = $t.Ok; reason = $t.Reason; root = $t.Root; saved = "$($now.Root)"; chosen = [bool]$now.Saved; mode = $mode; rows = @() }
     if (-not $t.Ok) { return $out }
     if (Get-Command Get-EpsNameRoot -ErrorAction SilentlyContinue) { $kp = Get-EpsNameRootKept -ConnectionString $ConnectionString -Root $t.Root; $out.kept = [ordered]@{ root = $kp.Root; policies = $kp.Policies; groups = $kp.Groups; text = $kp.Text } }
     $type = if ($mode -eq 'EntraDynamic') { 'Dynamic' } else { 'Assigned' }
@@ -367,7 +384,7 @@ function Get-EpsNamesView {
     $c = Get-EpsTgtContent -ConnectionString $ConnectionString
     $intune = @($c.Definitions.Values | Where-Object { "$($_.package)" -eq 'Intune' -and "$($_.role)" -ne 'Exclude' -and "$($_.lifecycle)" -notlike 'Pilot*' })[0]
     foreach ($x in @(@('Conditional Access group', 'Users_Internal_All', $type, 'Entra_CA_'), @('Pilot group', 'CA200_Pilot', $type, 'Entra_CA_'), @('Exclusion group', 'CA200_Excluded', 'Assigned', 'Entra_CA_'),
-                     @('Registration group', 'SSPR_All', 'Dynamic', 'Entra_CA_'), @('Intune group', "$($intune.id)", $type, 'Intune_'))) {
+                     @('Registration group', 'SSPR_All', $type, 'Entra_CA_'), @('Intune group', "$($intune.id)", $type, 'Intune_'))) {
         $d = $c.Definitions["$($x[1])"]; if (-not $d) { continue }
         $name = try { "$(ConvertTo-EpsTgtName -Definition $d -GroupType $x[2] -Content $c -Prefix "$($t.Root)$($x[3])")" } catch { '' }
         if ($name) { $rows.Add([ordered]@{ what = $x[0]; name = $name }) }
@@ -556,13 +573,13 @@ function Add-EpsDirectoryLookup {
       300 per hour for the store, 60 a minute for this web process. @{ Result = queued | pending | answered | refused | rate;
       LookupId; Text }
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Kind, [string]$Text, [Parameter(Mandatory)][string]$RequestedBy, [datetime]$NowUtc = [datetime]::UtcNow)
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Kind, [string]$Text, [Parameter(Mandatory)][string]$RequestedBy, [datetime]$NowUtc = [datetime]::UtcNow, [switch]$Fresh)   # -Fresh (2.1.148, "Read now"): an answer of the last 2 minutes is not reused
     $key = Test-EpsDirectoryKey -Kind $Kind -Text $Text
     if (-not $key.Ok) { return @{ Result = 'refused'; Text = $key.Error } }
     $L = $script:EpsDirectoryLookupLimits
     $last = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ k = $key.Kind; kt = $key.KeyType; key = $key.Key } -Query 'SELECT TOP (1) LookupId, Status, AnsweredAtUtc FROM eps.DirectoryLookup WHERE Kind = @k AND KeyType = @kt AND KeyText = @key ORDER BY LookupId DESC')[0]
     if ($last -and "$($last.Status)" -eq 'Pending') { return @{ Result = 'pending'; LookupId = [long]$last.LookupId; Text = 'already being looked up' } }
-    if ($last -and $last.AnsweredAtUtc -is [datetime] -and ($NowUtc - [datetime]::SpecifyKind($last.AnsweredAtUtc, 'Utc')).TotalSeconds -lt $L.AnsweredSeconds) { return @{ Result = 'answered'; LookupId = [long]$last.LookupId; Text = 'looked up less than 2 minutes ago - the list shows what was found' } }
+    if (-not $Fresh -and $last -and $last.AnsweredAtUtc -is [datetime] -and ($NowUtc - [datetime]::SpecifyKind($last.AnsweredAtUtc, 'Utc')).TotalSeconds -lt $L.AnsweredSeconds) { return @{ Result = 'answered'; LookupId = [long]$last.LookupId; Text = 'looked up less than 2 minutes ago - the list shows what was found' } }
     $mine = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ by = $RequestedBy } -Query 'SELECT COUNT(*) FROM eps.DirectoryLookup WHERE RequestedBy = @by AND RequestedAtUtc > DATEADD(MINUTE, -10, SYSUTCDATETIME())')
     if ($mine -ge $L.PerRequester10Min) { return @{ Result = 'rate'; Text = "at most $($L.PerRequester10Min) lookups per person in 10 minutes - wait a little" } }
     $all = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT COUNT(*) FROM eps.DirectoryLookup WHERE RequestedAtUtc > DATEADD(HOUR, -1, SYSUTCDATETIME())')
@@ -591,9 +608,11 @@ function Add-EpsDirectoryLookup {
 function Get-EpsPickList {
     # the web app (SQL only): tagValue = the values of the tag types (eps.TagValue, the patterns left out); reportColumn =
     # the identity report's tag columns
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('tagValue', 'reportColumn')][string]$List)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('tagValue', 'reportColumn', 'caTemplate')][string]$List)
     switch ($List) {
         'tagValue' { @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT DISTINCT TOP (1000) Value FROM eps.TagValue WHERE IsPattern = 0 ORDER BY Value' | ForEach-Object { [ordered]@{ value = "$($_.Value)"; name = "$($_.Value)"; detail = '' } }) }
+        # 2.1.147: the Conditional Access templates by name (the shipped library, no SQL)
+        'caTemplate' { @(@((Get-EpsCaTemplateCatalog).templates) | Sort-Object { "$($_.id)" } | ForEach-Object { [ordered]@{ value = "$($_.id)"; name = "$($_.name)"; detail = "$($_.name)" } }) }
         'reportColumn' { @(@($script:EpsIdTagColumns.Values) | ForEach-Object { [ordered]@{ value = "$_"; name = "$_"; detail = 'identity report column' } }) }
     }
 }

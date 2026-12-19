@@ -10,17 +10,32 @@
     -GraphPermission: the Graph application permissions (none given: every one the engine needs). -Exchange: the
     Exchange right of the recipient conditions - the application permission Exchange.ManageAsApp plus the Entra role
     Exchange Recipient Administrator.
+    A right for one change: some changes wait in Entra Policy Suite on Pending changes until the engine has the right for them -
+    sign-in method settings (Policy.ReadWrite.AuthenticationMethod), Temporary Access Passes (UserAuthMethod-TAP.ReadWrite.All) and
+    Intune (DeviceManagementConfiguration, DeviceManagementScripts, DeviceManagementServiceConfig or DeviceManagementApps.ReadWrite.All).
+    Pending changes shows the command. Name the right with -GraphPermission to grant it, and again with -Remove to take it away after the
+    change. A run that names no right never grants or removes one of these, and neither does the install or the update.
     You sign in in a browser (no module). -WhatIf: the plan - what is there, what would be granted or removed - nothing
     changed. It prints per right: granted / already there / removed / not there / refused (with the reason), and exits 1
     when anything was refused. A new grant reaches the engine's token within about 30 minutes.
     -JobQueues: the one-time grant a new work job waits for after an update - on each job queue, the rights the install
     gives (the scheduler may send, the engine may read and delete - on the update job's queue the update identity, the web app may send to the wake queue); nothing else.
+    -TemplateApps: only Microsoft's own applications the Conditional Access templates name (Microsoft Intune Enrollment): one your tenant
+    does not have yet is added, one that is there is left as it is. The engine gets no right by it.
+    A run with NO parameters besides -TenantId / -SubscriptionId (no right named) also adds the Microsoft Intune Enrollment application when your
+    tenant does not have it yet - the script says so on a line of its own before it adds it (-WhatIf: only says it).
 .EXAMPLE
     ./Grant-EpsEnginePermissions.ps1 -TenantId <tenant> -SubscriptionId <sub> -WhatIf
 .EXAMPLE
     ./Grant-EpsEnginePermissions.ps1 -TenantId <tenant> -SubscriptionId <sub> -JobQueues
 .EXAMPLE
+    ./Grant-EpsEnginePermissions.ps1 -TenantId <tenant> -SubscriptionId <sub> -TemplateApps
+.EXAMPLE
     ./Grant-EpsEnginePermissions.ps1 -TenantId <tenant> -SubscriptionId <sub> -GraphPermission Organization.Read.All
+.EXAMPLE
+    ./Grant-EpsEnginePermissions.ps1 -TenantId <tenant> -SubscriptionId <sub> -GraphPermission Policy.ReadWrite.AuthenticationMethod
+.EXAMPLE
+    ./Grant-EpsEnginePermissions.ps1 -TenantId <tenant> -SubscriptionId <sub> -GraphPermission Policy.ReadWrite.AuthenticationMethod -Remove
 .EXAMPLE
     ./Grant-EpsEnginePermissions.ps1 -TenantId <tenant> -SubscriptionId <sub> -Exchange -Remove
 .LINK
@@ -29,6 +44,7 @@
     Requirements (HOST-2):
       - PowerShell 7.2 or later (Windows, macOS, Linux or Azure Cloud Shell); Windows PowerShell 5.1 is not supported. No PowerShell module to install.
       - Rights of the person running it: Privileged Role Administrator (or Global Administrator) (the tenant).
+      - Rights of the person running it: Cloud Application Administrator (or Global Administrator) (the tenant, for -TemplateApps).
       - Rights of the person running it: Reader (the Entra Policy Suite resource group).
       - Rights of the person running it: Owner or User Access Administrator (the Entra Policy Suite resource group, with -JobQueues only).
       - Hosts it calls: login.microsoftonline.com, management.azure.com, graph.microsoft.com.
@@ -41,7 +57,8 @@ param(
     [string[]]$GraphPermission = @(),
     [switch]$Exchange,
     [switch]$Remove,
-    [switch]$JobQueues
+    [switch]$JobQueues,
+    [switch]$TemplateApps
 )
 #Requires -Version 7.2
 
@@ -82,6 +99,15 @@ if ($JobQueues) {
     exit $(if ($bad) { 1 } else { 0 })
 }
 
+# 2.1.148: -TemplateApps - only Microsoft's own applications the templates name, as the signed-in administrator
+$showApps = { param($rows) foreach ($r in @($rows)) { Write-Host ("  {0,-16} {1}{2}" -f $r.Status, $r.What, $(if ($r.Reason) { " - $($r.Reason)" })) -ForegroundColor $(switch ($r.Status) { 'added' { 'Green' } 'already there' { 'Gray' } default { 'Yellow' } }) } }
+if ($TemplateApps) {
+    if ($Remove -or $Exchange -or $GraphPermission.Count) { Write-Host '-TemplateApps runs alone' -ForegroundColor Red; exit 2 }
+    [void](Connect-EpsSetupSignIn -TenantId "$TenantId")
+    $ar = @(Add-EpsTemplateApps -PlanOnly:$what); & $showApps $ar
+    exit $(if (@($ar | Where-Object Status -eq 'not added').Count) { 1 } else { 0 })
+}
+
 # the request: only rights Entra Policy Suite declares for its engine (least privilege - never a free-form permission)
 $req = Get-EpsEnginePermissionRequest -GraphPermission $GraphPermission -Exchange:$Exchange -Remove:$Remove
 if (-not $req.Ok) { Write-Host $req.Reason -ForegroundColor Red; exit 2 }
@@ -109,5 +135,10 @@ foreach ($r in $rows) {
     $c = switch -Regex ($r.Status) { '^refused' { 'Red' } '^(granted|removed)$' { 'Green' } '^would' { 'Yellow' } default { 'Gray' } }
     Write-Host ("  {0,-16} {1}{2}" -f $r.Status, $r.What, $(if ($r.Reason) { " - $($r.Reason)" })) -ForegroundColor $c
 }
+if (-not $Remove -and -not $Exchange -and -not $GraphPermission.Count) {
+    # 2.1.150 review A4: a run with no right named also adds Microsoft's own applications the templates name - said before it is done
+    Write-Host "`nNo right was named, so this run also adds the Microsoft Intune Enrollment application (Microsoft's own, named by the Conditional Access templates) if your tenant does not have it yet$(if ($what) { ' - WhatIf: only checked' })." -ForegroundColor Cyan
+    & $showApps @(Add-EpsTemplateApps -PlanOnly:$what)
+}   # the catch-up run: Microsoft's own apps the templates name
 if (@($rows | Where-Object Status -eq 'granted').Count) { Write-Host "`nA new grant reaches the engine's token within about 30 minutes." -ForegroundColor Yellow }
 if (@($rows | Where-Object Status -eq 'refused').Count) { exit 1 }

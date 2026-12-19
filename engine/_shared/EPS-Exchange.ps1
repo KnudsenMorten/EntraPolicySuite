@@ -65,8 +65,8 @@ function Get-EpsExchangeInitialDomain {
     # Organization.Read.All always); '' when it cannot be read - and then asked again on the next call
     param([Parameter(Mandatory)][string]$TenantId)
     if ($script:EpsExchangeInitialDomain.ContainsKey($TenantId)) { return $script:EpsExchangeInitialDomain[$TenantId] }
-    # 2.1.93 reviews K + L: the Graph root is the bare host - the path carries v1.0/ (as EPS-Mail.ps1)
-    $d = try { $o = Invoke-EpsGraph -Path 'v1.0/organization?$select=verifiedDomains'; @(@($o.value)[0].verifiedDomains | Where-Object { $_.isInitial -eq $true })[0].name } catch { '' }
+    # 2.1.93 reviews K + L: the Graph root is the bare host - the version comes from the ONE Graph base (GRAPH-BETA-1)
+    $d = try { $o = Invoke-EpsGraph -Path 'organization?$select=verifiedDomains'; @(@($o.value)[0].verifiedDomains | Where-Object { $_.isInitial -eq $true })[0].name } catch { '' }
     if ("$d".Trim()) { $script:EpsExchangeInitialDomain[$TenantId] = "$d".Trim().ToLowerInvariant() }
     "$d".Trim().ToLowerInvariant()
 }

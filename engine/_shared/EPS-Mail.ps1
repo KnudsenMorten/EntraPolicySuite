@@ -110,6 +110,7 @@ function New-EpsMailBody {
     param([Parameter(Mandatory)][string]$Summary, [object[]]$Rows = @(), [string[]]$Columns = @(), [string]$WhatToDo,
           [Parameter(Mandatory)][hashtable]$Footer, [string]$ButtonText, [string]$ButtonPage, [string]$WebUrl = $env:EPS_WEB_URL,
           [string]$SummaryHtml)
+    if (Get-Command ConvertTo-EpsPlainWho -ErrorAction SilentlyContinue) { $Summary = ConvertTo-EpsPlainWho $Summary }   # 2.1.147: no internal note in a mail
     $sb = [Text.StringBuilder]::new()
     # MAIL-UTF8-1 (2.1.89): the HTML declares UTF-8 (the body goes as UTF-8 bytes with charset=utf-8, EPS-Graph)
     [void]$sb.Append("<html><head><meta http-equiv=""Content-Type"" content=""text/html; charset=utf-8""><meta charset=""utf-8""></head><body style=""font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1b1b1b"">")
@@ -231,7 +232,7 @@ function Get-EpsMailTenantName {
     if ("$Setting".Trim()) { return "$Setting".Trim() }
     if ($null -ne $script:EpsMailTenantName) { return $script:EpsMailTenantName }
     $script:EpsMailTenantName = ''
-    try { $o = Invoke-EpsGraph -Path 'v1.0/organization?$select=displayName'; $v = @($o.value)[0].displayName; if ("$v".Trim()) { $script:EpsMailTenantName = "$v".Trim() } } catch { }
+    try { $o = Invoke-EpsGraph -Path 'organization?$select=displayName'; $v = @($o.value)[0].displayName; if ("$v".Trim()) { $script:EpsMailTenantName = "$v".Trim() } } catch { }
     $script:EpsMailTenantName
 }
 
@@ -242,7 +243,7 @@ function Get-EpsTenantVerifiedDomains {
     # per process (only a good answer is kept); @() when it cannot be read. Never throws.
     if ($null -ne $script:EpsTenantVerifiedDomains) { return @($script:EpsTenantVerifiedDomains) }
     try {
-        $o = Invoke-EpsGraph -Path 'v1.0/organization?$select=verifiedDomains'
+        $o = Invoke-EpsGraph -Path 'organization?$select=verifiedDomains'
         $d = @(@(@($o.value)[0].verifiedDomains) | ForEach-Object { "$($_.name)".Trim().TrimEnd('.').ToLowerInvariant() } | Where-Object { $_ })
         if ($d.Count) { $script:EpsTenantVerifiedDomains = $d }
         return $d
@@ -506,7 +507,7 @@ function Send-EpsMailOne {
     # One mail as built, its outcome recorded (Save-EpsMailOutcome). NEVER throws; returns @{ Sent; Reason } as Send-EpsMailCore.
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Subject, [Parameter(Mandatory)][string]$Html, [string]$Importance = 'normal', [object[]]$Attachments = @(), [int]$MaxAttachmentBytes = 3000000)
     $r = Send-EpsMailCore -Config $Config -Subject $Subject -Html $Html -Importance $Importance -Attachments $Attachments -MaxAttachmentBytes $MaxAttachmentBytes
-    $tried = $r.Sent -or ("$($r.Reason)" -notmatch '^(Mail\.Mode is |Mail\.Sender is not set|Mail\.Recipients is empty|Mail\.SmtpServer is not set)')
+    $tried = $r.Sent -or ("$($r.Reason)" -notmatch '^(alert mail is |the sender mailbox is not set|no alert recipient is set|the SMTP server is not set)')
     if ($tried) { Save-EpsMailOutcome -ConnectionString "$($Config.ConnectionString)" -Sent ([bool]$r.Sent) -Reason "$($r.Reason)" }
     $r
 }
@@ -518,9 +519,9 @@ function Send-EpsMailCore {
     # and the mail says so (the GUI has the export).
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Subject, [Parameter(Mandatory)][string]$Html, [string]$Importance = 'normal', [object[]]$Attachments = @(), [int]$MaxAttachmentBytes = 3000000)
     if ($Config.Mode -eq 'smtp') { return (Send-EpsSmtpMail -Config $Config -Subject $Subject -Html $Html -Importance $Importance -Attachments $Attachments -MaxAttachmentBytes $MaxAttachmentBytes) }
-    if ($Config.Mode -ne 'sharedMailbox') { return @{ Sent = $false; Reason = "Mail.Mode is '$($Config.Mode)' - no mail is sent (set it up: Initialize-EpsMailSender.ps1)" } }
-    if (-not $Config.Sender) { return @{ Sent = $false; Reason = 'Mail.Sender is not set' } }
-    if (-not @($Config.Recipients).Count) { return @{ Sent = $false; Reason = 'Mail.Recipients is empty' } }
+    if ($Config.Mode -ne 'sharedMailbox') { return @{ Sent = $false; Reason = "alert mail is $(if ("$($Config.Mode)" -in '', 'none') { 'off' } else { "'$($Config.Mode)'" }) - no mail is sent (set it up with Initialize-EpsMailSender.ps1)" } }
+    if (-not $Config.Sender) { return @{ Sent = $false; Reason = 'the sender mailbox is not set' } }
+    if (-not @($Config.Recipients).Count) { return @{ Sent = $false; Reason = 'no alert recipient is set' } }
     # ONE-SENDER-1 D: before this process's first send, the send right is checked once and recorded (it never stops a mail)
     # (in an engine job only - EPS_JOB is set by the install on every job; a test or a script sends without it)
     if ($env:EPS_JOB -and $Config.ConnectionString -and -not $script:EpsMailCheckedThisProcess) { $script:EpsMailCheckedThisProcess = $true; try { [void](Invoke-EpsMailRestrictionCheck -ConnectionString $Config.ConnectionString -Config $Config) } catch { } }
@@ -534,7 +535,7 @@ function Send-EpsMailCore {
                            toRecipients = @(foreach ($r in $Config.Recipients) { @{ emailAddress = @{ address = [string]$r } } }) }; saveToSentItems = $true }
     if ($att) { $msg.message.attachments = $att }
     try {
-        [void](Invoke-EpsGraph -Method POST -Path "v1.0/users/$([uri]::EscapeDataString($Config.Sender))/sendMail" -Body $msg)
+        [void](Invoke-EpsGraph -Method POST -Path "users/$([uri]::EscapeDataString($Config.Sender))/sendMail" -Body $msg)
         @{ Sent = $true; Reason = "sent to $(@($Config.Recipients).Count) recipient(s)" }
     } catch { @{ Sent = $false; Reason = "sendMail failed: $($_.Exception.Message)" } }
 }
@@ -544,7 +545,7 @@ function Get-EpsSmtpSecret {
     # secrets/<name> address), read as the engine's identity at send time - it needs 'Key Vault Secrets User' on that
     # secret. Never stored, logged or returned in a reason. @{ Ok; Value; Reason }.
     param([Parameter(Mandatory)][string]$SecretUri)
-    if ($SecretUri -notmatch $script:EpsSmtpSecretPattern) { return @{ Ok = $false; Reason = 'Mail.SmtpCredentialSecret is not a Key Vault secret address (https://<vault>.vault.azure.net/secrets/<name>)' } }
+    if ($SecretUri -notmatch $script:EpsSmtpSecretPattern) { return @{ Ok = $false; Reason = 'the SMTP password is not a Key Vault secret address (https://<vault>.vault.azure.net/secrets/<name>)' } }
     try {
         $r = & $script:EpsHttp 'GET' ("$($SecretUri.TrimEnd('/'))?api-version=7.4") @{ Authorization = "Bearer $(Get-EpsToken -Resource 'https://vault.azure.net')" } $null
         if ($r.Status -ne 200) { return @{ Ok = $false; Reason = "the Key Vault secret could not be read ($($r.Status)) - the engine identity needs 'Key Vault Secrets User' on it" } }
@@ -580,13 +581,13 @@ function Send-EpsSmtpMail {
     # Anonymous when no credential secret is set (v1's Mail_SendAnonymous), else Mail.SmtpUser + the Key Vault secret's
     # password. TLS (STARTTLS) by Mail.SmtpUseTls. NEVER throws; the password never appears in a reason. @{ Sent; Reason }.
     param([Parameter(Mandatory)]$Config, [Parameter(Mandatory)][string]$Subject, [Parameter(Mandatory)][string]$Html, [string]$Importance = 'normal', [object[]]$Attachments = @(), [int]$MaxAttachmentBytes = 3000000)
-    if (-not $Config.SmtpServer) { return @{ Sent = $false; Reason = 'Mail.SmtpServer is not set' } }
+    if (-not $Config.SmtpServer) { return @{ Sent = $false; Reason = 'the SMTP server is not set' } }
     $from = if ("$($Config.FromAddress)".Trim()) { "$($Config.FromAddress)".Trim() } else { "$($Config.Sender)" }
-    if (-not $from) { return @{ Sent = $false; Reason = 'Mail.Sender is not set (Initialize-EpsMailSender.ps1 -SmtpRelay sets it)' } }
-    if (-not @($Config.Recipients).Count) { return @{ Sent = $false; Reason = 'Mail.Recipients is empty' } }
+    if (-not $from) { return @{ Sent = $false; Reason = 'the sender mailbox is not set (Initialize-EpsMailSender.ps1 -SmtpRelay sets it)' } }
+    if (-not @($Config.Recipients).Count) { return @{ Sent = $false; Reason = 'no alert recipient is set' } }
     $pw = $null
     if ($Config.SmtpCredentialSecret) {
-        if (-not $Config.SmtpUser) { return @{ Sent = $false; Reason = 'Mail.SmtpUser is not set - the relay credential needs its user name (Initialize-EpsMailSender.ps1 -SmtpRelay -SmtpUser)' } }
+        if (-not $Config.SmtpUser) { return @{ Sent = $false; Reason = 'the SMTP user name is not set - the relay credential needs its user name (Initialize-EpsMailSender.ps1 -SmtpRelay -SmtpUser)' } }
         $s = Get-EpsSmtpSecret -SecretUri $Config.SmtpCredentialSecret; if (-not $s.Ok) { return @{ Sent = $false; Reason = $s.Reason } }; $pw = $s.Value
     }
     $att = @(); $left = @()
@@ -688,7 +689,7 @@ function Invoke-EpsMailRestrictionCheck {
         try {
             $tok = Get-EpsToken -Resource 'https://graph.microsoft.com'
             $body = @{ message = @{ subject = 'Entra Policy Suite permission check (never delivered: no recipient)'; body = @{ contentType = 'Text'; content = '-' }; toRecipients = @() }; saveToSentItems = $false } | ConvertTo-Json -Depth 5 -Compress
-            $ask = { param($box) $x = & $script:EpsHttp 'POST' "https://graph.microsoft.com/v1.0/users/$([uri]::EscapeDataString($box))/sendMail" @{ Authorization = "Bearer $tok"; 'Content-Type' = 'application/json' } $body; Get-EpsMailProbeVerdict -StatusCode ([int]$x.Status) -Body "$($x.Body)" }
+            $ask = { param($box) $x = & $script:EpsHttp 'POST' (Get-EpsGraphUri -Path "users/$([uri]::EscapeDataString($box))/sendMail") @{ Authorization = "Bearer $tok"; 'Content-Type' = 'application/json' } $body; Get-EpsMailProbeVerdict -StatusCode ([int]$x.Status) -Body "$($x.Body)" }
             $self = & $ask $Config.Sender
             $other = if ($self -eq 'allowed' -and $Config.ProbeMailbox -and $Config.ProbeMailbox -ne $Config.Sender) { & $ask $Config.ProbeMailbox } else { '' }
             $v = Get-EpsMailRestrictionVerdict -TokenHasMailSend (Test-EpsTokenHasMailSend $tok) -Self $self -Other $other -Sender $Config.Sender -ProbeMailbox $Config.ProbeMailbox -Candidate:$NoStore
@@ -788,7 +789,7 @@ SELECT @n AS Cleared;
         $aud = $false
         if (Get-Command Write-EpsAuditEvent -ErrorAction SilentlyContinue) {
             $aud = [bool](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'setting.change' -Actor $by -ActorSource 'job' -Target 'Setting|Mail.SmtpFrom' `
-                -Reason "ONE-SENDER-1 A1: the test mail $(if ($RequestedBy) { "requested by $RequestedBy " })passed from the saved sender $Sender" -Before @{ value = $ProvenFrom } -After @{ value = ''; from = $Sender })
+                -Reason "the test mail $(if ($RequestedBy) { "requested by $RequestedBy " })passed from the saved sender $Sender" -Before @{ value = $ProvenFrom } -After @{ value = ''; from = $Sender })
         }
         # review B LOW 4: the change is journaled in the same transaction; an audit row that could not be written is said
         @{ Promoted = $true; Reason = "$Sender is now the From of every mail (it replaces $ProvenFrom)$(if (-not $aud) { ' - the audit trail entry could not be written; the configuration journal has it' })" }
@@ -941,7 +942,7 @@ function Send-EpsTamperAlert {
     $rows = @(foreach ($e in $open) { [pscustomobject]@{ Severity = $e.Severity; Object = $e.ObjectName; Tag = "$($e.TagType) ($($e.Attribute))"; Change = "'$($e.OldValue)' -> '$($e.NewValue)'"; Who = $(if ($e.Initiator) { $e.Initiator } else { 'unknown' }); Found = ([datetime]$e.FoundAtUtc).ToString('yyyy-MM-dd HH:mm') + ' UTC' } })
     $html = New-EpsMailBody -Summary "The Entra Policy Suite tamper monitor found $what. The tags drive the dynamic groups and the Conditional Access policies that read them, so a changed tag can move a user out of a policy (a break-glass value or a cleared Authentication tag takes the user out of MFA)." `
         -Rows $rows -Columns 'Severity', 'Object', 'Tag', 'Change', 'Who', 'Found' `
-        -WhatToDo 'Check each change on the Tamper page. Restore puts the engine''s value back; a known writer (e.g. an HR provisioning app) can be added to the allow list (TamperMonitor.AllowList).' -ButtonText 'Open the Tamper page' -ButtonPage 'tamper' `
+        -WhatToDo 'Check each change on the Tamper page. Restore puts the engine''s value back; a known writer (e.g. an HR provisioning app) can be added to the allow list in Settings > Tamper monitor.' -ButtonText 'Open the Tamper page' -ButtonPage 'tamper' `
         -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version; PortalEnvironmentId = "$($cfg.InvardiaEnvironmentId)" }
     # 2.1.142 MAIL-2 pts 1 + 2: each recipient's Notifications settings (Tamper Detection on / off, his severity floor); a HIGH value
     # is the pinned security alert eps.tamper.high - it reaches everyone it is addressed to
@@ -1214,7 +1215,7 @@ function Get-EpsReportMailAlerts {
         }
         if ($red) {
             $out.Add(@{ AlertId = 'eps.targeting.out-of-step'; Severity = 'info'; Page = 'targeting/ca'
-                ActionText = "$red target group(s) are out of sync: their members differ from who the dimensions say should be in them by more than 5 %. Open the group to see who is missing or extra; a Dynamic group catches up by itself after Entra processes its rule." })
+                ActionText = "$red target group(s) are out of sync: their members differ from who the dimensions say should be in them by more than 5 %. Open the group to see who is missing or extra; an Entra dynamic group catches up by itself after Entra processes its rule." })
         }
     } catch { & $miss 'targeting groups' $_ }
     foreach ($p in @($Failed.Keys)) { Write-Host "  [alerts] WARNING: the $p could not be read ($($Failed[$p])) - their alerts stay as they were" }

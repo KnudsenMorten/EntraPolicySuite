@@ -433,7 +433,7 @@ function Read-EpsSystemDocFacts {
             if ($webClientId) {
                 $app = @{ Name = 'Entra Policy Suite'; ClientId = $webClientId; Kind = 'appRegistration'; Role = 'app' }
                 try {
-                    $sp = @(Invoke-EpsGraph -Path "v1.0/servicePrincipals(appId='$webClientId')?`$select=id,displayName")[0]
+                    $sp = @(Invoke-EpsGraph -Path "servicePrincipals(appId='$webClientId')?`$select=id,displayName")[0]
                     if ($sp -and "$($sp.id)") { $app.ObjectId = "$($sp.id)"; if ("$($sp.displayName)".Trim()) { $app.Name = "$($sp.displayName)".Trim() } }
                 } catch { $unread.Add(@{ Part = 'identities.appRegistration'; Reason = (& $why $_) }) }
                 $ids.Add($app)
@@ -455,20 +455,20 @@ function Read-EpsSystemDocFacts {
             foreach ($oid in @($principals.Keys)) {
                 $who = $principals[$oid]
                 try {
-                    foreach ($ar in @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$oid/appRoleAssignments" -All)) {
-                        $api = Invoke-EpsGraph -Path "v1.0/servicePrincipals/$($ar.resourceId)?`$select=displayName,appRoles"
+                    foreach ($ar in @(Invoke-EpsGraph -Path "servicePrincipals/$oid/appRoleAssignments" -All)) {
+                        $api = Invoke-EpsGraph -Path "servicePrincipals/$($ar.resourceId)?`$select=displayName,appRoles"
                         $role = @($api.appRoles | Where-Object { "$($_.id)" -eq "$($ar.appRoleId)" })[0]
                         if (-not $role) { continue }   # a role that cannot be named is left out, never a gap row
                         $held.Add(@{ Identity = $who; Kind = $(if ("$($api.displayName)" -match '(?i)exchange') { 'exchange' } else { 'graph' }); Right = "$($role.value)"; Scope = "$($api.displayName)" })
                     }
                 } catch { $unread.Add(@{ Part = "permissions.graph:$who"; Reason = (& $why $_) }) }
                 try {
-                    foreach ($dr in @(Invoke-EpsGraph -Path "v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$oid'&`$expand=roleDefinition" -All)) {
+                    foreach ($dr in @(Invoke-EpsGraph -Path "roleManagement/directory/roleAssignments?`$filter=principalId eq '$oid'&`$expand=roleDefinition" -All)) {
                         $held.Add(@{ Identity = $who; Kind = 'directoryRole'; Right = "$($dr.roleDefinition.displayName)"; Scope = "$($dr.directoryScopeId)" })
                     }
                 } catch { $unread.Add(@{ Part = "permissions.directoryRole:$who"; Reason = (& $why $_) }) }
                 try {
-                    foreach ($gm in @(Invoke-EpsGraph -Path "v1.0/servicePrincipals/$oid/memberOf?`$select=id,displayName" -All)) {
+                    foreach ($gm in @(Invoke-EpsGraph -Path "servicePrincipals/$oid/memberOf?`$select=id,displayName" -All)) {
                         if ("$($gm.'@odata.type')" -match '(?i)\.group$') { $held.Add(@{ Identity = $who; Kind = 'group'; Right = "$($gm.displayName)"; Scope = '' }) }
                     }
                 } catch { $unread.Add(@{ Part = "permissions.group:$who"; Reason = (& $why $_) }) }

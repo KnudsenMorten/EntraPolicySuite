@@ -3057,3 +3057,126 @@ GO
 IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 58)
 INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (58, '2.1.146');
 GO
+-- ==== v59 (2.1.150, built for 2.1.148, owner 2026-12-17 "to see the stored value on the extension attibute"): what a live read of one user or device found,
+-- with its tag attributes (JSON, at most 10 objects); the engine writes it with its answer, pruned with the lookup after 7 days. ADD ONLY
+IF COL_LENGTH('eps.DirectoryLookup', 'AnswerJson') IS NULL ALTER TABLE eps.DirectoryLookup ADD AnswerJson NVARCHAR(MAX) NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 59)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (59, '2.1.150');
+GO
+-- ==== v60 (2.1.150) THE SCOPED FILL (owner 2026-12-17: "otherwise we gain no benefit compared to entra dynamic, goal was the speed"): the
+-- users / devices the directory check saw change, or whose tags a run wrote, wait here for a membership run of exactly them (in the same
+-- process, at once; the hourly run takes what is left). One row per object (queued again = its time moves); a run takes rows by DELETE ...
+-- OUTPUT while it holds the membership lease (eps.MonitorState 'tgtFill.lease'). Rows older than 2 hours go (the hourly run planned them).
+-- ADD ONLY: one new table. (v60, not v59: 2.1.148's lookup branch holds v59.)
+IF OBJECT_ID('eps.TgtFillQueue') IS NULL
+CREATE TABLE eps.TgtFillQueue (
+    ObjectId      UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_TgtFillQueue PRIMARY KEY,
+    ObjectType    NVARCHAR(10)   NOT NULL,                -- user | device
+    QueuedAtUtc   DATETIME2      NOT NULL CONSTRAINT DF_TgtFillQueue_At DEFAULT SYSUTCDATETIME(),
+    Source        NVARCHAR(20)   NULL                     -- directory | tagging | retry
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 60)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (60, '2.1.150');
+GO
+-- ==== v61 (2.1.154, built as 2.1.153) AUTHREG-WAVES-1 (owner 2026-12-18: "i woud like to have a way to support nudging in waves controllin the registration" /
+-- "maybe make a new category so it is clear to people that it is dynamic baed on the registation"): the registration waves (Wave 1..N, each
+-- Automatic / Manual / Pilot, a start date, an optional deadline that only lists), the people of each wave with their passkey state (read
+-- every 15 minutes while the wave runs), and the registration-based groups (EPS-assigned (by registration)) with their scope. ADD ONLY:
+-- three new tables, nothing else changes.
+IF OBJECT_ID('eps.AuthRegWave') IS NULL
+CREATE TABLE eps.AuthRegWave (
+    WaveId        INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_AuthRegWave PRIMARY KEY,
+    Number        INT            NOT NULL,                -- Wave 1..N
+    Name          NVARCHAR(120)  NULL,
+    Mode          NVARCHAR(12)   NOT NULL,                -- Automatic | Manual | Pilot
+    SelectBy      NVARCHAR(20)   NULL,                    -- Automatic: tag | group | department | list
+    SelectValue   NVARCHAR(MAX)  NULL,                    -- JSON array of the values
+    GroupIdsJson  NVARCHAR(MAX)  NULL,                    -- Manual: JSON array of group object ids
+    PilotRing     INT            NULL,                    -- Pilot: 1 | 2 | 3
+    PilotGroupId  NVARCHAR(40)   NULL,                    -- Pilot: the group found at the start
+    StartAtUtc    DATETIME2      NULL,                    -- the start date an operator set (NULL = Start now)
+    DeadlineUtc   DATETIME2      NULL,                    -- only lists who is missing - never blocks
+    Status        NVARCHAR(16)   NOT NULL CONSTRAINT DF_AuthRegWave_Status DEFAULT 'Draft',   -- Draft | Scheduled | Starting | Running | Ending | Ended
+    StatusText    NVARCHAR(400)  NULL,
+    StartChangeId BIGINT         NULL,                    -- eps.TgtSwitch: the campaign change of the start
+    EndChangeId   BIGINT         NULL,                    -- eps.TgtSwitch: the campaign change of the end
+    StartedAtUtc  DATETIME2      NULL,
+    EndedAtUtc    DATETIME2      NULL,
+    LastReadUtc   DATETIME2      NULL,                    -- the last read of its people's passkeys
+    CreatedBy     NVARCHAR(256)  NOT NULL,
+    StartedBy     NVARCHAR(256)  NULL,                    -- who started it, or set its start date
+    CreatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_AuthRegWave_At DEFAULT SYSUTCDATETIME(),
+    UpdatedAtUtc  DATETIME2      NULL,
+    CONSTRAINT CK_AuthRegWave_Mode CHECK (Mode IN ('Automatic', 'Manual', 'Pilot')),
+    CONSTRAINT CK_AuthRegWave_Status CHECK (Status IN ('Draft', 'Scheduled', 'Starting', 'Running', 'Ending', 'Ended'))
+);
+GO
+IF OBJECT_ID('eps.AuthRegWaveMember') IS NULL
+CREATE TABLE eps.AuthRegWaveMember (
+    WaveId          INT              NOT NULL,
+    UserId          UNIQUEIDENTIFIER NOT NULL,
+    DisplayName     NVARCHAR(256)    NULL,
+    State           NVARCHAR(10)     NULL,                -- active | stale | none | unread
+    StateText       NVARCHAR(200)    NULL,
+    RegisteredAtUtc DATETIME2        NULL,                -- first read with an active passkey
+    LastUsedUtc     DATETIME2        NULL,
+    AddedAtUtc      DATETIME2        NOT NULL CONSTRAINT DF_AuthRegWaveMember_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_AuthRegWaveMember PRIMARY KEY (WaveId, UserId)
+);
+GO
+IF OBJECT_ID('eps.AuthRegGroup') IS NULL
+CREATE TABLE eps.AuthRegGroup (
+    GroupObjectId UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_AuthRegGroup PRIMARY KEY,
+    Name          NVARCHAR(256)  NOT NULL,
+    Kind          NVARCHAR(20)   NOT NULL,                -- PasskeyDeviceBound | PasskeySynced
+    Persona       NVARCHAR(80)   NOT NULL,
+    ScopeKind     NVARCHAR(10)   NOT NULL,                -- wave | group
+    ScopeId       NVARCHAR(40)   NOT NULL,
+    CreatedBy     NVARCHAR(256)  NOT NULL,
+    CreatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_AuthRegGroup_At DEFAULT SYSUTCDATETIME(),
+    LastRunUtc    DATETIME2      NULL,
+    LastText      NVARCHAR(400)  NULL
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 61)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (61, '2.1.154');
+GO
+-- ==== v62 (2.1.157) AUTHREG-TAP-1 (owner: yes to a bulk Temporary Access Pass for the passkey rollout; the security design is Invardia's):
+-- the browser's one-time public key beside the signed request (written ONLY by the web app, read by the engine), the one use of that key,
+-- and the passes as CIPHERTEXT only (RSA-OAEP 3072 to the browser's key) until their first read (deleted then) or the sweep (30 minutes).
+-- Never in a backup or a configuration export (those read named tables only). ADD ONLY: three new tables, nothing else changes.
+IF OBJECT_ID('eps.TapKeyRequest') IS NULL
+CREATE TABLE eps.TapKeyRequest (
+    RequestId       UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_TapKeyRequest PRIMARY KEY,   -- = eps.JobRequest.RequestId (same transaction)
+    PublicKeySpki   NVARCHAR(1000)   NOT NULL,                -- the browser's RSA-OAEP 3072 public key, SPKI, base64
+    PublicKeySha256 CHAR(64)         NOT NULL,                -- SHA-256 of the SPKI bytes, lower-case hex
+    RequestedBy     NVARCHAR(320)    NOT NULL,
+    CreatedAtUtc    DATETIME2        NOT NULL CONSTRAINT DF_TapKeyRequest_At DEFAULT SYSUTCDATETIME()
+);
+GO
+IF OBJECT_ID('eps.TapKeyUse') IS NULL
+CREATE TABLE eps.TapKeyUse (
+    RequestId       UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_TapKeyUse PRIMARY KEY,       -- a key is used once: a second use = a key violation
+    UsedAtUtc       DATETIME2        NOT NULL CONSTRAINT DF_TapKeyUse_At DEFAULT SYSUTCDATETIME()
+);
+GO
+IF OBJECT_ID('eps.TapSealed') IS NULL
+CREATE TABLE eps.TapSealed (
+    SealedId          BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_TapSealed PRIMARY KEY,
+    RequestId         UNIQUEIDENTIFIER NOT NULL,
+    UserId            UNIQUEIDENTIFIER NOT NULL,
+    UserPrincipalName NVARCHAR(320)    NOT NULL,
+    Ciphertext        NVARCHAR(600)    NOT NULL,              -- RSA-OAEP 3072 ciphertext, base64 (always 512 characters) - never a plain pass
+    ExpiresAtUtc      DATETIME2        NOT NULL,              -- when the pass itself ends (shown with it)
+    CreatedAtUtc      DATETIME2        NOT NULL CONSTRAINT DF_TapSealed_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT CK_TapSealed_Cipher CHECK (LEN(Ciphertext) = 512)
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TapSealed_Request' AND object_id = OBJECT_ID('eps.TapSealed'))
+CREATE INDEX IX_TapSealed_Request ON eps.TapSealed (RequestId, CreatedAtUtc);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 62)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (62, '2.1.157');
+GO

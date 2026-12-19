@@ -10,7 +10,12 @@ The release ships 111 Conditional Access templates, CA000 to CA800, by persona (
 
 ### Deploy a template
 
-The **Templates** view shows which templates are in your tenant already. A SuperAdmin deploys a template as a new policy with **Deploy** (one template) or **Deploy (off)** (the selected ones). Before anything is sent you see the policy it creates, every group it uses and whether each group is in your tenant. The new policy starts **off** (Initial) or **report-only for the pilot group** (Pilot1). Groups it needs that are missing are listed, and you create them in the same window first. The policy is adopted at once; move it through the stages from its page. A template that is in your tenant already is not deployed again.
+The **Templates** view shows which templates are in your tenant already. A SuperAdmin deploys a template as a new policy with **Deploy** (one template) or **Deploy (off)** (the selected ones). Before anything is sent you see the policy it creates, every group it uses and whether each group is in your tenant. The new policy starts **off** (Initial) or **report-only for the pilot group** (Pilot1). Groups it needs that are missing are listed, and **Create the groups and deploy** makes them, with their administrative units, before the policy. The policy is adopted at once; move it through the stages from its page. A template that is in your tenant already is not deployed again.
+
+Some templates cannot be deployed in every tenant. They are named with the reason, and the other templates you selected go on:
+
+- **The app is not in your tenant yet** (the Microsoft Intune Enrollment templates, CA206 and CA256). The setup adds it. Where it is still missing, the window shows one command with this install's values that adds it. A Global Administrator runs it; the window sees the app by itself within a minute or two.
+- **Global Secure Access** (CA210 and CA260). These two come in the next version, so they are left out for now.
 
 ### Test a new version next to your policy
 
@@ -48,19 +53,7 @@ A row's **Actions** menu starts a read-only analysis of who the policy hits (its
 
 A monitor runs such an analysis on a schedule of yours, with its own policies and mail recipients; its name may hold letters, digits, spaces, `-`, `_` and `.`.
 
-When one of a policy's groups has a twin - the Dynamic group and the Assigned group made for the same purpose - the row's **Actions** menu also has **Change targeting ...**. It lists each such group with its state, and you can switch it to its twin in the same include or exclude slot: from the Dynamic group to the Assigned group, or back. The preview names the people who gain or lose the policy and says whether the switch can go ahead (an exclude slot needs nobody missing, an include slot needs the two groups to match). A SuperAdmin who manages the Conditional Access package sends it; nothing else in the policy changes, and a roll back is offered afterwards.
-
-### Use EPS groups or Entra dynamic groups
-
-A row's **Actions** menu has **Use EPS groups ...** and **Use Entra dynamic groups ...**: each group in the policy is replaced by its twin of the type you chose. **Roll back to the groups before ...** in the same menu undoes a policy's last switch: every group that switch replaced goes back together, in one change, and the preview names them. A group whose place in the policy was changed since is left as it is. A switch that was sent but that Entra did not confirm can be rolled back the same way. When the package needs a second approver, the groups go back one at a time. Select several policies and the same two actions are on the selection bar. Before anything is sent you see one preview:
-
-- every policy and every group swap;
-- **Users in scope** per policy: the people the policy reaches through these groups now and after the switch, for example *Users in scope: 1,234 now -> 1,234 with EPS groups - the same people*. When they are not the same people, the line is red, says how many more and fewer, and **See who** lists them by name. Such a policy waits until both groups hold the same people: **Read the members again** on both groups (or wait for the next sync), then open the switch again - or accept the differences on Move to EPS groups. A policy whose users in scope cannot be known yet (a group's member list is not stored) waits the same way;
-- the policies that cannot switch yet, first in the preview: how many there are per reason and what releases them, then each policy by name. They are left out; the others go ahead, and the result says how many were left out and why. A policy that is not adopted is one of them: adopt it first. Two groups that are both empty can switch when their members were read and verified.
-
-You confirm once. Each policy is then checked again, backed up, checked for the break-glass accounts, switched and read back, one at a time, and each result is shown. A SuperAdmin who manages the Conditional Access package sends it.
-
-People added by hand to an EPS group are named in the dialog and accepted there before the switch.
+Who fills the groups is one choice for all policies, on the **Groups** page. Switching it moves every policy after a check; a single policy has no choice of its own. **Roll back to the groups before ...** in a row's **Actions** menu undoes the last switch of that policy: every group it replaced goes back together, in one change, and the preview names them. See [Groups](targeting-groups).
 
 ### Pilot members
 
@@ -95,6 +88,6 @@ The **Documentation** view is the Conditional Access documentation as a table: o
 
 ## Rights
 
-The engine reads with `Policy.Read.All`, `RoleManagement.Read.Directory`, `GroupMember.Read.All` and `Application.Read.All` (application names). It holds `Policy.ReadWrite.ConditionalAccess` for the actions a SuperAdmin approves - the stage move, edit and copy, deploy, and testing / promoting / rolling back / removing a template version: the engine reads the policy again, changes it only if it is unchanged since you looked and the break-glass accounts stay excluded, and reads it back. With `Group.ReadWrite.All` and `AdministrativeUnit.ReadWrite.All` it creates and keeps the groups the policies use (Conditional Access > Groups > Create groups) - each change only when a SuperAdmin approves it - and a stage move sets the policy's dynamic pilot group for the stage first.
+The engine reads with `Policy.Read.All`, `RoleManagement.Read.Directory`, `GroupMember.Read.All` and `Application.Read.All` (application names). It holds `Policy.ReadWrite.ConditionalAccess` for the actions a SuperAdmin approves - the stage move, edit and copy, deploy, and testing / promoting / rolling back / removing a template version: the engine reads the policy again, changes it only if it is unchanged since you looked and the break-glass accounts stay excluded, and reads it back. With `Group.ReadWrite.All` and `AdministrativeUnit.ReadWrite.All` it creates and keeps the groups the policies use (**Groups**, Create the missing groups) - each change only when a SuperAdmin approves it - and a stage move sets the policy's dynamic pilot group for the stage first.
 
 Verified against Entra Policy Suite 2.0.16 on 2026-11-01

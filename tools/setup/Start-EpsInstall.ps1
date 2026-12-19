@@ -76,6 +76,8 @@ param(
     [switch]$SupportGrantsSubscription,
     # 2.1.110 MAIL-1 (owner decision 70c8f69b): a new install's alert mail sender - the installer's own, passed on
     [string]$MailboxName, [string]$MailboxDomain, [string[]]$AlertRecipients, [switch]$SkipMailSender,
+    # DELIVERY-CONTRACT-1 rule 11 (2.1.148): a Key Vault an older setup left without a record - the installer's own, passed on
+    [switch]$CheckVault, [string]$AcceptOwnVault, [string]$VaultConfirmationTicket,
     # TRIAL-PARITY (2.1.93, as PIM's launcher): Community | Trial | Pro, passed to the installer; empty = what this copy installs
     [ValidateSet('', 'Community', 'Trial', 'Pro')][string]$Edition,
     [ValidatePattern('^$|^2\.\d+\.\d+(\.\d{1,4})?$')][string]$Version,
@@ -564,6 +566,10 @@ if ($pass.ContainsKey('UpdateRing') -and -not (Select-String -LiteralPath $insta
 # 2.1.92: an installer made before 2.1.92 takes neither -EnrollmentKey nor -StepReporter - said, and left out (never a failed start)
 foreach ($nw in 'EnrollmentKey', 'StepReporter') {
     if ($pass.ContainsKey($nw) -and -not (Select-String -LiteralPath $installer.FullName -Pattern "\`$$nw\b" -Quiet)) { $pass.Remove($nw); Write-Host "This release's installer does not take -$nw - it is left out$(if ($nw -eq 'EnrollmentKey') { ': the install claims its key with its licence instead' })." -ForegroundColor Yellow }
+}
+# 2.1.148: never left out - dropping -CheckVault would turn a check that only reads into an install
+foreach ($nw in 'CheckVault', 'AcceptOwnVault', 'VaultConfirmationTicket') {
+    if ($pass.ContainsKey($nw) -and -not (Select-String -LiteralPath $installer.FullName -Pattern "\`$$nw\b" -Quiet)) { Write-Host "This release's installer does not take -$nw. Nothing was changed. Use release 2.1.148 or later." -ForegroundColor Red; exit 2 }
 }
 # 2.1.96 (review C L5): an installer before 2.1.96 takes neither -AskEnrollmentKey nor -EnrollmentKeyFile - left out the same way
 foreach ($nw in 'AskEnrollmentKey', 'EnrollmentKeyFile', 'SupportGrantsSubscription', 'MailboxName', 'MailboxDomain', 'AlertRecipients', 'SkipMailSender') {   # + 2.1.104 SUPPORT-JIT-SUB-GRANT-1, + 2.1.110 MAIL-1

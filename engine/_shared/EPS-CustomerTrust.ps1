@@ -668,7 +668,7 @@ function Write-EpsCustomerTrustAcceptedWeak {
             $again = $null -ne $prev -and @($prev) -notcontains "$($w.Thumbprint)".ToLowerInvariant()
             if (-not $again -and [int]"0$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ a = $script:EpsCustomerTrustWeakAction; t = $tg } -Query 'SELECT COUNT(*) FROM eps.AuditEvent WHERE Action = @a AND Target = @t')" -gt 0) { continue }
             [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action $script:EpsCustomerTrustWeakAction -Actor 'caj-eps-updater (customer trust layer)' -ActorSource 'job' -Target $tg `
-                -Reason "CUSTOMER-TRUST-LAYER-1 v7: a self-signed root CA with a $($w.Bits)-bit RSA key, accepted with a warning on the customer's responsibility" -Outcome 'ok' `
+                -Reason "a self-signed root CA with a $($w.Bits)-bit RSA key, accepted with a warning on the customer's responsibility" -Outcome 'ok' `
                 -After ([ordered]@{ subject = $w.Subject; thumbprint = $w.Thumbprint; bits = $w.Bits; warning = $w.Warning }))
             $n++
             & $Log 'Warning' "customer trust layer: accepted-weak - '$($w.Subject)' has a $($w.Bits)-bit RSA key (2048 bits or more is recommended); recorded in the audit trail"

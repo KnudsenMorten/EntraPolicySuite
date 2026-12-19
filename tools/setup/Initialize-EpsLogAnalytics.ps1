@@ -106,7 +106,7 @@ if (-not $chk.Ok) { throw "the target read back is not usable: $($chk.Reason)" }
 
 # the target into the database: through the database setup job (no SQL right for you - SEC-08 row 9)
 $ctx = @{ TenantId = "$TenantId"; SubscriptionId = "$SubscriptionId"; Names = $names; SolutionRoot = $sol }
-$me = try { "$((Invoke-EpsGraph -Path 'v1.0/me?$select=userPrincipalName').userPrincipalName)" } catch { 'Initialize-EpsLogAnalytics' }
+$me = try { "$((Invoke-EpsGraph -Path 'me?$select=userPrincipalName').userPrincipalName)" } catch { 'Initialize-EpsLogAnalytics' }
 $r = Invoke-EpsDbInitJob -Ctx $ctx -Settings ([ordered]@{ 'IdentityReport.LogAnalytics.Target' = ($target | ConvertTo-Json -Compress -Depth 6) }) -By $me -UseExisting
 Write-Host "  the target stored by the database setup job ($($r.Execution))" -ForegroundColor DarkGray
 Write-Host "`nLog Analytics is set up: rows go to $($script:EpsLaTable) in $($ws.name) through $($script:EpsLaDcrName). Switch it on in Settings > Identity report > 'Send the report to Log Analytics'." -ForegroundColor Green

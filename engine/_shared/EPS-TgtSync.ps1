@@ -22,18 +22,32 @@ $script:EpsTgtSnapshotHours = 4             # item 39: a "no change" verdict is 
 $script:EpsTgtReconcileHours = 24           # item 39: the daily full reconcile, never skipped
 # the name prefixes read when neither the content nor the settings give them (Read-EpsTgtGroups); normally each package's ACCEPTED
 # prefixes (Get-EpsTgtPrefixes: settings Targeting.Prefixes.<package> + the target, owner 2026-12-06 "default prefix is eps-")
-$script:EpsTgtGroupPrefixes = @('EPS_Entra_CA_', 'EPS_Entra_SSPR_', 'Entra-CA-', 'Entra-SSPR-', 'EPS_Intune_', 'Intune_', 'Intune-')
+$script:EpsTgtGroupPrefixes = @('EPS_Entra_CA_', 'EPS_Entra_SSPR_', 'EPS_Entra_Registration_', 'Entra-CA-', 'Entra-SSPR-', 'EPS_Intune_', 'Intune_', 'Intune-')
 # Intune parts: the collection, whether it can $expand assignments, the per-object assignments path, the right a 403 names
 $script:EpsTgtIntuneParts = @(
-    @{ Part = 'configurationPolicy';     Path = 'beta/deviceManagement/configurationPolicies?$select=id,name,platforms,lastModifiedDateTime&$top=100'; Assign = 'beta/deviceManagement/configurationPolicies/{id}/assignments'; Right = 'DeviceManagementConfiguration.Read.All' }
-    @{ Part = 'deviceConfiguration';     Path = 'beta/deviceManagement/deviceConfigurations?$select=id,displayName,lastModifiedDateTime&$expand=assignments'; Right = 'DeviceManagementConfiguration.Read.All' }
-    @{ Part = 'deviceCompliancePolicy';  Path = 'beta/deviceManagement/deviceCompliancePolicies?$select=id,displayName,lastModifiedDateTime&$expand=assignments'; Right = 'DeviceManagementConfiguration.Read.All' }
-    @{ Part = 'intent';                  Path = 'beta/deviceManagement/intents?$select=id,displayName,lastModifiedDateTime,templateId'; Assign = 'beta/deviceManagement/intents/{id}/assignments'; Right = 'DeviceManagementConfiguration.Read.All' }
-    @{ Part = 'deviceManagementScript';  Path = 'beta/deviceManagement/deviceManagementScripts?$select=id,displayName,lastModifiedDateTime&$expand=assignments'; Right = 'DeviceManagementScripts.Read.All' }
-    @{ Part = 'deviceHealthScript';      Path = 'beta/deviceManagement/deviceHealthScripts?$select=id,displayName,lastModifiedDateTime&$expand=assignments'; Right = 'DeviceManagementScripts.Read.All' }
-    @{ Part = 'autopilotProfile';        Path = 'beta/deviceManagement/windowsAutopilotDeploymentProfiles?$expand=assignments'; Right = 'DeviceManagementServiceConfig.Read.All' }
-    @{ Part = 'enrollmentConfiguration'; Path = 'beta/deviceManagement/deviceEnrollmentConfigurations?$expand=assignments'; Right = 'DeviceManagementServiceConfig.Read.All' }
-    @{ Part = 'mobileApp';               Path = 'beta/deviceAppManagement/mobileApps?$filter=isAssigned eq true&$select=id,displayName,lastModifiedDateTime&$expand=assignments'; Right = 'DeviceManagementApps.Read.All' }
+    @{ Part = 'configurationPolicy';     Path = 'deviceManagement/configurationPolicies?$select=id,name,platforms,lastModifiedDateTime&$top=100'; Assign = 'deviceManagement/configurationPolicies/{id}/assignments'; Right = 'DeviceManagementConfiguration.Read.All' }
+    @{ Part = 'deviceConfiguration';     Path = 'deviceManagement/deviceConfigurations?$select=id,displayName,lastModifiedDateTime&$expand=assignments'; Right = 'DeviceManagementConfiguration.Read.All' }
+    @{ Part = 'deviceCompliancePolicy';  Path = 'deviceManagement/deviceCompliancePolicies?$select=id,displayName,lastModifiedDateTime&$expand=assignments'; Right = 'DeviceManagementConfiguration.Read.All' }
+    @{ Part = 'intent';                  Path = 'deviceManagement/intents?$select=id,displayName,lastModifiedDateTime,templateId'; Assign = 'deviceManagement/intents/{id}/assignments'; Right = 'DeviceManagementConfiguration.Read.All' }
+    @{ Part = 'deviceManagementScript';  Path = 'deviceManagement/deviceManagementScripts?$select=id,displayName,lastModifiedDateTime&$expand=assignments'; Right = 'DeviceManagementScripts.Read.All' }
+    @{ Part = 'deviceHealthScript';      Path = 'deviceManagement/deviceHealthScripts?$select=id,displayName,lastModifiedDateTime&$expand=assignments'; Right = 'DeviceManagementScripts.Read.All' }
+    @{ Part = 'autopilotProfile';        Path = 'deviceManagement/windowsAutopilotDeploymentProfiles?$expand=assignments'; Right = 'DeviceManagementServiceConfig.Read.All' }
+    @{ Part = 'enrollmentConfiguration'; Path = 'deviceManagement/deviceEnrollmentConfigurations?$expand=assignments'; Right = 'DeviceManagementServiceConfig.Read.All' }
+    # 2.1.151 INTUNE-ALL-KINDS-1 (owner 2026-12-18: "does intune now show all config policy, sec policy, sw deploym, compliance etc with option to link
+    # groups"): every app, not only the assigned ones (an app is deployed by linking a group), and the kinds below. Optional = a kind a tenant may
+    # not have (no licence / feature): a 400 / 404 there reads as 0 objects, never as a failed read. Same read rights as above - nothing new.
+    @{ Part = 'mobileApp';               Path = 'deviceAppManagement/mobileApps?$select=id,displayName,lastModifiedDateTime&$expand=assignments'; Right = 'DeviceManagementApps.Read.All' }
+    @{ Part = 'iosManagedAppProtection';     Path = 'deviceAppManagement/iosManagedAppProtections?$expand=assignments'; Right = 'DeviceManagementApps.Read.All'; Optional = $true }
+    @{ Part = 'androidManagedAppProtection'; Path = 'deviceAppManagement/androidManagedAppProtections?$expand=assignments'; Right = 'DeviceManagementApps.Read.All'; Optional = $true }
+    @{ Part = 'windowsManagedAppProtection'; Path = 'deviceAppManagement/windowsManagedAppProtections?$expand=assignments'; Right = 'DeviceManagementApps.Read.All'; Optional = $true }
+    @{ Part = 'mobileAppConfiguration';      Path = 'deviceAppManagement/mobileAppConfigurations?$expand=assignments'; Right = 'DeviceManagementApps.Read.All'; Optional = $true }
+    @{ Part = 'targetedManagedAppConfiguration'; Path = 'deviceAppManagement/targetedManagedAppConfigurations?$expand=assignments'; Right = 'DeviceManagementApps.Read.All'; Optional = $true }
+    @{ Part = 'windowsFeatureUpdateProfile'; Path = 'deviceManagement/windowsFeatureUpdateProfiles?$expand=assignments'; Right = 'DeviceManagementConfiguration.Read.All'; Optional = $true }
+    @{ Part = 'windowsQualityUpdateProfile'; Path = 'deviceManagement/windowsQualityUpdateProfiles?$expand=assignments'; Right = 'DeviceManagementConfiguration.Read.All'; Optional = $true }
+    @{ Part = 'windowsDriverUpdateProfile';  Path = 'deviceManagement/windowsDriverUpdateProfiles?$expand=assignments'; Right = 'DeviceManagementConfiguration.Read.All'; Optional = $true }
+    @{ Part = 'policySet';                   Path = 'deviceAppManagement/policySets?$expand=assignments'; Right = 'DeviceManagementApps.Read.All'; Optional = $true }
+    @{ Part = 'deviceShellScript';           Path = 'deviceManagement/deviceShellScripts?$select=id,displayName,lastModifiedDateTime'; Assign = 'deviceManagement/deviceShellScripts/{id}/assignments'; Right = 'DeviceManagementScripts.Read.All'; Optional = $true }
+    @{ Part = 'deviceCustomAttributeShellScript'; Path = 'deviceManagement/deviceCustomAttributeShellScripts?$select=id,displayName,lastModifiedDateTime'; Assign = 'deviceManagement/deviceCustomAttributeShellScripts/{id}/assignments'; Right = 'DeviceManagementScripts.Read.All'; Optional = $true }
 )
 
 function Get-EpsTgtGraphStatus {
@@ -82,6 +96,9 @@ function Sync-EpsTgtShippedContent {
     if ($np.Count) { throw "the shipped targeting content has a '-' in a name part: $(@($np | Select-Object -First 5) -join '; ')" }
     # -InputObject, never the pipeline: a one-item array stays ["Dynamic"] (not "Dynamic") and an empty one [] (not NULL)
     $j = { param($o) ConvertTo-Json -InputObject $o -Depth 30 -Compress }
+    # 2.1.148: the groups this content adds to what the install had ("3 new groups in the package"); a first install has none
+    $had = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT DefinitionId, PackageId FROM eps.TgtDefinition' | Where-Object { $_.DefinitionId })
+    $newOf = @{}; if ($had.Count) { $hadId = [System.Collections.Generic.HashSet[string]]::new([string[]]@($had | ForEach-Object { "$($_.DefinitionId)" }), [StringComparer]::OrdinalIgnoreCase); foreach ($d in $c.Definitions.Values) { if (-not $hadId.Contains("$($d.id)")) { $newOf["$($d.package)"] = @(@($newOf["$($d.package)"]) + @("$($d.id)") | Where-Object { $_ }) } } }
     $conn = New-EpsSqlConnection -ConnectionString $ConnectionString
     Open-EpsSqlConnection $conn
     $tx = $conn.BeginTransaction()
@@ -136,6 +153,9 @@ IF NOT EXISTS (SELECT 1 FROM eps.TgtDefinition WHERE DefinitionId = @id)
 INSERT INTO eps.TgtDefinition (DefinitionId, PackageId, Purpose, Target, Role, Lifecycle, Dims, PolicyRef, GroupTypes, AssignmentMode, RingSetId, RingOrder, Basis, DesignedRule, ContentJson, Shipped, ShippedJson, UpdatedBy)
 VALUES (@id, @p, @pu, @t, @r, @l, @dm, @pr, @gt, @am, @rs, @ro, @b, @dr, @cj, 1, @cj, 'shipped');
 '@)
+        }
+        foreach ($k in @($newOf.Keys)) {
+            [void](Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ n = "Targeting.NewGroups.$k"; v = (@($newOf[$k] | Sort-Object) -join ',') } -Query "UPDATE eps.Setting SET Value = @v WHERE Name = @n; IF @@ROWCOUNT = 0 INSERT INTO eps.Setting (Name, Feature, Value, UpdatedBy) VALUES (@n, N'Targeting', @v, N'engine');")
         }
         foreach ($r in @($c.RingSets)) {
             $n += [int](Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ id = "$($r.id)"; p = "$($r.package)"; pu = "$($r.purpose)"; c = [bool]($r.cumulative -ne $false); m = (& $j @($r.members)) } -Query @'
@@ -196,12 +216,11 @@ function ConvertTo-EpsTgtGroupSnapRow {
     }
 }
 
-function Read-EpsTgtGroups {
-    # the targeting name space, read only: one filtered read per ACCEPTED name prefix of every package (the content's prefixes + the
-    # settings' - Get-EpsTgtPrefixes; an invalid prefix in the settings is a warning here), plus the groups tagged 'EPS:' in their description
+$script:EpsTgtGroupSelect = 'id,displayName,description,groupTypes,membershipRule,membershipRuleProcessingState,isAssignableToRole'
+function Get-EpsTgtGroupReadPrefixes {
+    # the targeting name space's prefixes, one per read: the ACCEPTED name prefixes of every package (the content's + the settings' -
+    # Get-EpsTgtPrefixes; an invalid prefix in the settings is a warning here); a prefix that starts with another one is covered by it
     param([string]$ConnectionString, $Content, [scriptblock]$Log = { param($l, $m) })
-    $sel = 'id,displayName,description,groupTypes,membershipRule,membershipRuleProcessingState,isAssignableToRole'
-    $seen = @{}
     $want = [System.Collections.Generic.List[string]]::new()
     if ($Content) { foreach ($pk in @($Content.Packages.Values)) { foreach ($x in @($pk.Prefixes)) { if ("$($x.Prefix)") { $want.Add("$($x.Prefix)") } } } }
     if ($ConnectionString) {
@@ -209,13 +228,31 @@ function Read-EpsTgtGroups {
         foreach ($id in $ids) { foreach ($x in @((Get-EpsTgtPrefixes -ConnectionString $ConnectionString -Package "$id" -Log $Log).Accepted)) { $want.Add("$x") } }
     }
     if (-not $want.Count) { $want.AddRange([string[]]$script:EpsTgtGroupPrefixes) }
-    # one read per prefix; a prefix that starts with another one read already is covered by that read (startswith is case-insensitive)
     $reads = [System.Collections.Generic.List[string]]::new()
     foreach ($x in @($want | Sort-Object { $_.Length }, { $_ })) { if (-not @($reads | Where-Object { $x.StartsWith($_, [StringComparison]::OrdinalIgnoreCase) }).Count) { $reads.Add($x) } }
+    $reads.ToArray()   # (never with a leading comma: the caller wraps it, @(...))
+}
+
+function Test-EpsTgtInGroupSpace {
+    # PURE (2.1.150): is a group in the targeting name space - its name starts with a read prefix (case-insensitive, as Graph's startswith),
+    # or its description starts with 'EPS:' (Read-EpsTgtGroups' two reads, the same test)
+    param([string]$Name, [string]$Description, [string[]]$Prefixes = @())
+    foreach ($p in @($Prefixes)) { if ($p -and "$Name".StartsWith($p, [StringComparison]::OrdinalIgnoreCase)) { return $true } }
+    "$Description".StartsWith('EPS:', [StringComparison]::OrdinalIgnoreCase)
+}
+
+function Read-EpsTgtGroups {
+    # the targeting name space, read only: one filtered read per ACCEPTED name prefix of every package (the content's prefixes + the
+    # settings' - Get-EpsTgtPrefixes; an invalid prefix in the settings is a warning here), plus the groups tagged 'EPS:' in their description
+    param([string]$ConnectionString, $Content, [scriptblock]$Log = { param($l, $m) })
+    $sel = $script:EpsTgtGroupSelect
+    $seen = @{}
+    # one read per prefix; a prefix that starts with another one read already is covered by that read (startswith is case-insensitive)
+    $reads = @(Get-EpsTgtGroupReadPrefixes -ConnectionString $ConnectionString -Content $Content -Log $Log)
     foreach ($px in $reads) {
-        foreach ($g in @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("startswith(displayName,'$px')"))&`$select=$sel&`$top=999&`$count=true" -All -Eventual)) { $seen["$($g.id)"] = $g }
+        foreach ($g in @(Invoke-EpsGraph -Path "groups?`$filter=$([uri]::EscapeDataString("startswith(displayName,'$px')"))&`$select=$sel&`$top=999&`$count=true" -All -Eventual)) { $seen["$($g.id)"] = $g }
     }
-    try { foreach ($g in @(Invoke-EpsGraph -Path "v1.0/groups?`$filter=$([uri]::EscapeDataString("startswith(description,'EPS:')"))&`$select=$sel&`$top=999&`$count=true" -All -Eventual)) { $seen["$($g.id)"] = $g } }
+    try { foreach ($g in @(Invoke-EpsGraph -Path "groups?`$filter=$([uri]::EscapeDataString("startswith(description,'EPS:')"))&`$select=$sel&`$top=999&`$count=true" -All -Eventual)) { $seen["$($g.id)"] = $g } }
     catch { & $Log 'Warning' "the groups tagged 'EPS:' in their description could not be listed ($((("$($_.Exception.Message)") -split "`n")[0])) - the name read stands" }
     @($seen.Values)
 }
@@ -231,14 +268,14 @@ function Invoke-EpsTgtGroupSnapshot {
     if ($MembersOf) { $groups = @($groups | Where-Object { $MembersOf -contains "$($_.id)" }) }   # 2.1.146: the other groups keep their row, their counts and their compare
     foreach ($g in $groups) {
         $cnt = $null
-        try { $cnt = [int](Invoke-EpsGraph -Path "v1.0/groups/$($g.id)/transitiveMembers/`$count" -Eventual) } catch { $countFail++ }
+        try { $cnt = [int](Invoke-EpsGraph -Path "groups/$($g.id)/transitiveMembers/`$count" -Eventual) } catch { $countFail++ }
         $row = ConvertTo-EpsTgtGroupSnapRow -Group $g -Content $Content -MemberCount $cnt
         $rows.Add($row)
         $want = if ($MembersOf) { $MembersOf -contains "$($g.id)" } else { $null -ne $cnt -and $cnt -gt 0 -and $cnt -le $script:EpsTgtMemberListMax }
         if (-not $MembersOf -and $null -ne $cnt -and $cnt -gt $script:EpsTgtMemberListMax) { $dropLists.Add("$($g.id)") }   # over the limit: no list is read, so an older one goes
         if ($want) {
             try {
-                foreach ($m in @(Invoke-EpsGraph -Path "v1.0/groups/$($g.id)/members?`$select=id,displayName&`$top=999" -All)) {
+                foreach ($m in @(Invoke-EpsGraph -Path "groups/$($g.id)/members?`$select=id,displayName&`$top=999" -All)) {
                     $ty = switch -Wildcard ("$($m.'@odata.type')") { '*user' { 'user' } '*device' { 'device' } '*group' { 'group' } default { 'user' } }
                     $members.Add([ordered]@{ g = "$($g.id)"; m = "$($m.id)"; n = "$($m.displayName)"; t = $ty })
                 }
@@ -335,7 +372,7 @@ function Get-EpsTgtBreakGlassIds {
             continue
         }
         $x = $null
-        try { $x = Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString($upn))?`$select=id"; if ($x.id) { $users.Add("$($x.id)") } }
+        try { $x = Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString($upn))?`$select=id"; if ($x.id) { $users.Add("$($x.id)") } }
         catch { & $Log 'Warning' "a break-glass account could not be read ($(((("$($_.Exception.Message)") -split "`n")[0]).Replace([uri]::EscapeDataString($upn), '<account>').Replace($upn, '<account>')))"; continue }
     }
     @{ Groups = $groups; Users = @($users) }
@@ -345,7 +382,7 @@ function Invoke-EpsTgtCaSnapshot {
     <# Part 'ca': every CA policy -> eps.TgtCaSnap (default guidance from its grant controls, the break-glass check) and its
        include / exclude GROUPS -> eps.TgtLinkSnap (TargetKind CA), one transaction. #>
     param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) })
-    $pol = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies' -All)
+    $pol = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/policies' -All)
     $bg = Get-EpsTgtBreakGlassIds -ConnectionString $ConnectionString -Log $Log
     $rows = [System.Collections.Generic.List[object]]::new(); $links = [System.Collections.Generic.List[object]]::new()
     foreach ($p in $pol) {
@@ -441,13 +478,16 @@ WHERE TRY_CONVERT(UNIQUEIDENTIFIER, x.o) IS NOT NULL;
         } catch {
             $st = Get-EpsTgtGraphStatus $_
             $first = (("$($_.Exception.Message)") -split "`n")[0]
+            # 2.1.151: an optional kind (licence- or feature-bound) that answers 400 / 403 / 404 = not available in this tenant, 0 objects - also a
+            # 403; a kind that is not optional stays fail closed (refused / failed below).
+            if ($part.Optional -and $st -in 400, 403, 404) { Set-EpsTgtSyncPart -ConnectionString $ConnectionString -Part $pn -Result ok -Reason "not available in this tenant ($st)" -Items 0 -RunId $RunId; continue }
             if ($st -in 401, 403) { Set-EpsTgtSyncPart -ConnectionString $ConnectionString -Part $pn -Result refused -Reason "not readable: $($part.Right)" -RunId $RunId; $out.Refused.Add("$($part.Part): $($part.Right)") }
             else { Set-EpsTgtSyncPart -ConnectionString $ConnectionString -Part $pn -Result failed -Reason $first -RunId $RunId; $out.Failed.Add("$($part.Part): $first") }
         }
     }
     # the assignment filters (beta)
     try {
-        $fl = @(Invoke-EpsGraph -Path 'beta/deviceManagement/assignmentFilters?$select=id,displayName,platform,rule,assignmentFilterManagementType' -All)
+        $fl = @(Invoke-EpsGraph -Path 'deviceManagement/assignmentFilters?$select=id,displayName,platform,rule,assignmentFilterManagementType' -All)
         $rows = @(foreach ($f in $fl) { [ordered]@{ id = "$($f.id)"; n = "$($f.displayName)"; p = "$($f.platform)"; m = "$($f.assignmentFilterManagementType)"; r = "$($f.rule)" } })
         $conn = New-EpsSqlConnection -ConnectionString $ConnectionString
         Open-EpsSqlConnection $conn
@@ -496,7 +536,7 @@ function Test-EpsTgtDeltaBaseline {
     # set (attributes newly selected) - records no attribute change: nothing to compare with. The daily reconcile, an
     # expired link and a Run now full read do compare (a real change seen late still counts toward the mass-change stop).
     param([string]$Why)
-    $Why -in 'first read', 'the attribute set changed'
+    $Why -in 'first read', 'the attribute set changed', 'the Graph version changed'   # GRAPH-BETA-1: a link taken on v1.0 is dropped once; that full read only sets the baseline
 }
 
 function ConvertTo-EpsTgtFlatAttributes {
@@ -544,10 +584,10 @@ function Invoke-EpsTgtObjectDelta {
     $hash = ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($selText)))).Replace('-', '').Substring(0, 16)
     $st = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $res } -Query 'SELECT DeltaLink, SelectHash, LastFullUtc FROM eps.TgtDeltaLink WHERE Resource = @r')[0]
     # 2.1.96 (item 2): the first read and a changed attribute set win over -Full - both only set the baseline
-    $why = if (-not $st -or -not "$($st.DeltaLink)") { 'first read' } elseif ("$($st.SelectHash)" -ne $hash) { 'the attribute set changed' } elseif ($Full) { 'asked' } elseif (-not $st.LastFullUtc -or ([datetime]::UtcNow - [datetime]::SpecifyKind([datetime]$st.LastFullUtc, 'Utc')).TotalHours -ge $script:EpsTgtReconcileHours) { 'the daily reconcile' } else { $null }
+    $why = if (-not $st -or -not "$($st.DeltaLink)") { 'first read' } elseif (-not (Test-EpsGraphLinkOnBase -Link "$($st.DeltaLink)")) { 'the Graph version changed' } elseif ("$($st.SelectHash)" -ne $hash) { 'the attribute set changed' } elseif ($Full) { 'asked' } elseif (-not $st.LastFullUtc -or ([datetime]::UtcNow - [datetime]::SpecifyKind([datetime]$st.LastFullUtc, 'Utc')).TotalHours -ge $script:EpsTgtReconcileHours) { 'the daily reconcile' } else { $null }
     $baseline = Test-EpsTgtDeltaBaseline -Why $why
     $startUtc = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT SYSUTCDATETIME()'   # the database's clock: SeenAtUtc is written by it
-    $uri = if ($why) { "v1.0/$res/delta?`$select=$dsel" } else { "$($st.DeltaLink)" }
+    $uri = if ($why) { "$res/delta?`$select=$dsel" } else { "$($st.DeltaLink)" }
     $watched = Get-EpsTgtWatchedAttributes -Type $Type
     $n = 0; $chg = 0; $rem = 0; $link = $null
     # one page -> eps.TgtObject (+ the watched changes). Dot-sourced (. $store) so the counters move here. $extraPass: the full
@@ -599,7 +639,7 @@ SELECT TRY_CONVERT(UNIQUEIDENTIFIER, x.o), @t, x.a, x.ov, x.nv, @r FROM OPENJSON
     while ($uri) {
         $page = try { Invoke-EpsGraph -Path $uri } catch {
             if (-not $why -and ((Get-EpsTgtGraphStatus $_) -eq 410 -or "$_" -match 'syncStateNotFound|SyncStateInvalid|resyncRequired')) {
-                & $Log 'Warning' "$res delta link expired - a full read"; $why = 'the delta link expired'; $uri = "v1.0/$res/delta?`$select=$dsel"; continue
+                & $Log 'Warning' "$res delta link expired - a full read"; $why = 'the delta link expired'; $uri = "$res/delta?`$select=$dsel"; continue
             }
             throw }
         $items = @($page.value | Where-Object { $_ })
@@ -673,7 +713,7 @@ function Update-EpsTgtDeltaOnlyAttributes {
     $ids = @($Ids | Where-Object { "$_" -match '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$' } | Select-Object -Unique)
     $att = @($Attributes | Where-Object { "$_" -match '^[A-Za-z]{1,60}$' })
     if (-not $ids.Count -or -not $att.Count) { return @{ Objects = @(); Read = 0; Failed = 0 } }
-    $base = "/$((($script:EpsTgtFullListPath[$Type]) -split '/', 2)[1])"; $ver = ((($script:EpsTgtFullListPath[$Type]) -split '/', 2)[0])
+    $base = "/$($script:EpsTgtFullListPath[$Type])"   # GRAPH-BETA-1: the path carries no version (the ONE base)
     $sel = (@('id') + $att) -join ','
     $read = 0; $failed = [System.Collections.Generic.List[string]]::new(); $objs = [System.Collections.Generic.List[object]]::new()
     for ($i = 0; $i -lt $ids.Count; $i += $script:EpsTgtBatchSize) {
@@ -681,7 +721,7 @@ function Update-EpsTgtDeltaOnlyAttributes {
         $pending = @(for ($j = 0; $j -lt $slice.Count; $j++) { @{ id = "$j"; method = 'GET'; url = "$base/$($slice[$j])?`$select=$sel" } })
         $round = 0
         while ($pending.Count) {
-            $resp = try { Invoke-EpsGraph -Method POST -Path "$ver/`$batch" -Body @{ requests = @($pending) } } catch { & $Log 'Warning' "$($Type)s: a batch read failed ($((("$($_.Exception.Message)") -split "`n")[0]))"; $null }
+            $resp = try { Invoke-EpsGraph -Method POST -Path '$batch' -Body @{ requests = @($pending) } } catch { & $Log 'Warning' "$($Type)s: a batch read failed ($((("$($_.Exception.Message)") -split "`n")[0]))"; $null }
             if (-not $resp) { foreach ($q in $pending) { $failed.Add($slice[[int]$q.id]) }; break }
             $again = [System.Collections.Generic.List[object]]::new(); $wait = 1; $got = @{}
             foreach ($a in @($resp.responses)) {
@@ -706,50 +746,300 @@ function Update-EpsTgtDeltaOnlyAttributes {
     }
     @{ Objects = @($objs); Read = $read; Failed = @($failed | Select-Object -Unique).Count }
 }
+
+function Save-EpsTgtObjectsRead {
+    <# 2.1.150: objects read by id (Read-EpsTgtObjectsById: every stored attribute) -> eps.TgtObject (upsert, the stored attributes
+       completed and replaced; a NEW object inserted - a user made minutes ago is not in the cache until the hourly delta) and
+       eps.TgtObjectChange (each watched attribute that changed, with -RunId: the mass-change check counts it once - the hourly delta
+       then finds it unchanged). -> @{ Objects; Changed } #>
+    # -Pinned @{ id = @{ attribute = value } }: the tags this process has just WRITTEN win over the read (a read right after a write may still
+    # answer the old value for a moment)
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('user', 'device')][string]$Type, [object[]]$Objects = @(), $RunId, [hashtable]$Pinned = @{})
+    $items = @($Objects | Where-Object { $_ -and $_.id })
+    if (-not $items.Count) { return @{ Objects = 0; Changed = 0 } }
+    $old = @{}
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject @($items | ForEach-Object { "$($_.id)" }) -Compress) } -Query 'SELECT CONVERT(NVARCHAR(40), ObjectId) AS Id, AttrJson FROM eps.TgtObject WHERE ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j))')) { $old["$($r.Id)".ToLowerInvariant()] = $(if ("$($r.AttrJson)") { "$($r.AttrJson)" | ConvertFrom-Json -AsHashtable } else { @{} }) }
+    $watched = Get-EpsTgtWatchedAttributes -Type $Type
+    $up = [System.Collections.Generic.List[object]]::new(); $cr = [System.Collections.Generic.List[object]]::new()
+    foreach ($o in $items) {
+        $id = "$($o.id)".ToLowerInvariant()
+        $flat = ConvertTo-EpsTgtFlatAttributes -Object $o -Type $Type -ExtensionsRead
+        if ($Pinned.ContainsKey($id)) { foreach ($k in @($Pinned[$id].Keys)) { $flat[$k] = $Pinned[$id][$k] } }
+        $prev = $old[$id]
+        $merged = [ordered]@{}; if ($prev) { foreach ($k in $prev.Keys) { $merged[$k] = $prev[$k] } }; foreach ($k in $flat.Keys) { $merged[$k] = $flat[$k] }
+        if ($prev) { foreach ($c in @(Compare-EpsTgtAttributes -Old $prev -New $flat -Watched $watched)) { $cr.Add([ordered]@{ o = $id; a = $c.a; ov = $(if ($c.o.Length -gt 400) { $c.o.Substring(0, 400) } else { $c.o }); nv = $(if ($c.n.Length -gt 400) { $c.n.Substring(0, 400) } else { $c.n }) }) } }
+        $up.Add([ordered]@{ id = $id; n = "$($merged['displayName'])"; j = ($merged | ConvertTo-Json -Depth 5 -Compress); del = $false })
+    }
+    Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject @($up) -Depth 3 -Compress); t = $Type } -Query @'
+UPDATE o SET DisplayName = COALESCE(x.n, o.DisplayName), AttrJson = COALESCE(x.j, o.AttrJson), Deleted = x.del, ChangedAtUtc = SYSUTCDATETIME(), SeenAtUtc = SYSUTCDATETIME()
+FROM eps.TgtObject o JOIN OPENJSON(@j) WITH (id NVARCHAR(40) '$.id', n NVARCHAR(400) '$.n', j NVARCHAR(MAX) '$.j', del BIT '$.del') AS x ON o.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, x.id);
+INSERT INTO eps.TgtObject (ObjectId, ObjectType, DisplayName, AttrJson, Deleted)
+SELECT TRY_CONVERT(UNIQUEIDENTIFIER, x.id), @t, LEFT(x.n, 400), x.j, x.del FROM OPENJSON(@j) WITH (id NVARCHAR(40) '$.id', n NVARCHAR(400) '$.n', j NVARCHAR(MAX) '$.j', del BIT '$.del') AS x
+WHERE TRY_CONVERT(UNIQUEIDENTIFIER, x.id) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM eps.TgtObject o WHERE o.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, x.id));
+'@ | Out-Null
+    if ($cr.Count) {
+        Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject @($cr) -Depth 3 -Compress); t = $Type; r = $(if ($RunId) { [guid]"$RunId" } else { $null }) } -Query @'
+INSERT INTO eps.TgtObjectChange (ObjectId, ObjectType, Attribute, OldValue, NewValue, RunId)
+SELECT TRY_CONVERT(UNIQUEIDENTIFIER, x.o), @t, x.a, x.ov, x.nv, @r FROM OPENJSON(@j) WITH (o NVARCHAR(40) '$.o', a NVARCHAR(100) '$.a', ov NVARCHAR(400) '$.ov', nv NVARCHAR(400) '$.nv') AS x WHERE TRY_CONVERT(UNIQUEIDENTIFIER, x.o) IS NOT NULL;
+'@ | Out-Null
+    }
+    @{ Objects = $up.Count; Changed = $cr.Count }
+}
+
+$script:EpsTgtGroupFullHours = 24          # 2.1.150: the FULL group read (every group, a $count each, the member lists) once a night - the deltas carry the rest
+$script:EpsTgtGroupDeltaSalt = 'members.v2' # 2.1.150: the member delta APPLIES its pages to the snapshot - every batch link taken before is a new baseline once
+
+function Get-EpsTgtGroupDeltaCount {
+    # one group's transitive member count from Graph ($null = not read: the stored count stays)
+    param([Parameter(Mandatory)][string]$GroupId)
+    try { [int](Invoke-EpsGraph -Path "groups/$GroupId/transitiveMembers/`$count" -Eventual) } catch { $null }
+}
+
+function Invoke-EpsTgtGroupPropertyDelta {
+    <# 2.1.150 (owner 2026-12-17: "but goal was a delta chg method"). Part 'groups.props': groups/delta of the properties the snapshot
+       holds (no members: those are 'groups.delta') over the whole tenant, one link (eps.TgtDeltaLink 'groups.props'). A new group in
+       the name space is added (its transitive count read once), a renamed or changed one parsed again (a rename out of the name space
+       drops its row), a deleted one dropped with its members. No link, an expired link (410) or a changed $select = a new BASELINE: its
+       pages list every group, and a stored row that is not among them is gone (a baseline with no group at all applies nothing).
+       A page that fails throws: nothing applied, the link stays (item 8). Read only towards the tenant.
+       -> @{ Seen; Added; Updated; Removed; Baseline; Why; Calls } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Content, [scriptblock]$Log = { param($l, $m) })
+    $res = 'groups.props'; $sel = $script:EpsTgtGroupSelect
+    $hash = ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sel)))).Replace('-', '').Substring(0, 16)
+    $st = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $res } -Query 'SELECT DeltaLink, SelectHash FROM eps.TgtDeltaLink WHERE Resource = @r')[0]
+    $why = if (-not $st -or -not "$($st.DeltaLink)") { 'first read' } elseif ("$($st.SelectHash)" -ne $hash) { 'the attribute set changed' } else { $null }
+    $base = "groups/delta?`$select=$sel"
+    $uri = if ($why) { $base } else { "$($st.DeltaLink)" }
+    $items = [ordered]@{}; $removed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $link = $null; $calls = 0
+    while ($uri) {
+        $page = try { $calls++; Invoke-EpsGraph -Path $uri } catch {
+            if (-not $why -and ((Get-EpsTgtGraphStatus $_) -eq 410 -or "$_" -match 'syncStateNotFound|SyncStateInvalid|resyncRequired')) {
+                & $Log 'Warning' 'groups delta link expired - a new baseline'; $why = 'the delta link expired'; $uri = $base; $items.Clear(); $removed.Clear(); continue
+            }
+            throw }
+        foreach ($g in @($page.value | Where-Object { $_ })) {
+            $id = "$($g.id)".ToLowerInvariant(); if (-not $id) { continue }
+            if ($g.PSObject.Properties['@removed']) { [void]$removed.Add($id); $items.Remove($id); continue }
+            [void]$removed.Remove($id)
+            if (-not $items.Contains($id)) { $items[$id] = @{} }
+            foreach ($p in $g.PSObject.Properties) { if ($p.Name -notlike '@*' -and $p.Name -notlike '*@delta') { $items[$id][$p.Name] = $p.Value } }
+        }
+        $uri = $page.'@odata.nextLink'; if (-not $uri) { $link = $page.'@odata.deltaLink' }
+    }
+    $prefixes = @(Get-EpsTgtGroupReadPrefixes -ConnectionString $ConnectionString -Content $Content -Log $Log)
+    $stored = @{}
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT CONVERT(NVARCHAR(40), ObjectId) AS Id, DisplayName, Description, GroupType, MembershipRule, ProcessingState, RoleAssignable, MemberCount FROM eps.TgtGroupSnap')) { $stored["$($r.Id)".ToLowerInvariant()] = $r }
+    if ($why -and -not $items.Count -and $stored.Count) { throw "the groups delta baseline listed no group at all while $($stored.Count) are stored - nothing applied (the next run reads again)" }
+    $nv = { param($v) if ($v -is [DBNull]) { $null } else { $v } }
+    $up = [System.Collections.Generic.List[object]]::new(); $del = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); $added = 0
+    foreach ($id in @($items.Keys)) {
+        $d = $items[$id]; $old = $stored[$id]
+        $name = if ($d.ContainsKey('displayName')) { "$($d.displayName)" } elseif ($old) { "$($old.DisplayName)" } else { $null }
+        $desc = if ($d.ContainsKey('description')) { "$($d.description)" } elseif ($old) { "$(& $nv $old.Description)" } else { $null }
+        if ($null -eq $name -and $null -eq $desc) { continue }   # a group outside the name space whose other properties changed
+        if (-not (Test-EpsTgtInGroupSpace -Name $name -Description $desc -Prefixes $prefixes)) { if ($old) { [void]$del.Add($id) }; continue }
+        if (-not $old -and -not ($d.ContainsKey('displayName') -and $d.ContainsKey('groupTypes'))) {
+            # a NEW group in the name space the delta gave only in part (renamed into it): read once
+            try { $calls++; $one = Invoke-EpsGraph -Path "groups/$id`?`$select=$sel"; foreach ($p in $one.PSObject.Properties) { if (-not $d.ContainsKey($p.Name)) { $d[$p.Name] = $p.Value } } }
+            catch { & $Log 'Warning' "groups delta: the new group '$name' could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the nightly read adds it"; continue }
+        }
+        $gt = if ($d.ContainsKey('groupTypes')) { @($d.groupTypes) } elseif ($old -and "$($old.GroupType)" -eq 'Dynamic') { @('DynamicMembership') } else { @() }
+        $g = [pscustomobject]@{ id = $id; displayName = $name; description = $desc; groupTypes = $gt
+            membershipRule = $(if ($d.ContainsKey('membershipRule')) { $d.membershipRule } elseif ($old) { & $nv $old.MembershipRule })
+            membershipRuleProcessingState = $(if ($d.ContainsKey('membershipRuleProcessingState')) { $d.membershipRuleProcessingState } elseif ($old) { & $nv $old.ProcessingState })
+            isAssignableToRole = $(if ($d.ContainsKey('isAssignableToRole')) { [bool]$d.isAssignableToRole } elseif ($old) { $old.RoleAssignable -eq $true } else { $false }) }
+        $cnt = if ($old) { & $nv $old.MemberCount } else { $calls++; Get-EpsTgtGroupDeltaCount -GroupId $id }
+        $row = ConvertTo-EpsTgtGroupSnapRow -Group $g -Content $Content -MemberCount $cnt
+        if (-not $old) { $added++ }
+        $up.Add($row)
+    }
+    if ($why) { foreach ($id in @($stored.Keys)) { if (-not $items.Contains($id)) { [void]$del.Add($id) } } }   # a baseline lists every group: not listed = gone
+    foreach ($id in $removed) { if ($stored.ContainsKey($id)) { [void]$del.Add($id) } }
+    if ($up.Count -or $del.Count) {
+        $conn = New-EpsSqlConnection -ConnectionString $ConnectionString
+        Open-EpsSqlConnection $conn
+        $tx = $conn.BeginTransaction()
+        try {
+            for ($i = 0; $i -lt $up.Count; $i += 500) {
+                $chunk = @($up[$i..([math]::Min($up.Count, $i + 500) - 1)])
+                Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject $chunk -Depth 5 -Compress) } -Query @'
+UPDATE g SET DisplayName = LEFT(x.n, 256), Description = NULLIF(x.ds, ''), DefinitionId = x.d, PackageId = x.p, GroupType = x.gt, Lifecycle = NULLIF(x.lc, ''), Role = NULLIF(x.r, ''), Target = NULLIF(x.t, ''),
+    PolicyRef = x.pr, Dims = x.dm, MembershipRule = NULLIF(x.mr, ''), ProcessingState = NULLIF(x.ps, ''), RoleAssignable = x.ra, Unmanaged = x.u, ParseReason = LEFT(x.why, 400), EpsTag = x.tag, Prefix = NULLIF(x.px, '')
+FROM eps.TgtGroupSnap g JOIN OPENJSON(@j) WITH (id NVARCHAR(40) '$.id', n NVARCHAR(400) '$.n', ds NVARCHAR(1024) '$.ds', d NVARCHAR(200) '$.d', p NVARCHAR(40) '$.p', gt NVARCHAR(10) '$.gt', lc NVARCHAR(20) '$.lc', r NVARCHAR(10) '$.r', t NVARCHAR(10) '$.t',
+    pr NVARCHAR(20) '$.pr', dm NVARCHAR(MAX) '$.dm', mr NVARCHAR(MAX) '$.mr', ps NVARCHAR(20) '$.ps', ra BIT '$.ra', u BIT '$.u', why NVARCHAR(1000) '$.why', tag NVARCHAR(200) '$.tag', px NVARCHAR(40) '$.px') AS x ON g.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, x.id);
+INSERT INTO eps.TgtGroupSnap (ObjectId, DisplayName, Description, DefinitionId, PackageId, GroupType, Lifecycle, Role, Target, PolicyRef, Dims, MembershipRule, ProcessingState, RoleAssignable, MemberCount, Unmanaged, ParseReason, EpsTag, Prefix)
+SELECT TRY_CONVERT(UNIQUEIDENTIFIER, x.id), LEFT(x.n, 256), NULLIF(x.ds, ''), x.d, x.p, x.gt, NULLIF(x.lc, ''), NULLIF(x.r, ''), NULLIF(x.t, ''), x.pr, x.dm, NULLIF(x.mr, ''), NULLIF(x.ps, ''), x.ra, x.mc, x.u, LEFT(x.why, 400), x.tag, NULLIF(x.px, '')
+FROM OPENJSON(@j) WITH (id NVARCHAR(40) '$.id', n NVARCHAR(400) '$.n', ds NVARCHAR(1024) '$.ds', d NVARCHAR(200) '$.d', p NVARCHAR(40) '$.p', gt NVARCHAR(10) '$.gt', lc NVARCHAR(20) '$.lc', r NVARCHAR(10) '$.r', t NVARCHAR(10) '$.t',
+    pr NVARCHAR(20) '$.pr', dm NVARCHAR(MAX) '$.dm', mr NVARCHAR(MAX) '$.mr', ps NVARCHAR(20) '$.ps', ra BIT '$.ra', mc INT '$.mc', u BIT '$.u', why NVARCHAR(1000) '$.why', tag NVARCHAR(200) '$.tag', px NVARCHAR(40) '$.px') AS x
+WHERE TRY_CONVERT(UNIQUEIDENTIFIER, x.id) IS NOT NULL AND NOT EXISTS (SELECT 1 FROM eps.TgtGroupSnap g WHERE g.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, x.id));
+'@ | Out-Null
+            }
+            if ($del.Count) {
+                Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject @($del) -Compress) } -Query @'
+DELETE m FROM eps.TgtMemberSnap m WHERE m.GroupObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j));
+DELETE g FROM eps.TgtGroupSnap g WHERE g.ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j));
+'@ | Out-Null
+            }
+            $tx.Commit()
+        } catch { try { $tx.Rollback() } catch { }; throw } finally { $conn.Dispose() }
+    }
+    # only now - every page read and applied - does the link move (item 8)
+    Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $res; l = $link; h = $hash; f = [bool]$why; w = "$(if ($why) { "baseline ($why)" } else { 'delta' }): $($items.Count) seen, $added added, $($up.Count - $added) updated, $($del.Count) removed" } -Query @'
+UPDATE eps.TgtDeltaLink SET DeltaLink = @l, SelectHash = @h, LastDeltaUtc = SYSUTCDATETIME(), LastFullUtc = CASE WHEN @f = 1 THEN SYSUTCDATETIME() ELSE LastFullUtc END, LastResult = @w, UpdatedAtUtc = SYSUTCDATETIME() WHERE Resource = @r;
+IF @@ROWCOUNT = 0 INSERT INTO eps.TgtDeltaLink (Resource, DeltaLink, SelectHash, LastDeltaUtc, LastFullUtc, LastResult) VALUES (@r, @l, @h, SYSUTCDATETIME(), CASE WHEN @f = 1 THEN SYSUTCDATETIME() END, @w);
+'@ | Out-Null
+    & $Log 'Info' "groups $(if ($why) { "delta baseline ($why)" } else { 'delta' }): $($items.Count) group(s) seen, $added added, $($up.Count - $added) changed, $($del.Count) removed ($calls Graph call(s))"
+    @{ Seen = $items.Count; Added = $added; Updated = $up.Count - $added; Removed = $del.Count; Baseline = [bool]$why; Why = $why; Calls = $calls }
+}
+
 function Invoke-EpsTgtGroupDelta {
-    <# Part 'groups.delta' (item 37): member changes of the managed targeting groups through groups/delta, 50 groups per
-       link ($filter id eq ..., Graph's limit) - one link per batch ('groups:<n>'). Returns the group ids whose members
-       changed (the membership sync re-reads those). A batch whose page fails keeps its link. #>
+    <# Part 'groups.delta' (item 37; 2.1.150 APPLIED): the member changes of every group in the snapshot through groups/delta
+       ($select=members), 50 groups per link ($filter id eq ..., Graph's limit) - one link per batch ('groups:<n>'). 2.1.150 (owner
+       2026-12-17: "but goal was a delta chg method"): the pages are written to eps.TgtMemberSnap and the member COUNT of each group that
+       changed to eps.TgtGroupSnap at once. A batch's first read (a new link, or the first run after this update) is its BASELINE: every
+       member of its groups, so their lists are replaced. Then members@delta adds and removes: a group whose stored list is the whole
+       group (its length = its count, no group inside it) gets its count from the list; a group with a group inside it, a list that
+       is not whole, and every group that holds a changed group, are counted again with $count (that group only). A list over
+       EpsTgtMemberListMax is not kept (as the full read). Read only towards the tenant; nothing here starts a membership write.
+       Returns the MANAGED group ids whose members changed (never on a baseline). A batch whose page fails keeps its link and
+       applies nothing. #>
     param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Log = { param($l, $m) })
-    $ids = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT CONVERT(NVARCHAR(40), ObjectId) AS Id FROM eps.TgtGroupSnap WHERE Unmanaged = 0 ORDER BY ObjectId' | ForEach-Object { "$($_.Id)" })
+    $all = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT CONVERT(NVARCHAR(40), ObjectId) AS Id, Unmanaged FROM eps.TgtGroupSnap ORDER BY ObjectId')
+    $ids = @($all | ForEach-Object { "$($_.Id)" })
     $changed = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-    $managed = [System.Collections.Generic.HashSet[string]]::new([string[]]@($ids), [StringComparer]::OrdinalIgnoreCase)
-    $failed = 0
+    $managed = [System.Collections.Generic.HashSet[string]]::new([string[]]@($all | Where-Object { -not ($_.Unmanaged -eq $true) } | ForEach-Object { "$($_.Id)" }), [StringComparer]::OrdinalIgnoreCase)
+    $tracked = [System.Collections.Generic.HashSet[string]]::new([string[]]@($ids), [StringComparer]::OrdinalIgnoreCase)
+    $failed = 0; $calls = 0; $counted = 0; $applied = 0
     # 2.1.96 review A-M6 (agreed form): FIXED batch membership with stable batch ids - a batch keeps the groups its link was taken
     # for (eps.TgtDeltaLink.Members), a removed group leaves a hole, a new group goes to the OPEN batch (the newest with room) or
     # a new one. Only a batch whose membership changed starts a new link; every other batch keeps its own.
     $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Resource, DeltaLink, SelectHash, Members FROM eps.TgtDeltaLink WHERE Resource LIKE N'groups:%'")
     $plan = Get-EpsTgtGroupDeltaBatches -Rows $rows -Ids $ids
+    $touched = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)   # groups whose members changed (incremental)
     foreach ($bt in $plan) {
         $batch = @($bt.Members); $res = "groups:$($bt.N)"
-        if (-not @($batch | Where-Object { $managed.Contains($_) }).Count) { continue }   # only holes left: nothing to read
-        $hash = Get-EpsTgtGroupBatchHash -Members $batch
-        $first = -not "$($bt.Link)" -or "$($bt.Hash)" -ne $hash
-        $uri = if ($first) { "v1.0/groups/delta?`$select=members&`$filter=$([uri]::EscapeDataString((@($batch | ForEach-Object { "id eq '$_'" }) -join ' or ')))" } else { "$($bt.Link)" }
+        if (-not @($batch | Where-Object { $tracked.Contains($_) }).Count) { continue }   # only holes left: nothing to read
+        $hash = Get-EpsTgtGroupBatchHash -Members $batch -Salt $script:EpsTgtGroupDeltaSalt
+        $first = -not "$($bt.Link)" -or "$($bt.Hash)" -ne $hash -or -not (Test-EpsGraphLinkOnBase -Link "$($bt.Link)")   # GRAPH-BETA-1: a link of another Graph version = read fresh, no change reported
+        $uri = if ($first) { "groups/delta?`$select=members&`$filter=$([uri]::EscapeDataString((@($batch | ForEach-Object { "id eq '$_'" }) -join ' or ')))" } else { "$($bt.Link)" }
         $link = $null; $ok = $true
+        $acc = @{}   # group id (lower case) -> @{ Add = @{ id = type }; Rem = set; Gone }
         try {
             while ($uri) {
-                $page = Invoke-EpsGraph -Path $uri
-                # a hole (a group no longer managed) is still in the link's filter: its changes are not reported
-                foreach ($g in @($page.value | Where-Object { $_ })) { if (-not $first -and @($g.'members@delta').Count -and $managed.Contains("$($g.id)")) { [void]$changed.Add("$($g.id)") } }
+                $calls++; $page = Invoke-EpsGraph -Path $uri
+                foreach ($g in @($page.value | Where-Object { $_ })) {
+                    $gid = "$($g.id)".ToLowerInvariant(); if (-not $tracked.Contains($gid)) { continue }   # a hole: its changes are not applied
+                    if (-not $acc.ContainsKey($gid)) { $acc[$gid] = @{ Add = @{}; Rem = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase); Gone = $false } }
+                    $a = $acc[$gid]
+                    if ($g.PSObject.Properties['@removed']) { $a.Gone = $true; continue }
+                    foreach ($m in @($g.'members@delta' | Where-Object { $_ })) {
+                        $mid = "$($m.id)".ToLowerInvariant(); if (-not $mid) { continue }
+                        if ($m.PSObject.Properties['@removed']) { [void]$a.Rem.Add($mid); [void]$a.Add.Remove($mid) }
+                        else { $a.Add[$mid] = $(switch -Wildcard ("$($m.'@odata.type')") { '*user' { 'user' } '*device' { 'device' } '*group' { 'group' } '' { 'user' } default { 'other' } }); [void]$a.Rem.Remove($mid) }
+                    }
+                }
                 $uri = $page.'@odata.nextLink'; if (-not $uri) { $link = $page.'@odata.deltaLink' }
             }
-        } catch { $ok = $false; $failed++; & $Log 'Warning' "group member delta (batch $($bt.N)): $((("$($_.Exception.Message)") -split "`n")[0]) - its link is kept" }
-        if ($ok -and $link) {
-            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $res; l = $link; h = $hash; f = [bool]$first; m = (ConvertTo-Json -InputObject @($batch) -Compress) } -Query @'
+        } catch { $ok = $false; $failed++; & $Log 'Warning' "group member delta (batch $($bt.N)): $((("$($_.Exception.Message)") -split "`n")[0]) - nothing applied, its link is kept" }
+        if (-not $ok -or -not $link) { continue }
+        # what the snapshot holds for these groups NOW: the list length, groups inside, the count
+        $stats = @{}
+        if ($acc.Count) {
+            foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject @($acc.Keys) -Compress) } -Query @'
+SELECT CONVERT(NVARCHAR(40), g.ObjectId) AS Id, g.MemberCount, (SELECT COUNT(*) FROM eps.TgtMemberSnap m WHERE m.GroupObjectId = g.ObjectId) AS N,
+       (SELECT COUNT(*) FROM eps.TgtMemberSnap m WHERE m.GroupObjectId = g.ObjectId AND m.MemberType = N'group') AS Nested
+FROM eps.TgtGroupSnap g WHERE g.ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j))
+'@)) { $stats["$($s.Id)".ToLowerInvariant()] = $s }
+        }
+        $ops = [System.Collections.Generic.List[object]]::new(); $adds = [System.Collections.Generic.List[object]]::new(); $rems = [System.Collections.Generic.List[object]]::new()
+        foreach ($gid in @($acc.Keys)) {
+            $a = $acc[$gid]; $s = $stats[$gid]
+            if (-not $s) { continue }
+            if ($a.Gone) { $ops.Add([ordered]@{ g = $gid; mode = 'gone'; c = $null; l = $false }); continue }
+            $nestedNew = @($a.Add.Values | Where-Object { $_ -eq 'group' }).Count -gt 0
+            if ($first) {
+                # the baseline: every member of the group - its list is replaced (or not kept, over the limit)
+                $c = if ($nestedNew) { $calls++; $counted++; Get-EpsTgtGroupDeltaCount -GroupId $gid } else { $a.Add.Count }
+                if ($a.Add.Count -le $script:EpsTgtMemberListMax) {
+                    $ops.Add([ordered]@{ g = $gid; mode = 'replace'; c = $c; l = $false })
+                    foreach ($k in $a.Add.Keys) { $adds.Add([ordered]@{ g = $gid; m = $k; t = $a.Add[$k] }) }
+                } else { $ops.Add([ordered]@{ g = $gid; mode = 'drop'; c = $c; l = $false }) }
+                continue
+            }
+            if (-not $a.Add.Count -and -not $a.Rem.Count) { continue }
+            [void]$touched.Add($gid)
+            if ($managed.Contains($gid)) { [void]$changed.Add($gid) }
+            $mc = if ($s.MemberCount -is [DBNull]) { $null } else { $s.MemberCount }
+            $whole = $null -ne $mc -and [int]$s.N -eq [int]$mc -and [int]$s.Nested -eq 0 -and [int]$s.N -le $script:EpsTgtMemberListMax
+            if ($whole -and -not $nestedNew) { $ops.Add([ordered]@{ g = $gid; mode = 'apply'; c = $null; l = $true }) }
+            elseif ([int]$s.N -gt 0 -or $whole) { $calls++; $counted++; $ops.Add([ordered]@{ g = $gid; mode = 'apply'; c = (Get-EpsTgtGroupDeltaCount -GroupId $gid); l = $false }) }
+            else { $calls++; $counted++; $ops.Add([ordered]@{ g = $gid; mode = 'count'; c = (Get-EpsTgtGroupDeltaCount -GroupId $gid); l = $false }) }
+            if ([int]$s.N -gt 0 -or $whole) {
+                foreach ($k in $a.Add.Keys) { $adds.Add([ordered]@{ g = $gid; m = $k; t = $a.Add[$k] }) }
+                foreach ($k in $a.Rem) { $rems.Add([ordered]@{ g = $gid; m = $k }) }
+            }
+        }
+        if ($ops.Count) { Save-EpsTgtMemberDelta -ConnectionString $ConnectionString -Ops $ops -Adds $adds -Removes $rems; $applied += $ops.Count }
+        Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $res; l = $link; h = $hash; f = [bool]$first; m = (ConvertTo-Json -InputObject @($batch) -Compress) } -Query @'
 UPDATE eps.TgtDeltaLink SET DeltaLink = @l, SelectHash = @h, Members = @m, LastDeltaUtc = SYSUTCDATETIME(), LastFullUtc = CASE WHEN @f = 1 THEN SYSUTCDATETIME() ELSE LastFullUtc END, LastResult = 'ok', UpdatedAtUtc = SYSUTCDATETIME() WHERE Resource = @r;
 IF @@ROWCOUNT = 0 INSERT INTO eps.TgtDeltaLink (Resource, DeltaLink, SelectHash, Members, LastDeltaUtc, LastFullUtc, LastResult) VALUES (@r, @l, @h, @m, SYSUTCDATETIME(), SYSUTCDATETIME(), 'ok');
 '@ | Out-Null
+    }
+    # a group INSIDE another one changed: the outer group's transitive count is read again (that group only)
+    if ($touched.Count) {
+        $parents = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject @($touched) -Compress) } -Query "SELECT DISTINCT CONVERT(NVARCHAR(40), GroupObjectId) AS G FROM eps.TgtMemberSnap WHERE MemberType = N'group' AND MemberId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j))" | ForEach-Object { "$($_.G)".ToLowerInvariant() } | Where-Object { -not $touched.Contains($_) })
+        if ($parents.Count) {
+            $pops = [System.Collections.Generic.List[object]]::new()
+            foreach ($p in $parents) { $calls++; $counted++; $c = Get-EpsTgtGroupDeltaCount -GroupId $p; if ($null -ne $c) { $pops.Add([ordered]@{ g = $p; mode = 'count'; c = $c; l = $false }) } }
+            if ($pops.Count) { Save-EpsTgtMemberDelta -ConnectionString $ConnectionString -Ops $pops -Adds @() -Removes @() }
         }
     }
-    & $Log 'Info' "group member delta: $($ids.Count) managed group(s) in $(@($plan).Count) batch(es), $($changed.Count) with member changes$(if ($failed) { "; $failed batch(es) kept their link" })"
-    @{ Groups = $ids.Count; Changed = @($changed); FailedBatches = $failed; Batches = @($plan) }
+    & $Log 'Info' "group member delta: $($ids.Count) group(s) in $(@($plan).Count) batch(es), $($changed.Count) managed with member changes, $applied written to the snapshot, $counted counted again ($calls Graph call(s))$(if ($failed) { "; $failed batch(es) kept their link" })"
+    @{ Groups = $ids.Count; Changed = @($changed); FailedBatches = $failed; Batches = @($plan); Calls = $calls; Counted = $counted; Applied = $applied }
+}
+
+function Save-EpsTgtMemberDelta {
+    <# 2.1.150: the member delta's changes in ONE transaction. -Ops @(@{ g; mode = replace | drop | apply | count | gone; c = the count
+       ($null = from the list when l, else unchanged); l }), -Adds @(@{ g; m; t }), -Removes @(@{ g; m }). The members of a written
+       group and the group carry the same SeenAtUtc (the expected-members compare reads them as one read). #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][object[]]$Ops, [object[]]$Adds = @(), [object[]]$Removes = @())
+    $conn = New-EpsSqlConnection -ConnectionString $ConnectionString
+    Open-EpsSqlConnection $conn
+    $tx = $conn.BeginTransaction()
+    try {
+        $t = [datetime](Invoke-EpsSql -Transaction $tx -Scalar -Query 'SELECT SYSUTCDATETIME()')
+        $oj = ConvertTo-Json -InputObject @($Ops) -Depth 3 -Compress
+        Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ o = $oj; r = (ConvertTo-Json -InputObject @($Removes) -Depth 3 -Compress) } -Query @'
+DELETE m FROM eps.TgtMemberSnap m JOIN OPENJSON(@o) WITH (g NVARCHAR(40) '$.g', mode NVARCHAR(10) '$.mode') AS o ON m.GroupObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, o.g) WHERE o.mode IN (N'replace', N'drop', N'gone');
+DELETE m FROM eps.TgtMemberSnap m JOIN OPENJSON(@r) WITH (g NVARCHAR(40) '$.g', m NVARCHAR(40) '$.m') AS x ON m.GroupObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, x.g) AND m.MemberId = TRY_CONVERT(UNIQUEIDENTIFIER, x.m);
+'@ | Out-Null
+        for ($i = 0; $i -lt @($Adds).Count; $i += 2000) {
+            $chunk = @($Adds[$i..([math]::Min(@($Adds).Count, $i + 2000) - 1)])
+            Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ j = (ConvertTo-Json -InputObject $chunk -Depth 3 -Compress); t = $t } -Query @'
+INSERT INTO eps.TgtMemberSnap (GroupObjectId, MemberId, DisplayName, MemberType, SeenAtUtc)
+SELECT a.gid, a.mid, LEFT(COALESCE(o.DisplayName, gs.DisplayName), 400), a.t, @t
+FROM (SELECT DISTINCT TRY_CONVERT(UNIQUEIDENTIFIER, x.g) AS gid, TRY_CONVERT(UNIQUEIDENTIFIER, x.m) AS mid, LEFT(x.t, 10) AS t FROM OPENJSON(@j) WITH (g NVARCHAR(40) '$.g', m NVARCHAR(40) '$.m', t NVARCHAR(10) '$.t') AS x) AS a
+LEFT JOIN eps.TgtObject o ON o.ObjectId = a.mid LEFT JOIN eps.TgtGroupSnap gs ON gs.ObjectId = a.mid
+WHERE a.gid IS NOT NULL AND a.mid IS NOT NULL AND EXISTS (SELECT 1 FROM eps.TgtGroupSnap g WHERE g.ObjectId = a.gid)
+  AND NOT EXISTS (SELECT 1 FROM eps.TgtMemberSnap m WHERE m.GroupObjectId = a.gid AND m.MemberId = a.mid);
+'@ | Out-Null
+        }
+        Invoke-EpsSql -Transaction $tx -NonQuery -Parameters @{ o = $oj; t = $t } -Query @'
+UPDATE m SET SeenAtUtc = @t FROM eps.TgtMemberSnap m JOIN OPENJSON(@o) WITH (g NVARCHAR(40) '$.g', mode NVARCHAR(10) '$.mode') AS o ON m.GroupObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, o.g) WHERE o.mode IN (N'replace', N'apply');
+UPDATE g SET MemberCount = COALESCE(o.c, CASE WHEN o.l = 1 THEN (SELECT COUNT(*) FROM eps.TgtMemberSnap m WHERE m.GroupObjectId = g.ObjectId) ELSE g.MemberCount END), SeenAtUtc = @t
+FROM eps.TgtGroupSnap g JOIN OPENJSON(@o) WITH (g NVARCHAR(40) '$.g', mode NVARCHAR(10) '$.mode', c INT '$.c', l BIT '$.l') AS o ON g.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, o.g) WHERE o.mode <> N'gone';
+DELETE g FROM eps.TgtGroupSnap g JOIN OPENJSON(@o) WITH (g NVARCHAR(40) '$.g', mode NVARCHAR(10) '$.mode') AS o ON g.ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, o.g) WHERE o.mode = N'gone';
+'@ | Out-Null
+        $tx.Commit()
+    } catch { try { $tx.Rollback() } catch { }; throw } finally { $conn.Dispose() }
 }
 
 function Get-EpsTgtGroupBatchHash {
-    # PURE. The batch's filter as taken (its group ids in their stored order)
-    param([string[]]$Members = @())
-    ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes((@($Members) -join ','))))).Replace('-', '').Substring(0, 16)
+    # PURE. The batch's filter as taken (its group ids in their stored order); -Salt (2.1.150): what the link's pages are used for
+    param([string[]]$Members = @(), [string]$Salt = '')
+    $txt = (@($Members) -join ','); if ($Salt) { $txt = "$Salt|$txt" }
+    ([System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($txt)))).Replace('-', '').Substring(0, 16)
 }
 
 function Get-EpsTgtGroupDeltaBatches {
@@ -965,7 +1255,7 @@ function Invoke-EpsTgtDeviceMapSnapshot {
     try {
         $ents = @(Get-EpsTgtScopeObjects -ConnectionString $ConnectionString -Type device | ForEach-Object { @{ Id = "$($_.Id)"; DeviceId = $(if ($_.Attr) { "$($_.Attr['deviceId'])" } else { '' }) } })
         if (-not $ents.Count) { Set-EpsTgtSyncPart -ConnectionString $ConnectionString -Part 'devicemap' -Result skipped -Reason 'no Entra device has been synced yet - the Intune devices are mapped after the device read' -RunId $RunId; return @{ Ok = $false; Skipped = $true } }
-        $md = @(Invoke-EpsGraph -Path 'v1.0/deviceManagement/managedDevices?$select=id,azureADDeviceId,deviceName,userId,userPrincipalName,lastSyncDateTime&$top=999' -All)
+        $md = @(Invoke-EpsGraph -Path 'deviceManagement/managedDevices?$select=id,azureADDeviceId,deviceName,userId,userPrincipalName,lastSyncDateTime&$top=999' -All)
         $map = Get-EpsTgtDeviceMap -ManagedDevices $md -EntraDevices $ents
         $conn = New-EpsSqlConnection -ConnectionString $ConnectionString
         Open-EpsSqlConnection $conn
@@ -1098,7 +1388,7 @@ COMMIT;
             if ($calls -ge [int]$Limits.Calls) { break }
         }
     } catch { $out.Skipped = "the check could not run: $((("$($_.Exception.Message)") -split "`n")[0])" }
-    $why = "$($out.Checked) sample member(s) of $($out.Groups) Dynamic group(s) asked of Entra: $($out.Agree) as Entra Policy Suite reads the rule, $($out.Differ) read differently$(if ($out.Skipped) { "; $($out.Skipped)" })"
+    $why = "$($out.Checked) sample member(s) of $($out.Groups) Entra dynamic group(s) asked of Entra: $($out.Agree) as Entra Policy Suite reads the rule, $($out.Differ) read differently$(if ($out.Skipped) { "; $($out.Skipped)" })"
     try { Set-EpsTgtSyncPart -ConnectionString $ConnectionString -Part 'spotcheck' -Result $(if ($out.Skipped -and -not $out.Checked) { 'skipped' } else { 'ok' }) -Reason $why -Items $out.Checked -RunId $RunId } catch { }
     & $Log $(if ($out.Differ -or $out.Skipped) { 'Warning' } else { 'Info' }) "Entra rule check: $why"
     $out
@@ -1138,27 +1428,21 @@ function Invoke-EpsTgtSyncJob {
     if ($u) { $r.Users = $u.D.Objects }
     $dv = & $part 'devices' { $d = Invoke-EpsTgtObjectDelta -ConnectionString $ConnectionString -Type device -RunId $RunId -Full:$Full -Log $Log; @{ Reason = "$(if ($d.Full) { 'full' } else { 'delta' }): $($d.Objects) read, $($d.Changed) changed, $($d.Removed) removed"; Items = $d.Objects; D = $d } }
     if ($dv) { $r.Devices = $dv.D.Objects }
-    # item 37 (2.1.94 merge): the delta's attribute changes go to the membership engine's mass-wipe check at once
-    # (EPS-TgtMembership.ps1: with the membership engine off it only checks - no stop, no mail)
-    if (Get-Command Register-EpsTgtAttributeChanges -ErrorAction SilentlyContinue) {
-        foreach ($x in @(@{ T = 'user'; D = $u }, @{ T = 'device'; D = $dv })) {
-            if (-not $x.D) { continue }   # a delta that failed registers nothing (its part is already failed)
-            # 2.1.96 (item 2): a baseline read (first read / attribute set changed) is never a mass change
-            if ($x.D.D.Baseline) { & $Log 'Info' "mass change: the $($x.T) read was a baseline ($($x.D.D.Why)) - not counted"; continue }
-            try {
-                $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ t = $x.T; r = "$RunId" } -Query 'SELECT COUNT(DISTINCT ObjectId) FROM eps.TgtObjectChange WHERE ObjectType = @t AND RunId = TRY_CONVERT(UNIQUEIDENTIFIER, @r)')
-                $tot = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ t = $x.T } -Query 'SELECT COUNT(*) FROM eps.TgtObject WHERE ObjectType = @t AND Deleted = 0')
-                if ($tot -gt 0) { $mw = Register-EpsTgtAttributeChanges -ConnectionString $ConnectionString -ObjectType $x.T -Changed $n -Total $tot -RunId "$RunId"; if ($mw.Fired) { & $Log 'Warning' "mass change: $(@($mw.Reasons) -join '; ')" } }
-            } catch { & $Log 'Warning' "the $($x.T) changes could not be checked for a mass change: $((("$($_.Exception.Message)") -split "`n")[0])" }
-        }
-    }
+    # (2.1.148 TAKE-OUT-1: changed tags raise no hold here any more - the membership run counts the people it would take out of a group)
     $age = { param($p) $a = Get-EpsTgtSyncPartAge -ConnectionString $ConnectionString -Part $p; $null -eq $a -or $a -ge $script:EpsTgtSnapshotHours }
-    if ($Snapshot -or $Full -or (& $age 'groups')) {
+    # 2.1.150 (owner 2026-12-17: "but goal was a delta chg method"): the FULL group read once a night (and on "Read the groups") as the
+    # safety net - it only corrects the snapshot; every other run reads the groups by delta (new, renamed, deleted groups) and the
+    # member delta below writes the member lists and counts
+    $fullAge = Get-EpsTgtSyncPartAge -ConnectionString $ConnectionString -Part 'groups'
+    if ($Snapshot -or $Full -or $null -eq $fullAge -or $fullAge -ge $script:EpsTgtGroupFullHours) {
         $g = & $part 'groups' { $x = Invoke-EpsTgtGroupSnapshot -ConnectionString $ConnectionString -Content $c -RunId $RunId -Log $Log; @{ Reason = "$($x.Groups) group(s): $($x.Managed) managed, $($x.Unmanaged) unmanaged; $($x.MembersRead) member list(s) read"; Items = $x.Groups; X = $x } }
         if ($g) { $r.Groups = $g.X.Groups } else { $r.Ok = $false }   # the groups are the core of the views: a failed read fails the run
-        # 2.1.110 TGT-USED-IS-MANAGED-1: the snapshot was written again - the groups a policy uses are taken in at once (the last read's links)
-        if ($g) { try { [void](Update-EpsTgtAdoptByUse -ConnectionString $ConnectionString -Log $Log) } catch { & $Log 'Warning' "groups used by a policy: not taken in yet ($((("$($_.Exception.Message)") -split "`n")[0])) - the end of this run tries again" } }
-    } else { & $Log 'Info' "groups: the snapshot is younger than $($script:EpsTgtSnapshotHours) h - the member delta carries the changes" }
+    } else {
+        $g = & $part 'groups.props' { $x = Invoke-EpsTgtGroupPropertyDelta -ConnectionString $ConnectionString -Content $c -Log $Log; @{ Reason = "$(if ($x.Baseline) { 'baseline' } else { 'delta' }): $($x.Seen) seen, $($x.Added) added, $($x.Updated) changed, $($x.Removed) removed"; Items = $x.Seen; X = $x } }
+        if ($g) { $r.Groups = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT COUNT(*) FROM eps.TgtGroupSnap') }
+    }
+    # 2.1.110 TGT-USED-IS-MANAGED-1: the snapshot was written again - the groups a policy uses are taken in at once (the last read's links)
+    if ($g) { try { [void](Update-EpsTgtAdoptByUse -ConnectionString $ConnectionString -Log $Log) } catch { & $Log 'Warning' "groups used by a policy: not taken in yet ($((("$($_.Exception.Message)") -split "`n")[0])) - the end of this run tries again" } }
     # item 35 (c, i): the transitive members of every group that holds a package role (the delegation's store), read each run
     if (Get-Command Update-EpsTgtPrincipalGroups -ErrorAction SilentlyContinue) {
         [void](& $part 'roles' { $x = Update-EpsTgtPrincipalGroups -ConnectionString $ConnectionString -Log $Log; if (@($x.Failed).Count) { throw "the members of $(@($x.Failed).Count) package role group(s) could not be read - their rights are withdrawn until the next read" }; @{ Reason = "$($x.Groups) package role group(s), $($x.Users) member(s)"; Items = $x.Users } })
@@ -1173,7 +1457,7 @@ function Invoke-EpsTgtSyncJob {
     # 2.1.128 BG-ID-STORE-1 v2: every run - every enabled Entra break-glass account is read live (one GET each): an empty id is set, a
     # different one corrected, a 404 clears it, an error leaves it; the result per account is recorded for the web app's plan text.
     # Existing installs fill the column with no one acting. Never fails the run
-    if (Get-Command Update-EpsBreakGlassAccountIds -ErrorAction SilentlyContinue) { try { $bgf = Update-EpsBreakGlassAccountIds -ConnectionString $ConnectionString -Log $Log; if ($bgf.Filled -or $bgf.Cleared -or @($bgf.Failed).Count -or @($bgf.Errors).Count -or @($bgf.Reused).Count) { & $Log 'Info' "break-glass account ids: $($bgf.Filled) stored$(if ($bgf.Cleared) { ", $($bgf.Cleared) cleared" })$(if (@($bgf.Reused).Count) { ", $(@($bgf.Reused).Count) whose sign-in name now belongs to another user (the stored account stays; see Tamper Detection)" })$(if (@($bgf.Failed).Count) { ", $(@($bgf.Failed).Count) not found in Entra (check the break-glass accounts in Conditional Access > Set up > Break-glass accounts)" })$(if (@($bgf.Errors).Count) { ", $(@($bgf.Errors).Count) not readable this run (tried again next run)" })" } }
+    if (Get-Command Update-EpsBreakGlassAccountIds -ErrorAction SilentlyContinue) { try { $bgf = Update-EpsBreakGlassAccountIds -ConnectionString $ConnectionString -Log $Log; if ($bgf.Filled -or $bgf.Cleared -or @($bgf.Failed).Count -or @($bgf.Errors).Count -or @($bgf.Reused).Count) { & $Log 'Info' "break-glass account ids: $($bgf.Filled) stored$(if ($bgf.Cleared) { ", $($bgf.Cleared) cleared" })$(if (@($bgf.Reused).Count) { ", $(@($bgf.Reused).Count) whose sign-in name now belongs to another user (the stored account stays; see Tamper Detection)" })$(if (@($bgf.Failed).Count) { ", $(@($bgf.Failed).Count) not found in Entra (check the break-glass accounts in Get Started > Break-glass accounts)" })$(if (@($bgf.Errors).Count) { ", $(@($bgf.Errors).Count) not readable this run (tried again next run)" })" } }
     catch { & $Log 'Warning' "break-glass account ids: not stored this run ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again next run" } }
     # 2.1.135 D8 (DESIGN §15.1, a security fix): EVERY run (hourly) the Conditional Access policies are read and checked - the
     # break-glass exclusion on every policy, the changes on the adopted ones (the existing findings and alert mail). Read only; a

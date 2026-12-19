@@ -34,7 +34,7 @@ $script:EpsTgtDeltaOnlyInFull = @{ user = @(); device = @('managementType', 'phy
 # out; users/delta can leave onPremisesExtensionAttributes out). The full reconcile's list read therefore reads EVERY
 # attribute the rules read (Get-EpsTgtFullListSelect), so each synced object carries them - fail closed only for what Graph
 # truly does not give.
-$script:EpsTgtFullListPath = @{ user = 'v1.0/users'; device = 'beta/devices' }
+$script:EpsTgtFullListPath = @{ user = 'users'; device = 'devices' }
 # 2.1.135 (owner decision e8f81315 A): the persona -in lists of the all-users / non-managed groups name the values the tagging writes for a
 # non-managed user (NonManaged_User_Cloud / NonManaged_User_AD_Synced) in place of NonManaged_User / Non_Managed_User. They are used ONLY
 # after a SuperAdmin of this install approved them (eps.UplinkState
@@ -106,9 +106,13 @@ function Get-EpsTgtShippedContent {
        [ordered]@{ id -> definition }; RingSets = @() } - the JSON objects as written, plus each package's parse index. #>
     param([string]$Root = $script:EpsTgtRoot, [switch]$Reload)
     if ($script:EpsTgtShipped -and -not $Reload -and $Root -eq $script:EpsTgtRoot) { return $script:EpsTgtShipped }
-    $pk = Get-Content -LiteralPath (Join-Path $Root 'packages.json') -Raw | ConvertFrom-Json -Depth 30
-    $df = Get-Content -LiteralPath (Join-Path $Root 'definitions.json') -Raw | ConvertFrom-Json -Depth 30
-    $c = New-EpsTgtContent -Packages @($pk.packages) -Definitions @($df.definitions) -RingSets @($df.ringSets) -Version ([int]$pk.version)
+    $readShipped = {
+        $pk = Get-Content -LiteralPath (Join-Path $Root 'packages.json') -Raw | ConvertFrom-Json -Depth 30
+        $df = Get-Content -LiteralPath (Join-Path $Root 'definitions.json') -Raw | ConvertFrom-Json -Depth 30
+        New-EpsTgtContent -Packages @($pk.packages) -Definitions @($df.definitions) -RingSets @($df.ringSets) -Version ([int]$pk.version)
+    }
+    # 2.1.150: in the web app ONE copy for all its workers (EPS-SqlStore.ps1 Get-EpsSharedRead)
+    $c = if (-not $Reload -and $Root -eq $script:EpsTgtRoot -and ($global:EpsWebShared -is [System.Collections.IDictionary])) { Get-EpsSharedRead -SharedKey 'tgt.shipped' -SharedBuild $readShipped } else { & $readShipped }
     if ($Root -eq $script:EpsTgtRoot) { $script:EpsTgtShipped = $c }
     $c
 }
@@ -143,6 +147,7 @@ function Get-EpsTgtNameIndex {
             $names = @()
             if ($d.names -and $d.names.$gt) { $names += "$($d.names.$gt)" }
             try { $names += (ConvertTo-EpsTgtName -Definition $d -GroupType $gt -Package $pk) } catch { }
+            if ("$($d.policyRef)" -and "$($pk.Raw.policyRefAfter)") { try { $names += (ConvertTo-EpsTgtName -Definition $d -GroupType $gt -Package $pk -PolicyFirst) } catch { } }   # NAME-ORDER-1: both orders are the same group
             foreach ($n in $names) { $k = Get-EpsTgtNameKey -Name $n -Package $pk; if (-not $ix.ContainsKey($k)) { $ix[$k] = @{ Id = "$($d.id)"; GroupType = $gt } } }
         }
     }
@@ -229,6 +234,20 @@ function ConvertTo-EpsTgtSpec {
     $s
 }
 
+function Get-EpsTgtOrderNames {
+    # PURE. NAME-ORDER-1: each definition with a policy number -> "<id>|<type>" -> @{ Old (the policy number first); New (who it is for first) }, where the two differ.
+    # Worked out once per content (the content is the same object until its version changes): the Groups page asks on every read
+    param([Parameter(Mandatory)]$Content)
+    if ($script:EpsTgtOrderMemo -and [object]::ReferenceEquals($script:EpsTgtOrderMemo.Content, $Content)) { return $script:EpsTgtOrderMemo.Map }
+    $map = @{}
+    foreach ($d in @($Content.Definitions.Values | Where-Object { "$($_.policyRef)" -and "$($_.id)" -notlike 'BreakGlassAccounts*' })) {
+        $pk = $Content.Packages["$($d.package)"]; if (-not $pk -or -not "$($pk.Raw.policyRefAfter)") { continue }
+        foreach ($t in 'Dynamic', 'Assigned') { try { $o = "$(ConvertTo-EpsTgtName -Definition $d -GroupType $t -Package $pk -PolicyFirst)"; $n = "$(ConvertTo-EpsTgtName -Definition $d -GroupType $t -Package $pk)"; if ($o -cne $n) { $map["$($d.id)|$t"] = @{ Old = $o; New = $n } } } catch { } }
+    }
+    $script:EpsTgtOrderMemo = @{ Content = $Content; Map = $map }
+    $map
+}
+
 function ConvertTo-EpsTgtName {
     <# PURE. Builds a group name from a definition (or a -Spec of dimension id -> value id) and the package template. An
        empty token (Prod, Include, a dimension not shown) is left out with its separator. Throws on a value the
@@ -237,7 +256,8 @@ function ConvertTo-EpsTgtName {
        EPS_Entra_SSPR_; Get-EpsTgtBuildPrefix); -Prefix overrides the target. Every name is built with "_" only - a v1 "-" in a token
        or a policy scope becomes "_", and a name that still holds one is refused (Test-EpsTgtNamePart; owner 2026-12-06: "dash doesnt
        work for all things inside intune" / "maybe we should make it with underscore also for ca"). #>
-    param($Definition, $Spec, [string]$GroupType, $Package, $Content, [string]$Prefix)
+    param($Definition, $Spec, [string]$GroupType, $Package, $Content, [string]$Prefix,
+          [switch]$PolicyFirst)   # NAME-ORDER-1: the name of before 2.1.149, the policy number before who it is for
     if (-not $Package) { $Package = if ($Definition) { $Definition.package } else { $Spec.Package } }
     $pk = Get-EpsTgtPackageObject -Package $Package -Content $Content
     if ($Definition) { $Spec = ConvertTo-EpsTgtSpec -Definition $Definition -Package $pk -GroupType $GroupType } elseif ($GroupType) { $cp = [ordered]@{}; foreach ($k in @($Spec.Keys)) { $cp[$k] = $Spec[$k] }; $cp.GroupType = $GroupType; $Spec = $cp }
@@ -249,13 +269,18 @@ function ConvertTo-EpsTgtName {
         if (-not $v) { throw "'$valueId' is not a value of $($pk.Id) dimension '$($dim.id)'" }
         "$($v.token)" }
     $usePx = @($pk.PrefixSlots).Count -and ($Prefix -or "$($pk.TargetPrefix)")
+    # NAME-ORDER-1 (owner 2026-12-17): the policy number stands after who the group is for (the package's policyRefAfter), when the name has both
+    $refAfter = if ($PolicyFirst) { '' } else { "$($pk.Raw.policyRefAfter)" }; $refTok = ''
+    if ($refAfter -and $Spec.Contains($refAfter) -and "$($Spec[$refAfter])" -and $pk.Dims[$refAfter] -and $pk.SlotDim['PolicyRef']) { $refTok = "$($Spec["$($pk.SlotDim['PolicyRef'].id)"])" }
     foreach ($slot in $pk.Slots) {
+        if ($refTok -and $slot -eq 'PolicyRef') { continue }
         if ($usePx -and $slot -in @($pk.PrefixSlots)) { continue }   # the prefix stands for these slots
         if ($slot -eq 'Dimensions') {
             foreach ($d in @($pk.Dims.Values | Where-Object { "$($_.slot)" -eq 'Dimensions' } | Sort-Object { [int]$_.position })) {
                 if (-not $Spec.Contains("$($d.id)")) { continue }
                 if ($d.shownInName -eq $false) { continue }
                 $t = & $tokOf $d $Spec["$($d.id)"]; if ("$t") { $parts.Add("$t") }
+                if ($refTok -and "$($d.id)" -eq $refAfter) { $parts.Add($refTok) }
             }
             continue
         }
@@ -388,10 +413,18 @@ function ConvertFrom-EpsTgtNameIn {
         $hit = $null
         foreach ($t in $pk.Tokens) {
             if ($out.Dims.Contains($t.Dim)) { continue }
+            # 2.1.152: a dimension only one product uses (the registration Level) is read only in that product's names - its words (MFA) stay free text elsewhere
+            $rq = "$($pk.Dims[$t.Dim].requiresProduct)"; if ($rq -and "$($out.Dims['Product'])" -ne $rq) { continue }
             $L = $t.Token.Length
             if ($pos + $L -le $end -and [string]::Compare($s, $pos, $t.Token, 0, $L, $ci) -eq 0 -and ($pos + $L -eq $end -or $s[$pos + $L] -eq $sep[0])) { $hit = $t; break }
         }
         if ($hit) { $out.Dims[$hit.Dim] = $hit.Value; $pos = [math]::Min($end, $pos + $hit.Token.Length + 1); $freeOpen = $null; $named++; continue }
+        # NAME-ORDER-1: the policy number right after who the group is for
+        $rd = if ("$($pk.Raw.policyRefAfter)") { $pk.SlotDim['PolicyRef'] }
+        if ($rd -and $rd.pattern -and -not $out.Dims.Contains("$($rd.id)") -and $out.Dims.Contains("$($pk.Raw.policyRefAfter)")) {
+            $rm = [regex]::Match($s.Substring($pos, $end - $pos), "^(?:$($rd.pattern))", 'IgnoreCase')
+            if ($rm.Success -and ($pos + $rm.Length -eq $end -or $s[$pos + $rm.Length] -eq $sep[0])) { $out.Dims["$($rd.id)"] = $rm.Value.ToUpperInvariant(); $pos = [math]::Min($end, $pos + $rm.Length + 1); $freeOpen = $null; $named++; continue }
+        }
         $nx = $s.IndexOf($sep, $pos); if ($nx -lt 0 -or $nx -gt $end) { $nx = $end }
         $word = $s.Substring($pos, $nx - $pos)
         $f = @($free | Where-Object { (-not $_.requires -or $out.Dims.Contains("$($_.requires)")) -and (-not $out.Dims.Contains("$($_.id)") -or $freeOpen -eq "$($_.id)") })[0]
@@ -790,8 +823,8 @@ function Test-EpsTgtRoundTrip {
     $f = New-EpsTgtFilter -Definition $Definition -Stage $Stage -Content $Content
     $cls = if ($f) { Get-EpsTgtFilterClass $f } else { 'RoundTrip' }
     $both = @($Definition.groupTypes) -contains 'Dynamic' -and @($Definition.groupTypes) -contains 'Assigned'
-    if ($both -and $cls -ne 'RoundTrip') { return @{ Ok = $false; Class = $cls; Reason = "a definition with a Dynamic AND an Assigned group must use attributes EPS and Entra both read ($cls)" } }
-    if (@($Definition.groupTypes) -contains 'Dynamic' -and $cls -in 'EpsOnly', 'Mixed') { return @{ Ok = $false; Class = $cls; Reason = 'a Dynamic group cannot use an EPS-only attribute (Entra has no rule for it)' } }
+    if ($both -and $cls -ne 'RoundTrip') { return @{ Ok = $false; Class = $cls; Reason = "a definition with a Dynamic AND an EPS-assigned group must use attributes EPS and Entra both read ($cls)" } }
+    if (@($Definition.groupTypes) -contains 'Dynamic' -and $cls -in 'EpsOnly', 'Mixed') { return @{ Ok = $false; Class = $cls; Reason = 'an Entra dynamic group cannot use an EPS-only attribute (Entra has no rule for it)' } }
     @{ Ok = $true; Class = $cls; Reason = '' }
 }
 
@@ -805,7 +838,7 @@ function New-EpsTgtRule {
     $cls = if ($f) { Get-EpsTgtFilterClass $f } else { 'RoundTrip' }
     $txt = $null
     if ($f -and $cls -notin 'EpsOnly', 'Mixed') { $txt = ConvertTo-EpsTgtRuleText -Node $f }
-    elseif ($f) { $why.Add('EPS-only attributes: an Assigned group only (Entra has no rule for them)') }
+    elseif ($f) { $why.Add('EPS-only attributes: an EPS-assigned group only (Entra has no rule for them)') }
     if ($txt -and $txt.Length -gt $script:EpsTgtRuleMax) { $why.Add("the rule is $($txt.Length) characters (Entra allows $($script:EpsTgtRuleMax))") }
     $rt = Test-EpsTgtRoundTrip -Definition $Definition -Stage $Stage -Content $Content
     if (-not $rt.Ok) { $why.Add($rt.Reason) }
@@ -967,6 +1000,10 @@ function Get-EpsTgtContent {
     # app answers one request at a time; a replica whose health probe waits 3 x 3 s is restarted). An engine run's -NoCache
     # reads it again; a stamp that cannot be read falls back to 60 s.
     $stamp = Get-EpsTgtContentStamp -ConnectionString $ConnectionString
+    # 2.1.150: in the web app the content of a stamp is held ONCE for all its workers (EPS-SqlStore.ps1 Get-EpsSharedRead); a worker
+    # keeps no copy of its own
+    $shareIt = $stamp -and -not $NoCache -and $global:EpsWebShared -is [System.Collections.IDictionary]
+    if ($shareIt) { $sh = Get-EpsSharedRead -SharedKey 'tgt.sql' -SharedStamp "$ConnectionString|$stamp"; if ($null -ne $sh) { $script:EpsTgtSqlCache = $null; return $sh } }
     $c0 = $script:EpsTgtSqlCache
     if (-not $NoCache -and $c0 -and $c0.Cs -eq $ConnectionString -and $(if ($stamp) { $c0.Stamp -ceq $stamp } else { ([datetime]::UtcNow - $c0.At).TotalSeconds -lt 60 })) { return $c0.Content }
     # 2.1.147 (review A): the content is KEPT under the stamp just read, so it is built from what is stored NOW, never from the settings one
@@ -979,7 +1016,7 @@ function Get-EpsTgtContent {
             # 2.1.116 item 33: the tenant's own name tokens first (a copy), then the prefixes
             $sc = Use-EpsTgtContentPrefixes -Content (Use-EpsTgtContentTokens -Content (Get-EpsTgtShippedContent) -ConnectionString $ConnectionString) -ConnectionString $ConnectionString
             $sc = Use-EpsTgtContentPilotStages -Content (Use-EpsTgtContentNonManaged -Content $sc -ConnectionString $ConnectionString) -ConnectionString $ConnectionString   # 2.1.135 e8f81315 A + D9 stored pilot stages
-            $script:EpsTgtSqlCache = @{ Cs = $ConnectionString; At = [datetime]::UtcNow; Content = $sc; Stamp = "$stamp" }
+            if ($shareIt) { Set-EpsSharedRead -SharedKey 'tgt.sql' -SharedStamp "$ConnectionString|$stamp" -Value $sc } else { $script:EpsTgtSqlCache = @{ Cs = $ConnectionString; At = [datetime]::UtcNow; Content = $sc; Stamp = "$stamp" } }
             return $sc
         }
         $dims = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT PackageId, DimensionId, Position, ContentJson FROM eps.TgtDimension')
@@ -1000,7 +1037,7 @@ function Get-EpsTgtContent {
         $cc = Use-EpsTgtContentPrefixes -Content $cc -ConnectionString $ConnectionString
         $cc = Use-EpsTgtContentPilotStages -Content (Use-EpsTgtContentNonManaged -Content $cc -ConnectionString $ConnectionString) -ConnectionString $ConnectionString   # 2.1.135 e8f81315 A + D9 stored pilot stages
         $cc.Stamp =$(if ($stamp) { "sql:$stamp" } else { '' })
-        $script:EpsTgtSqlCache = @{ Cs = $ConnectionString; At = [datetime]::UtcNow; Content = $cc; Stamp = "$stamp" }
+        if ($shareIt) { Set-EpsSharedRead -SharedKey 'tgt.sql' -SharedStamp "$ConnectionString|$stamp" -Value $cc } else { $script:EpsTgtSqlCache = @{ Cs = $ConnectionString; At = [datetime]::UtcNow; Content = $cc; Stamp = "$stamp" } }
         $cc
     } catch { Get-EpsTgtShippedContent } finally { $script:EpsSettingBatch = $batch }
 }
@@ -1070,20 +1107,22 @@ function Get-EpsTgtPackages {
 }
 
 function Get-EpsTgtPurposeText {
-    # PURE. What a group is for, in plain words, from its definition's dimensions ("Admins, all", "Internal admins, MFA", "CA200: pilot
-    # users"). A purpose a person wrote is shown as it is - only the shipped "Target Users for <an old group name>" texts are replaced
+    # PURE. What a group is for, in plain words, from its definition's dimensions ("Admins, all", "Internal admins, MFA", "Internal
+    # users, pilot of CA200"). A purpose a person wrote is shown as it is - only the shipped "Target Users for <an old group name>" texts are replaced
     param($Definition, $Content)
     $p = "$($Definition.purpose)".Trim()
-    if (-not $Definition -or $p -notmatch '^(Target( Users)? for |Excluded Users for |Pilot Users for |All Break Glass)') { return $p }
+    if (-not $Definition -or $p -notmatch '^(Target( Users| device)? for |Devices (within|in) |Excluded Users for |Pilot Users for |All Break Glass)') { return $p }
     if ("$($Definition.id)" -eq 'SSPR_All') { return 'MFA and password reset registration' }
     $dims = [ordered]@{}; if ($Definition.dims -is [System.Collections.IDictionary]) { foreach ($k in $Definition.dims.Keys) { $dims["$k"] = "$($Definition.dims[$k])" } } else { foreach ($x in @($Definition.dims.PSObject.Properties)) { $dims["$($x.Name)"] = "$($x.Value)" } }
     $pk = if ($Content) { $Content.Packages["$($Definition.package)"] }
     $say = { param($k) $v = "$($dims[$k])"; $h = if ($pk -and $pk.Dims[$k]) { @($pk.Dims[$k].values | Where-Object { "$($_.id)" -eq $v })[0] }; if ($h -and "$($h.display)") { "$($h.display)" } else { $v -replace '[-_]', ' ' } }
     $who = if ($dims['Persona']) { & $say 'Persona' } else { '' }
-    if ($dims['PolicyRef']) { return "$($dims['PolicyRef']): $(if ("$($Definition.role)" -eq 'Exclude') { 'left out of the policy' } else { 'pilot users' })$(if ($who) { " ($who)" })" }
+    if ($dims['PolicyRef']) { $w9 = "$(if ("$($Definition.role)" -eq 'Exclude') { 'excluded from' } else { 'pilot of' }) $($dims['PolicyRef'])"; return $(if ($who) { "$who, $w9" } else { $w9.Substring(0, 1).ToUpperInvariant() + $w9.Substring(1) }) }
     $rest = @(foreach ($k in $dims.Keys) { if ($k -in 'Persona', 'Scope', 'Target', 'PolicyName' -or -not $dims[$k]) { continue }; & $say $k })
+    if ("$($dims['Scope'])" -notin '', 'All' -and -not $who) { $rest += ("$($dims['Scope'])" -replace '_', ' ').ToLowerInvariant() }
+    if ("$($dims['Target'])" -eq 'UserTarget') { $rest += 'users' }
     $parts = @(@($who) + $rest | Where-Object { $_ })
-    if (-not $parts.Count) { return $p }
+    if (-not $parts.Count) { return $(if ("$($dims['Target'])" -eq 'Devices') { 'All devices' } else { $p }) }
     if ($who -and -not $rest.Count) { $parts += 'all' }
     $parts -join ', '
 }
@@ -1275,7 +1314,7 @@ function Test-EpsTgtNewName {
     # PURE. Does the group carry the chosen prefix (the package's target prefix; SSPR's EPS_Entra_SSPR_ belongs to EPS_Entra_CA_)?
     param([AllowEmptyString()][string]$Name, [AllowEmptyString()][string]$Prefix)
     if (-not $Name -or -not $Prefix) { return $false }
-    $Name.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase) -or ($Prefix -match '(?i)_CA_$' -and $Name.StartsWith(($Prefix -replace '(?i)_CA_$', '_SSPR_'), [StringComparison]::OrdinalIgnoreCase))
+    $Name.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase) -or ($Prefix -match '(?i)_CA_$' -and $Name.StartsWith(($Prefix -replace '(?i)_CA_$', '_Registration_'), [StringComparison]::OrdinalIgnoreCase)) -or ($Prefix -match '(?i)_CA_$' -and $Name.StartsWith(($Prefix -replace '(?i)_CA_$', '_SSPR_'), [StringComparison]::OrdinalIgnoreCase))
 }
 
 function Select-EpsTgtOfType {
@@ -1290,9 +1329,10 @@ function Select-EpsTgtOfType {
 }
 
 function Get-EpsTgtChosenType {
-    # SQL READ. The chosen group type (the one setting CA.GroupType): EpsAssigned = Assigned, EntraDynamic = Dynamic, '' = not chosen
-    param([Parameter(Mandatory)][string]$ConnectionString)
-    switch ("$(Get-EpsTgtSettingOr -ConnectionString $ConnectionString -Name 'CA.GroupType' -Default '')".Trim()) { 'EpsAssigned' { 'Assigned' } 'EntraDynamic' { 'Dynamic' } default { '' } }
+    # SQL READ. The chosen group type of a package: EpsAssigned = Assigned, EntraDynamic = Dynamic, '' = not chosen
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Package = 'CA')
+    $v = if (Get-Command Get-EpsPackageGroupType -ErrorAction SilentlyContinue) { Get-EpsPackageGroupType -ConnectionString $ConnectionString -Package $Package } else { "$(Get-EpsTgtSettingOr -ConnectionString $ConnectionString -Name 'CA.GroupType' -Default '')".Trim() }
+    switch ("$v") { 'EpsAssigned' { 'Assigned' } 'EntraDynamic' { 'Dynamic' } default { '' } }
 }
 
 function Get-EpsTgtPrefixValues {
@@ -1671,7 +1711,7 @@ function ConvertTo-EpsTgtLinkItem {
     # 2.1.146 NEW-NAMES-1: a policy or an Intune assignment is never switched to a group with an old name
     $twOld = [bool]($tw -and $pk -and $script:EpsTgtNewNamesOnly -contains "$($pk.Id)" -and -not (Test-EpsTgtNewName -Name "$($tw.DisplayName)" -Prefix "$($pk.TargetPrefix)"))
     $swOk = "$($Link.GroupType)" -eq 'Dynamic' -and $tw -and $twTol -and -not $twOld
-    $why = if ("$($Link.GroupType)" -ne 'Dynamic') { '' } elseif (-not $tw) { 'No Assigned twin of this group' } elseif ($twOld) { 'Its Assigned twin has an old name - create the group with the chosen prefix first' } elseif (-not $Context.Full) { 'Not before the first full sync has ended' } elseif (-not $twTol) { "The members of the Assigned twin do not match yet ($(if ($twPar) { $twPar } else { 'no count yet' }))" } else { '' }
+    $why = if ("$($Link.GroupType)" -ne 'Dynamic') { '' } elseif (-not $tw) { 'No EPS-assigned group of this group' } elseif ($twOld) { 'Its EPS-assigned group has an old name - create the group with the chosen prefix first' } elseif (-not $Context.Full) { 'Not before the first full sync has ended' } elseif (-not $twTol) { "The members of the EPS-assigned group do not match yet ($(if ($twPar) { $twPar } else { 'no count yet' }))" } else { '' }
     $mode = if ("$($Link.GroupType)" -eq 'Assigned' -and $def) { "$($def.assignmentMode)" } else { '' }
     [pscustomobject]@{ objectId = "$($Link.ObjectId)"; definitionId = "$($Link.DefinitionId)"; groupObjectId = "$($Link.ObjectId)"; name = "$($Link.DisplayName)"; groupName = "$($Link.DisplayName)"; role = "$($Link.Role)"; groupType = "$($Link.GroupType)"
         mode = $mode; filter = $(if ($Link.FilterId) { if ($Link.FilterName) { "$($Link.FilterName)" } else { "$($Link.FilterId)" } } else { '' }); filterId = "$($Link.FilterId)"; filterMode = "$($Link.FilterMode)"; intent = "$($Link.Intent)"
@@ -1692,6 +1732,39 @@ function Test-EpsTgtIntuneDefault {
     $Id -match '(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}_(Default[a-z0-9]*|WindowsRestore)$'
 }
 
+# 2.1.151 INTUNE-SUGGEST-1 (owner 2026-12-18: "and default groups" / "i asked for this in design 1 month ago"): the Intune package group an
+# Intune object should have, by its kind and platform (the shipped definitions from v1's Intune_Targeting_locked.config). Only a
+# suggestion: nothing is linked by itself - "Link suggested group" opens the same Assign to a group (the one shared check).
+function Get-EpsTgtIntuneSuggestedDefinition {
+    # PURE. -> the definition id ('' = no suggestion: a policy set is assigned through its own items)
+    param([string]$ObjectType, [string]$Platform)
+    $t = "$ObjectType"; $p = "$Platform"
+    if ($t -match '^(?i)policySets?$') { return '' }
+    if ($t -match '(?i)ManagedAppProtections?$|^targetedManagedAppConfigurations?$|^enrollmentConfiguration|^deviceEnrollmentConfigurations$') { return 'Intune_Users_All' }
+    if ($t -match '(?i)^(deviceShellScripts?|deviceCustomAttributeShellScripts?)$') { return 'Intune_macOS_All' }
+    if ($t -match '(?i)^(autopilotProfile|windowsAutopilotDeploymentProfiles|windows(Feature|Quality|Driver)UpdateProfiles?|deviceManagementScripts?|deviceHealthScripts?|intents?)$') { return 'Intune_Windows_Client_All' }
+    if ($p -match '(?i)mac') { return 'Intune_macOS_All' }
+    if ($p -match '(?i)ios|ipad') { return 'Intune_iOS_All' }
+    if ($p -match '(?i)android') { return 'Intune_Android_All' }
+    if ($p -match '(?i)^webApp$') { return 'Intune_Users_All' }
+    if ($p -match '(?i)windows|win32|winGet|officeSuite|microsoftStore|edge|update') { return 'Intune_Windows_Client_All' }
+    'Intune_Devices_All'
+}
+
+function Get-EpsTgtSuggestedState {
+    # PURE (2.1.151). The suggested group's state in plain words: linked | ready | not created | names or type not chosen | not known | '' (none)
+    param([string]$DefinitionId, $Ready, $Group, [object[]]$Assignments = @())
+    if (-not $DefinitionId) { return '' }
+    if (-not $Ready) { return 'not known' }
+    if (-not $Ready.PrefixChosen -or -not $Ready.TypeChosen) { return 'names or type not chosen' }
+    if (-not $Group) { return 'not known' }
+    $gid = "$($Group.ObjectId)".ToLowerInvariant()
+    if ($gid -and @($Assignments | Where-Object { $_ -and "$($_.objectId)".ToLowerInvariant() -eq $gid -and "$($_.role)" -eq 'Include' }).Count) { return 'linked' }
+    if ("$($Group.State)" -eq 'ready') { return 'ready' }
+    if ("$($Group.State)" -eq 'missing') { return 'not created' }
+    "$($Group.State)"
+}
+
 function Get-EpsTgtIntuneView {
     <# GET /api/targeting/intune: @{ readable; reason; rows = [{ objectId, name, objectType, platform, assignments: [{ groupObjectId,
        groupName, role, groupType, filter, intent }], lifecycle, targetingCheck, lastModified }] } - readable = $false (with
@@ -1704,6 +1777,13 @@ function Get-EpsTgtIntuneView {
     $ln = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT l.TargetId, l.ObjectId, l.Role, l.FilterId, l.FilterMode, l.Intent, g.DisplayName, g.GroupType, g.Lifecycle, g.Unmanaged, g.PackageId, g.DefinitionId, g.MemberCount, g.ExpectedCount, g.ProcessingState, f.Name AS FilterName FROM eps.TgtLinkSnap l LEFT JOIN eps.TgtGroupSnap g ON g.ObjectId = l.ObjectId LEFT JOIN eps.TgtFilterSnap f ON f.FilterId = l.FilterId WHERE l.TargetKind = 'Intune'")
     $lc = Get-EpsTgtLinkContext -ConnectionString $ConnectionString
     $by = @{}; foreach ($l in $ln) { $k = "$($l.TargetId)".ToLowerInvariant(); if (-not $by[$k]) { $by[$k] = [System.Collections.Generic.List[object]]::new() }; $by[$k].Add($l) }
+    # 2.1.151 INTUNE-SUGGEST-1: each object's suggested package group - its name and whether it is in the tenant, from the one shared check
+    # (Get-EpsDeployReady: the chosen prefix and type, the group by its stored id). Read once for the few definitions suggested.
+    $sugOf = @{}; foreach ($o in $objs) { $sugOf["$($o.ObjectId)"] = Get-EpsTgtIntuneSuggestedDefinition -ObjectType "$($o.ObjectType)" -Platform "$($o.Platform)" }
+    $sugDefs = @($sugOf.Values | Where-Object { $_ } | Select-Object -Unique)
+    $sugRd = $null
+    if ($sugDefs.Count) { try { $sugRd = Get-EpsDeployReady -ConnectionString $ConnectionString -Module 'Intune' -Needs @($sugDefs | ForEach-Object { @{ DefinitionId = $_; Role = 'include' } }) } catch { $sugRd = $null } }
+    $sugG = @{}; if ($sugRd) { foreach ($g in @($sugRd.Groups)) { if ($g) { $sugG["$($g.DefinitionId)"] = $g } } }
     $rows = @(foreach ($o in $objs) {
         $a = @($by["$($o.ObjectId)".ToLowerInvariant()] | Where-Object { $_ })
         $inc = @($a | Where-Object Role -eq 'Include')
@@ -1714,7 +1794,11 @@ function Get-EpsTgtIntuneView {
             lifecycle = $(if (@($inc | Where-Object { "$($_.Lifecycle)" -like 'Pilot*' }).Count) { 'Pilot' } elseif ($inc.Count) { 'Prod' } else { '' })
             targetingCheck = $(if (-not $a.Count) { '' } elseif ($warn.Count) { 'warning' } else { 'ok' }); targetingWarnings = @($warn)
             parity = $(if ($lc.Full) { Get-EpsTgtWorstColour @($items | Where-Object { $_.role -eq 'Include' } | ForEach-Object { $_.parity }) } else { $null })
-            lastModified = $o.LastModifiedUtc }
+            lastModified = $o.LastModifiedUtc
+            suggestedDefinitionId = "$($sugOf["$($o.ObjectId)"])"
+            suggestedGroup = $(if ($sugG[$sugOf["$($o.ObjectId)"]] -and "$($sugG[$sugOf["$($o.ObjectId)"]].Name)") { "$($sugG[$sugOf["$($o.ObjectId)"]].Name)" } else { "$($sugOf["$($o.ObjectId)"])" })
+            suggestedGroupId = $(if ($sugG[$sugOf["$($o.ObjectId)"]] -and "$($sugG[$sugOf["$($o.ObjectId)"]].ObjectId)") { "$($sugG[$sugOf["$($o.ObjectId)"]].ObjectId)" } else { '' })
+            suggestedState = $(Get-EpsTgtSuggestedState -DefinitionId "$($sugOf["$($o.ObjectId)"])" -Ready $sugRd -Group $sugG[$sugOf["$($o.ObjectId)"]] -Assignments $items) }
     })
     [pscustomobject]@{ readable = -not $refused.Count -and [bool]$parts.Count; reason = $(if (-not $parts.Count) { 'not read yet - the targeting sync has not run' } elseif ($refused.Count) { (@($refused | ForEach-Object { "$($_.Part): $($_.Reason)" }) -join '; ') } else { '' }); microsoftDefaults = ($nAll - $objs.Count); rows = $rows }
 }
@@ -2021,7 +2105,7 @@ function Test-EpsTgtDefinitionInput {
     $types = @($Definition.groupTypes | Where-Object { $_ })
     if (-not $types.Count) { $why.Add('at least one group type: Dynamic and / or Assigned') }
     foreach ($t in $types) { if ("$t" -notin 'Dynamic', 'Assigned') { $why.Add("the group type '$t': Dynamic or Assigned") } elseif ($allowed -notcontains "$t") { $why.Add("the $($pk.Id) package does not allow $t groups") } }
-    if ("$($Definition.assignmentMode)" -and "$($Definition.assignmentMode)" -notin $script:EpsTgtAssignModes) { $why.Add("the mode of the Assigned group: $($script:EpsTgtAssignModes -join ', ')") }
+    if ("$($Definition.assignmentMode)" -and "$($Definition.assignmentMode)" -notin $script:EpsTgtAssignModes) { $why.Add("the mode of the EPS-assigned group: $($script:EpsTgtAssignModes -join ', ')") }
     if ("$($Definition.purpose)".Length -gt 1000) { $why.Add('the purpose: at most 1000 characters') }
     if ("$($Definition.policyRef)" -and $pk.Dims['PolicyRef'] -and "$($pk.Dims['PolicyRef'].pattern)" -and "$($Definition.policyRef)" -notmatch "^(?:$($pk.Dims['PolicyRef'].pattern))$") { $why.Add("the policy: $($pk.Dims['PolicyRef'].pattern) (for example CA251)") }
     $dimsHave = @(Get-EpsTgtPropNames $Definition.dims)
@@ -2074,7 +2158,7 @@ function Test-EpsTgtDefinitionInput {
     if ($rule) {
         $out.Rule = $rule.Rule; $out.Class = $rule.Class; $out.Length = $rule.Length; $out.Filter = $rule.Filter
         foreach ($r in @($rule.Reasons)) { if ($types -contains 'Dynamic' -or $r -notmatch 'EPS-only') { $why.Add("$r") } }
-        if ($types -contains 'Dynamic' -and -not $rule.Rule) { $why.Add('a Dynamic group needs a rule: pick at least one dimension value or condition (a Manual group expects nobody by attributes)') }
+        if ($types -contains 'Dynamic' -and -not $rule.Rule) { $why.Add('an Entra dynamic group needs a rule: pick at least one dimension value or condition (a group filled by hand expects nobody by attributes)') }
     }
     $out.Ok = -not $why.Count
     $out
@@ -2097,7 +2181,7 @@ function Get-EpsTgtExpectedPreview {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Definition, [Parameter(Mandatory)]$Content, [int]$MaxObjects = $script:EpsTgtPreviewMaxObjects, [int]$BudgetMs = $script:EpsTgtPreviewBudgetMs, [int]$SampleSize = 25, [switch]$Unbounded)
     $no = { param($w, $n) @{ Computed = $false; Count = $null; Sample = @(); Total = $null; Reason = $w; Note = $n } }
     $f = try { New-EpsTgtFilter -Definition $Definition -Stage 'Pilot1' -Content $Content } catch { return (& $no "the filter cannot be made: $((("$($_.Exception.Message)") -split "`n")[0])" '') }
-    if (-not $f) { return (& $no '' 'nobody is expected by attributes (a Manual group: people keep it)') }
+    if (-not $f) { return (& $no '' 'nobody is expected by attributes (a group filled by hand: people keep it)') }
     $types = switch ("$($Definition.target)") { 'Device' { @('device') } 'Both' { @('user', 'device') } default { @('user') } }
     $total = 0
     foreach ($t in $types) { $total += [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ t = $t } -Query 'SELECT COUNT(*) FROM eps.TgtObject WHERE ObjectType = @t AND Deleted = 0') }
@@ -2132,7 +2216,10 @@ function Get-EpsTgtDefinitionRows {
     $q = "$Search".Trim().ToLowerInvariant()
     $all = @($c.Definitions.Values | Where-Object { $d0 = $_; "$($d0.package)" -eq $Package -and (-not $q -or "$($d0.id) $($d0.purpose) $($d0.lifecycle) $($d0.role) $(@(foreach ($k0 in (Get-EpsTgtPropNames $d0.dims)) { Get-EpsTgtPropValue $d0.dims $k0 }) -join ' ')".ToLowerInvariant().Contains($q)) } | Sort-Object { "$($_.id)" })
     $size = [math]::Max(1, [math]::Min(500, $PageSize)); $skip = ([math]::Max(1, $Page) - 1) * $size
-    $rows = @(foreach ($d in @($all | Select-Object -Skip $skip -First $size)) {
+    # 2.1.150: the page by index, never Select-Object - it writes a type name into every object it passes, and the definitions are the
+    # content the web app's workers share (measured: "Collection was modified" when four pages were read at once)
+    $pageOf = if ($skip -lt $all.Count) { @($all[$skip..([math]::Min($all.Count, $skip + $size) - 1)]) } else { @() }
+    $rows = @(foreach ($d in $pageOf) {
         $f = $flags["$($d.id)"]
         $dd = [ordered]@{}; foreach ($k in (Get-EpsTgtPropNames $d.dims)) { $v = Get-EpsTgtDimensionValue -Package $pk -DimensionId $k -ValueId "$(Get-EpsTgtPropValue $d.dims $k)"; $dd[$k] = $(if ($v -and "$($v.display)") { "$($v.display)" } else { "$(Get-EpsTgtPropValue $d.dims $k)" }) }
         $cw = @(foreach ($k in (Get-EpsTgtPropNames $d.conditions)) { $x = Get-EpsTgtDefCondition -Definition $d -DimensionId $k; if ($x) { "$(if ($pk.Dims[$k]) { $pk.Dims[$k].name } else { $k }) $(if ($script:EpsTgtConditionOps[$x.Op]) { $script:EpsTgtConditionOps[$x.Op] } else { $x.Op }) $(if (@($x.Values).Count) { @($x.Values) -join ', ' } else { '(its value)' })" } })

@@ -48,14 +48,14 @@ if (-not $mi) { throw "no engine identity $($names.EngineIdentity) in $ResourceG
 $appId = [string]$mi.properties.clientId; $oid = [string]$mi.properties.principalId
 
 if ($RemoveRecipientAdministrator) {
-    $ra = @(Invoke-EpsGraph -Path "v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$oid' and roleDefinitionId eq '$($script:EpsExchangeRecipientAdminRole)'" -All)
+    $ra = @(Invoke-EpsGraph -Path "roleManagement/directory/roleAssignments?`$filter=principalId eq '$oid' and roleDefinitionId eq '$($script:EpsExchangeRecipientAdminRole)'" -All)
     $st = Get-EpsTagRoleState -TenantId "$TenantId"; $plan = Get-EpsTagRolePlan -AppId $appId -ObjectId $oid -DisplayName $names.EngineIdentity -State $st
     if ($plan.Steps.Count) { throw "the role group '$($script:EpsTagRole.Group)' is not complete yet ($(@($plan.Steps | ForEach-Object What) -join '; ')) - run step 1 first; the Entra role is kept" }
     Write-Host "Remove $($names.EngineIdentity)'s Entra role Exchange Recipient Administrator ($($ra.Count) assignment(s))" -ForegroundColor Cyan
     if ($what) { Write-Host "`nWhatIf: nothing was changed." -ForegroundColor Cyan; return }
-    foreach ($a in $ra) { [void](Invoke-EpsGraph -Method DELETE -Path "v1.0/roleManagement/directory/roleAssignments/$($a.id)") }
+    foreach ($a in $ra) { [void](Invoke-EpsGraph -Method DELETE -Path "roleManagement/directory/roleAssignments/$($a.id)") }
     Start-Sleep -Seconds 15
-    $left = @(Invoke-EpsGraph -Path "v1.0/roleManagement/directory/roleAssignments?`$filter=principalId eq '$oid' and roleDefinitionId eq '$($script:EpsExchangeRecipientAdminRole)'" -All)
+    $left = @(Invoke-EpsGraph -Path "roleManagement/directory/roleAssignments?`$filter=principalId eq '$oid' and roleDefinitionId eq '$($script:EpsExchangeRecipientAdminRole)'" -All)
     if ($left.Count) { throw "the Entra role is still assigned after the removal ($($left.Count)) - run it again" }
     Write-Host "`nDone: $($names.EngineIdentity) holds no Entra Exchange role; it writes only the tag attributes through '$($script:EpsTagRole.Group)'." -ForegroundColor Green
     return

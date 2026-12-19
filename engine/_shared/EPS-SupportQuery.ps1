@@ -32,7 +32,7 @@ $script:EpsSupportQueryBaseUrl = 'https://invardia.com'
 # the query pack shipped in the image and its SHA-256 - a BUILD-TIME LITERAL (framework point 10): written by
 # internal/build/Update-EpsSupportQueryPack.ps1, recomputed from the file by tests/Test-EpsSupportQuery.ps1; never computed at run time
 $script:EpsSupportQueryPackRel = 'engine/support-query/eps-support-query-pack.json'
-$script:EpsSupportQueryPackSha256 = '018f4f154c58c145b00727dda1cf1a3cbd19e6acd45ee2c7699e4d61169ca310'
+$script:EpsSupportQueryPackSha256 = '31a0b0599181494760cdd220281ba9415f1fd418af464e6f8590206921c7aa33'
 $script:EpsSupportQueryViewsRel = 'sql/eps-supportread.sql'
 # the old SUP-02 read path (owner decision 15f4b90b): KEPT until the support query proved itself - a TRUSTED completed journal row
 # (Invardia's plan for 2.1.119: both exist until then), then its job, queue, database role and user are removed

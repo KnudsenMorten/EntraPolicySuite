@@ -1,6 +1,6 @@
 # Get Started
 
-**Get Started** is the first item in the menu: seven steps, then you can start. What a module needs is in the module's own **Set up**, for when you want to use it. A Reader can open it; who can save a step depends on its fields.
+**Get Started** is the first item in the menu: eight steps, then you can start. What a module needs is in the module's own **Set up**, for when you want to use it. A Reader can open it; who can save a step depends on its fields.
 
 ## The menu count and Home
 
@@ -27,11 +27,12 @@ The page opens the first step that is still open. Each step is one card:
 |---|---|
 | 1. Access | Who may use Entra Policy Suite: at least two named SuperAdmins, and the Admins and Readers |
 | 2. Tenant and rights | The install's names and time zone, and the rights the engine always needs in your tenant |
-| 3. Mail sender and alert recipients | Who the alert mails come from and who gets them, with **Send a test mail** |
-| 4. Conditional Access for this app | Your own Conditional Access policy protects the sign-in to Entra Policy Suite. You make the policy in the Microsoft Entra admin center and confirm it here. |
-| 5. Who fills the groups | Entra Policy Suite, from the tags (**EPS-assigned**, filled in for you), or Microsoft Entra, from a rule (**Entra dynamic**). No group is made here. |
-| 6. Names | How the names of new groups and policies start: **EPS_** or your own, with examples. Nothing you have is renamed. |
-| 7. Modules | What you want to use: user tagging, device tagging, Conditional Access, Intune, the identity report. None is also fine. |
+| 3. Break-glass accounts | Your emergency accounts, at least two: the list tagging, the groups and every policy use. No Conditional Access policy is turned on without them. **Not now** goes on without them. |
+| 4. Mail sender and alert recipients | Who the alert mails come from and who gets them, with **Send a test mail** |
+| 5. Conditional Access for this app | Your own Conditional Access policy protects the sign-in to Entra Policy Suite. You make the policy in the Microsoft Entra admin center and confirm it here. |
+| 6. Who fills the groups | Entra Policy Suite, from the tags (**EPS-assigned**, filled in for you), or Microsoft Entra, from a rule (**Entra dynamic**). No group is made here. |
+| 7. Names | How the names of new groups and policies start: **EPS_** or your own, with examples. Nothing you have is renamed. |
+| 8. Modules | What you want to use: user tagging, device tagging, Conditional Access, Intune, the identity report. None is also fine. |
 
 ## Set up a module
 
@@ -39,16 +40,24 @@ A module that is on has its own **Set up**, with the same kind of steps. It is o
 
 | Module | Steps |
 |---|---|
-| Conditional Access | Break-glass accounts (no policy is deployed without them), authentication methods and strengths, named locations, templates that need an input. A strength or a location is needed only when a policy you deploy uses it. |
+| Conditional Access | Authentication methods and strengths, named locations. A strength or a location is needed only when a policy you deploy uses it. |
 | Tagging | Tag attributes and rules, tagging mode, hybrid AD worker |
 
 Intune and the identity report have no Set up: they work when they are on. The AD OU fields of the identity report are in **Settings > Identity report**.
 
 **Does something else already write these tags on your users?** The Tagging set up asks this first. The answer is **No** in a new tenant; leave it. If you still run the older Entra Policy Suite scripts, choose **Yes**: Entra Policy Suite then reads the tags and writes none, and **Live** cannot be chosen. Stop their tagging, turn on **Tagging in the older scripts is stopped**, then choose **Live**.
 
-**Groups are not made in Get Started.** You create the groups a policy or an Intune assignment needs when you deploy or assign it. **Conditional Access > Groups** shows all of them.
+**Groups are not made in Get Started.** You create the groups a policy or an Intune assignment needs when you deploy or assign it. **Groups** shows all of them.
 
 **An installation that was in use before 2.1.146** is asked to confirm two things once: who fills the groups, and how new names start. Both are recommended, not required, so they are not red and not counted in the menu. What fits is filled in; **Save & next** is enough. Until they are confirmed, the Groups pages create no new group, and deploying a policy or assigning a new group waits too.
+
+## Break-glass accounts
+
+The list is in **Get Started**, step **Break-glass accounts**. **Settings** has an entry **Break-glass accounts** that opens the same list, and Conditional Access links to it. Entra Policy Suite leaves these accounts out of the Conditional Access policies it deploys, except the ones made for them, and never takes their break-glass tag or group away.
+
+- The step is done with two accounts that work. With fewer, a new installation has it open. **Not now** (a SuperAdmin) goes on without: the step stays as a recommendation and says what follows. An installation in use before 2.1.146 only gets the recommendation.
+- For each account the list shows whether it works in Entra (found and enabled), whether it has its break-glass tag, and whether it is in the break-glass group now. **Not read yet** means the hourly read has not seen the account.
+- While an account has no break-glass tag yet, line 1 of **What comes next** says so, with **Run tagging now** when tagging is **Live**.
 
 ## Previous, Save & next
 
@@ -68,13 +77,12 @@ Everything a step needs is done in the step itself, not on another page:
 - **Mail**: the mode, the sender and the alert recipients (picked by name), a test mail, and the command an Exchange admin runs once for the sender mailbox.
 - **Tag attributes and rules**: setting the attribute of a tag type that has none, and adding the AD Connect sync account to **Never tag these users**.
 - **Hybrid AD worker**: the workers and how they report, the commands that add a worker, and a connection test.
-- **Templates that need an input**: the template list with a **Deploy** button each.
 - What is done outside Entra Policy Suite (a group's members, an authentication method in the Microsoft Entra admin center, your own Conditional Access policy for this app) is said in words, with who does it. A confirmation you save is what marks such a step done.
 - Each step ends with a small **Also on its own page** line, for when you want the full page.
 
-## Check the tenant and How to fix
+## What is read from your tenant, and How to fix
 
-A step that depends on your tenant shows what **Check the tenant** found. The check only reads the tenant; an Admin starts it. Until it has run, the step says that nothing has been read yet.
+A step that depends on your tenant shows what Entra Policy Suite read there. You do not start that: when an Admin opens the page and the last read is older than 5 minutes, the tenant is read again by itself, and the page shows the new result. It only reads.
 
 - The step's heading names what is missing and what to check.
 - The findings are listed worst first: missing, to check, not read yet, ready, then information. Missing is red, to check is amber, ready is green.

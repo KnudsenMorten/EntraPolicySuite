@@ -1,0 +1,34 @@
+{
+  "version": "2.1.158",
+  "date": "2026-12-19",
+  "type": "security",
+  "summary": "A right that a Global Administrator gives for one change is now seen until it is taken away again, and the right to run scripts is given for a shorter time.",
+  "new": [
+    {
+      "title": "A right left behind is shown",
+      "text": "When a right given for one change is still there without a valid grant, Pending changes and Home show its name, since when, and the command that removes it. The line goes away when the right is gone."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "A narrower right for platform scripts",
+      "text": "Linking a group to an Intune platform script no longer asks for the right to run scripts on every device. It asks for the right to change Intune configuration instead."
+    },
+    {
+      "title": "Scripts: at most 60 minutes",
+      "text": "The grant for the right to run scripts is recorded for at most 60 minutes, and the grant window says what that right can do."
+    },
+    {
+      "title": "The command shows the script's version",
+      "text": "The command in the grant window prints the version of the script it downloaded. If the script does not know the right, it says so and changes nothing."
+    },
+    {
+      "title": "The report to Invardia is exact",
+      "text": "The setup report names a right given for one change only while that change waits or runs and its grant is valid."
+    },
+    {
+      "title": "A busy image job no longer stops updates",
+      "text": "An update no longer stops because the image-update job is running at that moment. It finishes and names that job, and the next run of the update job moves it."
+    }
+  ]
+}

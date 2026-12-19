@@ -9,6 +9,8 @@ Set-StrictMode -Off
 # 2.1.142 PERF-REGRESS-1 point 1: the release this engine runs (VERSION at the release root) - written into every tagging run's
 # SummaryJson ($.Version), so the heartbeat sends the run as a step of LastRun on that version; unreadable = not written
 $script:EpsTagJobVersion = try { $tvf = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'VERSION'; if (Test-Path -LiteralPath $tvf -PathType Leaf) { "$([IO.File]::ReadAllText((Resolve-Path -LiteralPath $tvf).ProviderPath))".Trim() } else { '' } } catch { '' }
+. (Join-Path $PSScriptRoot 'EPS-TagWords.ps1')   # 2.1.147: a run in words (the log and the run's page say the same)
+
 function Get-EpsTagRunOffRefusal {
     # PURE. PREVIEW-WHEN-OFF (2.1.88, review D): the tick lets a tagging Preview REQUEST run while <Job>.Enabled is off. A
     # tagging execution therefore checks itself before anything runs: a Preview request (Mode exactly 'Preview') runs; a run
@@ -241,7 +243,7 @@ function Get-EpsMissingGroupRules {
     foreach ($r in @($Rules)) {
         if (-not $r -or $r.Enabled -eq $false) { continue }
         foreach ($g in @(@($r.Conditions) | Where-Object { $_ -and "$($_.ConditionType)" -eq 'MemberOfGroup' -and $Gone.Contains("$($_.Target)") } | ForEach-Object { "$($_.Target)" } | Select-Object -Unique)) {
-            [pscustomobject]@{ RuleId = "$($r.RuleId)"; TagType = "$($r.TagType)"; Group = $g }
+            [pscustomobject]@{ RuleId = "$($r.RuleId)"; TagType = "$($r.TagType)"; Group = $g; Label = (Get-EpsTagRuleLabel -Rule $r) }
         }
     }
 }
@@ -365,7 +367,7 @@ function Select-EpsTagBreakGlassSafe {
     foreach ($x in @($BreakGlassIds)) { $s = "$x"; if ($s -like '[*]reused:*') { [void]$reusedIds.Add($s.Substring(8)) } }
     foreach ($x in @($BreakGlassIds)) { $s = "$x"; if (-not $s -or $s -like '[*]reused:*') { continue }; if ($s -like '*unresolved:*') { $unres.Add($s.Substring($s.IndexOf('unresolved:') + 11)) } else { [void]$ids.Add($s.ToLowerInvariant()) } }
     $keep = [System.Collections.Generic.List[object]]::new(); $rows = [System.Collections.Generic.List[object]]::new()
-    $perKey = [ordered]@{}; $held = 0; $skipped = 0; $given = 0; $notBg = 0; $heldR = 0
+    $perKey = [ordered]@{}; $held = 0; $skipped = 0; $given = 0; $notBg = 0; $heldR = 0; $notOf = [ordered]@{}
     $skip = { param($c, $why) $c | Add-Member -NotePropertyName Status -NotePropertyValue 'Skipped' -Force; $c | Add-Member -NotePropertyName Error -NotePropertyValue $why -Force; $rows.Add($c) }
     foreach ($c in @($Changes)) {
         if (-not $c) { continue }
@@ -385,21 +387,29 @@ function Select-EpsTagBreakGlassSafe {
             $held++; $heldR++; continue
         }
         if ($newBg -and -not $oldBg) {
-            & $skip $c "a user (key $k) that is not a break-glass account: Entra Policy Suite never gives it a break-glass value. If it is a break-glass account, add it in Conditional Access > Set up > Break-glass accounts; if not, change the tag rule that gives it this value (Rules)."
-            $notBg++; $skipped++; continue
+            & $skip $c "a user (key $k) that is not a break-glass account: Entra Policy Suite never gives it a break-glass value. If it is a break-glass account, add it in Get Started > Break-glass accounts; if not, change the tag rule that gives it this value (Rules)."
+            $notBg++; $skipped++
+            $nk = "$($c.ObjectId)"; if (-not $notOf.Contains($nk)) { $notOf[$nk] = @{ Name = "$($c.ObjectName)"; Values = [System.Collections.Generic.List[string]]::new(); Reused = $reusedIds.Contains($nk) } }
+            if (-not $notOf[$nk].Values.Contains("$($c.NewValue)")) { $notOf[$nk].Values.Add("$($c.NewValue)") }
+            continue
         }
         if ($unres.Count -and $oldBg -and -not $newBg) {
-            & $skip $c $(if (-not @($unres | Where-Object { "$_" -notlike 'ad:*' }).Count) { "held: the synced user of an AD break-glass account could not be read - no tag is changed away from its break-glass value this run; tried again on the next run" } else { "held: a break-glass account could not be found in Entra - no tag is changed away from its break-glass value until it is fixed: press Check the tenant in Conditional Access > Set up > Break-glass accounts and fix the account shown as not in the tenant" })
+            & $skip $c $(if (-not @($unres | Where-Object { "$_" -notlike 'ad:*' }).Count) { "held: the synced user of an AD break-glass account could not be read - no tag is changed away from its break-glass value this run; tried again on the next run" } else { "held: a break-glass account could not be found in Entra - no tag is changed away from its break-glass value until it is fixed: open Get Started > Break-glass accounts and fix the account shown as not in the tenant" })
             $held++; continue
         }
         $keep.Add($c)
     }
     $lines = [System.Collections.Generic.List[string]]::new()
     foreach ($k in $perKey.Keys) { $lines.Add("break-glass account (key $k): $($perKey[$k]) tag change(s) skipped - Entra Policy Suite never changes or removes a tag on a break-glass account - it only gives it its break-glass value") }
-    if ($notBg) { $lines.Add("$notBg change(s) that would give a break-glass value to a user who is not a break-glass account skipped - if the user is a break-glass account, add it in Conditional Access > Set up > Break-glass accounts; if not, change the tag rule that gives the value (Rules)") }
+    # 2.1.147 (owner 2026-12-17: "i dont understand this logs"): who, which tag and the one next step - this log stays in the install
+    $nn = 0
+    foreach ($x in $notOf.Values) {
+        if (++$nn -gt 20) { $lines.Add("$($notOf.Count - 20) more users were not tagged for the same reason: the run's tag changes name them."); break }
+        $lines.Add((Get-EpsNotBreakGlassText -Name $x.Name -Values @($x.Values) -Reused:$x.Reused -Unresolved:([bool]$unres.Count)))
+    }
     if ($held -and $ReadError) { $lines.Add("$held change(s) that give or take away a break-glass value (Classification $Value, or an Authentication value that starts with ${Value}_) held this run: the break-glass accounts could not be read ($ReadError); every other change is written; tried again on the next run") }
     if ($heldR -and -not $ReadError) { $lines.Add("$heldR change(s) away from a break-glass value held: the user now has the sign-in name of a break-glass account - it waits for an answer on Tamper Detection") }
-    if ($ReadError) { } elseif ($held - $heldR) { $lines.Add("$($held - $heldR) change(s) away from a break-glass value (Classification $Value, or an Authentication value that starts with ${Value}_) held this run: $(if (-not @($unres | Where-Object { "$_" -notlike 'ad:*' }).Count) { 'the synced user of an AD break-glass account could not be read; tried again on the next run' } else { 'a break-glass account could not be found in Entra - press Check the tenant in Conditional Access > Set up > Break-glass accounts and fix the account shown as not in the tenant' }) (key $($unres[0]))") }
+    if ($ReadError) { } elseif ($held - $heldR) { $lines.Add("$($held - $heldR) change(s) away from a break-glass value (Classification $Value, or an Authentication value that starts with ${Value}_) held this run: $(if (-not @($unres | Where-Object { "$_" -notlike 'ad:*' }).Count) { 'the synced user of an AD break-glass account could not be read; tried again on the next run' } else { 'a break-glass account could not be found in Entra - open Get Started > Break-glass accounts and fix the account shown as not in the tenant' }) (key $($unres[0]))") }
     @{ Keep = @($keep); Rows = @($rows); Lines = @($lines); Skipped = $skipped; Held = $held; Given = $given; NotBreakGlass = $notBg }
 }
 
@@ -577,7 +587,7 @@ function Invoke-EpsTagJob {
                     $ag = Get-EpsAdGroupContext -ConnectionString $ConnectionString -Names $names
                     $Context.AdGroupMembers = $ag.Members
                     if ($ag.Missing.Count) { & $log 'Warning' "AD group(s) without a fresh snapshot yet (the hybrid worker reads them next): $($ag.Missing -join ', ')" }
-                } else { & $log 'Warning' 'no hybrid worker heartbeat in 30 min: AD group membership not available' }
+                }   # 2.1.147: no worker = said after the plan, and only when an AD-synced user met such a rule (Get-EpsAdGroupUnreadLine)
             }
         }
         $scoped = @(Get-EpsScopedObjects -Objects $Objects -Scope $evalScope)
@@ -625,7 +635,7 @@ function Invoke-EpsTagJob {
         # already queued for the hybrid worker on a break-glass id that the guard would skip as Superseded (the worker refuses it)
         if ($ObjectType -eq 'User' -and $Mode -eq 'Apply' -and $null -eq $Scope) {
             $sqIds = $bgIds
-            if ($null -eq $sqIds) { try { $sqIds = Get-EpsTagBreakGlassIds -ConnectionString $ConnectionString -Objects $scoped } catch { $sqIds = $null; & $log 'Warning' "the break-glass accounts could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the AD changes already queued for the hybrid worker are checked on the next run" } }
+            if ($null -eq $sqIds) { try { $sqIds = Get-EpsTagBreakGlassIds -ConnectionString $ConnectionString -Objects $scoped } catch { $sqIds = $null; & $log 'Warning' "the break-glass accounts could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - the tag changes still waiting are checked on the next run" } }
             if ($null -ne $sqIds) {
                 try { $sq = Set-EpsTagBreakGlassQueuedSuperseded -ConnectionString $ConnectionString -BreakGlassIds $sqIds -Attributes (Get-EpsTagBreakGlassAttributes -TagTypes $types); if ($sq) { & $log 'Warning' "$sq AD tag change(s) already queued for the hybrid worker on a break-glass account marked Superseded - never written" } }
                 catch { throw "the queued AD changes on break-glass accounts could not be checked ($((("$($_.Exception.Message)") -split "`n")[0])) - no tag was written this run; tried again on the next run" }
@@ -639,8 +649,9 @@ function Invoke-EpsTagJob {
         # 2.1.108 GROUP-MISSING-RULE-1: a rule that names an Entra group which does not exist is a RULE finding the customer
         # fixes (eps-rule-0105, customer-config), named per rule and group - never a source not read (eps-src-0101)
         $missingRules = @(Get-EpsMissingGroupRules -Rules $rules -Gone $Context.EntraGroupsGone)
-        foreach ($mr in $missingRules) { & $log 'Warning' "eps-rule-0105: rule $($mr.RuleId) ($($mr.TagType)) names the Entra group '$($mr.Group)', which does not exist - create the group, or change or delete the rule" }
-        foreach ($k in $plan.Unavailable.Keys) { & $log 'Warning' "unavailable: $k ($($plan.Unavailable[$k]) condition check(s) skipped)" }
+        foreach ($ml in @(Get-EpsMissingGroupLines -Missing $missingRules -Kept $Context.EntraGroupsRefused)) { & $log 'Warning' $ml }
+        $adLine = Get-EpsAdGroupUnreadLine -Plan $plan -Rules $rules; if ($adLine) { & $log 'Warning' $adLine }
+        foreach ($k in $plan.Unavailable.Keys) { if ($adLine -and "$k" -like 'AD group membership was not read*') { continue }; & $log 'Warning' "unavailable: $k ($($plan.Unavailable[$k]) condition check(s) skipped)" }
         # TRUST-1 point 3: what could not be decided is left as it is (never a fallback) - named, with its catalogue code;
         # the run itself stays whole (Succeeded), its other tags are applied
         if ($sum.UnknownTags) { & $log 'Warning' "$(@($sum.Codes) -join ', '): $($sum.UnknownTags) tag(s) left as they are - a source was not read or a condition failed, so the value is unknown (no change, no fallback); the run's changes page names each object" }
@@ -782,7 +793,7 @@ function Invoke-EpsTagJob {
             id = $runId; st = $status; h = $held; o = $sum.Objects; p = $sum.Changes; ow = $sum.Overwrites; a = $applied; f = $failed; sk = $sum.Skipped
             js = ([ordered]@{ ByValue = $sum.ByValue; ByRule = $sum.ByRule; Matched = $sum.Matched; Unavailable = $sum.Unavailable; Unchanged = $sum.Unchanged; ObjectsChanged = $sum.ObjectsChanged
                     UnknownTags = $sum.UnknownTags; Codes = @(@($sum.Codes) + @(if ($missingRules.Count) { 'eps-rule-0105' })); Sources = @($sum.Sources); FailedConditions = @($sum.FailedConditions.Keys)
-                    MissingRules = @($missingRules | ForEach-Object { "rule-$($_.RuleId)" } | Select-Object -Unique); MissingGroups = @($missingRules | ForEach-Object { [ordered]@{ rule = "$($_.RuleId)"; group = "$($_.Group)" } })
+                    MissingRules = @($missingRules | ForEach-Object { "rule-$($_.RuleId)" } | Select-Object -Unique); MissingGroups = @($missingRules | ForEach-Object { [ordered]@{ rule = "$($_.RuleId)"; group = "$($_.Group)"; was = [bool]($null -ne $Context.EntraGroupsRefused -and $Context.EntraGroupsRefused.Contains("$($_.Group)")) } })
                     RuleSetHash = $ruleHash; Test = $isTest; TagTypes = @($pickTypes); TracedMax = $(if ($isTest) { $script:EpsTagTestTraceMax })
                     HitMax = $script:EpsRuleHitMax; HitsCapped = @($hitsCapped)
                     GoLive = $(if ($goLive) { [ordered]@{ TestRunId = $testRunId } }); Staged = $stagedInfo
@@ -839,7 +850,7 @@ function Invoke-EpsTagDirectoryCheck {
     $scope = @{ Kind = 'Objects'; Values = $ids; ById = ($ids.Count -le $script:EpsTagByIdReadMax); Trigger = 'directory' }
     $r = Invoke-EpsTagJob -ObjectType $ObjectType -Mode $Mode -ConnectionString $ConnectionString -Scope $scope -GuardSettings $GuardSettings
     & $save $d.DeltaLink
-    @{ Action = 'Ran'; Changed = $ids.Count; Run = $r }
+    @{ Action = 'Ran'; Changed = $ids.Count; Run = $r; Ids = @($ids) }   # 2.1.150: the changed objects go to their EPS-assigned groups at once (Invoke-EpsTgtFillAfterTagging)
 }
 
 # ---- V1-ORDER-RESTORE (2.1.97, owner 2026-12-06: "you can see my order and reorder as it was before" / "i just want it to

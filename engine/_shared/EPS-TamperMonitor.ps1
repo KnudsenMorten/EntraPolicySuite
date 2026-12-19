@@ -28,7 +28,7 @@ function Invoke-EpsGraphDelta {
     # Objects Graph reports as deleted ('@removed') are left out.
     # -Latest: no objects, only a deltaLink for "from now on" ($deltatoken=latest) - a baseline that reads nothing.
     param([Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType, [Parameter(Mandatory)][string[]]$Select, [string]$DeltaLink, [switch]$Latest)
-    $uri = if ($DeltaLink) { $DeltaLink } else { "v1.0/$(if ($ObjectType -eq 'User') { 'users' } else { 'devices' })/delta?`$select=$($Select -join ',')$(if ($Latest) { '&$deltatoken=latest' })" }
+    $uri = if ($DeltaLink) { $DeltaLink } else { "$(if ($ObjectType -eq 'User') { 'users' } else { 'devices' })/delta?`$select=$($Select -join ',')$(if ($Latest) { '&$deltatoken=latest' })" }
     $items = [System.Collections.Generic.List[object]]::new(); $next = $null
     while ($uri) {
         $page = Invoke-EpsGraph -Path $uri
@@ -64,7 +64,7 @@ function Find-EpsAuditInitiator {
     # Returns @{ Who; Kind = user | app | engine | sync | unknown; Unavailable }.
     param([Parameter(Mandatory)][string]$ObjectId, [Parameter(Mandatory)][string]$Attribute, [Parameter(Mandatory)][datetime]$Since, [string]$EngineAppId, [string]$EngineObjectId)
     $f = "activityDateTime ge $($Since.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')) and targetResources/any(t:t/id eq '$ObjectId')"
-    $rows = try { @(Invoke-EpsGraph -Path "v1.0/auditLogs/directoryAudits?`$filter=$([uri]::EscapeDataString($f))&`$top=50" -All) }
+    $rows = try { @(Invoke-EpsGraph -Path "auditLogs/directoryAudits?`$filter=$([uri]::EscapeDataString($f))&`$top=50" -All) }
             catch { return @{ Who = $null; Kind = 'unknown'; Unavailable = "the audit log could not be read ($(("$_" -split '->')[-1].Trim())) - Entra ID P1 and AuditLog.Read.All are needed to say who" } }
     $hit = $rows | Where-Object { @($_.targetResources | Where-Object { $_.id -eq $ObjectId } | ForEach-Object { $_.modifiedProperties } | Where-Object { "$($_.displayName)" -match [regex]::Escape($Attribute) -or "$($_.displayName)" -match '(?i)extensionAttribute' }).Count } |
            Sort-Object { [datetime]$_.activityDateTime } -Descending | Select-Object -First 1
@@ -152,6 +152,9 @@ function Invoke-EpsTamperMonitor {
             $fresh = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
             if ($state -and $null -ne $state.Attrs) { foreach ($x in $attrKey) { if (@($state.Attrs) -notcontains $x) { [void]$fresh.Add($x) } } }
             $link = if ($Mode -eq 'Delta' -and $state) { $state.Link }
+            # GRAPH-BETA-1: a delta link stored before the move to the ONE Graph base (beta) is dropped once - a new full delta round
+            # (compared against the stored values, as after an expired link)
+            if ($link -and -not (Test-EpsGraphLinkOnBase -Link $link)) { $notes.Add("$ot`: the stored delta link was taken on another Graph version - a new full delta round"); $link = $null }
             if ($fresh.Count) { $notes.Add("$ot`: watched attribute(s) added ($(@($fresh) -join ', ')) - baselined this run, compared from the next one$(if ($link) { '; a new delta round' })"); $link = $null }
             $baselineRun = -not $link -and -not [bool](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ o = $ot } -Query 'SELECT TOP 1 1 FROM eps.WatchedValue WHERE ObjectType = @o')
             $d = if ($Mode -eq 'Delta') {
@@ -224,11 +227,11 @@ function Invoke-EpsTamperMonitor {
                     if ($byEngine) { $who = @{ Who = 'the Entra Policy Suite engine'; Kind = 'engine'; Unavailable = $null } }
                     $allowed = -not $bgAlarm -and (($who.AppId -and $allow -contains $who.AppId) -or ($who.Upn -and $allow -contains $who.Upn))
                     $sev = if ($bgAlarm) { 'High' } else { Get-EpsTamperSeverity -TagType $wa.TagType -Old $old -New $cur -HighValues $hv }
-                    $maybeTxt = if ($bgMaybe) { ' A break-glass account could not be found in Entra, so this user may be one: press Check the tenant in Conditional Access > Set up > Break-glass accounts.' } else { '' }
-                    $detail = if ($byEngine -and $bgAppear) { "$($wa.TagType) ($($wa.Attribute)) on $name changed '$old' -> '$cur' by the Entra Policy Suite engine itself, on a user who is NOT a break-glass account. The user is now in the break-glass group, which every Conditional Access policy excludes. Check the tag rules and the break-glass list in Conditional Access > Set up > Break-glass accounts$(if ($bgKnown -and $bgKnown.Unresolved) { '. A break-glass account could not be found in Entra, so this user may be one: press Check the tenant in Conditional Access > Set up > Break-glass accounts.' } else { '; Restore takes the value away again.' })" }
-                              elseif ($byEngine) { "$($wa.TagType) ($($wa.Attribute)) on $name changed '$old' -> '$cur' by the Entra Policy Suite engine itself, $(if ($bgMaybe) { 'on a user who may be a break-glass account.' } else { 'on a break-glass account.' }) A break-glass account must keep ${bgValue}: the break-glass group reads it, and every Conditional Access policy excludes that group. Check the tag rules and the break-glass list in Conditional Access > Set up > Break-glass accounts, then press Restore to put the value back.$maybeTxt" }
+                    $maybeTxt = if ($bgMaybe) { ' A break-glass account could not be found in Entra, so this user may be one: open Get Started > Break-glass accounts.' } else { '' }
+                    $detail = if ($byEngine -and $bgAppear) { "$($wa.TagType) ($($wa.Attribute)) on $name changed '$old' -> '$cur' by the Entra Policy Suite engine itself, on a user who is NOT a break-glass account. The user is now in the break-glass group, which every Conditional Access policy excludes. Check the tag rules and the break-glass list in Get Started > Break-glass accounts$(if ($bgKnown -and $bgKnown.Unresolved) { '. A break-glass account could not be found in Entra, so this user may be one: open Get Started > Break-glass accounts.' } else { '; Restore takes the value away again.' })" }
+                              elseif ($byEngine) { "$($wa.TagType) ($($wa.Attribute)) on $name changed '$old' -> '$cur' by the Entra Policy Suite engine itself, $(if ($bgMaybe) { 'on a user who may be a break-glass account.' } else { 'on a break-glass account.' }) A break-glass account must keep ${bgValue}: the break-glass group reads it, and every Conditional Access policy excludes that group. Check the tag rules and the break-glass list in Get Started > Break-glass accounts, then press Restore to put the value back.$maybeTxt" }
                               else { "$($wa.TagType) ($($wa.Attribute)) on $name changed '$old' -> '$cur' by $(if ($who.Who) { $who.Who } else { 'an unknown writer' }), not by the Entra Policy Suite engine. The dynamic groups and Conditional Access policies that read $($wa.Attribute) now see the new value." +
-                              $(if ($bgAppear -and $bgKnown.Unresolved) { ' A break-glass account could not be found in Entra, so this user may be one: press Check the tenant in Conditional Access > Set up > Break-glass accounts.' } elseif ($bgAppear) { ' It is not in the break-glass list: the user is now in the break-glass group every policy excludes. Press Restore to take the value away; if it is a break-glass account, add it in Conditional Access > Set up > Break-glass accounts.' } elseif ($bgMaybe) { $maybeTxt } elseif ($bgAlarm) { ' It is a break-glass account: it has left the break-glass group every policy excludes. Press Restore to put Break_Glass_Account back.' } else { '' }) +
+                              $(if ($bgAppear -and $bgKnown.Unresolved) { ' A break-glass account could not be found in Entra, so this user may be one: open Get Started > Break-glass accounts.' } elseif ($bgAppear) { ' It is not in the break-glass list: the user is now in the break-glass group every policy excludes. Press Restore to take the value away; if it is a break-glass account, add it in Get Started > Break-glass accounts.' } elseif ($bgMaybe) { $maybeTxt } elseif ($bgAlarm) { ' It is a break-glass account: it has left the break-glass group every policy excludes. Press Restore to put Break_Glass_Account back.' } else { '' }) +
                               $(if ($who.Kind -eq 'sync') { ' It came through directory sync: the change was made in on-premises AD.' } elseif ($who.Unavailable) { " Who is unknown: $($who.Unavailable)." } else { '' }) }
                     # a plain hashtable: Invoke-EpsSql -Parameters takes [hashtable] (an ordered dictionary is not one)
                     $ev = @{ RunId = $runId; ObjectType = $ot; ObjectId = $id; ObjectName = $name; TagType = $wa.TagType; Attribute = $wa.Attribute; OldValue = $old; NewValue = $cur
@@ -323,13 +326,13 @@ function Restore-EpsTamperEvent {
         } else {
             if ((& $isBgVal $e.NewValue) -and -not (& $isBgVal $e.OldValue)) { $value = [string]$e.OldValue }
             # never GIVE a break-glass value to a user who is not a break-glass account - unless one cannot be found (it may be this one)
-            if (-not $bgUnres.Count -and (& $isBgVal $value)) { return (& $refuse "not a break-glass account: Entra Policy Suite does not give it '$value' - nothing was written; if it is one, add it in Conditional Access > Set up > Break-glass accounts first") }
+            if (-not $bgUnres.Count -and (& $isBgVal $value)) { return (& $refuse "not a break-glass account: Entra Policy Suite does not give it '$value' - nothing was written; if it is one, add it in Get Started > Break-glass accounts first") }
             if ($bgUnres.Count -and (& $isBgVal $e.NewValue) -and -not (& $isBgVal $value)) {
                 # 2.1.130 build (1) review B: the account's key goes to the job's log only, never into the admin text
                 $bgAdOnly = -not @($bgUnres | Where-Object { "$_" -notlike '*unresolved:ad:*' }).Count
                 Write-Warning "tamper restore $EventId refused - $(if ($bgAdOnly) { 'the synced user of an AD break-glass account could not be read' } else { 'a break-glass account was not found in Entra' }) (key $("$($bgUnres[0])".Substring(12)))"
                 if ($bgAdOnly) { return (& $refuse "the synced user of an AD break-glass account could not be read, so this user may be one - its break-glass value is not taken away; try again shortly") }
-                return (& $refuse "a break-glass account could not be found in Entra, so this user may be one - its break-glass value is not taken away until it is fixed: press Check the tenant in Conditional Access > Set up > Break-glass accounts and fix the account shown as not in the tenant")
+                return (& $refuse "a break-glass account could not be found in Entra, so this user may be one - its break-glass value is not taken away until it is fixed: open Get Started > Break-glass accounts and fix the account shown as not in the tenant")
             }
         }
     }
@@ -338,7 +341,7 @@ function Restore-EpsTamperEvent {
     Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; a = $By; s = "{""tamperEvent"":$EventId}" } -Query "INSERT INTO eps.Run (RunId, Job, Mode, ApprovedBy, Scope) VALUES (@id, 'TamperRestore', 'Apply', @a, @s)" | Out-Null
     $dir = 'Cloud'; $sid = $null; $upn = $null; $ctx = @{}
     if ($e.ObjectType -eq 'User') {
-        $u = try { Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString([string]$e.ObjectId))?`$select=id,onPremisesSyncEnabled,onPremisesSecurityIdentifier,onPremisesUserPrincipalName" } catch { $_ }
+        $u = try { Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString([string]$e.ObjectId))?`$select=id,onPremisesSyncEnabled,onPremisesSecurityIdentifier,onPremisesUserPrincipalName" } catch { $_ }
         if ($u -is [System.Management.Automation.ErrorRecord] -or -not $u) {
             $why = "the user could not be read to find its directory (AD-synced or cloud) - nothing was written: $(if ($u -is [System.Management.Automation.ErrorRecord]) { (("$($u.Exception.Message)") -split "`n")[0] } else { 'no answer' })"
             Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; e = (Get-EpsFailedRunReason -Message $why) } -Query "UPDATE eps.Run SET EndedAtUtc = SYSUTCDATETIME(), Status = 'Failed', Applied = 0, HeldReason = @e WHERE RunId = @id" | Out-Null
@@ -468,7 +471,7 @@ WHERE e.Status = 'Open' AND (e.Detail LIKE '%[[]restore queued for the hybrid wo
             continue
         }
         if ("$($r.ChangeStatus)" -ne 'Applied') { continue }
-        $u = try { Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString([string]$r.ObjectId))?`$select=id,onPremisesExtensionAttributes" } catch { $null }
+        $u = try { Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString([string]$r.ObjectId))?`$select=id,onPremisesExtensionAttributes" } catch { $null }
         if (-not $u) { $out.Add("event $($r.EventId): the restore was written in AD; its value could not be read back from Entra this run - tried again next run"); continue }
         $cur = [string]$u.onPremisesExtensionAttributes.([string]$r.Attribute)
         if ([string]::Equals($cur, [string]$r.NewValue, [StringComparison]::OrdinalIgnoreCase)) {
@@ -510,8 +513,10 @@ $script:EpsBreakGlassReuseTagType = 'Break-glass account'
 $script:EpsBreakGlassReuseNoRestore = 'this finding has no Restore and no Accept: pick Keep the stored account, or (a SuperAdmin) Use the new account instead'
 
 function New-EpsBreakGlassReuseDetail {
-    # PURE. The finding's text (what it means and what to do), plain words.
-    param([Parameter(Mandatory)][string]$Upn)
+    # PURE. The finding's text (what it means and what to do), plain words. -StoredDeleted (2.1.147): the stored account itself is deleted in
+    # Entra - then neither answer is recommended
+    param([Parameter(Mandatory)][string]$Upn, [switch]$StoredDeleted)
+    if ($StoredDeleted) { return "Break-glass account ${Upn}: its sign-in name now belongs to another user. The account Entra Policy Suite stored for this name is deleted in Entra, and another user has the name now. If you made the account again yourself, a SuperAdmin picks Use the new account instead. If you did not, find out who made this user before you choose." }
     "Break-glass account ${Upn}: its sign-in name now belongs to another user. Entra Policy Suite keeps the stored account as the break-glass account and gives the new user nothing - no break-glass tag, no exclusion. Pick Keep the stored account (recommended) if the new user is not your break-glass account. If it is (the account was made again), a SuperAdmin picks Use the new account instead."
 }
 
@@ -570,8 +575,10 @@ function Invoke-EpsBreakGlassReuseCheck {
         if ("$($x.State)" -ne 'reused' -or -not "$($x.NewId)") { continue }
         $dupe = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ a = $script:EpsBreakGlassReuseAttribute; o = "$($x.NewId)"; v = "$($x.NewId)" } -Query "SELECT COUNT(*) FROM eps.TamperEvent WHERE Attribute = @a AND ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @o) AND ISNULL(NewValue, N'') = @v AND Status = 'Open'"
         if ([int]$dupe) { continue }
+        # 2.1.147: is the stored account itself gone (read once, when the finding is raised; every break-glass check keeps the text true)
+        $sdel = [bool]("$($x.Id)" -and (Get-EpsBreakGlassAliveNow -UserPrincipalName $upn -ObjectId "$($x.Id)").State -eq 'replaced')
         $ev = @{ RunId = $RunId; ObjectType = 'User'; ObjectId = "$($x.NewId)"; ObjectName = $upn; TagType = $script:EpsBreakGlassReuseTagType; Attribute = $script:EpsBreakGlassReuseAttribute
-                 OldValue = "$($x.Id)"; NewValue = "$($x.NewId)"; Severity = 'High'; Initiator = $null; InitiatorKind = 'unknown'; FoundBy = $FoundBy; Detail = (New-EpsBreakGlassReuseDetail -Upn $upn); Status = 'Open' }
+                 OldValue = "$($x.Id)"; NewValue = "$($x.NewId)"; Severity = 'High'; Initiator = $null; InitiatorKind = 'unknown'; FoundBy = $FoundBy; Detail = (New-EpsBreakGlassReuseDetail -Upn $upn -StoredDeleted:$sdel); Status = 'Open' }
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $ev -Query "INSERT INTO eps.TamperEvent (RunId, ObjectType, ObjectId, ObjectName, TagType, Attribute, OldValue, NewValue, Severity, Initiator, InitiatorKind, FoundBy, Detail, Status) VALUES (@RunId, @ObjectType, TRY_CONVERT(UNIQUEIDENTIFIER, @ObjectId), @ObjectName, @TagType, @Attribute, @OldValue, @NewValue, @Severity, @Initiator, @InitiatorKind, @FoundBy, @Detail, @Status)" | Out-Null
         $events.Add([pscustomobject]$ev)
         $notes.Add("break-glass account (key $(Get-EpsBreakGlassUpnKey $upn)): its sign-in name now belongs to another user - a High finding is raised; the stored account stays the break-glass account")
@@ -617,14 +624,14 @@ function Save-EpsBreakGlassReuseDecision {
         # replace: a SuperAdmin, checked here again (the route checked the role too); no reason needed (NO-REASON-1)
         if ("$Role" -ne 'SuperAdmin') { return (& $no 'refused' 'only a SuperAdmin can use the new account instead') }
         $live = $null
-        try { $live = "$((Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString($upn))?`$select=id").id)".Trim().ToLowerInvariant() }
+        try { $live = "$((Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString($upn))?`$select=id").id)".Trim().ToLowerInvariant() }
         catch { return (& $no 'failed' 'the sign-in name could not be read now - nothing is changed; try again shortly') }
         if ($live -ne $new) { return (& $no 'changed' 'the sign-in name now belongs to another user than the one in this finding - nothing is changed; the next check raises a new finding') }
         # only while it is still the old one: the stored id itself, or - cleared on a 404 - no stored id at all
         $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ u = $upn; n = $new; o = $old; z = [int]$stNull } -Query "UPDATE eps.BreakGlassAccount SET ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @n) WHERE UserPrincipalName = @u AND Directory = 'Entra' AND ((@z = 0 AND ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @o)) OR (@z = 1 AND ObjectId IS NULL))")
         if ($n -ne 1) { return (& $no 'changed' 'the stored account changed while it was replaced - nothing is changed; reload the page') }
         $back = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ u = $upn } -Query "SELECT CONVERT(NVARCHAR(40), ObjectId) FROM eps.BreakGlassAccount WHERE UserPrincipalName = @u AND Directory = 'Entra'")".ToLowerInvariant()
-        if ($back -ne $new) { return (& $no 'failed' "the new account could not be read back (the list shows $(if ($back) { $back } else { 'no id' })) - check Conditional Access > Set up > Break-glass accounts") }
+        if ($back -ne $new) { return (& $no 'failed' "the new account could not be read back (the list shows $(if ($back) { $back } else { 'no id' })) - check Get Started > Break-glass accounts") }
         try { Set-EpsBreakGlassReuseEntry -ConnectionString $ConnectionString -Key $key -Remove } catch { }
         [void](& $close 'Replaced')
         $m = Send-EpsBreakGlassReuseMail -ConnectionString $ConnectionString -Upn $upn -OldId $old -NewId $new -By $By -Reason "$Reason".Trim()
@@ -687,17 +694,17 @@ function Get-EpsBreakGlassAliveNow {
     $upn = "$UserPrincipalName".Trim(); $ans = { param($s, $m = '', $since = $null, $purged = $false, $sure = $false) @{ State = $s; SinceUtc = $since; Purged = $purged; Confirmed = $sure; Message = $m } }
     $first = { param($e) ((("$($e.Exception.Message)") -split "`n")[0]).Replace([uri]::EscapeDataString($upn), '<account>').Replace($upn, '<account>') }
     $age = if ($SavedAtUtc -is [datetime]) { $NowUtc - [datetime]::SpecifyKind($SavedAtUtc, 'Utc') } else { [timespan]::MaxValue }
-    try { $u = Invoke-EpsGraph -Path "v1.0/users/$(if ($ObjectId) { $ObjectId } else { [uri]::EscapeDataString($upn) })?`$select=id,accountEnabled" }
+    try { $u = Invoke-EpsGraph -Path "users/$(if ($ObjectId) { $ObjectId } else { [uri]::EscapeDataString($upn) })?`$select=id,accountEnabled" }
     catch {
         if (-not (Test-EpsGraphNotFound -ErrorRecord $_)) { return (& $ans 'unknown' (& $first $_)) }
         if (-not $ObjectId) { if ($age.TotalHours -lt $script:EpsBreakGlassNeverSeenHours) { return (& $ans 'unknown' 'it is not in Entra yet') }; return (& $ans 'missing') }
         # the account made again under the same sign-in name: not "deleted" - the question of BG-REUSE-1 (use the new account, or keep)
-        try { $nw = "$((Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString($upn))?`$select=id").id)"; if ($nw -and $nw -ine $ObjectId -and $nw -ine $KeptId) { return (& $ans 'replaced') } }
+        try { $nw = "$((Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString($upn))?`$select=id").id)"; if ($nw -and $nw -ieq $ObjectId) { return (& $ans 'unknown' 'Entra answers with the account by name but not by id') }; if ($nw -and $nw -ine $KeptId) { return (& $ans 'replaced') } }
         catch { if (-not (Test-EpsGraphNotFound -ErrorRecord $_)) { return (& $ans 'unknown' (& $first $_)) } }
         # Entra keeps a deleted user for 30 days, with the time it was deleted (the same right, User.Read.All)
         $gone = $false
         try {
-            $d = Invoke-EpsGraph -Path "v1.0/directory/deletedItems/$ObjectId`?`$select=id,deletedDateTime"
+            $d = Invoke-EpsGraph -Path "directory/deletedItems/$ObjectId`?`$select=id,deletedDateTime"
             $at = if ($d.deletedDateTime -is [datetime]) { $d.deletedDateTime.ToUniversalTime() } elseif ("$($d.deletedDateTime)") { try { [datetime]::Parse("$($d.deletedDateTime)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') } catch { $null } }
             return (& $ans 'deleted' '' $at $false $true)
         } catch { $gone = Test-EpsGraphNotFound -ErrorRecord $_ }
@@ -712,7 +719,7 @@ function Get-EpsBreakGlassAliveNow {
 function New-EpsBreakGlassGoneDetail {
     # PURE. The finding's text: which account, what happened and since when, how many working accounts are left, what to do
     param([Parameter(Mandatory)][string]$Upn, [Parameter(Mandatory)][string]$State, $SinceUtc, [bool]$Purged, [int]$Left, [int]$NotKnown)
-    $ci = [Globalization.CultureInfo]::InvariantCulture; $off = 'take it off the list in Conditional Access > Set up > Break-glass accounts'
+    $ci = [Globalization.CultureInfo]::InvariantCulture; $off = 'take it off the list in Get Started > Break-glass accounts'
     $what = switch ($State) {
         'deleted'  { "is deleted in Entra$(if ($SinceUtc -is [datetime]) { " since $($SinceUtc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", $ci))" })." }   # ISO: the page and the mail show it in their own time zone
         'disabled' { 'is disabled in Entra: nobody can sign in with it.' }
@@ -757,6 +764,10 @@ function Invoke-EpsBreakGlassAliveCheck {
     $text = { param($x) New-EpsBreakGlassGoneDetail -Upn $x.Upn -State $x.State -SinceUtc $x.SinceUtc -Purged ([bool]$x.Purged) -Left $left -NotKnown $nk }
     # an account made again: the finding of BG-REUSE-1 (Keep the stored account / Use the new account instead), raised by its own check
     if (@($live.Values | Where-Object { $_.State -eq 'replaced' }).Count) { try { $rc = Invoke-EpsBreakGlassReuseCheck -ConnectionString $ConnectionString -RunId $null -FoundBy 'breakGlassCheck'; $raised += @($rc.Events).Count; foreach ($n0 in @($rc.Notes)) { $notes.Add($n0) } } catch { $notes.Add("the break-glass sign-in names could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again at the next check") } }
+    # ... and its text says whether the stored account is deleted or only its name moved (an account not known this time: left as it is)
+    foreach ($x in @($live.Values | Where-Object { $_.State -in 'replaced', 'ok', 'disabled' })) {
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ a = $script:EpsBreakGlassReuseAttribute; n = $x.Upn; d = (New-EpsBreakGlassReuseDetail -Upn $x.Upn -StoredDeleted:($x.State -eq 'replaced')) } -Query "UPDATE eps.TamperEvent SET Detail = @d WHERE Attribute = @a AND ObjectName = @n AND Status = 'Open' AND Detail <> @d")
+    }
     $have = @{}; $back = [System.Collections.Generic.List[object]]::new()
     foreach ($e in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ a = $script:EpsBreakGlassGoneAttribute } -Query "SELECT EventId, ObjectName, NewValue, Detail, AlertedAtUtc FROM eps.TamperEvent WHERE Attribute = @a AND Status = 'Open'")) {
         if (-not $e) { continue }
@@ -779,8 +790,10 @@ function Invoke-EpsBreakGlassAliveCheck {
     }
     foreach ($k in @($live.Keys)) {
         $x = $live[$k]; if ($x.State -notin 'deleted', 'disabled', 'missing' -or $have[$k]) { continue }
-        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ o = $(if ($x.Id) { $x.Id } else { "$([guid]::Empty)" }); n = $x.Upn; t = $script:EpsBreakGlassReuseTagType; a = $script:EpsBreakGlassGoneAttribute; s = $x.State; d = (& $text $x) } `
-            -Query "INSERT INTO eps.TamperEvent (ObjectType, ObjectId, ObjectName, TagType, Attribute, OldValue, NewValue, Severity, InitiatorKind, FoundBy, Detail, Status) VALUES (N'User', TRY_CONVERT(UNIQUEIDENTIFIER, @o), @n, @t, @a, N'working', @s, N'High', N'unknown', N'breakGlassCheck', @d, N'Open')")
+        # (only while none is open for the account: two checks at the same moment raise one)
+        $ins = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ o = $(if ($x.Id) { $x.Id } else { "$([guid]::Empty)" }); n = $x.Upn; t = $script:EpsBreakGlassReuseTagType; a = $script:EpsBreakGlassGoneAttribute; s = $x.State; d = (& $text $x) } `
+            -Query "INSERT INTO eps.TamperEvent (ObjectType, ObjectId, ObjectName, TagType, Attribute, OldValue, NewValue, Severity, InitiatorKind, FoundBy, Detail, Status) SELECT N'User', TRY_CONVERT(UNIQUEIDENTIFIER, @o), @n, @t, @a, N'working', @s, N'High', N'unknown', N'breakGlassCheck', @d, N'Open' WHERE NOT EXISTS (SELECT 1 FROM eps.TamperEvent WITH (UPDLOCK, HOLDLOCK) WHERE Attribute = @a AND ObjectName = @n AND Status = N'Open')")
+        if ($ins -ne 1) { continue }
         $raised++; $notes.Add("break-glass account (key $(Get-EpsBreakGlassUpnKey $x.Upn)): $($x.State) in Entra - a critical finding is raised; $left working account(s) left")
     }
     # (the time stays the turn's own - Request-EpsBreakGlassAliveTurn)
@@ -824,7 +837,7 @@ function Send-EpsBreakGlassGoneAlert {
         $what = if ($n -eq 1) { "Break-glass account $(if ($reu) { 'name belongs to another account' } else { $word["$($open[0].NewValue)"] }): $($open[0].ObjectName)" } else { "$n break-glass accounts need you" }
         $html = New-EpsMailBody -Summary 'A break-glass account is your way in when Conditional Access locks everyone else out. This is what Entra Policy Suite found:' `
             -Rows @($open | ForEach-Object { [pscustomobject]@{ Account = $_.ObjectName; Found = (Format-EpsMailTime -Utc ([datetime]$_.FoundAtUtc) -TimeZone "$($cfg.TimeZone)"); 'What happened and what to do' = [regex]::Replace("$($_.Detail)", '\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', { param($m) Format-EpsMailTime -Utc $m.Value -TimeZone "$($cfg.TimeZone)" }) } }) -Columns 'Account', 'Found', 'What happened and what to do' `
-            -WhatToDo "Fix each account now.$(if ($reu) { ' If you made the account again, a SuperAdmin presses Use the new account instead on the Tamper Detection page.' }) A finding closes by itself at the next check after the account works again or is off the list." -ButtonText 'Open Tamper Detection' -ButtonPage 'tamper' `
+            -WhatToDo "Fix each account now.$(if ($reu) { ' If you made the account again, a SuperAdmin presses Use the new account instead on the Tamper Detection page. If you did not, find out who made the user first.' }) A finding closes by itself at the next check after the account works again or is off the list." -ButtonText 'Open Tamper Detection' -ButtonPage 'tamper' `
             -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version; PortalEnvironmentId = "$($cfg.InvardiaEnvironmentId)" }
         $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What $what -Severity 'Action needed') -Html $html -Importance 'high' -PrefType 'tamper' -Severity 'critical' -AlertId 'eps.tamper.high' -Pinned
         $ok = [bool]$r.Sent -and -not $r.Skipped

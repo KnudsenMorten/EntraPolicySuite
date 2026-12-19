@@ -81,7 +81,7 @@ $mi = Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$Resour
 if (-not $mi) { throw "no engine identity $($names.EngineIdentity) in $ResourceGroup - is Entra Policy Suite installed there?" }
 $appId = [string]$mi.properties.clientId; $oid = [string]$mi.properties.principalId
 $ctx = @{ TenantId = "$TenantId"; SubscriptionId = "$SubscriptionId"; Names = $names; SolutionRoot = $sol }
-if (-not $ProbeMailbox -and -not $SmtpRelay) { $ProbeMailbox = try { "$((Invoke-EpsGraph -Path 'v1.0/me?$select=userPrincipalName').userPrincipalName)" } catch { '' } }
+if (-not $ProbeMailbox -and -not $SmtpRelay) { $ProbeMailbox = try { "$((Invoke-EpsGraph -Path 'me?$select=userPrincipalName').userPrincipalName)" } catch { '' } }
 if ($ProbeMailbox -and $ProbeMailbox -notmatch $mailRx) { throw "-ProbeMailbox '$ProbeMailbox' is not a mail address" }
 
 # the settings this run writes (ONE-SENDER-1 A: Mail.Sender is the only From, in both modes)
@@ -98,7 +98,7 @@ function Write-EpsMailSettings {
     # through it (a fixed list of setting keys, each checked, audited) - you only start the job, no SQL right
     $dbJob = Invoke-EpsArm -Path "/subscriptions/$SubscriptionId/resourceGroups/$ResourceGroup/providers/Microsoft.App/jobs/$($names.DbInitJob)" -ApiVersion $script:EpsApi.acajob -AllowNotFound
     if ($dbJob) {
-        $me = try { "$((Invoke-EpsGraph -Path 'v1.0/me?$select=userPrincipalName').userPrincipalName)" } catch { 'Initialize-EpsMailSender' }
+        $me = try { "$((Invoke-EpsGraph -Path 'me?$select=userPrincipalName').userPrincipalName)" } catch { 'Initialize-EpsMailSender' }
         $r = Invoke-EpsDbInitJob -Ctx $ctx -Settings $settings -By $me -UseExisting
         Write-Host "  settings written by the database setup job ($($r.Execution))" -ForegroundColor DarkGray
         return

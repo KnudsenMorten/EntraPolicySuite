@@ -20,6 +20,24 @@
         "rule": "(user.objectId -ne null) and (user.accountEnabled -eq true) and (user.displayName -ne \"On-Premises Directory Synchronization Service Account\") and ((user.extensionAttribute7 -in [\"Internal_User_AD_Synced_MFA\",\"Internal_User_Cloud_MFA\",\"External_User_AD_Synced_MFA\",\"External_User_Cloud_MFA\",\"Non_Managed_User_AD_Synced_MFA\",\"Non_Managed_User_Cloud_MFA\",\"Internal_Admin_AD_Synced_MFA\",\"Internal_Admin_Cloud_MFA\",\"External_Admin_AD_Synced_MFA\",\"External_Admin_Cloud_MFA\",\"AppSystem_Test_User_AD_Synced_MFA\",\"AppSystem_Test_User_Cloud_MFA\",\"Guest_MFA\",\"Teams_Room_AD_Synced_MFA\",\"Teams_Room_Cloud_MFA\",\"Shared_Device_User_AD_Synced_MFA\",\"Shared_Device_User_Cloud_MFA\",\"Shared_Mail_User_AD_Synced_MFA\",\"Shared_Mail_User_Cloud_MFA\",\"Service_Account_AD_Synced_MFA\",\"Service_Account_Cloud_MFA\",\"Break_Glass_Account_AD_Synced_MFA\",\"Break_Glass_Account_Cloud_MFA\"]) or (user.extensionAttribute7 -eq null)) or (user.userType -eq \"Guest\")"
       },
       {
+        "name": "EPS_Entra_Registration_MFA_Dynamic",
+        "role": "Registration_MFA_All",
+        "description": "Registration of MFA (the transition, until a passkey)",
+        "rule": "(user.objectId -ne null) and (user.accountEnabled -eq true) and (user.displayName -ne \"On-Premises Directory Synchronization Service Account\") and ((user.extensionAttribute7 -in [\"Internal_User_AD_Synced_MFA\",\"Internal_User_Cloud_MFA\",\"External_User_AD_Synced_MFA\",\"External_User_Cloud_MFA\",\"NonManaged_User_AD_Synced_MFA\",\"NonManaged_User_Cloud_MFA\",\"Internal_Admin_AD_Synced_MFA\",\"Internal_Admin_Cloud_MFA\",\"External_Admin_AD_Synced_MFA\",\"External_Admin_Cloud_MFA\",\"AppSystem_Test_User_AD_Synced_MFA\",\"AppSystem_Test_User_Cloud_MFA\",\"Guest_MFA\",\"Teams_Room_AD_Synced_MFA\",\"Teams_Room_Cloud_MFA\",\"Shared_Device_User_AD_Synced_MFA\",\"Shared_Device_User_Cloud_MFA\",\"Shared_Mail_User_AD_Synced_MFA\",\"Shared_Mail_User_Cloud_MFA\",\"Service_Account_AD_Synced_MFA\",\"Service_Account_Cloud_MFA\",\"Break_Glass_Account_AD_Synced_MFA\",\"Break_Glass_Account_Cloud_MFA\"]) or (user.extensionAttribute7 -eq null)) or (user.userType -eq \"Guest\")"
+      },
+      {
+        "name": "EPS_Entra_Registration_PasskeySynced_Dynamic",
+        "role": "Registration_PasskeySynced_All",
+        "description": "Registration of a passkey, synced allowed (users, shared device and shared mailbox users)",
+        "rule": "(user.objectId -ne null) and (user.accountEnabled -eq true) and (user.displayName -ne \"On-Premises Directory Synchronization Service Account\") and (user.extensionAttribute7 -in [\"Internal_User_AD_Synced_PasskeySynced\",\"Internal_User_Cloud_PasskeySynced\",\"External_User_AD_Synced_PasskeySynced\",\"External_User_Cloud_PasskeySynced\",\"NonManaged_User_AD_Synced_PasskeySynced\",\"NonManaged_User_Cloud_PasskeySynced\",\"Shared_Device_User_AD_Synced_PasskeySynced\",\"Shared_Device_User_AD_Synced_FIDO\",\"Shared_Device_User_AD_Synced_WHfB\",\"Shared_Device_User_Cloud_PasskeySynced\",\"Shared_Device_User_Cloud_FIDO\",\"Shared_Device_User_Cloud_WHfB\",\"Shared_Mail_User_AD_Synced_PasskeySynced\",\"Shared_Mail_User_AD_Synced_FIDO\",\"Shared_Mail_User_AD_Synced_WHfB\",\"Shared_Mail_User_Cloud_PasskeySynced\",\"Shared_Mail_User_Cloud_FIDO\",\"Shared_Mail_User_Cloud_WHfB\"])"
+      },
+      {
+        "name": "EPS_Entra_Registration_PasskeyDeviceBound_Dynamic",
+        "role": "Registration_PasskeyDeviceBound_All",
+        "description": "Registration of a device-bound passkey (admins, app test users, break-glass accounts)",
+        "rule": "(user.objectId -ne null) and (user.accountEnabled -eq true) and (user.displayName -ne \"On-Premises Directory Synchronization Service Account\") and (user.extensionAttribute7 -in [\"Internal_Admin_AD_Synced_PasskeyDeviceBound\",\"Internal_Admin_AD_Synced_FIDO\",\"Internal_Admin_Cloud_PasskeyDeviceBound\",\"Internal_Admin_Cloud_FIDO\",\"External_Admin_AD_Synced_PasskeyDeviceBound\",\"External_Admin_AD_Synced_FIDO\",\"External_Admin_Cloud_PasskeyDeviceBound\",\"External_Admin_Cloud_FIDO\",\"AppSystem_Test_User_AD_Synced_PasskeyDeviceBound\",\"AppSystem_Test_User_AD_Synced_FIDO\",\"AppSystem_Test_User_Cloud_PasskeyDeviceBound\",\"AppSystem_Test_User_Cloud_FIDO\",\"Break_Glass_Account_AD_Synced_PasskeyDeviceBound\",\"Break_Glass_Account_AD_Synced_FIDO\",\"Break_Glass_Account_AD_Synced_Mobile\",\"Break_Glass_Account_Cloud_PasskeyDeviceBound\",\"Break_Glass_Account_Cloud_FIDO\",\"Break_Glass_Account_Cloud_Mobile\"])"
+      },
+      {
         "name": "Entra-CA-ADConnect-Accounts-All-Dynamic",
         "role": "ADConnect_All",
         "description": "Target Users for Entra-CA-ADConnect-Accounts",
@@ -42,6 +60,12 @@
         "role": "BreakGlassAccounts_FIDO_All",
         "description": "Target Users for Entra-CA-BreakGlassAccounts-Req-FIDO",
         "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Break_Glass_Account_AD_Synced_FIDO\",\"Break_Glass_Account_Cloud_FIDO\"])"
+      },
+      {
+        "name": "Entra-CA-BreakGlassAccounts-Req-Mobile-All-Dynamic",
+        "role": "BreakGlassAccounts_Mobile_All",
+        "description": "Target Users for Entra-CA-BreakGlassAccounts-Req-Mobile",
+        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Break_Glass_Account_AD_Synced_Mobile\",\"Break_Glass_Account_AD_Synced_MFA\",\"Break_Glass_Account_Cloud_Mobile\",\"Break_Glass_Account_Cloud_MFA\"])"
       },
       {
         "name": "Entra-CA-Admins-All-Dynamic",
@@ -68,6 +92,12 @@
         "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Internal_Admin_AD_Synced_FIDO\",\"Internal_Admin_Cloud_FIDO\"])"
       },
       {
+        "name": "Entra-CA-Admins-Internal-Req-PasskeyDeviceBound-All-Dynamic",
+        "role": "Admins_Internal_PasskeyDeviceBound_All",
+        "description": "Target Users for Entra-CA-Admins-Internal-Req-PasskeyDeviceBound",
+        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Internal_Admin_AD_Synced_PasskeyDeviceBound\",\"Internal_Admin_AD_Synced_FIDO\",\"Internal_Admin_Cloud_PasskeyDeviceBound\",\"Internal_Admin_Cloud_FIDO\"])"
+      },
+      {
         "name": "Entra-CA-Admins-Internal-Req-MFA-All-Dynamic",
         "role": "Admins_Internal_MFA_All",
         "description": "Target Users for Entra-CA-Admins-Internal-Req-MFA",
@@ -78,6 +108,12 @@
         "role": "Admins_External_FIDO_All",
         "description": "Target Users for Entra-CA-Admins-External-Req-FIDO",
         "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"External_Admin_AD_Synced_FIDO\",\"External_Admin_Cloud_FIDO\"])"
+      },
+      {
+        "name": "Entra-CA-Admins-External-Req-PasskeyDeviceBound-All-Dynamic",
+        "role": "Admins_External_PasskeyDeviceBound_All",
+        "description": "Target Users for Entra-CA-Admins-External-Req-PasskeyDeviceBound",
+        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"External_Admin_AD_Synced_PasskeyDeviceBound\",\"External_Admin_AD_Synced_FIDO\",\"External_Admin_Cloud_PasskeyDeviceBound\",\"External_Admin_Cloud_FIDO\"])"
       },
       {
         "name": "Entra-CA-Admins-External-Req-MFA-All-Dynamic",
@@ -110,6 +146,12 @@
         "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Service_Account_AD_Synced_FIDO\",\"Service_Account_Cloud_FIDO\"])"
       },
       {
+        "name": "Entra-CA-ServiceAccounts-Req-PasskeyDeviceBound-All-Dynamic",
+        "role": "ServiceAccounts_PasskeyDeviceBound_All",
+        "description": "Target Users for Entra-CA-ServiceAccounts-Req-PasskeyDeviceBound",
+        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Service_Account_AD_Synced_PasskeyDeviceBound\",\"Service_Account_AD_Synced_FIDO\",\"Service_Account_Cloud_PasskeyDeviceBound\",\"Service_Account_Cloud_FIDO\"])"
+      },
+      {
         "name": "Entra-CA-ServiceAccounts-Req-Pwd-All-Dynamic",
         "role": "ServiceAccounts_Pwd_All",
         "description": "Target Users for Entra-CA-ServiceAccounts-Req-Pwd",
@@ -132,6 +174,12 @@
         "role": "Shared_Device_Users_FIDO_All",
         "description": "Target Users for Entra-CA-Shared-Device-Users-Req-FIDO",
         "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Shared_Device_User_AD_Synced_FIDO\",\"Shared_Device_User_Cloud_FIDO\"])"
+      },
+      {
+        "name": "Entra-CA-Shared-Device-Users-Req-PasskeySynced-All-Dynamic",
+        "role": "Shared_Device_Users_PasskeySynced_All",
+        "description": "Target Users for Entra-CA-Shared-Device-Users-Req-PasskeySynced",
+        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Shared_Device_User_AD_Synced_PasskeySynced\",\"Shared_Device_User_AD_Synced_FIDO\",\"Shared_Device_User_AD_Synced_WHfB\",\"Shared_Device_User_Cloud_PasskeySynced\",\"Shared_Device_User_Cloud_FIDO\",\"Shared_Device_User_Cloud_WHfB\"])"
       },
       {
         "name": "Entra-CA-Shared-Device-Users-Req-Pwd-All-Dynamic",
@@ -164,6 +212,12 @@
         "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Shared_Mail_User_AD_Synced_FIDO\",\"Shared_Mail_User_Cloud_FIDO\"])"
       },
       {
+        "name": "Entra-CA-Shared-Mail-Users-Req-PasskeySynced-All-Dynamic",
+        "role": "Shared_Mail_Users_PasskeySynced_All",
+        "description": "Target Users for Entra-CA-Shared-Mail-Users-Req-PasskeySynced",
+        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Shared_Mail_User_AD_Synced_PasskeySynced\",\"Shared_Mail_User_AD_Synced_FIDO\",\"Shared_Mail_User_AD_Synced_WHfB\",\"Shared_Mail_User_Cloud_PasskeySynced\",\"Shared_Mail_User_Cloud_FIDO\",\"Shared_Mail_User_Cloud_WHfB\"])"
+      },
+      {
         "name": "Entra-CA-Shared-Mail-Users-Req-Pwd-All-Dynamic",
         "role": "Shared_Mail_Users_Pwd_All",
         "description": "Target Users for Entra-CA-Shared-Mail-Users-Req-Pwd",
@@ -194,6 +248,12 @@
         "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Teams_Room_AD_Synced_FIDO\",\"Teams_Room_Cloud_FIDO\"])"
       },
       {
+        "name": "Entra-CA-Teams-Rooms-Req-PasskeySynced-All-Dynamic",
+        "role": "Teams_Rooms_PasskeySynced_All",
+        "description": "Target Users for Entra-CA-Teams-Rooms-Req-PasskeySynced",
+        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"Teams_Room_AD_Synced_PasskeySynced\",\"Teams_Room_AD_Synced_FIDO\",\"Teams_Room_AD_Synced_WHfB\",\"Teams_Room_Cloud_PasskeySynced\",\"Teams_Room_Cloud_FIDO\",\"Teams_Room_Cloud_WHfB\"])"
+      },
+      {
         "name": "Entra-CA-Teams-Rooms-Req-Pwd-All-Dynamic",
         "role": "Teams_Rooms_Pwd_All",
         "description": "Target Users for Entra-CA-Teams-Rooms-Req-Pwd",
@@ -222,6 +282,12 @@
         "role": "AppSystem_Test_Users_FIDO_All",
         "description": "Target Users for Entra-CA-AppSystem-Test-Users-Req-FIDO",
         "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"AppSystem_Test_User_AD_Synced_FIDO\",\"AppSystem_Test_User_Cloud_FIDO\"])"
+      },
+      {
+        "name": "Entra-CA-AppSystem-Test-Users-Req-PasskeyDeviceBound-All-Dynamic",
+        "role": "AppSystem_Test_Users_PasskeyDeviceBound_All",
+        "description": "Target Users for Entra-CA-AppSystem-Test-Users-Req-PasskeyDeviceBound",
+        "rule": "(user.accountEnabled -eq true) and (user.extensionAttribute7 -in [\"AppSystem_Test_User_AD_Synced_PasskeyDeviceBound\",\"AppSystem_Test_User_AD_Synced_FIDO\",\"AppSystem_Test_User_Cloud_PasskeyDeviceBound\",\"AppSystem_Test_User_Cloud_FIDO\"])"
       },
       {
         "name": "Entra-CA-AppSystem-Test-Users-Req-Pwd-All-Dynamic",
@@ -336,6 +402,26 @@
         "description": "All Break Glass Accounts with FIDO"
       },
       {
+        "name": "Entra-CA-BreakGlassAccounts-Req-Mobile-All-Assigned",
+        "role": "BreakGlassAccounts_Mobile_All",
+        "description": "All Break Glass Accounts with a phone passkey (quick access)"
+      },
+      {
+        "name": "EPS_Entra_Registration_PasskeyDeviceBound_Assigned",
+        "role": "Registration_PasskeyDeviceBound_All",
+        "description": "Registration of a device-bound passkey (admins, app test users, break-glass accounts)"
+      },
+      {
+        "name": "EPS_Entra_Registration_PasskeySynced_Assigned",
+        "role": "Registration_PasskeySynced_All",
+        "description": "Registration of a passkey, synced allowed (users, shared device and shared mailbox users)"
+      },
+      {
+        "name": "EPS_Entra_Registration_MFA_Assigned",
+        "role": "Registration_MFA_All",
+        "description": "Registration of MFA (the transition, until a passkey)"
+      },
+      {
         "name": "Entra-CA-Admins-All-Assigned",
         "role": "Admins_All",
         "description": "All Admins"
@@ -356,6 +442,11 @@
         "description": "All External Admins with FIDO"
       },
       {
+        "name": "Entra-CA-Admins-External-Req-PasskeyDeviceBound-All-Assigned",
+        "role": "Admins_External_PasskeyDeviceBound_All",
+        "description": "All External Admins with a device-bound passkey"
+      },
+      {
         "name": "Entra-CA-Admins-Internal-All-Assigned",
         "role": "Admins_Internal_All",
         "description": "All Internal Admins"
@@ -369,6 +460,11 @@
         "name": "Entra-CA-Admins-Internal-Req-FIDO-All-Assigned",
         "role": "Admins_Internal_FIDO_All",
         "description": "All Internal Admins with FIDO"
+      },
+      {
+        "name": "Entra-CA-Admins-Internal-Req-PasskeyDeviceBound-All-Assigned",
+        "role": "Admins_Internal_PasskeyDeviceBound_All",
+        "description": "All Internal Admins with a device-bound passkey"
       },
       {
         "name": "Entra-CA-Guests-All-Assigned",
@@ -396,6 +492,11 @@
         "description": "All Service Accounts with FIDO"
       },
       {
+        "name": "Entra-CA-ServiceAccounts-Req-PasskeyDeviceBound-All-Assigned",
+        "role": "ServiceAccounts_PasskeyDeviceBound_All",
+        "description": "All Service Accounts with a device-bound passkey"
+      },
+      {
         "name": "Entra-CA-ServiceAccounts-Req-Pwd-All-Assigned",
         "role": "ServiceAccounts_Pwd_All",
         "description": "All Service Accounts with Pwd"
@@ -409,6 +510,11 @@
         "name": "Entra-CA-Shared-Device-Users-Req-FIDO-All-Assigned",
         "role": "Shared_Device_Users_FIDO_All",
         "description": "All Shared Device Users with FIDO"
+      },
+      {
+        "name": "Entra-CA-Shared-Device-Users-Req-PasskeySynced-All-Assigned",
+        "role": "Shared_Device_Users_PasskeySynced_All",
+        "description": "All Shared Device Users with a passkey"
       },
       {
         "name": "Entra-CA-Shared-Device-Users-Req-Pwd-All-Assigned",
@@ -446,6 +552,11 @@
         "description": "All Shared Mail Users with FIDO"
       },
       {
+        "name": "Entra-CA-Shared-Mail-Users-Req-PasskeySynced-All-Assigned",
+        "role": "Shared_Mail_Users_PasskeySynced_All",
+        "description": "All Shared Mail Users with a passkey"
+      },
+      {
         "name": "Entra-CA-Shared-Mail-Users-Req-WHfB-All-Assigned",
         "role": "Shared_Mail_Users_WHfB_All",
         "description": "All Shared Mail Users with WHfB"
@@ -469,6 +580,11 @@
         "name": "Entra-CA-Teams-Rooms-Req-FIDO-All-Assigned",
         "role": "Teams_Rooms_FIDO_All",
         "description": "All Teams Rooms with FIDO"
+      },
+      {
+        "name": "Entra-CA-Teams-Rooms-Req-PasskeySynced-All-Assigned",
+        "role": "Teams_Rooms_PasskeySynced_All",
+        "description": "All Teams Rooms with a passkey"
       },
       {
         "name": "Entra-CA-Teams-Rooms-Req-WHfB-All-Assigned",
@@ -554,6 +670,11 @@
         "name": "Entra-CA-AppSystem-Test-Users-Req-FIDO-All-Assigned",
         "role": "AppSystem_Test_Users_FIDO_All",
         "description": "All AppSystem Test Users with FIDO"
+      },
+      {
+        "name": "Entra-CA-AppSystem-Test-Users-Req-PasskeyDeviceBound-All-Assigned",
+        "role": "AppSystem_Test_Users_PasskeyDeviceBound_All",
+        "description": "All AppSystem Test Users with a device-bound passkey"
       },
       {
         "name": "Entra-CA-AppSystem-Test-Users-Req-WHfB-All-Assigned",
@@ -997,6 +1118,41 @@
         }
       }
     },
+    "CA091": {
+      "exclude": {
+        "name": "Entra-CA-CA091-BreakGlassAccounts-RegisterSecurityInfo-AnyPlatform-TAP-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA091-BreakGlassAccounts-RegisterSecurityInfo-AnyPlatform-TAP-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA091-BreakGlassAccounts-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA091-BreakGlassAccounts",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\",\"Break_Glass_Account_Req_Mobile_Pilot2\",\"Break_Glass_Account_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\",\"Break_Glass_Account_Req_Mobile_Pilot2\",\"Break_Glass_Account_Req_MFA_Pilot2\",\"Break_Glass_Account_Req_Mobile_Pilot3\",\"Break_Glass_Account_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA091-BreakGlassAccounts-Pilot1-Assigned",
+            "Entra-CA-CA091-BreakGlassAccounts-Pilot2-Assigned",
+            "Entra-CA-CA091-BreakGlassAccounts-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA091-BreakGlassAccounts"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-BreakGlassAccounts-Pilot1-Assigned",
+            "Entra-CA-BreakGlassAccounts-Pilot2-Assigned",
+            "Entra-CA-BreakGlassAccounts-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-BreakGlassAccounts"
+        }
+      }
+    },
     "CA099": {
       "exclude": {
         "name": "Entra-CA-CA099-BreakGlassAccounts-AllApps-AnyPlatform-FIDO-Enforce-Excluded-Assigned",
@@ -1021,6 +1177,41 @@
             "Entra-CA-CA099-BreakGlassAccounts-Pilot3-Assigned"
           ],
           "description": "Pilot Users for Entra-CA-CA099-BreakGlassAccounts"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-BreakGlassAccounts-Pilot1-Assigned",
+            "Entra-CA-BreakGlassAccounts-Pilot2-Assigned",
+            "Entra-CA-BreakGlassAccounts-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-BreakGlassAccounts"
+        }
+      }
+    },
+    "CA092": {
+      "exclude": {
+        "name": "Entra-CA-CA092-BreakGlassAccounts-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA092-BreakGlassAccounts-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA092-BreakGlassAccounts-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA092-BreakGlassAccounts",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\",\"Break_Glass_Account_Req_Mobile_Pilot2\",\"Break_Glass_Account_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Break_Glass_Account_Req_Mobile_Pilot1\",\"Break_Glass_Account_Req_MFA_Pilot1\",\"Break_Glass_Account_Req_Mobile_Pilot2\",\"Break_Glass_Account_Req_MFA_Pilot2\",\"Break_Glass_Account_Req_Mobile_Pilot3\",\"Break_Glass_Account_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA092-BreakGlassAccounts-Pilot1-Assigned",
+            "Entra-CA-CA092-BreakGlassAccounts-Pilot2-Assigned",
+            "Entra-CA-CA092-BreakGlassAccounts-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA092-BreakGlassAccounts"
         },
         "Manual_Assignment_Simple": {
           "names": [
@@ -1207,6 +1398,41 @@
         }
       }
     },
+    "CA106": {
+      "exclude": {
+        "name": "Entra-CA-CA106-Admins-Internal-RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA106-Admins-Internal-RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA106-Admins-Internal-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA106-Admins",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot2\",\"Internal_Admin_Req_FIDO_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot2\",\"Internal_Admin_Req_FIDO_Pilot2\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot3\",\"Internal_Admin_Req_FIDO_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA106-Admins-Internal-Pilot1-Assigned",
+            "Entra-CA-CA106-Admins-Internal-Pilot2-Assigned",
+            "Entra-CA-CA106-Admins-Internal-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA106-Admins"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Admins-Internal-Pilot1-Assigned",
+            "Entra-CA-Admins-Internal-Pilot2-Assigned",
+            "Entra-CA-Admins-Internal-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Admins"
+        }
+      }
+    },
     "CA105": {
       "exclude": {
         "name": "Entra-CA-CA105-Admins-Internal-AllApps-AnyPlatform-FIDO-Enforce-Excluded-Assigned",
@@ -1231,6 +1457,41 @@
             "Entra-CA-CA105-Admins-Internal-Pilot3-Assigned"
           ],
           "description": "Pilot Users for Entra-CA-CA105-Admins"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Admins-Internal-Pilot1-Assigned",
+            "Entra-CA-Admins-Internal-Pilot2-Assigned",
+            "Entra-CA-Admins-Internal-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Admins"
+        }
+      }
+    },
+    "CA107": {
+      "exclude": {
+        "name": "Entra-CA-CA107-Admins-Internal-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA107-Admins-Internal-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA107-Admins-Internal-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA107-Admins",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot2\",\"Internal_Admin_Req_FIDO_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Admin_Req_PasskeyDeviceBound_Pilot1\",\"Internal_Admin_Req_FIDO_Pilot1\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot2\",\"Internal_Admin_Req_FIDO_Pilot2\",\"Internal_Admin_Req_PasskeyDeviceBound_Pilot3\",\"Internal_Admin_Req_FIDO_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA107-Admins-Internal-Pilot1-Assigned",
+            "Entra-CA-CA107-Admins-Internal-Pilot2-Assigned",
+            "Entra-CA-CA107-Admins-Internal-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA107-Admins"
         },
         "Manual_Assignment_Simple": {
           "names": [
@@ -1417,6 +1678,41 @@
         }
       }
     },
+    "CA156": {
+      "exclude": {
+        "name": "Entra-CA-CA156-Admins-External-RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA156-Admins-External-RegisterSecurityInfo-AnyPlatform-PasskeyDeviceBound-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA156-Admins-External-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA156-Admins",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\",\"External_Admin_Req_PasskeyDeviceBound_Pilot2\",\"External_Admin_Req_FIDO_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\",\"External_Admin_Req_PasskeyDeviceBound_Pilot2\",\"External_Admin_Req_FIDO_Pilot2\",\"External_Admin_Req_PasskeyDeviceBound_Pilot3\",\"External_Admin_Req_FIDO_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA156-Admins-External-Pilot1-Assigned",
+            "Entra-CA-CA156-Admins-External-Pilot2-Assigned",
+            "Entra-CA-CA156-Admins-External-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA156-Admins"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Admins-External-Pilot1-Assigned",
+            "Entra-CA-Admins-External-Pilot2-Assigned",
+            "Entra-CA-Admins-External-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Admins"
+        }
+      }
+    },
     "CA155": {
       "exclude": {
         "name": "Entra-CA-CA155-Admins-External-AllApps-AnyPlatform-FIDO-Enforce-Excluded-Assigned",
@@ -1449,6 +1745,111 @@
             "Entra-CA-Admins-External-Pilot3-Assigned"
           ],
           "description": "Pilot Users for Entra-CA-Admins"
+        }
+      }
+    },
+    "CA157": {
+      "exclude": {
+        "name": "Entra-CA-CA157-Admins-External-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA157-Admins-External-AllApps-AnyPlatform-PasskeyDeviceBound-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA157-Admins-External-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA157-Admins",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\",\"External_Admin_Req_PasskeyDeviceBound_Pilot2\",\"External_Admin_Req_FIDO_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Admin_Req_PasskeyDeviceBound_Pilot1\",\"External_Admin_Req_FIDO_Pilot1\",\"External_Admin_Req_PasskeyDeviceBound_Pilot2\",\"External_Admin_Req_FIDO_Pilot2\",\"External_Admin_Req_PasskeyDeviceBound_Pilot3\",\"External_Admin_Req_FIDO_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA157-Admins-External-Pilot1-Assigned",
+            "Entra-CA-CA157-Admins-External-Pilot2-Assigned",
+            "Entra-CA-CA157-Admins-External-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA157-Admins"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Admins-External-Pilot1-Assigned",
+            "Entra-CA-Admins-External-Pilot2-Assigned",
+            "Entra-CA-Admins-External-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Admins"
+        }
+      }
+    },
+    "CA215": {
+      "exclude": {
+        "name": "Entra-CA-CA215-Users-Internal-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA215-Users-Internal-AllApps-AnyPlatform-PasskeySynced-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA215-Users-Internal-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA215-Users-Internal",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\",\"Internal_User_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\",\"Internal_User_Req_MFA_Pilot2\",\"Internal_User_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA215-Users-Internal-Pilot1-Assigned",
+            "Entra-CA-CA215-Users-Internal-Pilot2-Assigned",
+            "Entra-CA-CA215-Users-Internal-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA215-Users-Internal"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Users-Internal-Pilot1-Assigned",
+            "Entra-CA-Users-Internal-Pilot2-Assigned",
+            "Entra-CA-Users-Internal-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Users-Internal"
+        }
+      }
+    },
+    "CA214": {
+      "exclude": {
+        "name": "Entra-CA-CA214-Users-Internal-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA214-Users-Internal-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA214-Users-Internal-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA214-Users-Internal",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\",\"Internal_User_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_User_Req_MFA_Pilot1\",\"Internal_User_Req_MFA_Pilot2\",\"Internal_User_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA214-Users-Internal-Pilot1-Assigned",
+            "Entra-CA-CA214-Users-Internal-Pilot2-Assigned",
+            "Entra-CA-CA214-Users-Internal-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA214-Users-Internal"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Users-Internal-Pilot1-Assigned",
+            "Entra-CA-Users-Internal-Pilot2-Assigned",
+            "Entra-CA-Users-Internal-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Users-Internal"
         }
       }
     },
@@ -1942,6 +2343,76 @@
         }
       }
     },
+    "CA264": {
+      "exclude": {
+        "name": "Entra-CA-CA264-Users-Internal-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA264-Users-Internal-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA264-Users-Internal-Developers-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA264-Users-Internal-Developers",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\",\"Internal_Developer_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\",\"Internal_Developer_Req_MFA_Pilot2\",\"Internal_Developer_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA264-Users-Internal-Developers-Pilot1-Assigned",
+            "Entra-CA-CA264-Users-Internal-Developers-Pilot2-Assigned",
+            "Entra-CA-CA264-Users-Internal-Developers-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA264-Users-Internal-Developers"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Users-Internal-Developers-Pilot1-Assigned",
+            "Entra-CA-Users-Internal-Developers-Pilot2-Assigned",
+            "Entra-CA-Users-Internal-Developers-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Users-Internal-Developers"
+        }
+      }
+    },
+    "CA263": {
+      "exclude": {
+        "name": "Entra-CA-CA263-Users-Internal-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA263-Users-Internal-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA263-Users-Internal-Developers-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA263-Users-Internal-Developers",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\",\"Internal_Developer_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Internal_Developer_Req_MFA_Pilot1\",\"Internal_Developer_Req_MFA_Pilot2\",\"Internal_Developer_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA263-Users-Internal-Developers-Pilot1-Assigned",
+            "Entra-CA-CA263-Users-Internal-Developers-Pilot2-Assigned",
+            "Entra-CA-CA263-Users-Internal-Developers-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA263-Users-Internal-Developers"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Users-Internal-Developers-Pilot1-Assigned",
+            "Entra-CA-Users-Internal-Developers-Pilot2-Assigned",
+            "Entra-CA-Users-Internal-Developers-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Users-Internal-Developers"
+        }
+      }
+    },
     "CA250": {
       "exclude": {
         "name": "Entra-CA-CA250-Users-Internal-Developers-AllApps-AnyPlatform-MFA-Enforce-Excluded-Assigned",
@@ -2397,6 +2868,76 @@
         }
       }
     },
+    "CA306": {
+      "exclude": {
+        "name": "Entra-CA-CA306-Users-External-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA306-Users-External-AllApps-AnyPlatform-PasskeySynced-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA306-Users-External-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA306-Users-External",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\",\"External_User_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\",\"External_User_Req_MFA_Pilot2\",\"External_User_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA306-Users-External-Pilot1-Assigned",
+            "Entra-CA-CA306-Users-External-Pilot2-Assigned",
+            "Entra-CA-CA306-Users-External-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA306-Users-External"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Users-External-Pilot1-Assigned",
+            "Entra-CA-Users-External-Pilot2-Assigned",
+            "Entra-CA-Users-External-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Users-External"
+        }
+      }
+    },
+    "CA305": {
+      "exclude": {
+        "name": "Entra-CA-CA305-Users-External-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA305-Users-External-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA305-Users-External-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA305-Users-External",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\",\"External_User_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_User_Req_MFA_Pilot1\",\"External_User_Req_MFA_Pilot2\",\"External_User_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA305-Users-External-Pilot1-Assigned",
+            "Entra-CA-CA305-Users-External-Pilot2-Assigned",
+            "Entra-CA-CA305-Users-External-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA305-Users-External"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Users-External-Pilot1-Assigned",
+            "Entra-CA-Users-External-Pilot2-Assigned",
+            "Entra-CA-Users-External-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Users-External"
+        }
+      }
+    },
     "CA300": {
       "exclude": {
         "name": "Entra-CA-CA300-Users-External-AllApps-AnyPlatform-MFA-Enforce-Excluded-Assigned",
@@ -2567,6 +3108,76 @@
             "Entra-CA-Users-External-Pilot1-Assigned",
             "Entra-CA-Users-External-Pilot2-Assigned",
             "Entra-CA-Users-External-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Users-External"
+        }
+      }
+    },
+    "CA356": {
+      "exclude": {
+        "name": "Entra-CA-CA356-Users-External-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA356-Users-External-Developers-AllApps-AnyPlatform-PasskeySynced-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA356-Users-External-Developers-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA356-Users-External",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\",\"External_Developer_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\",\"External_Developer_Req_MFA_Pilot2\",\"External_Developer_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA356-Users-External-Developers-Pilot1-Assigned",
+            "Entra-CA-CA356-Users-External-Developers-Pilot2-Assigned",
+            "Entra-CA-CA356-Users-External-Developers-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA356-Users-External"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Users-External-Developers-Pilot1-Assigned",
+            "Entra-CA-Users-External-Developers-Pilot2-Assigned",
+            "Entra-CA-Users-External-Developers-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Users-External"
+        }
+      }
+    },
+    "CA355": {
+      "exclude": {
+        "name": "Entra-CA-CA355-Users-External-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA355-Users-External-Developers-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA355-Users-External-Developers-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA355-Users-External",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\",\"External_Developer_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"External_Developer_Req_MFA_Pilot1\",\"External_Developer_Req_MFA_Pilot2\",\"External_Developer_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA355-Users-External-Developers-Pilot1-Assigned",
+            "Entra-CA-CA355-Users-External-Developers-Pilot2-Assigned",
+            "Entra-CA-CA355-Users-External-Developers-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA355-Users-External"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Users-External-Developers-Pilot1-Assigned",
+            "Entra-CA-Users-External-Developers-Pilot2-Assigned",
+            "Entra-CA-Users-External-Developers-Pilot3-Assigned"
           ],
           "description": "Pilot Users for Entra-CA-Users-External"
         }
@@ -3132,6 +3743,41 @@
         }
       }
     },
+    "CA511": {
+      "exclude": {
+        "name": "Entra-CA-CA511-Shared-Device-Users-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA511-Shared-Device-Users-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA511-Shared-Device-Users-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA511-Shared-Device-Users",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\",\"Shared_Device_User_Req_PasskeySynced_Pilot2\",\"Shared_Device_User_Req_FIDO_Pilot2\",\"Shared_Device_User_Req_WHfB_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\",\"Shared_Device_User_Req_PasskeySynced_Pilot2\",\"Shared_Device_User_Req_FIDO_Pilot2\",\"Shared_Device_User_Req_WHfB_Pilot2\",\"Shared_Device_User_Req_PasskeySynced_Pilot3\",\"Shared_Device_User_Req_FIDO_Pilot3\",\"Shared_Device_User_Req_WHfB_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA511-Shared-Device-Users-Pilot1-Assigned",
+            "Entra-CA-CA511-Shared-Device-Users-Pilot2-Assigned",
+            "Entra-CA-CA511-Shared-Device-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA511-Shared-Device-Users"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Shared-Device-Users-Pilot1-Assigned",
+            "Entra-CA-Shared-Device-Users-Pilot2-Assigned",
+            "Entra-CA-Shared-Device-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Shared-Device-Users"
+        }
+      }
+    },
     "CA506": {
       "exclude": {
         "name": "Entra-CA-CA506-Shared-Device-Users-AllApps-TrustedLocations-FIDO-Enforce-Excluded-Assigned",
@@ -3156,6 +3802,41 @@
             "Entra-CA-CA506-Shared-Device-Users-Pilot3-Assigned"
           ],
           "description": "Pilot Users for Entra-CA-CA506-Shared-Device-Users"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Shared-Device-Users-Pilot1-Assigned",
+            "Entra-CA-Shared-Device-Users-Pilot2-Assigned",
+            "Entra-CA-Shared-Device-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Shared-Device-Users"
+        }
+      }
+    },
+    "CA512": {
+      "exclude": {
+        "name": "Entra-CA-CA512-Shared-Device-Users-AllApps-TrustedLocations-PasskeySynced-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA512-Shared-Device-Users-AllApps-TrustedLocations-PasskeySynced-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA512-Shared-Device-Users-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA512-Shared-Device-Users",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\",\"Shared_Device_User_Req_PasskeySynced_Pilot2\",\"Shared_Device_User_Req_FIDO_Pilot2\",\"Shared_Device_User_Req_WHfB_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Device_User_Req_PasskeySynced_Pilot1\",\"Shared_Device_User_Req_FIDO_Pilot1\",\"Shared_Device_User_Req_WHfB_Pilot1\",\"Shared_Device_User_Req_PasskeySynced_Pilot2\",\"Shared_Device_User_Req_FIDO_Pilot2\",\"Shared_Device_User_Req_WHfB_Pilot2\",\"Shared_Device_User_Req_PasskeySynced_Pilot3\",\"Shared_Device_User_Req_FIDO_Pilot3\",\"Shared_Device_User_Req_WHfB_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA512-Shared-Device-Users-Pilot1-Assigned",
+            "Entra-CA-CA512-Shared-Device-Users-Pilot2-Assigned",
+            "Entra-CA-CA512-Shared-Device-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA512-Shared-Device-Users"
         },
         "Manual_Assignment_Simple": {
           "names": [
@@ -3447,6 +4128,41 @@
         }
       }
     },
+    "CA538": {
+      "exclude": {
+        "name": "Entra-CA-CA538-Teams-Rooms-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA538-Teams-Rooms-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA538-Teams-Rooms-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA538-Teams-Rooms",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\",\"Teams_Room_Req_PasskeySynced_Pilot2\",\"Teams_Room_Req_FIDO_Pilot2\",\"Teams_Room_Req_WHfB_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\",\"Teams_Room_Req_PasskeySynced_Pilot2\",\"Teams_Room_Req_FIDO_Pilot2\",\"Teams_Room_Req_WHfB_Pilot2\",\"Teams_Room_Req_PasskeySynced_Pilot3\",\"Teams_Room_Req_FIDO_Pilot3\",\"Teams_Room_Req_WHfB_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA538-Teams-Rooms-Pilot1-Assigned",
+            "Entra-CA-CA538-Teams-Rooms-Pilot2-Assigned",
+            "Entra-CA-CA538-Teams-Rooms-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA538-Teams-Rooms"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Teams-Rooms-Pilot1-Assigned",
+            "Entra-CA-Teams-Rooms-Pilot2-Assigned",
+            "Entra-CA-Teams-Rooms-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Teams-Rooms"
+        }
+      }
+    },
     "CA545": {
       "exclude": {
         "name": "Entra-CA-CA545-Teams-Rooms-AllApps-TrustedLocations-FIDO-Enforce-Excluded-Assigned",
@@ -3471,6 +4187,41 @@
             "Entra-CA-CA545-Teams-Rooms-Pilot3-Assigned"
           ],
           "description": "Pilot Users for Entra-CA-CA545-Teams-Rooms"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Teams-Rooms-Pilot1-Assigned",
+            "Entra-CA-Teams-Rooms-Pilot2-Assigned",
+            "Entra-CA-Teams-Rooms-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Teams-Rooms"
+        }
+      }
+    },
+    "CA539": {
+      "exclude": {
+        "name": "Entra-CA-CA539-Teams-Rooms-AllApps-TrustedLocations-PasskeySynced-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA539-Teams-Rooms-AllApps-TrustedLocations-PasskeySynced-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA539-Teams-Rooms-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA539-Teams-Rooms",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\",\"Teams_Room_Req_PasskeySynced_Pilot2\",\"Teams_Room_Req_FIDO_Pilot2\",\"Teams_Room_Req_WHfB_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Teams_Room_Req_PasskeySynced_Pilot1\",\"Teams_Room_Req_FIDO_Pilot1\",\"Teams_Room_Req_WHfB_Pilot1\",\"Teams_Room_Req_PasskeySynced_Pilot2\",\"Teams_Room_Req_FIDO_Pilot2\",\"Teams_Room_Req_WHfB_Pilot2\",\"Teams_Room_Req_PasskeySynced_Pilot3\",\"Teams_Room_Req_FIDO_Pilot3\",\"Teams_Room_Req_WHfB_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA539-Teams-Rooms-Pilot1-Assigned",
+            "Entra-CA-CA539-Teams-Rooms-Pilot2-Assigned",
+            "Entra-CA-CA539-Teams-Rooms-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA539-Teams-Rooms"
         },
         "Manual_Assignment_Simple": {
           "names": [
@@ -3832,6 +4583,41 @@
         }
       }
     },
+    "CA559": {
+      "exclude": {
+        "name": "Entra-CA-CA559-Shared-Mail-Users-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA559-Shared-Mail-Users-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA559-Shared-Mail-Users-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA559-Shared-Mail-Users",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\",\"Shared_Mail_User_Req_PasskeySynced_Pilot2\",\"Shared_Mail_User_Req_FIDO_Pilot2\",\"Shared_Mail_User_Req_WHfB_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\",\"Shared_Mail_User_Req_PasskeySynced_Pilot2\",\"Shared_Mail_User_Req_FIDO_Pilot2\",\"Shared_Mail_User_Req_WHfB_Pilot2\",\"Shared_Mail_User_Req_PasskeySynced_Pilot3\",\"Shared_Mail_User_Req_FIDO_Pilot3\",\"Shared_Mail_User_Req_WHfB_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA559-Shared-Mail-Users-Pilot1-Assigned",
+            "Entra-CA-CA559-Shared-Mail-Users-Pilot2-Assigned",
+            "Entra-CA-CA559-Shared-Mail-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA559-Shared-Mail-Users"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Shared-Mail-Users-Pilot1-Assigned",
+            "Entra-CA-Shared-Mail-Users-Pilot2-Assigned",
+            "Entra-CA-Shared-Mail-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Shared-Mail-Users"
+        }
+      }
+    },
     "CA556": {
       "exclude": {
         "name": "Entra-CA-CA556-Shared-Mail-Users-AllApps-TrustedLocations-FIDO-Enforce-Excluded-Assigned",
@@ -3856,6 +4642,41 @@
             "Entra-CA-CA556-Shared-Mail-Users-Pilot3-Assigned"
           ],
           "description": "Pilot Users for Entra-CA-CA556-Shared-Mail-Users"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Shared-Mail-Users-Pilot1-Assigned",
+            "Entra-CA-Shared-Mail-Users-Pilot2-Assigned",
+            "Entra-CA-Shared-Mail-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Shared-Mail-Users"
+        }
+      }
+    },
+    "CA560": {
+      "exclude": {
+        "name": "Entra-CA-CA560-Shared-Mail-Users-AllApps-TrustedLocations-PasskeySynced-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA560-Shared-Mail-Users-AllApps-TrustedLocations-PasskeySynced-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA560-Shared-Mail-Users-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA560-Shared-Mail-Users",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\",\"Shared_Mail_User_Req_PasskeySynced_Pilot2\",\"Shared_Mail_User_Req_FIDO_Pilot2\",\"Shared_Mail_User_Req_WHfB_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Shared_Mail_User_Req_PasskeySynced_Pilot1\",\"Shared_Mail_User_Req_FIDO_Pilot1\",\"Shared_Mail_User_Req_WHfB_Pilot1\",\"Shared_Mail_User_Req_PasskeySynced_Pilot2\",\"Shared_Mail_User_Req_FIDO_Pilot2\",\"Shared_Mail_User_Req_WHfB_Pilot2\",\"Shared_Mail_User_Req_PasskeySynced_Pilot3\",\"Shared_Mail_User_Req_FIDO_Pilot3\",\"Shared_Mail_User_Req_WHfB_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA560-Shared-Mail-Users-Pilot1-Assigned",
+            "Entra-CA-CA560-Shared-Mail-Users-Pilot2-Assigned",
+            "Entra-CA-CA560-Shared-Mail-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA560-Shared-Mail-Users"
         },
         "Manual_Assignment_Simple": {
           "names": [
@@ -4077,6 +4898,41 @@
         }
       }
     },
+    "CA607": {
+      "exclude": {
+        "name": "Entra-CA-CA607-ServiceAccounts-RegisterSecurityInfo-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA607-ServiceAccounts-RegisterSecurityInfo-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA607-ServiceAccounts-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA607-ServiceAccounts",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\",\"Service_Account_Req_PasskeyDeviceBound_Pilot2\",\"Service_Account_Req_FIDO_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\",\"Service_Account_Req_PasskeyDeviceBound_Pilot2\",\"Service_Account_Req_FIDO_Pilot2\",\"Service_Account_Req_PasskeyDeviceBound_Pilot3\",\"Service_Account_Req_FIDO_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA607-ServiceAccounts-Pilot1-Assigned",
+            "Entra-CA-CA607-ServiceAccounts-Pilot2-Assigned",
+            "Entra-CA-CA607-ServiceAccounts-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA607-ServiceAccounts"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-ServiceAccounts-Pilot1-Assigned",
+            "Entra-CA-ServiceAccounts-Pilot2-Assigned",
+            "Entra-CA-ServiceAccounts-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-ServiceAccounts"
+        }
+      }
+    },
     "CA604": {
       "exclude": {
         "name": "Entra-CA-CA604-ServiceAccounts-AllApps-AnyPlatform-TrustedLocations-FIDO-Enforce-Excluded-Assigned",
@@ -4101,6 +4957,41 @@
             "Entra-CA-CA604-ServiceAccounts-Pilot3-Assigned"
           ],
           "description": "Pilot Users for Entra-CA-CA604-ServiceAccounts"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-ServiceAccounts-Pilot1-Assigned",
+            "Entra-CA-ServiceAccounts-Pilot2-Assigned",
+            "Entra-CA-ServiceAccounts-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-ServiceAccounts"
+        }
+      }
+    },
+    "CA608": {
+      "exclude": {
+        "name": "Entra-CA-CA608-ServiceAccounts-AllApps-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA608-ServiceAccounts-AllApps-AnyPlatform-TrustedLocations-PasskeyDeviceBound-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA608-ServiceAccounts-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA608-ServiceAccounts",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\",\"Service_Account_Req_PasskeyDeviceBound_Pilot2\",\"Service_Account_Req_FIDO_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"Service_Account_Req_PasskeyDeviceBound_Pilot1\",\"Service_Account_Req_FIDO_Pilot1\",\"Service_Account_Req_PasskeyDeviceBound_Pilot2\",\"Service_Account_Req_FIDO_Pilot2\",\"Service_Account_Req_PasskeyDeviceBound_Pilot3\",\"Service_Account_Req_FIDO_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA608-ServiceAccounts-Pilot1-Assigned",
+            "Entra-CA-CA608-ServiceAccounts-Pilot2-Assigned",
+            "Entra-CA-CA608-ServiceAccounts-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA608-ServiceAccounts"
         },
         "Manual_Assignment_Simple": {
           "names": [
@@ -4392,6 +5283,41 @@
         }
       }
     },
+    "CA757": {
+      "exclude": {
+        "name": "Entra-CA-CA757-AppSystem-Test-Users-RegisterSecurityInfo-TrustedLocations-PasskeyDeviceBound-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA757-AppSystem-Test-Users-RegisterSecurityInfo-TrustedLocations-PasskeyDeviceBound-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA757-AppSystem-Test-Users-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA757-AppSystem-Test-Users",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot2\",\"AppSystem_Test_User_Req_FIDO_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot2\",\"AppSystem_Test_User_Req_FIDO_Pilot2\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot3\",\"AppSystem_Test_User_Req_FIDO_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA757-AppSystem-Test-Users-Pilot1-Assigned",
+            "Entra-CA-CA757-AppSystem-Test-Users-Pilot2-Assigned",
+            "Entra-CA-CA757-AppSystem-Test-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA757-AppSystem-Test-Users"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-AppSystem-Test-Users-Pilot1-Assigned",
+            "Entra-CA-AppSystem-Test-Users-Pilot2-Assigned",
+            "Entra-CA-AppSystem-Test-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-AppSystem-Test-Users"
+        }
+      }
+    },
     "CA756": {
       "exclude": {
         "name": "Entra-CA-CA756-AppSystem-Test-Users-AllApps-TrustedLocations-FIDO-Enforce-Excluded-Assigned",
@@ -4424,6 +5350,111 @@
             "Entra-CA-AppSystem-Test-Users-Pilot3-Assigned"
           ],
           "description": "Pilot Users for Entra-CA-AppSystem-Test-Users"
+        }
+      }
+    },
+    "CA758": {
+      "exclude": {
+        "name": "Entra-CA-CA758-AppSystem-Test-Users-AllApps-TrustedLocations-PasskeyDeviceBound-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA758-AppSystem-Test-Users-AllApps-TrustedLocations-PasskeyDeviceBound-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA758-AppSystem-Test-Users-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA758-AppSystem-Test-Users",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot2\",\"AppSystem_Test_User_Req_FIDO_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot1\",\"AppSystem_Test_User_Req_FIDO_Pilot1\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot2\",\"AppSystem_Test_User_Req_FIDO_Pilot2\",\"AppSystem_Test_User_Req_PasskeyDeviceBound_Pilot3\",\"AppSystem_Test_User_Req_FIDO_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA758-AppSystem-Test-Users-Pilot1-Assigned",
+            "Entra-CA-CA758-AppSystem-Test-Users-Pilot2-Assigned",
+            "Entra-CA-CA758-AppSystem-Test-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA758-AppSystem-Test-Users"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-AppSystem-Test-Users-Pilot1-Assigned",
+            "Entra-CA-AppSystem-Test-Users-Pilot2-Assigned",
+            "Entra-CA-AppSystem-Test-Users-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-AppSystem-Test-Users"
+        }
+      }
+    },
+    "CA802": {
+      "exclude": {
+        "name": "Entra-CA-CA802-Users-NonManaged-AllApps-AnyPlatform-PasskeySynced-Enforce-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA802-Users-NonManaged-AllApps-AnyPlatform-PasskeySynced-Enforce"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA802-Users-NonManaged-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA802-Users-NonManaged",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\",\"NonManaged_User_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\",\"NonManaged_User_Req_MFA_Pilot2\",\"NonManaged_User_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA802-Users-NonManaged-Pilot1-Assigned",
+            "Entra-CA-CA802-Users-NonManaged-Pilot2-Assigned",
+            "Entra-CA-CA802-Users-NonManaged-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA802-Users-NonManaged"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Users-NonManaged-Pilot1-Assigned",
+            "Entra-CA-Users-NonManaged-Pilot2-Assigned",
+            "Entra-CA-Users-NonManaged-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Users-NonManaged"
+        }
+      }
+    },
+    "CA801": {
+      "exclude": {
+        "name": "Entra-CA-CA801-Users-NonManaged-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow-Excluded-Assigned",
+        "description": "Excluded Users for Policy CA801-Users-NonManaged-RegisterSecurityInfo-TrustedLocations-PasskeySynced-Allow"
+      },
+      "pilotDynamic": {
+        "name": "Entra-CA-CA801-Users-NonManaged-Pilot-Dynamic",
+        "description": "Pilot Users for Entra-CA-CA801-Users-NonManaged",
+        "rules": {
+          "Initial": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\"])",
+          "Pilot1": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\"])",
+          "Pilot2": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\",\"NonManaged_User_Req_MFA_Pilot2\"])",
+          "Pilot3": "(user.accountEnabled -eq true) and (user.extensionAttribute8 -in [\"NonManaged_User_Req_MFA_Pilot1\",\"NonManaged_User_Req_MFA_Pilot2\",\"NonManaged_User_Req_MFA_Pilot3\"])"
+        },
+        "prod": "Paused"
+      },
+      "pilotAssigned": {
+        "Manual_Assignment_Advanced": {
+          "names": [
+            "Entra-CA-CA801-Users-NonManaged-Pilot1-Assigned",
+            "Entra-CA-CA801-Users-NonManaged-Pilot2-Assigned",
+            "Entra-CA-CA801-Users-NonManaged-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-CA801-Users-NonManaged"
+        },
+        "Manual_Assignment_Simple": {
+          "names": [
+            "Entra-CA-Users-NonManaged-Pilot1-Assigned",
+            "Entra-CA-Users-NonManaged-Pilot2-Assigned",
+            "Entra-CA-Users-NonManaged-Pilot3-Assigned"
+          ],
+          "description": "Pilot Users for Entra-CA-Users-NonManaged"
         }
       }
     },

@@ -1,0 +1,42 @@
+{
+  "version": "2.1.150",
+  "date": "2026-12-18",
+  "type": "feature",
+  "summary": "One Groups page: choose how each package's groups are filled, and Entra Policy Suite creates and checks them for you.",
+  "new": [
+    {
+      "title": "One Groups page, one choice per package",
+      "text": "Choose Entra dynamic or EPS-assigned for Conditional Access and for Intune. All groups of the package are created and their members checked by themselves. Switching either way runs a check first."
+    },
+    {
+      "title": "Groups up to date within minutes",
+      "text": "New users and devices are in their groups within minutes, not after the nightly run. Under EPS-assigned, the break-glass groups are filled from your break-glass list."
+    },
+    {
+      "title": "Far fewer settings",
+      "text": "Settings shows only what differs between installations. In Settings > Guards the tagging limits stay on; the limits on members leaving a group are removed. Break-glass accounts stay protected, and a used group is never emptied."
+    },
+    {
+      "title": "Progress by name",
+      "text": "Everything that runs shows its progress by name: what is done, to what, and how far it is."
+    },
+    {
+      "title": "Tagging > Users and devices",
+      "text": "See the tag values of every user and device, with search, filters and export, and read one again on request."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Half the memory",
+      "text": "The web app uses about half the memory."
+    },
+    {
+      "title": "Security releases installed at once",
+      "text": "A security release is installed at the next 15-minute check instead of in the nightly window. Work that is running goes on."
+    },
+    {
+      "title": "Microsoft Graph beta everywhere",
+      "text": "Every Microsoft Graph call uses the beta API."
+    }
+  ]
+}

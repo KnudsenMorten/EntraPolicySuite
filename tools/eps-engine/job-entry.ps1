@@ -20,7 +20,15 @@
 #Requires -Version 7.2
 $ErrorActionPreference = 'Stop'
 $sol = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-foreach ($f in 'EPS-Conditions', 'EPS-TagEngine', 'EPS-Guard', 'EPS-SqlStore', 'EPS-Graph', 'EPS-Exchange', 'EPS-TagJob', 'EPS-Scheduler', 'EPS-TamperMonitor', 'EPS-HybridWorker', 'EPS-WorkerPage', 'EPS-Mail', 'EPS-WebAuth', 'EPS-Audit', 'EPS-CaAnalyzer', 'EPS-DeployReady', 'EPS-CaManage', 'EPS-CaWrite', 'EPS-CaOptions', 'EPS-Backup', 'EPS-Onboarding', 'EPS-GroupManage', 'EPS-GroupWrite', 'EPS-OnboardManage', 'EPS-OnboardWrite', 'EPS-IdentityReport', 'EPS-SignInMethods', 'EPS-LogAnalytics', 'EPS-Settings', 'EPS-Rules', 'EPS-V1Import', 'EPS-WebApi', 'EPS-ConfigEngine', 'EPS-Uplink', 'EPS-UplinkKinds', 'EPS-Health', 'InvardiaUpdate.verify', 'EPS-Updater', 'EPS-Licence', 'EPS-SupportRead', 'EPS-Watchdog', 'EPS-SqlAdminPersons', 'EPS-Wizard', 'EPS-DirectoryEngine', 'EPS-TgtModel', 'EPS-TgtSync', 'EPS-TgtDelegation', 'EPS-TgtMembership', 'EPS-TgtSwitch', 'EPS-TgtReports', 'EPS-TgtWebBridge', 'EPS-CustomerTrust') { . (Join-Path $sol "engine\_shared\$f.ps1") }   # EPS-CustomerTrust: 2.1.111 CUSTOMER-TRUST-LAYER-1 (the support link refreshes the block from its own mount)
+if ($Job -eq 'Web') {
+    # the GUI (DESIGN §2): behind Microsoft's built-in sign-in (2.1.35, EPS_WEB_LISTEN=all) or the older sign-in front (127.0.0.1 only);
+    # every request verified by the app itself - it never returns. 2.1.148: BEFORE the engine's libraries are loaded - the web app loads
+    # its own list, and the engine's stood unused in its memory (measured: about 45 MiB in use, 100 MiB of the container)
+    if (-not $ConnectionString) { Write-Host '[eps Web] EPS_SQL_CONNECTION is not set'; exit 2 }
+    & (Join-Path $sol 'tools\eps-web\Start-EpsWeb.ps1') -ConnectionString $ConnectionString
+    exit $LASTEXITCODE
+}
+foreach ($f in 'EPS-Conditions', 'EPS-TagEngine', 'EPS-Guard', 'EPS-SqlStore', 'EPS-Graph', 'EPS-Exchange', 'EPS-TagJob', 'EPS-Scheduler', 'EPS-TamperMonitor', 'EPS-HybridWorker', 'EPS-WorkerPage', 'EPS-BreakGlassPage', 'EPS-Mail', 'EPS-WebAuth', 'EPS-Audit', 'EPS-CaAnalyzer', 'EPS-DeployReady', 'EPS-CaManage', 'EPS-CaWrite', 'EPS-CaOptions', 'EPS-Backup', 'EPS-Onboarding', 'EPS-GroupManage', 'EPS-GroupWrite', 'EPS-OnboardManage', 'EPS-OnboardWrite', 'EPS-IdentityReport', 'EPS-SignInMethods', 'EPS-LogAnalytics', 'EPS-Settings', 'EPS-Rules', 'EPS-V1Import', 'EPS-WebApi', 'EPS-ConfigEngine', 'EPS-Uplink', 'EPS-UplinkKinds', 'EPS-Health', 'InvardiaUpdate.verify', 'EPS-Updater', 'EPS-Licence', 'EPS-SupportRead', 'EPS-Watchdog', 'EPS-SqlAdminPersons', 'EPS-Wizard', 'EPS-DirectoryEngine', 'EPS-TgtModel', 'EPS-TgtSync', 'EPS-TgtDelegation', 'EPS-TgtMembership', 'EPS-TgtSwitch', 'EPS-TgtReports', 'EPS-IntuneBaseline', 'EPS-AuthRegistration', 'EPS-AuthRegWaves', 'EPS-TgtWebBridge', 'EPS-CustomerTrust') { . (Join-Path $sol "engine\_shared\$f.ps1") }   # EPS-CustomerTrust: 2.1.111 CUSTOMER-TRUST-LAYER-1 (the support link refreshes the block from its own mount)
 # EPS PRO: the Pro package's modules (pro/engine/*.ps1, their engine-only writes included); absent without the Pro package
 $proEngine = Join-Path $sol 'pro\engine'
 if (Test-Path -LiteralPath $proEngine) { foreach ($pf in @(Get-ChildItem -LiteralPath $proEngine -Filter '*.ps1' -File | Sort-Object Name)) { . $pf.FullName } }
@@ -165,6 +173,15 @@ try {
         try { $gsx = Sync-EpsEngineHash -ConnectionString $ConnectionString -Version $version; if ($gsx.Strict) { Say "guard mode: Strict until $($gsx.Until.ToString('yyyy-MM-dd HH:mm'))Z (release $($gsx.StartedBy))" } } catch { }
         # PEOPLE-SEARCH-1: the names the web app asked to look up (at most 10 per check)
         try { $dl = Invoke-EpsDirectoryLookups -ConnectionString $ConnectionString; foreach ($l in $dl.Lines) { Say $l } } catch { Say "people store lookups: $($_.Exception.Message)" }
+        # 2.1.153 AUTHREG-WAVES-1: the registration waves (a start date an operator set, the campaign changes, the running waves' people every
+        # 15 minutes, the nudge group) and the registration-based groups (15 minutes while their wave runs, else hourly) - nothing without an
+        # operator's wave or group; never throws
+        if (Get-Command Invoke-EpsArwTick -ErrorAction SilentlyContinue) { try { $aw = Invoke-EpsArwTick -ConnectionString $ConnectionString -Log { param($l, $m) Say "$l $m" }; foreach ($l in @($aw.Lines)) { Say $l } } catch { Say "registration waves: $($_.Exception.Message)" } }
+        # 2.1.156 AUTHREG-TAP-1: the sweep of the sealed Temporary Access Passes - every one older than 30 minutes goes at every check (at least every
+        # 15 minutes, so none lives an hour); never throws, never says a pass
+        if (Get-Command Remove-EpsTapSealedExpired -ErrorAction SilentlyContinue) { $tg = Remove-EpsTapSealedExpired -ConnectionString $ConnectionString; if ($tg) { Say "sealed passes: $(if ($tg -lt 0) { 'the sweep FAILED (tried again at the next check)' } else { "$tg unread sealed pass(es) removed" })" } }
+        # 2.1.157: a pass run whose request died is closed with the people to look at; a prepared change nobody used for 7 days ends; never throws
+        if (Get-Command Close-EpsTapDeadChanges -ErrorAction SilentlyContinue) { foreach ($l in @(Close-EpsTapDeadChanges -ConnectionString $ConnectionString)) { Say "sign-in passes: $l" } }
         exit $(if ($t.Status -eq 'Failed') { 1 } else { 0 })
     }
     if ($Job -eq 'DbInit') {
@@ -217,12 +234,6 @@ try {
         . (Join-Path $sol 'engine\_shared\EPS-SupportRead.ps1')
         $sr = Invoke-EpsSupportReadJob -ConnectionString $ConnectionString -Say { param($m) Say $m }
         exit $(if ($sr.Outcome -eq 'error') { 1 } else { 0 })
-    }
-    if ($Job -eq 'Web') {
-        # the GUI (DESIGN §2): behind Microsoft's built-in sign-in (2.1.35, EPS_WEB_LISTEN=all) or the older sign-in
-        # front (127.0.0.1 only); every request verified by the app itself - it never returns
-        & (Join-Path $sol 'tools\eps-web\Start-EpsWeb.ps1') -ConnectionString $ConnectionString
-        exit $LASTEXITCODE
     }
     if ($env:EPS_STORAGE_ACCOUNT -and $env:EPS_ACA_JOB) {
         # 2.0.9 (SEC-AUDIT-1 S4): an event-triggered work job - started by a message on its own queue, never by the tick
@@ -381,9 +392,12 @@ WHERE q.Job = 'Update' AND q.Status = 'Dispatched'
         $u = $null; $ok = $false
         # 2.1.104 UPDATE-1 1.6(g): updates switched off (Update.Enabled, anything but 'true') = the job runs and REPORTS what it
         # would do, sends nothing, changes nothing (Invoke-EpsUpdateReportOnly) - never on the forced path
-        $reportOnly = -not $force -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Update.Enabled' -Default 'true')".Trim() -ne 'true'
+        # 2.1.158 SECURITY-LANE-1: the one thing that passes the switch is a release signed with the security lane (Invoke-EpsUpdateOffRun)
+        # (an urgent run never ends on this read: not readable here = its own path reads the switch again, and a switch it cannot read never counts as on)
+        $updOff = try { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Update.Enabled' -Default 'true')".Trim() -ne 'true' } catch { if (-not $force) { throw }; $false }
+        $reportOnly = -not $force -and $updOff
         [void](Set-EpsJobStep -ConnectionString $ConnectionString -RunId $runId -Job $Job -Step 2)   # 2.1.136 JOB-PROGRESS point 1: the work (best-effort)
-        try { $u = if ($reportOnly) { Invoke-EpsUpdateReportOnly -ConnectionString $ConnectionString -Version $version -Log $log } else { Invoke-EpsUpdateCheck -ConnectionString $ConnectionString -Version $version -Log $log -RunId $runId -Force $force -Converge:$convergeMode }; $ok = (Get-EpsUpdateRunStatus -Result $u -ForceMode ([bool]$force)) -eq 'Succeeded' }   # review round 5 U2: one rule (only a Force-mode try that CLAIMED and did not update fails)
+        try { $u = if ($reportOnly) { Invoke-EpsUpdateOffRun -ConnectionString $ConnectionString -Version $version -Log $log -RunId $runId -Asked "$env:EPS_UPDATE_NOW" -Converge:$convergeMode } else { Invoke-EpsUpdateCheck -ConnectionString $ConnectionString -Version $version -Log $log -RunId $runId -Force $force -Converge:$convergeMode -UpdatesOff:$updOff }; $ok = (Get-EpsUpdateRunStatus -Result $u -ForceMode ([bool]$force)) -eq 'Succeeded' }   # review round 5 U2: one rule (only a Force-mode try that CLAIMED and did not update fails)
         catch { & $log 'Error' "$($_.Exception.Message)" }
         [void](Set-EpsJobStep -ConnectionString $ConnectionString -RunId $runId -Job $Job -Step 3)   # 2.1.136 JOB-PROGRESS point 1: finishing
         $sum = if ($u) { "$($u.Summary)" } else { 'the check failed - see its log' }
@@ -549,7 +563,7 @@ WHERE q.Job = 'TamperMonitor' AND q.Status = 'Dispatched'
         # 2.1.146: never while v1 writes the tags (Tagging > Set up) - what v1 writes is not a foreign change to take back
         if ($open -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'TamperMonitor.AutoRestore' -Default 'true')" -eq 'true' -and -not (Get-EpsOldTagHold -ConnectionString $ConnectionString)) {
             foreach ($e in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $m.RunId } -Query "SELECT EventId FROM eps.TamperEvent WHERE RunId = @r AND Status = 'Open'")) {
-                $x = Restore-EpsTamperEvent -ConnectionString $ConnectionString -EventId $e.EventId -By 'auto-restore (TamperMonitor.AutoRestore)'
+                $x = Restore-EpsTamperEvent -ConnectionString $ConnectionString -EventId $e.EventId -By 'automatic restore (Entra Policy Suite)'
                 Say "  auto-restore of event $($e.EventId): $(if ($x.Queued) { "queued for the hybrid worker - it writes '$($x.Value)' to AD; the event closes when the value is read back" } elseif ($x.Pending) { "not queued again: $($x.Error)" } elseif ($x.Restored) { "restored '$($x.Value)'" } else { "FAILED: $($x.Error)" })"
             }
         }
@@ -613,7 +627,7 @@ WHERE q.Job = 'Backup' AND q.Status = 'Dispatched'
     }
     if ($Job -eq 'CaOptions') {
         # CA-EDIT-PICKERS (owner 2026-11-05: "talk with graph to understand the optins per field" / "consider a discovery
-        # process monthly to get available options per field via graph"): Graph v1.0's $metadata + the tenant's lists ->
+        # process monthly to get available options per field via graph"): Graph beta's $metadata + the tenant's lists ->
         # the policy Edit form's options (EPS-CaOptions.ps1). READS the tenant only. A Run now request is taken first.
         $runId = [guid]::NewGuid()
         $req = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $runId } -Query @'
@@ -713,7 +727,17 @@ WHERE q.Job = 'TargetingMembership' AND q.Status = 'Dispatched'
         Reset-EpsRunItems   # 2.1.116 RUN-ITEMS-1
         try {
             [void](Set-EpsJobStep -ConnectionString $ConnectionString -RunId $runId -Job $Job -Step 2)   # 2.1.136 JOB-PROGRESS point 1: the work
-            if (Get-Command Invoke-EpsTgtMembership -ErrorAction SilentlyContinue) { $res = Invoke-EpsTgtMembership -ConnectionString $ConnectionString -RunId $runId -Request $req -Log $log; $ok = -not ($res -and $res.Failed); if (-not $ok) { $failText = "$($res.FailedReason)" } }   # 2.1.147: who and why, never only "see its log"
+            $twins = $null   # 2.1.151 PENDING-QUEUE-1: the twins' result (groups held by the guard set end the request Held)
+            # 2.1.150 THE SCOPED FILL: one lease for every membership run - this full run waits (at most 10 min) for a scoped fill that is
+            # working, and before it ends it takes the objects queued meanwhile (Invoke-EpsTgtScopedFill after the lease is given back)
+            $leased = $true
+            if (Get-Command Wait-EpsTgtFillLease -ErrorAction SilentlyContinue) { $leased = try { Wait-EpsTgtFillLease -ConnectionString $ConnectionString -Holder "$runId" -Seconds 600 } catch { & $log 'Warning' "the membership lease could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - this run goes on"; $true } }
+            if (-not $leased) { & $log 'Warning' 'a scoped fill is still working after 10 minutes - this run waits for the next slot (nothing planned, nothing written)'; $ok = $true }
+            elseif (Get-Command Invoke-EpsTgtMembership -ErrorAction SilentlyContinue) {
+                try { $res = Invoke-EpsTgtMembership -ConnectionString $ConnectionString -RunId $runId -Request $req -Log $log; $ok = -not ($res -and $res.Failed); if (-not $ok) { $failText = "$($res.FailedReason)" } }   # 2.1.147: who and why, never only "see its log"
+                finally { if (Get-Command Exit-EpsTgtFillLease -ErrorAction SilentlyContinue) { try { Exit-EpsTgtFillLease -ConnectionString $ConnectionString -Holder "$runId" } catch { } } }
+                if (Get-Command Invoke-EpsTgtScopedFill -ErrorAction SilentlyContinue) { $fx = Invoke-EpsTgtScopedFill -ConnectionString $ConnectionString -Trigger 'queued' -Log $log; if ($fx.Runs.Count) { & $log 'Info' "the objects queued during this run: $($fx.Objects) in $($fx.Runs.Count) scoped run(s), $($fx.Applied) change(s) written" } }
+            }
             else { & $log 'Warning' 'the membership engine is not part of this build - nothing was evaluated or written'; $ok = $true }
             # 2.1.110 TGT-TWINS-ALL-1 (owner 2026-12-09: "just create them + cverify"): while EPS fills groups is on, the missing
             # Assigned twins are created and every pair verified - a twin that cannot be made is said, never fails the run
@@ -722,7 +746,7 @@ WHERE q.Job = 'TargetingMembership' AND q.Status = 'Dispatched'
             # review round 1 (LOW 15): only after a membership run that succeeded and was NOT held (a held or failed run = no twins now)
             # 2.1.114 GUARD-HEALS-1 SUPERSEDES "not held": a held removal in one group no longer stops the twins - only a run with NO
             # write at all (the kill switch, a tenant stop: $res.Hold) or a failed run waits (new twins are used by nothing)
-            if ($ok -and -not ($res -and $res.Hold) -and (Get-Command Invoke-EpsTgtAutoTwins -ErrorAction SilentlyContinue)) { try { [void](Invoke-EpsTgtAutoTwins -ConnectionString $ConnectionString -Force:([bool]$req) -Create:([bool]$order.Create) -RequestedBy "$($req.RequestedBy)" -Log $log) } catch { & $log 'Warning' "twins: not run - $((("$($_.Exception.Message)") -split "`n")[0])" } }
+            if ($ok -and -not ($res -and $res.Hold) -and (Get-Command Invoke-EpsTgtAutoTwins -ErrorAction SilentlyContinue)) { try { $twins = Invoke-EpsTgtAutoTwins -ConnectionString $ConnectionString -Force:([bool]$req) -Create:([bool]$order.Create) -RequestedBy "$($req.RequestedBy)" -Log $log } catch { & $log 'Warning' "twins: not run - $((("$($_.Exception.Message)") -split "`n")[0])" } }
         } catch { $failText = "$($_.Exception.Message)"; & $log 'Error' $failText }
         finally {
             [void](Set-EpsJobStep -ConnectionString $ConnectionString -RunId $runId -Job $Job -Step 3)   # 2.1.136 JOB-PROGRESS point 1: finishing (the run record and the request)
@@ -733,13 +757,18 @@ WHERE q.Job = 'TargetingMembership' AND q.Status = 'Dispatched'
             # 2.1.142 PERF-REGRESS-1 point 1: the version this run ran on, in its SummaryJson ($.Version) - the heartbeat sends the run
             # as a step of LastRun on that version (EPS-Uplink LastRunStepRows); best-effort, never fails the run
             try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; v = "$version" } -Query 'UPDATE eps.Run SET SummaryJson = JSON_MODIFY(COALESCE(CASE WHEN ISJSON(SummaryJson) = 1 THEN SummaryJson END, N''{}''), ''$.Version'', @v) WHERE RunId = @id' | Out-Null } catch { Say "the run's version could not be stored: $((("$($_.Exception.Message)") -split "`n")[0])" }
+            # 2.1.148 LIMITS-OFF-1: a large removal that was written, for the run page and the daily Data quality mail ($.GuardWarning, as tagging)
+            if ($res -and $res.RemovalWarning) { try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; w = "$($res.RemovalWarning)" } -Query 'UPDATE eps.Run SET SummaryJson = JSON_MODIFY(COALESCE(CASE WHEN ISJSON(SummaryJson) = 1 THEN SummaryJson END, N''{}''), ''$.GuardWarning'', @w) WHERE RunId = @id' | Out-Null } catch { Say "the removal message could not be stored: $((("$($_.Exception.Message)") -split "`n")[0])" } }
             # 2.1.116 RUN-ITEMS-1: the items this run handled (the membership changes written, the twins made) on the run - never fails it
             if ($res -and [int]$res.Applied -gt 0) { Add-EpsRunItem -Kind 'memberChange' -Count ([int]$res.Applied) }
             $itj = Get-EpsRunItemsJson
             if ($itj) { try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; it = $itj } -Query "UPDATE eps.Run SET $(Get-EpsRunItemsSetSql) WHERE RunId = @id" | Out-Null } catch { Say "the run's items could not be stored: $((("$($_.Exception.Message)") -split "`n")[0])" } }
             # 2.1.111 GUARD-STRICT-WARN-1 / GUARD-STRICT v2: the strict-mode anomaly (half of a limit reached; the run went on) - on the run record
             if ($res -and $res.StrictNote) { try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; n = "$($res.StrictNote)".Substring(0, [math]::Min(1000, "$($res.StrictNote)".Length)) } -Query 'UPDATE eps.Run SET StrictNote = @n WHERE RunId = @id' | Out-Null } catch { Say "the strict-mode note could not be stored: $((("$($_.Exception.Message)") -split "`n")[0])" } }
-            if ($req) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $req.RequestId; s = $(if ($ok) { 'Done' } else { 'Failed' }); t = $(if ($ok -and $res) { "$($res.Planned) change(s) planned, $($res.Applied) applied" } elseif ($ok) { 'nothing to do' } else { Get-EpsFailedRunReason -Message $failText -Fallback 'the membership run failed - see its log' }) } -Query 'UPDATE eps.JobRequest SET Status = @s, StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id' | Out-Null }
+            # 2.1.151 PENDING-QUEUE-1 (owner 2026-12-18: "and then it redo the queue"): a request with held parts ends Held, never Done - the
+            # release on Guards carries it on by itself (Start-EpsTgtHeldAgain); Pending changes lists it until then
+            $reqHeld = if ($req -and (Get-Command Get-EpsTgtRequestHeldText -ErrorAction SilentlyContinue)) { Get-EpsTgtRequestHeldText -Result $res -Twins $twins } else { '' }
+            if ($req) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $req.RequestId; s = $(if (-not $ok) { 'Failed' } elseif ($reqHeld) { 'Held' } else { 'Done' }); t = $(if ($ok -and $reqHeld) { "$reqHeld" } elseif ($ok -and $res) { "$($res.Planned) change(s) planned, $($res.Applied) applied" } elseif ($ok) { 'nothing to do' } else { Get-EpsFailedRunReason -Message $failText -Fallback 'the membership run failed - see its log' }) } -Query 'UPDATE eps.JobRequest SET Status = @s, StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id' | Out-Null }
         }
         exit $(if ($ok) { 0 } else { 1 })
     }
@@ -969,17 +998,17 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
         # Approve, checked in EPS-Backup with the verified actor.)
         $mode = $req.Mode; $approved = $null
         $scope = if ($req.Scope) { $req.Scope | ConvertFrom-Json -AsHashtable }
-        # 2.1.104 GUARD-1.6: a SuperAdmin's release of ONE held run - honoured only with Guard.Release.Enabled (ON by default since 2.1.110, decision 6dc8f69b; was OFF: new own security
-        # code, the owner's word first), for this one run on everyone, and only when the new plan IS the released one (plan hash)
+        # 2.1.104 GUARD-1.6: a SuperAdmin's release of ONE held run - honoured for this one run, on the same people as the held
+        # one, and only when the new plan IS the released one (plan hash)
         if ($scope -and $scope.ContainsKey('GuardRelease')) {
-            $relWhy = Test-EpsGuardReleaseRequest -Scope $scope -Mode "$mode" -Role "$($gate.Role)" -Enabled ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Guard.Release.Enabled' -Default 'true')" -eq 'true')
+            $relWhy = Test-EpsGuardReleaseRequest -Scope $scope -Mode "$mode" -Role "$($gate.Role)"
             if ($relWhy) {
                 Say "request $($req.RequestId): guard release refused - $relWhy"
                 Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $req.RequestId; t = "guard release refused: $relWhy" } -Query "UPDATE eps.JobRequest SET Status = 'Refused', StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id" | Out-Null
                 exit 0
             }
-            $relHash = "$($scope.GuardRelease.PlanHash)"; $relBy = "$($req.RequestedBy)"; $scope = $null
-            Say "request $($req.RequestId): guard release by $relBy for ONE run on everyone with the plan $($relHash.Substring(0, 12))..."
+            $relHash = "$($scope.GuardRelease.PlanHash)"; $relBy = "$($req.RequestedBy)"; [void]$scope.Remove('GuardRelease'); if (-not $scope.Count) { $scope = $null }
+            Say "request $($req.RequestId): guard release by $relBy for ONE run on $(if ($scope) { 'the same people' } else { 'everyone' }) with the plan $($relHash.Substring(0, 12))..."
         }
         Say "request $($req.RequestId) by $($req.RequestedBy): $mode$(if ($scope) { ', scoped' })$(if ($approved) { ", approved by $approved" })"
     } else {
@@ -1046,6 +1075,13 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
         Say "directory trigger ($mode): $($x.Action)$(if ($x.Changed) { " - $($x.Changed) changed object(s)" })$(if ($x.Run) { ", run $($x.Run.RunId) $($x.Run.Status): $($x.Run.Summary.Changes) change(s), applied $($x.Run.Applied)" })"
         # 2.1.138 GUARD-1.2: a directory-change run that a guard held is recorded, audited and mailed like every other held run
         foreach ($l in @(Invoke-EpsLastGuardTrip -ConnectionString $ConnectionString -RunId "$($x.Run.RunId)" -Version $version)) { Say $l }
+        # 2.1.150 THE SCOPED FILL (owner 2026-12-17: "goal was the speed" / "same with intune, if we have to deploy 100 devices"): the new and
+        # changed users / devices this check saw (and the ones it tagged) go to their EPS-assigned groups NOW, in this process - not at the
+        # hourly run. Also when nothing changed: a queue another run left is taken (one COUNT when there is none). Never fails the check
+        if (Get-Command Invoke-EpsTgtFillAfterTagging -ErrorAction SilentlyContinue) {
+            $fx = Invoke-EpsTgtFillAfterTagging -ConnectionString $ConnectionString -ObjectType $objectType -Ids @($x.Ids) -Run $x.Run -Trigger 'directory' -Log { param($l, $m) Say "$l $m" }
+            if ($fx.Queued -or $fx.Runs.Count) { Say "groups (scoped fill): $($fx.Queued) queued, $($fx.Objects) object(s) in $($fx.Runs.Count) run(s), $($fx.Applied) member change(s) written in $($fx.Seconds) s$(if ($fx.Reason) { " - $($fx.Reason)" })" }
+        }
         exit 0
     }
 
@@ -1066,6 +1102,12 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
         }
         # 2.1.104 GUARD-1.2: the trip is recorded (Guards view, release, uplink), audited and mailed - failure-safe (2.1.138: one place, Invoke-EpsLastGuardTrip)
         foreach ($l in @(Invoke-EpsLastGuardTrip -ConnectionString $ConnectionString -RunId "$($r.RunId)" -Version $version)) { Say $l }
+        # 2.1.150 THE SCOPED FILL (owner 2026-12-17: "goal was the speed"): the run's tag writes go to the EPS-assigned groups at once - only
+        # the objects whose tags were written (a Preview writes none). Never fails the tagging run
+        if ($r -and [int]$r.Applied -gt 0 -and (Get-Command Invoke-EpsTgtFillAfterTagging -ErrorAction SilentlyContinue)) {
+            $fx = Invoke-EpsTgtFillAfterTagging -ConnectionString $ConnectionString -ObjectType $objectType -Run $r -Trigger 'tagging' -Log { param($l, $m) Say "$l $m" }
+            Say "groups (scoped fill): $($fx.Objects) object(s), $($fx.Applied) member change(s) written in $($fx.Seconds) s$(if ($fx.Reason) { " - $($fx.Reason)" })"
+        }
         $ok = $true
     } finally {
         [void](Invoke-EpsStatsRefresh -ConnectionString $ConnectionString -Log { param($m) Say $m })   # framework §12.27 SQL-STATS, warn-only
@@ -1086,6 +1128,19 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
             foreach ($n in @((Invoke-EpsBreakGlassAliveCheck -ConnectionString $ConnectionString -Version $version).Notes)) { Say $n }
         }
     } catch { Say "break-glass accounts: the check did not complete ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again at the next run" }
+    # 2.1.152 BREAKGLASS-PAGE-1: the break-glass page's sign-in methods, role and last sign-in (at most hourly, Graph beta GET only) and the weekly proof
+    try {
+        if ($Job -and $ConnectionString -and (Test-EpsBreakGlassAliveCarrier -Job $Job) -and (Get-Command Invoke-EpsBreakGlassMethodsCheck -ErrorAction SilentlyContinue) -and (Request-EpsBreakGlassMethodsTurn -ConnectionString $ConnectionString)) {
+            foreach ($n in @((Invoke-EpsBreakGlassMethodsCheck -ConnectionString $ConnectionString).Notes)) { Say $n }
+        }
+    } catch { Say "break-glass methods: the read did not complete ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again at the next run" }
+    # 2.1.158: is a right that was given for ONE change still there? Right after such a change and its grant, else at most hourly (Graph beta GET
+    # only, EPS-TgtSwitch.ps1 Request-EpsTgtPerChangeTurn), before Home's numbers are stored. Never fails the job
+    try {
+        if ($Job -and $ConnectionString -and (Test-EpsBreakGlassAliveCarrier -Job $Job) -and (Request-EpsTgtPerChangeTurn -ConnectionString $ConnectionString)) {
+            Say (Invoke-EpsTgtPerChangeCheck -ConnectionString $ConnectionString).Text
+        }
+    } catch { Say "the rights given for one change: the check did not complete ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again at a later run" }
     # HOME-CACHE-1 (2.1.110, owner 2026-12-09 "yes build the cache"): Home's numbers are computed HERE, by the engine, after each
     # run that can change them, and stored in eps.HomeCache - the web app only reads them (Home opens in under a second). Every
     # work job's end and the wake-up after a person's request store them now; the 5-minute check only when they are missing,

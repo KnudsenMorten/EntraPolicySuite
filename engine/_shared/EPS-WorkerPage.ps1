@@ -355,7 +355,7 @@ function Test-EpsWorkerRemovable {
     $seen = & $get 'LastSeenUtc'
     if (-not ($seen -is [datetime])) { return @{ Ok = $true; Reason = 'it has never reported'; MinutesSinceSeen = $null } }
     $min = [int][math]::Floor(($NowUtc - $seen).TotalMinutes)
-    if ($seen -ge $NowUtc.AddMinutes(-$StaleMinutes)) { return @{ Ok = $false; Reason = "worker '$(& $get 'WorkerName')' reported $min min ago - only a worker that has not reported for more than $StaleMinutes min (HybridWorker.StaleMinutes) can be removed"; MinutesSinceSeen = $min } }
+    if ($seen -ge $NowUtc.AddMinutes(-$StaleMinutes)) { return @{ Ok = $false; Reason = "worker '$(& $get 'WorkerName')' reported $min min ago - only a worker that has not reported for more than $StaleMinutes min can be removed"; MinutesSinceSeen = $min } }
     @{ Ok = $true; Reason = "no report for $min min (late after $StaleMinutes)"; MinutesSinceSeen = $min }
 }
 
@@ -503,7 +503,11 @@ function Get-EpsOnboardFixCommands {
         rights = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = $grantWho
             command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg" }
         graph = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = $grantWho
-            command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg -GraphPermission <permission>" }
+            command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg -GraphPermission <permission>"
+            # 2.1.158: the grant window's command - the same, but it prints the downloaded script's version before it runs it
+            grantCommand = "Invoke-WebRequest $base/Grant-EpsEnginePermissions.ps1 -OutFile .\Grant-EpsEnginePermissions.ps1; 'Script version:'; (Select-String -Path .\Grant-EpsEnginePermissions.ps1 -Pattern 'EpsStandaloneVersion =' -List).Line; .\Grant-EpsEnginePermissions.ps1 -TenantId $t -SubscriptionId $s$rg -GraphPermission <permission>" }
+        apps = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = 'a Global Administrator (or Cloud Application Administrator)'
+            command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg -TemplateApps" }
         exchange = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = $grantWho
             command = & $line 'Grant-EpsEnginePermissions' "-TenantId $t -SubscriptionId $s$rg -Exchange" }
         aus = [ordered]@{ script = 'Grant-EpsEnginePermissions'; who = $grantWho

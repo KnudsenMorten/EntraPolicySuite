@@ -29,7 +29,12 @@ $script:EpsTgtWebReportIds = [ordered]@{
 $script:EpsTgtWebIntuneTypes = @{
     configurationPolicy = 'configurationPolicies'; deviceConfiguration = 'deviceConfigurations'; deviceCompliancePolicy = 'deviceCompliancePolicies'
     intent = 'intents'; deviceManagementScript = 'deviceManagementScripts'; deviceHealthScript = 'deviceHealthScripts'
-    enrollmentConfiguration = 'deviceEnrollmentConfigurations'; mobileApp = 'mobileApps' }
+    enrollmentConfiguration = 'deviceEnrollmentConfigurations'; mobileApp = 'mobileApps'
+    # 2.1.151 INTUNE-ALL-KINDS-1: the other kinds a group is linked to (policy sets stay read only: changed in Intune)
+    iosManagedAppProtection = 'iosManagedAppProtections'; androidManagedAppProtection = 'androidManagedAppProtections'; windowsManagedAppProtection = 'windowsManagedAppProtections'
+    mobileAppConfiguration = 'mobileAppConfigurations'; targetedManagedAppConfiguration = 'targetedManagedAppConfigurations'
+    windowsFeatureUpdateProfile = 'windowsFeatureUpdateProfiles'; windowsQualityUpdateProfile = 'windowsQualityUpdateProfiles'; windowsDriverUpdateProfile = 'windowsDriverUpdateProfiles'
+    deviceShellScript = 'deviceShellScripts'; deviceCustomAttributeShellScript = 'deviceCustomAttributeShellScripts'; autopilotProfile = 'windowsAutopilotDeploymentProfiles' }
 
 # review M item 5: the web app never calls Graph, so its preview reads the last sync - the engine checks live before it acts
 $script:EpsTgtWebLiveNote = 'this preview reads the last sync; before anything changes the engine reads both groups'' members live from the tenant (nested groups included) and refuses the change unless the switch rules still hold - an exclude slot needs zero missing'
@@ -112,9 +117,6 @@ function Invoke-EpsTgtWebRunRequest {
     # -ProofOf (2.1.138 BATCH-PROOF-1): the Config request this engine run is applying - the proof is judged at its time
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$RequestId, [string]$ProofOf = '')
     if (-not (Test-EpsTgtWebGuid $RequestId)) { return @{ Result = 'pending'; Reason = 'the request is queued; the engine applies it' } }
-    # review M item 1: switched off = not even claimed (the request stays queued, the switch row prepared)
-    $off = Get-EpsTgtFeatureOff -ConnectionString $ConnectionString -Key 'TargetingSwitch.Enabled'
-    if ($off) { return @{ Result = 'refused'; Reason = $off } }
     $q = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ id = [guid]$RequestId } -Query @'
 UPDATE eps.JobRequest SET Status = 'Running', UpdatedAtUtc = SYSUTCDATETIME(), SignedToken = NULL
 OUTPUT INSERTED.RequestId, INSERTED.Job, INSERTED.Mode, INSERTED.Scope, INSERTED.RequestedBy, DELETED.SignedToken, INSERTED.SignedVerifiedAtUtc, INSERTED.CorrelationId
@@ -201,18 +203,108 @@ WHERE m.MemberId = TRY_CONVERT(UNIQUEIDENTIFIER, @i) ORDER BY g.DisplayName
     @{ Object = $obj; Steps = $steps; Intune = @($intune) }
 }
 
+# 2.1.147 HELD-CONTEXT-1: a held change in words - who, what changed, which groups wait, what letting it through does
+$script:EpsTgtAttrWords = @{ accountEnabled = 'account'; userType = 'user type'; department = 'department'; companyName = 'company'; employeeType = 'employee type'; operatingSystem = 'operating system'; trustType = 'join type'
+    enrollmentProfileName = 'enrollment profile'; managementType = 'management type'; profileType = 'profile type'; mdmAppId = 'device management app' }
+function Get-EpsTgtChangeWords {
+    # PURE. One stored change (@{ a; o; n }) in words; -Tags: attribute (lower case) -> the tag type's name
+    param([Parameter(Mandatory)]$Change, [hashtable]$Tags = @{})
+    $k = "$($Change.a)"; $o = "$($Change.o)"; $n = "$($Change.n)"
+    if ($k -eq '@removed') { return 'deleted in Entra' }
+    if ($k -eq 'accountEnabled') { return $(if ($n -match '^(?i)false$') { 'account disabled' } else { 'account enabled' }) }
+    $w = if ($Tags[$k.ToLowerInvariant()]) { $Tags[$k.ToLowerInvariant()] } elseif ($script:EpsTgtAttrWords[$k]) { $script:EpsTgtAttrWords[$k] } else { $k }
+    $by = if ("$($Change.b)") { " by $($Change.b)" } else { '' }
+    if ($o -and $n) { "$w changed from ""$o"" to ""$n""$by" } elseif ($n) { "$w set to ""$n""$by" } else { "$w ""$o"" removed$by" }
+}
+function Get-EpsTgtStopSentence {
+    # PURE. "BGA 0 was deleted in Entra" - up to 10 people by name, then "and n more". A break-glass account first, named as one
+    param([object[]]$Who = @(), [int]$Total = 0)
+    if (-not $Who.Count) { return '' }
+    $s = @(foreach ($p in @($Who | Select-Object -First 10)) {
+        $nm = "$(if ($p.breakGlass) { 'Break-glass account ' })$($p.name)"; $c = @($p.changes | ForEach-Object { "$($_.text)" } | Select-Object -Unique)
+        if (-not $c.Count) { "$nm no longer fits the rules of its groups" } elseif ($c -contains 'deleted in Entra') { "$nm was deleted in Entra" } else { "$($nm): $($c -join ', ')" } })
+    $more = [math]::Max($Total, $Who.Count) - [math]::Min(10, $Who.Count)
+    "$($s -join '; ')$(if ($more -gt 0) { " and $more more" })"
+}
+function Get-EpsTgtStopPeople {
+    # PURE. The people of the waiting groups as a plan's people rows
+    param([object[]]$Rows = @())
+    @(foreach ($x in $Rows) { foreach ($g in @($x.waits)) { foreach ($p in @($g.people)) { [ordered]@{ name = "$(if ($p.breakGlass) { 'Break-glass account ' })$($p.name)"; type = "$($p.type)"; change = "$($p.change)"; what = "$($g.group)" } } } })
+}
+function Add-EpsTgtStopContextRows {
+    <# SQL READ (ONE read). The rows of Get-EpsTgtStopRows + people (who / whoTotal), happened, waits (the groups with the people who would
+       leave or join each), waitsState (known | next = the next membership run works it out), waitsText, whyShort, releaseText. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Rows = @(), [hashtable]$Details = @{})
+    if (-not $Rows.Count) { return }
+    $ids = @(foreach ($d in $Details.Values) { if ($d) { @($d.who) | Where-Object { $_ } | ForEach-Object { "$($_.i)" } } })
+    $all = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject @($ids | Select-Object -Unique) -Compress) } -Query @'
+WITH pl AS (
+  SELECT p.GroupObjectId, p.RunId, p.AtUtc, CASE WHEN ISJSON(p.PlanJson) = 1 THEN p.PlanJson ELSE N'{}' END AS J FROM eps.TgtMembershipPlan p),
+mem AS (
+  SELECT pl.GroupObjectId, N'leave' AS K, TRY_CONVERT(UNIQUEIDENTIFIER, h.value) AS Oid FROM pl CROSS APPLY OPENJSON(pl.J, '$.heldRemoveIds') h WHERE TRY_CONVERT(INT, h.[key]) < 200
+  UNION ALL SELECT pl.GroupObjectId, N'leave', TRY_CONVERT(UNIQUEIDENTIFIER, h.value) FROM pl CROSS APPLY OPENJSON(pl.J, '$.removeIds') h WHERE JSON_VALUE(pl.J, '$.status') = N'stopped' AND TRY_CONVERT(INT, h.[key]) < 200
+  UNION ALL SELECT pl.GroupObjectId, N'join', TRY_CONVERT(UNIQUEIDENTIFIER, h.value) FROM pl CROSS APPLY OPENJSON(pl.J, '$.addIds') h WHERE JSON_VALUE(pl.J, '$.status') = N'stopped' AND TRY_CONVERT(INT, h.[key]) < 200)
+SELECT N'group' AS CtxKind, CONVERT(NVARCHAR(36), pl.GroupObjectId) AS Gid, CONVERT(NVARCHAR(36), NULL) AS Oid, COALESCE(g.DisplayName, CONVERT(NVARCHAR(36), pl.GroupObjectId)) AS Name, g.PackageId AS Extra, CONVERT(NVARCHAR(36), pl.RunId) AS RunId, pl.AtUtc,
+       COALESCE(TRY_CONVERT(INT, JSON_VALUE(pl.J, '$.heldRemoves')), 0) + CASE WHEN JSON_VALUE(pl.J, '$.status') = N'stopped' THEN COALESCE(TRY_CONVERT(INT, JSON_VALUE(pl.J, '$.removes')), 0) ELSE 0 END AS N1,
+       CASE WHEN JSON_VALUE(pl.J, '$.status') = N'stopped' THEN COALESCE(TRY_CONVERT(INT, JSON_VALUE(pl.J, '$.adds')), 0) ELSE 0 END AS N2
+FROM pl LEFT JOIN eps.TgtGroupSnap g ON g.ObjectId = pl.GroupObjectId
+UNION ALL
+SELECT mem.K, CONVERT(NVARCHAR(36), mem.GroupObjectId), CONVERT(NVARCHAR(36), mem.Oid), NULL, NULL, NULL, NULL, 0, 0 FROM mem WHERE mem.Oid IS NOT NULL
+UNION ALL
+SELECT N'person', NULL, CONVERT(NVARCHAR(36), o.ObjectId), COALESCE(NULLIF(o.DisplayName, N''), CASE WHEN ISJSON(o.AttrJson) = 1 THEN JSON_VALUE(o.AttrJson, '$.userPrincipalName') END), o.ObjectType, NULL, NULL,
+       CASE WHEN EXISTS (SELECT 1 FROM eps.BreakGlassAccount b WHERE b.ObjectId = o.ObjectId OR (ISJSON(o.AttrJson) = 1 AND b.UserPrincipalName = JSON_VALUE(o.AttrJson, '$.userPrincipalName'))) THEN 1 ELSE 0 END, 0
+FROM eps.TgtObject o WHERE o.ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j) UNION SELECT Oid FROM mem)
+UNION ALL
+SELECT N'tag', NULL, NULL, t.Name, t.Attribute, NULL, NULL, 0, 0 FROM eps.TagType t WHERE t.Enabled = 1;
+'@ | Where-Object { $_ -and $_.CtxKind })
+    $ppl = @{}; $tags = @{}; $mem = @{}
+    foreach ($r in $all) {
+        switch ("$($r.CtxKind)") {
+            'person' { $ppl["$($r.Oid)".ToLowerInvariant()] = @{ name = "$($r.Name)"; type = "$($r.Extra)"; breakGlass = [int]$r.N1 -eq 1 } }
+            'tag' { if (-not $tags["$($r.Extra)".ToLowerInvariant()]) { $tags["$($r.Extra)".ToLowerInvariant()] = "$($r.Name)" } }
+            { $_ -in 'leave', 'join' } { $g = "$($r.Gid)".ToLowerInvariant(); if (-not $mem[$g]) { $mem[$g] = [System.Collections.Generic.List[object]]::new() }; $mem[$g].Add(@{ i = "$($r.Oid)".ToLowerInvariant(); k = "$($r.CtxKind)" }) }
+        }
+    }
+    $person = { param($i, $ty) $p = $ppl[$i]; @{ name = $(if ($p -and $p.name) { $p.name } else { $i }); type = $(if ($p -and $p.type) { $p.type } else { "$ty" }); breakGlass = [bool]($p -and $p.breakGlass) } }
+    $first = { param($l) @(@($l | Where-Object { $_.breakGlass }) + @($l | Where-Object { -not $_.breakGlass })) }
+    foreach ($x in $Rows) {
+        $d = $Details["$($x.id)"]; $has = $d -and $null -ne $d.PSObject.Properties['who']
+        $who = & $first @(foreach ($q in @(if ($has) { $d.who }) | Where-Object { $_ }) { $p = & $person "$($q.i)" "$($q.t)"
+            [ordered]@{ name = $p.name; type = $p.type; breakGlass = $p.breakGlass; changes = @($q.c | Where-Object { $_ } | ForEach-Object { [ordered]@{ text = (Get-EpsTgtChangeWords -Change $_ -Tags $tags); atUtc = $(if ($_.at -is [datetime]) { $_.at.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") } else { "$($_.at)" }) } }) } })
+        $x.people = @($who); $x.peopleTotal = $(if ($has) { [math]::Max([int]$d.whoTotal, @($who).Count) } else { 0 })
+        $x.happened = $(if (@($who).Count) { Get-EpsTgtStopSentence -Who $who -Total $x.peopleTotal } elseif ($has) { 'No single change is on record for it.' } else { 'Who and what changed is added at the next membership run.' })
+        # a plan of the run that raised it, or a later one, says what waits; an older one does not know this stop
+        $at = if ($x.atUtc -is [datetime]) { $x.atUtc } else { [datetime]::MinValue }
+        $gs = @($all | Where-Object { "$($_.CtxKind)" -eq 'group' -and (("$($_.RunId)" -and "$($_.RunId)" -ieq "$($x.runId)") -or ($_.AtUtc -is [datetime] -and $_.AtUtc -ge $at)) -and ($x.scope -eq 'Tenant' -or ($x.scope -eq 'Group' -and "$($_.Gid)" -ieq "$($x.groupObjectId)") -or ($x.scope -eq 'Package' -and "$($_.Extra)" -eq "$($x.scopeKey)")) })
+        $x.waitsState = $(if ($gs.Count) { 'known' } else { 'next' })
+        $x.waits = @(foreach ($g in @($gs | Sort-Object { "$($_.Name)" })) {
+            $lv = [int]$g.N1; $jn = $(if ($x.scope -eq 'Tenant') { 0 } else { [int]$g.N2 }); if (-not ($lv + $jn)) { continue }
+            $ps = & $first @(@($mem["$($g.Gid)".ToLowerInvariant()] | Where-Object { $_ -and ($_.k -eq 'leave' -or $jn) }) | ForEach-Object { $p = & $person $_.i ''; [ordered]@{ name = $p.name; type = $p.type; breakGlass = $p.breakGlass; change = $(if ($_.k -eq 'join') { 'joins the group' } else { 'leaves the group' }) } })
+            [ordered]@{ group = "$($g.Name)"; packageId = $(if ($g.Extra -is [string]) { "$($g.Extra)" } else { '' }); leave = $lv; join = $jn; people = @($ps) } })
+        $holdAll = "$($x.kind)" -eq 'BreakGlass'
+        $x.waitsText = $(if ($x.waits.Count) { @($x.waits | ForEach-Object { $g0 = $_; $nl = @($g0.people | Select-Object -First 10 | ForEach-Object { "$(if ($_.breakGlass) { 'break-glass account ' })$($_.name)" }); $mo = $g0.leave + $g0.join - $nl.Count
+                "$($g0.group): $(@(if ($g0.leave) { "$($g0.leave) would leave" }; if ($g0.join) { "$($g0.join) would join" }) -join ', ')$(if ($nl.Count) { " ($($nl -join ', ')$(if ($mo -gt 0) { " and $mo more" }))" })" }) -join '; ' }
+            elseif ($x.waitsState -eq 'known') { 'Nothing waits right now: nobody is to be taken out of a group.' } else { 'The next membership run works out which groups wait.' })
+        $x.releaseText = $(if ($holdAll) { 'If you let it through, the next run writes these changes to the group. Nothing is written to this group meanwhile.' }
+            elseif ($x.waits.Count) { 'If you let it through, these people are taken out and the group is empty. New members are still added meanwhile.' }
+            else { 'If you let it through, the next run may leave the group empty. New members are still added meanwhile.' })
+        $short = @([regex]::Matches("$($x.why)", '(\d+ of \d+ (?:user|device)s changed in 24 h \([^)]*\)) - above ([\d.,]+ %)') | ForEach-Object { "$($_.Groups[1].Value), limit $($_.Groups[2].Value)" })
+        $x.whyShort = $(if ($short.Count) { $short -join '; ' } else { "$($x.why)" })
+    }
+}
+
 function Get-EpsTgtStopRows {
     # WRITE's Get-EpsTgtStops (@{ Frozen; FrozenPackages; Tenant; Groups; Text }) -> one row per open stop, for the page:
-    # @{ id; scope; scopeKey; packageId; groupObjectId; groupName; kind; why; atUtc; planned }
+    # @{ id; scope; scopeKey; packageId; groupObjectId; groupName; kind; why; atUtc; planned } + who, what and which groups (Add-EpsTgtStopContextRows)
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$PackageId)
     $s = Get-EpsTgtStops -ConnectionString $ConnectionString
     $raw = @(@($s.Tenant) + @($s.Groups) + @($s.Packages) | Where-Object { $_ })
-    $seen = @{}; $list = [System.Collections.Generic.List[object]]::new()
+    $seen = @{}; $list = [System.Collections.Generic.List[object]]::new(); $dets = @{}
     foreach ($r in $raw) {
         $id = "$(Get-EpsTgtWebValue $r @('StopId', 'Id'))"; if (-not $id -or $seen[$id]) { continue }; $seen[$id] = $true
         $scope = "$(Get-EpsTgtWebValue $r @('Scope'))"; $key = "$(Get-EpsTgtWebValue $r @('ScopeKey'))"
         if ($scope -match '^(?i)group:(.+)$') { $key = $Matches[1]; $scope = 'Group' } elseif ($scope -match '^(?i)tenant$') { $scope = 'Tenant'; if (-not $key) { $key = 'tenant' } }
-        $det = $null; $dj = "$(Get-EpsTgtWebValue $r @('DetailJson'))"; if ($dj) { $det = try { $dj | ConvertFrom-Json } catch { $null } }
+        $det = $null; $dj = "$(Get-EpsTgtWebValue $r @('DetailJson'))"; if ($dj) { $det = try { $dj | ConvertFrom-Json } catch { $null } }; $dets[$id] = $det
         $list.Add([ordered]@{ id = $id; scope = $scope; scopeKey = $key; packageId = $(if ($scope -eq 'Package') { $key } else { '' }); groupObjectId = $(if ($scope -eq 'Group') { $key } else { '' }); groupName = ''
             kind = "$(Get-EpsTgtWebValue $r @('Kind'))"; why = "$(Get-EpsTgtWebValue $r @('Reason'))"; atUtc = (Get-EpsTgtWebValue $r @('RaisedAtUtc', 'FiredAtUtc'))
             planned = $(if ($det -and ($null -ne $det.adds -or $null -ne $det.removes)) { [int]$det.adds + [int]$det.removes } else { $null })
@@ -221,8 +313,52 @@ function Get-EpsTgtStopRows {
             runId = "$(Get-EpsTgtWebValue $r @('RunId'))".ToLowerInvariant() })   # 2.1.111 review B: the run that raised it (the run page lists ITS stops)
     }
     $names = Get-EpsTgtWebGroupNames -ConnectionString $ConnectionString -GroupIds @($list | ForEach-Object { $_.groupObjectId })
-    foreach ($x in $list) { if ($x.groupObjectId) { $n = $names["$($x.groupObjectId)".ToLowerInvariant()]; if ($n) { $x.groupName = $n.Name; $x.packageId = $n.PackageId } } elseif ($x.scope -eq 'Tenant') { $x.groupName = 'every package (the whole tenant)' } }
+    foreach ($x in $list) { if ($x.groupObjectId) { $n = $names["$($x.groupObjectId)".ToLowerInvariant()]; if ($n) { $x.groupName = $n.Name; $x.packageId = $n.PackageId } } elseif ($x.scope -eq 'Tenant') { $x.groupName = 'all groups Entra Policy Suite fills' } }
+    Add-EpsTgtStopContextRows -ConnectionString $ConnectionString -Rows $list.ToArray() -Details $dets
     @($list | Where-Object { -not $PackageId -or -not $_.packageId -or $_.packageId -eq $PackageId })
+}
+
+# every Intune kind EPS can assign, in words (2.1.157): an id alone says nothing to the person who gives a right
+$script:EpsTgtIntuneKindWords = @{ configurationPolicies = 'settings catalog policy'; deviceConfigurations = 'configuration profile'; deviceCompliancePolicies = 'compliance policy'; intents = 'endpoint security policy'
+    deviceManagementScripts = 'platform script'; deviceHealthScripts = 'remediation script'; deviceShellScripts = 'shell script'; deviceCustomAttributeShellScripts = 'custom attribute script'
+    deviceEnrollmentConfigurations = 'enrollment profile'; windowsAutopilotDeploymentProfiles = 'Autopilot profile'; mobileApps = 'app'; iosManagedAppProtections = 'app protection policy (iOS)'; androidManagedAppProtections = 'app protection policy (Android)'
+    windowsManagedAppProtections = 'app protection policy (Windows)'; mobileAppConfigurations = 'app configuration (devices)'; targetedManagedAppConfigurations = 'app configuration (apps)'
+    windowsFeatureUpdateProfiles = 'feature update profile'; windowsQualityUpdateProfiles = 'quality update profile'; windowsDriverUpdateProfiles = 'driver update profile' }
+
+function Get-EpsTgtIntuneChangeNames {
+    <# SQL READ. What each Intune change is, in words: SwitchId -> @{ What = "link the group X, exclude the group Y"; Object = "remediation script Z" }.
+       -Rows: eps.TgtSwitch rows (SwitchId, TargetKind or Kind, TargetType, TargetId, TargetName); other rows are left out. The names come from the last
+       sync (eps.TgtIntuneSnap, eps.TgtGroupSnap) - never a Graph call. A name that is not known: the kind and the id, never only the id. Never throws. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Rows = @())
+    $out = @{}; $mine = @($Rows | Where-Object { $_ -and ("$($_.TargetKind)" -eq 'Intune' -or "$($_.Kind)" -in 'Intune', 'IntuneAssign', 'IntuneBaseline') -and "$($_.SwitchId)" -match '^\d{1,18}$' }); if (-not $mine.Count) { return $out }
+    $by = @{}; try { foreach ($q in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = (ConvertTo-Json -InputObject @($mine | ForEach-Object { "$($_.SwitchId)" }) -Compress) } -Query "SELECT s.SwitchId AS LinkSwitchId, s.Kind AS LinkKind, s.TargetId, s.TargetName AS LinkTargetName, s.RequestJson, CASE WHEN s.Kind = N'IntuneBaseline' THEN s.PreviewJson END AS LinkPlan, CONVERT(NVARCHAR(36), s.FromObjectId) AS LinkFrom, CONVERT(NVARCHAR(36), s.ToObjectId) AS LinkTo, n.Name AS LinkObjectName FROM eps.TgtSwitch s LEFT JOIN eps.TgtIntuneSnap n ON n.ObjectId = s.TargetId WHERE s.SwitchId IN (SELECT TRY_CONVERT(BIGINT, value) FROM OPENJSON(@j))" | Where-Object { $_ })) { $by["$($q.LinkSwitchId)"] = $q } } catch { $by = @{} }
+    $val = { param($v) if ($v -is [string]) { $v.Trim() } else { '' } }
+    $plans = @{}; $gids = [System.Collections.Generic.List[string]]::new()
+    foreach ($r in $mine) {
+        $q = $by["$($r.SwitchId)"]; $jq = try { ConvertFrom-Json "$(if ($q) { $q.RequestJson })" } catch { $null }
+        $do = [System.Collections.Generic.List[object]]::new(); $kind = "$(if ($q -and (& $val $q.LinkKind)) { $q.LinkKind } elseif ("$($r.Action)" -eq 'rollback') { 'Rollback' } else { $r.Kind })"
+        foreach ($a in @($jq.add | Where-Object { $_ })) { $do.Add(@{ Verb = $(if ("$($a.Role)" -eq 'exclude') { 'exclude' } else { 'link' }); Id = "$($a.GroupId)" }) }
+        foreach ($d in @($jq.remove | Where-Object { $_ })) { $do.Add(@{ Verb = 'take off'; Id = "$d" }) }
+        foreach ($a in @($jq.restore | Where-Object { $_ -and "$($_.target.groupId)" })) { $do.Add(@{ Verb = $(if ("$($a.target.'@odata.type')" -match 'exclusionGroup') { 'put back as excluded' } else { 'put back' }); Id = "$($a.target.groupId)" }) }
+        foreach ($g in @($jq.policies | Where-Object { $_ } | ForEach-Object { $_.groups } | Where-Object { $_ } | Select-Object -Unique)) { $do.Add(@{ Verb = 'link'; Id = "$g" }) }
+        if ($q -and $kind -in 'Switch', 'Rollback', 'Intune') { if (& $val $q.LinkFrom) { $do.Add(@{ Verb = 'take off'; Id = $q.LinkFrom }) }; if (& $val $q.LinkTo) { $do.Add(@{ Verb = 'link'; Id = $q.LinkTo }) } }
+        foreach ($x in $do) { $gids.Add($x.Id) }; $plans["$($r.SwitchId)"] = @{ Row = $r; Sql = $q; Kind = $kind; Do = $do; Restore = [bool]($jq -and $jq.PSObject.Properties['restore']) }
+    }
+    $gn = try { Get-EpsTgtWebGroupNames -ConnectionString $ConnectionString -GroupIds @($gids) } catch { @{} }
+    foreach ($id in $plans.Keys) {
+        $p = $plans[$id]; $q = $p.Sql; $tt = "$($p.Row.TargetType)"
+        $parts = @(foreach ($x in $p.Do) { $k = "$($x.Id)".ToLowerInvariant(); $n0 = if ($gn[$k]) { "$($gn[$k].Name)".Trim() } else { '' }; "$($x.Verb) the group $(if ($n0) { $n0 } else { "with id $($x.Id) (name not known)" })" })
+        $what = if ($parts.Count) { $parts -join ', ' } elseif ($p.Restore) { 'take off every group (as it was before)' } else { 'change the groups' }
+        if ($p.Restore -or $p.Kind -eq 'Rollback') { $what = "roll back: $what" }
+        if ($tt -eq 'intuneBaseline') {
+            $pn = @(try { ConvertFrom-Json "$(if ($q) { $q.LinkPlan })" | ForEach-Object { $_ } | Where-Object { "$($_.action)" -eq 'create' } | ForEach-Object { "$($_.displayName)" } } catch { })
+            $out[$id] = @{ What = "create policies$(if ($parts.Count) { " and $what" })"; Object = $(if ($pn.Count) { "Intune baseline: $(@($pn | Select-Object -First 10) -join ', ')$(if ($pn.Count -gt 10) { " and $($pn.Count - 10) more" })" } elseif (& $val $p.Row.TargetName) { "$($p.Row.TargetName)" } else { "Intune baseline (change $id)" }) }; continue
+        }
+        $word = if ($script:EpsTgtIntuneKindWords[$tt]) { $script:EpsTgtIntuneKindWords[$tt] } elseif ($tt) { "Intune object of the kind $tt" } else { 'Intune object' }
+        $name = @((& $val $(if ($q) { $q.LinkObjectName })), (& $val $(if ($q) { $q.LinkTargetName })), (& $val $p.Row.TargetName) | Where-Object { $_ })[0]
+        $out[$id] = @{ What = $what; Object = $(if ($name) { "$word $name" } else { "$word with id $($p.Row.TargetId) (name not known)" }) }
+    }
+    $out
 }
 
 function Get-EpsTgtProposals {
@@ -235,35 +371,39 @@ function Get-EpsTgtProposals {
     $rows = @(try { Get-EpsTgtSwitchHistory -ConnectionString $ConnectionString -Top 500 } catch { @() })
     # review M (the write grant): a link prepared under "needs delegation" is listed too (status needsgrant) - once a SuperAdmin
     # recorded its write grant (POST /api/targeting/intune/grant), its REQUESTER runs it from here ("approve" = run it now)
+    # 2.1.157: which Intune object and which group(s), in words (Get-EpsTgtIntuneChangeNames - Pending changes shows the same)
+    $linkOf = Get-EpsTgtIntuneChangeNames -ConnectionString $ConnectionString -Rows @($rows | Where-Object { "$($_.Status)" -in 'AwaitingApproval', 'NeedsDelegation' })
     @(foreach ($r in $rows) {
         if ("$($r.Status)" -notin 'AwaitingApproval', 'NeedsDelegation') { continue }
         $ng = "$($r.Status)" -eq 'NeedsDelegation'
         $pk = "$(Get-EpsTgtWebValue $r @('PackageId'))"; if (-not $pk) { $pk = $(if ("$($r.Kind)" -eq 'CA') { 'CA' } else { 'Intune' }) }
         if ($PackageId -and $pk -ne $PackageId) { continue }
-        $what = switch ("$($r.Action)") { 'rollback' { 'Roll back a switch' } 'assign' { 'Link a group' } 'create' { 'Create targeting group(s)' } default { 'Switch to the Assigned twin' } }
+        $what = switch ("$($r.Action)") { 'rollback' { 'Roll back a switch' } 'assign' { 'Link a group' } 'create' { 'Create targeting group(s)' } default { 'Switch to the EPS-assigned group' } }
+        if ("$($r.TargetType)" -eq 'authRegistration') { $what = 'Apply Entra Policy Suite authentication settings' }   # 2.1.152 AUTHREG-1
+        if ("$($r.TargetType)" -in 'authRegTap', 'authRegTapBreakGlass') { $what = 'Authentication registration: Temporary Access Pass (made on its own page after the grant)' }   # 2.1.156 AUTHREG-TAP-1
         $tn = "$(Get-EpsTgtWebValue $r @('TargetName', 'TargetId'))"
+        if ("$($r.TargetType)" -eq 'authRegTapBreakGlass') { $tn = 'one break-glass account' }   # 2.1.157: this list is open to Readers - never the account's name
+        $lk = $linkOf["$($r.SwitchId)"]
+        if ($lk) { $tn = $lk.Object; $what = 'Intune, ' + $lk.What }
         [pscustomobject]@{ id = "$($r.SwitchId)"; atUtc = (Get-EpsTgtWebValue $r @('CreatedAtUtc', 'RequestedAtUtc')); packageId = $pk; by = "$($r.RequestedBy)"; kind = $(if ("$($r.Action)" -eq 'create') { 'create' } else { 'switch' })
-            title = "$($what): $tn$(if ($ng) { ' (waiting for its Intune write grant)' })"; summary = "$($what) in $tn$(if ("$($r.Slot)") { " ($("$($r.Slot)".ToLowerInvariant()) slot)" })$(if ("$($r.Reason)") { " - $($r.Reason)" })$(if ($ng) { '. A SuperAdmin records the write grant of this one change; then the requester runs it.' })"; status = $(if ($ng) { 'needsgrant' } else { 'waiting' }) }
+            title = "$($what): $tn$(if ($ng) { " (waiting for its $(if ("$($r.TargetType)" -in 'authRegistration', 'authRegTap', 'authRegTapBreakGlass') { 'sign-in methods' } else { 'Intune' }) write grant)" })"; summary = "$($what) in $tn$(if ("$($r.Slot)") { " ($("$($r.Slot)".ToLowerInvariant()) slot)" })$(if ("$($r.Reason)") { " - $($r.Reason)" })$(if ($ng) { '. A SuperAdmin records the write grant of this one change; then the requester runs it.' })"; status = $(if ($ng) { 'needsgrant' } else { 'waiting' })
+            pass = "$($r.TargetType)" -in 'authRegTap', 'authRegTapBreakGlass'   # never "Run it now": the passes are made on their own page
+            rights = @(if ($ng) { Get-EpsTgtGrantRights -ConnectionString $ConnectionString -Row $r }) }
     })
 }
 
 function Get-EpsTgtPackageSettings {
     # a package's settings for the page header and its settings dialog, from WRITE's settings:
-    # @{ mode = Off | DryRun | Live; killSwitch; stopPercent; stopCount; massWipePercent; greenSyncs; allowedTypes; secondApprover }
+    # @{ mode = Off | DryRun | Live; killSwitch; epsFillsGroups; managersCreateGroups; the name prefixes and tokens }
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$PackageId)
     $s = Get-EpsTgtMembershipSettings -ConnectionString $ConnectionString -PackageId $PackageId
-    $kill = ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.Membership.Freeze' -Default 'false')" -eq 'true') -or ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.Membership.Freeze.$PackageId" -Default 'false')" -eq 'true')
-    $types = @("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.AllowedTypes.$PackageId" -Default 'Dynamic,Assigned')" -split '\s*,\s*' | Where-Object { $_ })
+    $kill = ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.Membership.Freeze' -Default 'false')" -eq 'true')
     # 2.1.103 GUARDS-NOT-SWITCHES-1: the mode follows the ONE switch (Live = EPS fills groups, DryRun = Entra fills; computed and shown)
     [ordered]@{ mode = $(if ($s.Live) { 'Live' } elseif (-not $s.Enabled) { 'Off' } else { 'DryRun' }); killSwitch = $kill; epsFillsGroups = [bool]$s.FillsGroups
-        stopPercent = $s.StopPercent; stopCount = $s.StopAbsolute; massWipePercent = $s.MassWipePercent; allowedTypes = $types
-        greenSyncs = $($gv = 0; if ([int]::TryParse("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.SwitchSyncs.$PackageId" -Default '3')", [ref]$gv)) { $gv } else { 3 })   # 2.1.145 SETTING-INFO-1: saved and read (was never saved)
         secondApprover = [bool](Get-EpsTgtSecondApproverOn -ConnectionString $ConnectionString -PackageId $PackageId)
         # review M item 3: the safety settings that hold for every package, shown (and changed) here, never on the Settings page
-        stopFloor = $s.StopFloor; excludeAddPercent = $s.ExcludeAddPercent; excludeAddAbsolute = $s.ExcludeAddAbsolute
-        firstFillReview = ($s.FirstFillReview -ne $false)   # 2.1.111 GUARD-FIRSTFILL-SETTING-1 (Targeting.Stop.FirstFill)
         resumeMaxMinutes = $s.ResumeMaxMinutes; partitionAbove = $s.PartitionAbove
-        managersCreateGroups = ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.GroupCreate.Managers.$PackageId" -Default 'false')" -eq 'true')   # 2.1.99
+        managersCreateGroups = ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.GroupCreate.Managers.CA' -Default 'false')" -eq 'true')   # 2.1.99
         acceptedPrefixes = @($(switch ($PackageId) { 'CA' { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.Prefixes.CA' -Default 'EPS_Entra_CA_,Entra-CA-,Entra-SSPR-')" -split '\s*,\s*' } 'Intune' { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.Prefixes.Intune' -Default 'EPS_Intune_,Intune_,Intune-')" -split '\s*,\s*' } }) | Where-Object { $_ })
         targetPrefix = $(switch ($PackageId) { 'CA' { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.TargetPrefix.CA' -Default 'EPS_Entra_CA_')" } 'Intune' { "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.TargetPrefix.Intune' -Default 'EPS_Intune_')" } default { $null } })
         nameTokens = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.Tokens.$PackageId" -Default '')"   # 2.1.116 item 33
@@ -276,9 +416,9 @@ function Get-EpsTgtPackageInfoKeys {
        (a custom package) gets the Conditional Access package's, which hold the same text. #>
     param([Parameter(Mandatory)][string]$PackageId)
     $p = if ($PackageId -eq 'Intune') { 'Intune' } else { 'CA' }
-    [ordered]@{ epsFillsGroups = @('Targeting.Membership.EpsFillsGroups'); stop = @('Targeting.Stop.Percent', 'Targeting.Stop.Absolute'); massWipePercent = @('Targeting.MassWipe.Percent')
-        firstFillReview = @('Targeting.Stop.FirstFill'); allowedTypes = @("Targeting.AllowedTypes.$p"); managersCreateGroups = @("Targeting.GroupCreate.Managers.$p")
-        acceptedPrefixes = @("Targeting.Prefixes.$p"); targetPrefix = @("Targeting.TargetPrefix.$p"); nameTokens = @("Targeting.Tokens.$p"); greenSyncs = @("Targeting.SwitchSyncs.$p") }
+    # (2.1.148 GUARD-LIMITS-ONE-PLACE-1: the guard limits stand in Settings > Guards only)
+    [ordered]@{ managersCreateGroups = @('Targeting.GroupCreate.Managers.CA')
+        acceptedPrefixes = @("Targeting.Prefixes.$p"); targetPrefix = @("Targeting.TargetPrefix.$p"); nameTokens = @("Targeting.Tokens.$p") }
 }
 
 function Get-EpsTgtPackageAccess {
@@ -335,7 +475,7 @@ function Get-EpsTgtPlanPreview {
             $tid = "$($Query.targetId)"; $gid = "$($Query.groupObjectId)"; $twin = "$($Query.twinObjectId)"
             # TGT-SWITCH-MENU-1 (2.1.99): both directions - groupObjectId = the group in the slot now (Dynamic or Assigned),
             # twinObjectId = its twin of the other type
-            if (-not (Test-EpsTgtWebGuid $tid) -or -not (Test-EpsTgtWebGuid $gid) -or -not (Test-EpsTgtWebGuid $twin)) { return (& $no 'the policy or Intune object, the group in the slot now and its twin are needed') }
+            if (-not (Test-EpsTgtWebGuid $tid) -or -not (Test-EpsTgtWebGuid $gid) -or -not (Test-EpsTgtWebGuid $twin)) { return (& $no 'the policy or Intune object, the group in the slot now and its other group are needed') }
             $ln = Get-EpsTgtWebLink -ConnectionString $ConnectionString -Kind $kind -TargetId $tid -GroupObjectId $gid
             if (-not $ln) { return (& $no 'the group is not linked there in the last sync - read the targeting groups again') }
             if ($ln.Error) { return (& $no $ln.Error) }
@@ -346,7 +486,7 @@ function Get-EpsTgtPlanPreview {
             $what = if ("$($pv.TargetName)") { "$($pv.TargetName)" } else { $ln.TargetName }
             $people = @(@($pv.Parity.Missing | Where-Object { $_ } | ForEach-Object { [ordered]@{ name = $(if ("$($_.Name)") { "$($_.Name)" } else { "$($_.Id)" }); type = "$($_.Type)"; change = $(if ($ln.Slot -eq 'exclude') { 'no longer excluded' } else { 'loses it' }); what = $what } }) +
                         @($pv.Parity.Extra | Where-Object { $_ } | ForEach-Object { [ordered]@{ name = $(if ("$($_.Name)") { "$($_.Name)" } else { "$($_.Id)" }); type = "$($_.Type)"; change = $(if ($ln.Slot -eq 'exclude') { 'now excluded' } else { 'gains it' }); what = $what } }))
-            $checks = @(foreach ($x in @($pv.Reasons)) { & $check 'fail' 'Switch rules' "$x" }); if (-not $checks.Count) { $checks = @(& $check 'ok' 'Switch rules' 'the group in the slot now and its twin are in sync') }
+            $checks = @(foreach ($x in @($pv.Reasons)) { & $check 'fail' 'Switch rules' "$x" }); if (-not $checks.Count) { $checks = @(& $check 'ok' 'Switch rules' 'the group in the slot now and its other group are in sync') }
             # a switch replaces a group by its TWIN of the other type (Dynamic <-> Assigned), never by just any group
             $np = Test-EpsTgtWebTwinPair -Names $nm -GroupObjectId $gid -TwinObjectId $twin
             if ($np) { $checks = @(& $check 'fail' 'Twins' $np) + @($checks) }
@@ -378,7 +518,7 @@ function Get-EpsTgtPlanPreview {
             $gs = @($d.Groups | Where-Object { $_ }); $lf = @($d.Left | Where-Object { $_ })
             $nmB = Get-EpsTgtWebGroupNames -ConnectionString $ConnectionString -GroupIds @(@($gs) + @($lf) + @($d.Later | Where-Object { $_ }) | ForEach-Object { $_.FromGroupId; $_.ToGroupId })
             $gn = { param($id) $n = if ($nmB) { $nmB["$id".ToLowerInvariant()] }; if ($n -and "$($n.Name)") { "$($n.Name)" } else { "$id" } }
-            $checks = @($checks) + @(foreach ($x in @($gs | ForEach-Object { $_.Preview.ParityNotes } | Select-Object -Unique)) { & $check 'info' 'Parity (for information - it never holds a rollback)' "$x" })
+            $checks = @($checks) + @(foreach ($x in @($gs | ForEach-Object { $_.Preview.ParityNotes } | Select-Object -Unique)) { & $check 'info' 'Members (for information - it never holds a rollback)' "$x" })
             $checks = @($checks) + @(foreach ($x in $lf) { & $check 'warn' 'Left as it is' "$(& $gn $x.FromGroupId) was switched in the same step, but its place in the policy was changed since" })
             $checks = @($checks) + @(& $check 'ok' 'Checked live again' $script:EpsTgtWebLiveNote)
             # (an exclude group works the other way round: who is only in the group that goes out is no longer excluded)
@@ -426,7 +566,7 @@ function Get-EpsTgtPlanPreview {
             if (-not $g) { return (& $no 'the group is not in the last sync - read the targeting groups again') }
             $add = @("$($Query.add)" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }); $rem = @("$($Query.remove)" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
             $checks = [System.Collections.Generic.List[object]]::new()
-            if ("$($g.groupType)" -ne 'Assigned') { $checks.Add((& $check 'fail' 'Group type' 'only an Assigned group''s members are changed by hand - a Dynamic group follows its rule')) }
+            if ("$($g.groupType)" -ne 'Assigned') { $checks.Add((& $check 'fail' 'Group type' 'only an EPS-assigned group''s members are changed by hand - an Entra dynamic group follows its rule')) }
             if (-not ($add.Count + $rem.Count)) { $checks.Add((& $check 'fail' 'Members' 'name at least one person or device to add or remove')) }
             if (($add.Count + $rem.Count) -gt 500) { $checks.Add((& $check 'fail' 'Members' 'at most 500 changes at once')) }
             # 2.1.116 item 32: the optional end date of the members added
@@ -444,14 +584,15 @@ function Get-EpsTgtPlanPreview {
                 People = @(@($add | ForEach-Object { [ordered]@{ name = $_; type = ''; change = 'added'; what = "$($g.name)" } }) + @($rem | ForEach-Object { [ordered]@{ name = $_; type = ''; change = 'removed'; what = "$($g.name)" } }))
                 Summary = "$($add.Count) added to and $($rem.Count) removed from $($g.name)$untilTxt$(if ($last -and $last.atUtc) { "; the engine's last plan for it is from $($last.atUtc)" })." }
         }
+        # (2.1.147 HELD-CONTEXT-1: who and what, the groups and people that wait, and what letting it through does - a SuperAdmin's plan names them)
         'release' {
             $sid = "$($Query.stopId)"; if ($sid -notmatch '^\d{1,18}$') { return (& $no 'the stop is needed') }
             $st = @(Get-EpsTgtStopRows -ConnectionString $ConnectionString | Where-Object { "$($_.id)" -eq $sid })[0]
             if (-not $st) { return (& $no 'no such stop, or it was released already') }
             $checks = @(if ($AppRole -ne 'SuperAdmin') { & $check 'fail' 'Who releases' 'only a SuperAdmin releases a safety stop' } else { & $check 'ok' 'Who releases' 'a SuperAdmin, with a reason' })
-            return @{ Ok = $AppRole -eq 'SuperAdmin'; Reason = $(if ($AppRole -ne 'SuperAdmin') { 'only a SuperAdmin releases a safety stop' }); Expected = "stop:$sid"; Checks = $checks; People = @()
-                Objects = @([ordered]@{ name = $(if ($st.groupName) { $st.groupName } else { $st.scopeKey }); before = "held: $($st.why)"; after = 'membership writes may run again at the next run, within the stops'; note = "$(if ($null -ne $st.planned) { "$($st.planned) change(s) held" })" })
-                Summary = "The $($st.kind) stop is released: $($st.why)" }
+            return @{ Ok = $AppRole -eq 'SuperAdmin'; Reason = $(if ($AppRole -ne 'SuperAdmin') { 'only a SuperAdmin releases a safety stop' }); Expected = "stop:$sid"; Checks = $checks; People = @(if ($AppRole -eq 'SuperAdmin') { Get-EpsTgtStopPeople -Rows @($st) })
+                Objects = @([ordered]@{ name = $(if ($st.groupName) { $st.groupName } else { $st.scopeKey }); before = "held: $($st.whyShort)"; after = 'membership writes may run again at the next run, within the stops'; note = "$(if ($null -ne $st.planned) { "$($st.planned) change(s) held" })" })
+                Summary = $(if ($AppRole -eq 'SuperAdmin') { "What happened: $($st.happened.TrimEnd('.')). What waits: $($st.waitsText.TrimEnd('.')). $($st.releaseText)" } else { "$($st.whyShort). $($st.releaseText)" }) }
         }
         'releasemany' {
             # 2.1.111 GUARD-RELEASE-MANY-1: ONE preview of every selected stop with its held changes; Expected = "stops:<ids>" in the
@@ -468,9 +609,10 @@ function Get-EpsTgtPlanPreview {
             $held = 0; foreach ($x in $rows) { if ($null -ne $x.planned) { $held += [int]$x.planned } }
             $okP = $AppRole -eq 'SuperAdmin' -and $rows.Count -gt 0
             return @{ Ok = $okP; Reason = $(if (-not $okP) { @($checks | Where-Object { $_.state -eq 'fail' } | ForEach-Object { $_.text }) -join '; ' }); Expected = "stops:$(@($rows | ForEach-Object { "$($_.id)" }) -join ',')"; StopIds = @($rows | ForEach-Object { "$($_.id)" })
-                Checks = @($checks); People = @()
-                Objects = @(foreach ($x in $rows) { [ordered]@{ name = $(if ($x.groupName) { $x.groupName } else { $x.scopeKey }); before = "stopped: $($x.why)"; after = 'written at the next run, within the stops'; note = "$(if ($null -ne $x.planned) { "$($x.planned) change(s) waiting" })" } })
-                Summary = "$($rows.Count) safety stop(s) let through once: $held waiting change(s) are written at the next run, within the stops." }
+                Checks = @($checks); People = @(if ($AppRole -eq 'SuperAdmin') { Get-EpsTgtStopPeople -Rows $rows })
+                Objects = @(foreach ($x in $rows) { [ordered]@{ name = $(if ($x.groupName) { $x.groupName } else { $x.scopeKey }); before = "stopped: $($x.whyShort)"; after = 'written at the next run, within the stops'; note = "$(if ($null -ne $x.planned) { "$($x.planned) change(s) waiting" })" } })
+                Summary = $(if ($rows.Count -eq 1 -and $AppRole -eq 'SuperAdmin') { "What happened: $($rows[0].happened.TrimEnd('.')). What waits: $($rows[0].waitsText.TrimEnd('.')). $($rows[0].releaseText)" }
+                    else { "$($rows.Count) safety stop(s) let through once: $held waiting change(s) are written at the next run, within the stops.$(if ($AppRole -eq 'SuperAdmin') { @($rows | Select-Object -First 10 | ForEach-Object { " $($_.groupName): $($_.happened.TrimEnd('.')); waits: $($_.waitsText.TrimEnd('.'))." }) -join '' })" }) }
         }
         'proposal' {
             $pid0 = "$($Query.proposalId)"
@@ -498,12 +640,10 @@ function Get-EpsTgtPlanPreview {
             if (-not $checks.Count) { $checks.Add((& $check 'ok' 'Can it be created' "$(@($pl.Items).Count) group(s): the names are free and within Entra's limits")) }
             if (@($pl.AddTypes).Count) { $checks.Add((& $check 'warn' 'The definition' "the definition gets the group type $(@($pl.AddTypes) -join ' and ') (a customer edit, kept by every update)")) }
             $who = Test-EpsTgtGroupCreateAllowed -RoleCheck (Test-EpsTgtPackageRole -ConnectionString $ConnectionString -Identity $Identity -ObjectId $ObjectId -Action 'group.create' -PackageIds @("$($d.package)") -AppRole $AppRole) -AppRole $AppRole `
-                -ManagersMayCreate ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.GroupCreate.Managers.$($d.package)" -Default 'false')" -eq 'true') -Exclude ("$($d.role)" -eq 'Exclude') -BreakGlass ("$(Get-EpsTgtPropValue $d.dims 'Persona')" -eq 'BreakGlassAccounts')
+                -ManagersMayCreate ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.GroupCreate.Managers.CA' -Default 'false')" -eq 'true') -Exclude ("$($d.role)" -eq 'Exclude') -BreakGlass ("$(Get-EpsTgtPropValue $d.dims 'Persona')" -eq 'BreakGlassAccounts')
             $checks.Add((& $check $(if ($who.Allowed) { 'ok' } else { 'fail' }) 'Who creates it' "$($who.Reason)"))
             $two = [bool](Get-EpsTgtSecondApproverOn -ConnectionString $ConnectionString -PackageId "$($d.package)")
             if ($two) { $checks.Add((& $check 'info' 'Second approver' "the $($d.package) package needs a second approver: the create waits until another package Manager or a SuperAdmin approves it (never you), then it is created")) }
-            $off = Get-EpsTgtFeatureOff -ConnectionString $ConnectionString -Key 'TargetingSwitch.Enabled' -What 'Creating targeting groups'
-            if ($off) { $checks.Add((& $check 'fail' 'Switched on' "$off")) }
             $e = Get-EpsTgtExpectedPreview -ConnectionString $ConnectionString -Definition $pl.Definition -Content $c
             $checks.Add((& $check 'info' 'Expected members' $(if ($e.Computed) { "$($e.Count) by Entra Policy Suite's own evaluation$(if (@($e.Sample).Count -lt $e.Count) { " - the first $(@($e.Sample).Count) by name below" })" } elseif ($e.Note) { "$($e.Note)" } else { "$($e.Reason)" })))
             $checks.Add((& $check 'ok' 'Checked live again' 'before anything is created the engine looks each name up in the tenant (a group made by hand meanwhile is adopted, never made twice)'))
@@ -511,7 +651,7 @@ function Get-EpsTgtPlanPreview {
             $mode = if (@($types) -contains 'Assigned') { "$(if ("$($d.assignmentMode)" -in 'AutoReport', 'AutoEnforce', 'AutoAllowManual', 'Manual') { $d.assignmentMode } else { 'AutoReport' })" }
             return @{ Ok = -not $fail.Count; Reason = (@($fail | ForEach-Object { $_.text }) -join '; '); Expected = $pl.Expected; Checks = @($checks)
                 People = @(@($e.Sample) | ForEach-Object { [ordered]@{ name = "$($_.name)"; type = "$($_.type)"; change = 'expected member'; what = "$did" } })
-                Objects = @(foreach ($it in @($pl.Items)) { [ordered]@{ name = "$($it.Name)"; before = 'not in the tenant'; after = $(if ($it.Type -eq 'Dynamic') { "Dynamic group, rule: $($it.Rule)" } else { "Assigned group, filled by Entra Policy Suite ($mode) once the package is Live" }); note = "description EPS:$did" } })
+                Objects = @(foreach ($it in @($pl.Items)) { [ordered]@{ name = "$($it.Name)"; before = 'not in the tenant'; after = $(if ($it.Type -eq 'Dynamic') { "Entra dynamic group, rule: $($it.Rule)" } else { "EPS-assigned group, filled by Entra Policy Suite ($mode) once the package is Live" }); note = "description EPS:$did" } })
                 Summary = "Creates $(@($pl.Items | ForEach-Object { "$($_.Name) ($($_.Type))" }) -join ' and ') from the definition $did$(if ($e.Computed) { "; $($e.Count) expected member(s)" })."
                 NeedsSecondApprover = $two }
         }
@@ -531,9 +671,9 @@ WHERE s.DefinitionId = @d AND s.GroupType = N'Assigned' AND s.Unmanaged = 0 AND 
             if ($pkLive) {
                 $gl = @($autoG | ForEach-Object { "$($_.DisplayName) ($($_.AssignmentMode), $(if ($_.MemberCount -is [int]) { "$($_.MemberCount) member(s) now" } else { 'members not counted' }))" }) -join '; '
                 $exTxt = if ($null -ne $pv.Preview.expected) { "$($pv.Preview.expected) expected member(s) by the saved definition" } else { 'the expected members are not counted here' }
-                $checks = @($checks) + @(& $check 'warn' 'Groups' "the $($pv.Definition.package) package is Live: the next membership run ADDS and REMOVES members of $($autoG.Count) Assigned group(s) to match the saved definition - $gl; $exTxt. A definition that expects nobody by attributes changes none of them (set such a group to Manual)")
+                $checks = @($checks) + @(& $check 'warn' 'Groups' "the $($pv.Definition.package) package is Live: the next membership run ADDS and REMOVES members of $($autoG.Count) EPS-assigned group(s) to match the saved definition - $gl; $exTxt. A definition that expects nobody by attributes changes none of them (set such a group to Manual)")
             } else {
-                $checks = @($checks) + @(& $check 'info' 'Groups' 'saving changes no group in the tenant; a Dynamic group''s rule changes only by a person, after the impact preview')
+                $checks = @($checks) + @(& $check 'info' 'Groups' 'saving changes no group in the tenant; an Entra dynamic group''s rule changes only by a person, after the impact preview')
             }
             return @{ Ok = [bool]$pv.Ok; Reason = (@($pv.Reasons) -join '; '); Expected = "$($pv.Version)"; Checks = $checks
                 People = @(@($pv.Preview.sample) | ForEach-Object { [ordered]@{ name = "$($_.name)"; type = "$($_.type)"; change = 'expected member'; what = "$($pv.Id)" } })
@@ -566,11 +706,9 @@ function Get-EpsTgtCreatePlan {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Definition, [Parameter(Mandatory)]$Content, [Parameter(Mandatory)][string[]]$GroupTypes)
     $why = [System.Collections.Generic.List[string]]::new()
     $pkId = "$($Definition.package)"
-    $allowed = @("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.AllowedTypes.$pkId" -Default 'Dynamic,Assigned')" -split '\s*,\s*' | Where-Object { $_ })
     $have = @($Definition.groupTypes | Where-Object { $_ } | ForEach-Object { "$_" })
     $add = @($GroupTypes | Where-Object { $have -notcontains $_ })
     $def = if ($add.Count) { ConvertTo-EpsTgtDefinitionObject -InputObject ([pscustomobject]@{ groupTypes = @($have + $add) }) -PackageId $pkId -Base $Definition } else { $Definition }
-    foreach ($t in $GroupTypes) { if ($allowed -notcontains $t) { $why.Add("the $pkId package does not allow $t groups (Package settings)") } }
     $chk = Test-EpsTgtDefinitionInput -Definition $def -Content $Content -Mode 'edit' -Before $Definition
     foreach ($r in @($chk.Reasons)) { $why.Add("$r") }
     $snap = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ d = "$($Definition.id)" } -Query 'SELECT DisplayName, GroupType FROM eps.TgtGroupSnap WHERE DefinitionId = @d')
@@ -583,7 +721,7 @@ function Get-EpsTgtCreatePlan {
         if (@($snap | Where-Object { "$($_.GroupType)" -eq $t }).Count) { $why.Add("the definition has a $t group already ($(@($snap | Where-Object { "$($_.GroupType)" -eq $t } | ForEach-Object { $_.DisplayName }) -join ', '))") }
         if ([int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $n } -Query 'SELECT COUNT(*) FROM eps.TgtGroupSnap WHERE DisplayName = @n')) { $why.Add("a group named $n exists - it is adopted by its name at the next sync, nothing to create") }
         $rule = if ($t -eq 'Dynamic') { $chk.Rule } else { $null }
-        if ($t -eq 'Dynamic' -and -not $rule) { $why.Add('a Dynamic group needs a rule and this definition gives none') }
+        if ($t -eq 'Dynamic' -and -not $rule) { $why.Add('an Entra dynamic group needs a rule and this definition gives none') }
         $items.Add(@{ Type = $t; Name = $n; Rule = $rule; MailNickname = (Test-EpsTgtNameLimits -Name $n).MailNickname })
     }
     @{ Ok = -not $why.Count; Reasons = @($why | Select-Object -Unique); Items = @($items); Expected = (Get-EpsTgtCreateHash -Items @($items)); AddTypes = @($add); Definition = $def }
@@ -741,7 +879,6 @@ function Get-EpsTgtGroupLight {
     if ($State -ne 'ready') { return (& $r 'gray' 'Not read yet' $Why) }
     $n = if ($null -eq $Members) { $null } else { [int]$Members }
     # an empty exclusion group leaves out nobody: never green
-    if ($Exclude -and $n -eq 0 -and ($HandFilled -or ($null -ne $Missing -and -not [int]$Missing))) { return (& $r 'yellow' 'Empty' 'leaves out nobody') }
     if ($HandFilled) {
         if ($null -eq $n) { return (& $r 'gray' 'Not read yet' 'its members were not counted yet') }
         return (& $r 'gray' 'Filled by hand' $(if (-not $n) { 'nobody is in it yet' }))   # nobody can say who should be in it: neutral
@@ -758,6 +895,27 @@ function Get-EpsTgtGroupLight {
     $t = @($(if ([int]$Missing) { "$([int]$Missing) missing" }), $(if ($x) { "$x extra" }), $hd | Where-Object { $_ }) -join ', '
     if ([int]$Missing -and ($New -or $Waiting -or $Evaluating)) { return (& $r 'yellow' 'Filling' $t) }
     & $r 'yellow' 'Differs' $t
+}
+
+function Add-EpsTgtGroupUse {
+    <# SQL READ. 2.1.148 (owner 2026-12-17: "why not use word like entra dynamic vs. eps assigned ... could be great to see if it is linked"):
+       each grid row gets filledBy (eps | entra | hand), uses (@{ kind; text; off }: a policy by its number, an Intune object by its name;
+       off = the policy is off), usedOff (only policies that are off use it) #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Rows = @())
+    $uses = @{}; $content = $null
+    foreach ($l in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT DISTINCT LOWER(CONVERT(NVARCHAR(36), l.ObjectId)) AS UseGroupId, l.TargetKind AS UseKind, l.TargetId AS UseTargetId, l.TargetName AS UseName, c.Number AS UseNumber, c.State AS UseState FROM eps.TgtLinkSnap l LEFT JOIN eps.TgtCaSnap c ON l.TargetKind = N''CA'' AND c.PolicyId = l.TargetId')) {
+        if (-not $l.UseGroupId) { continue }
+        $k = "$($l.UseGroupId)"; if (-not $uses[$k]) { $uses[$k] = [System.Collections.Generic.List[object]]::new() }
+        $uses[$k].Add([ordered]@{ kind = "$($l.UseKind)"; text = $(if ("$($l.UseNumber)") { "$($l.UseNumber)" } else { "$($l.UseName)" }); off = ("$($l.UseState)" -eq 'disabled') })
+    }
+    foreach ($r in $Rows) {
+        $id = "$($r.objectId)".ToLowerInvariant(); $asg = "$($r.groupType)" -ne 'Dynamic'; $mode = "$($r.assignMode)"
+        $hand = $asg -and ($mode -eq 'Manual' -or -not "$($r.definitionId)")
+        if ($asg -and -not $hand -and -not $mode) { if (-not $content) { $content = Get-EpsTgtContent -ConnectionString $ConnectionString }; $d = $content.Definitions["$($r.definitionId)"]; $hand = -not $d -or $(try { $null -eq (New-EpsTgtFilter -Definition $d -Stage 'Pilot1' -Content $content) } catch { $false }) }
+        $u = @($uses[$id] | Where-Object { $_ } | Sort-Object { "$($_.kind)" }, { "$($_.text)" })
+        $add = [ordered]@{ filledBy = $(if (-not $asg) { 'entra' } elseif ($hand) { 'hand' } else { 'eps' }); handFilled = [bool]$hand; uses = $u; usedOff = [bool]($u.Count -and -not @($u | Where-Object { -not $_.off }).Count) }
+        foreach ($k in $add.Keys) { $r | Add-Member -Force -NotePropertyName $k -NotePropertyValue $add[$k] }
+    }
 }
 
 function Get-EpsTgtOlderCompare {
@@ -789,7 +947,7 @@ function Get-EpsTgtReadyCount {
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('CA', 'Intune')][string]$Package)
     $v = Get-EpsTgtTypeView -ConnectionString $ConnectionString -Package $Package -Rows @(Get-EpsTgtGroups -ConnectionString $ConnectionString -Package $Package)
     if (-not $v.typeChosen) { return $null }
-    @{ ready = [int]$v.ready; total = [int]$v.total; missing = @($v.rows | Where-Object { $_.state -eq 'missing' }).Count; unitsReady = @($v.units | Where-Object { $_.inTenant -eq 'yes' }).Count; unitsTotal = @($v.units).Count }
+    @{ ready = [int]$v.ready; total = [int]$v.total; missing = [int]$v.missing; unitsReady = @($v.units | Where-Object { $_.inTenant -eq 'yes' }).Count; unitsTotal = @($v.units).Count }
 }
 
 function Get-EpsTgtTypeView {
@@ -799,18 +957,19 @@ function Get-EpsTgtTypeView {
        (Get-EpsDeployReady), so this page and a deployment always say the same.
          used = Conditional Access: what the chosen / adopted policies need, the break-glass and the registration group; both packages: the
                 definitions whose group (either type, any name) a policy or an Intune object uses, and a group of the chosen type that is there
-       starter = nothing is deployed yet: the groups the shipped policies use (Intune: every shipped group) are listed, ready to be created
+       part = package (every group of the package, always) | policy (the pilot and the exclusion group of each shipped policy); ready / total / missing
+       count the package, policy = @{ ready; total; missing } the second part; starter = nothing is deployed yet
        -Rows: the package's grid rows (Get-EpsTgtGroups). -> groupType, typeChosen, namesChosen, rows, otherIds (every other group: shown
        apart), managedOlder (Conditional Access: the groups managed under older names with their state, rule and actions), units (unitsLegacy = the older
-       ones, while the names are not chosen), tagged ($null = not known), inUse, checkedAtUtc, problem.
+       ones, while no type is chosen), tagged ($null = not known), inUse, checkedAtUtc, problem.
        A row: light + word + lightText (Get-EpsTgtGroupLight), state ready | missing | check | unknown, stateText; older = the group of the same
        definition whose name does not start with the chosen prefix (the one in use, else the one with most members): @{ objectId; name; members;
        count; onlyNew; onlyOld } ($null = none; onlyNew $null = not read yet); older (the summary) = $null when the tenant has none; create = ca (POST /api/groups/create) | twin (the move's "make the EPS groups", from
        createFrom) | one (POST /api/targeting/groups/create) | '' (createWhy; renameFrom = the older group that does the job) #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('CA', 'Intune')][string]$Package, [object[]]$Rows = @())
-    $gt = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.GroupType' -Default '')".Trim().Trim('"'); if ($gt -notin 'EntraDynamic', 'EpsAssigned') { $gt = '' }
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('CA', 'Intune')][string]$Package, [object[]]$Rows = @(), [ValidateSet('', 'EntraDynamic', 'EpsAssigned')][string]$GroupType)
+    $mode = Get-EpsPackageGroupType -ConnectionString $ConnectionString -Package $Package; $gt = if ($GroupType) { $GroupType } else { $mode }   # -GroupType: the groups of that mode, also long before a switch
     $nm = Get-EpsNameRoot -ConnectionString $ConnectionString
-    $o = [ordered]@{ groupType = $gt; typeChosen = [bool]$gt; namesChosen = [bool]$nm.Chosen; nameRoot = $nm.Root; rows = @(); otherIds = @($Rows | ForEach-Object { "$($_.objectId)" }); units = @(); unitsLegacy = $false; managedOlder = @(); ready = 0; total = 0; starter = $false; older = $null; tagged = $null; inUse = $false; checkedAtUtc = $null; problem = '' }
+    $o = [ordered]@{ groupType = $gt; mode = $mode; newGroups = @(); typeChosen = [bool]$gt; namesChosen = [bool]$nm.Chosen; nameRoot = $nm.Root; rows = @(); otherIds = @($Rows | ForEach-Object { "$($_.objectId)" }); units = @(); unitsLegacy = $false; managedOlder = @(); ready = 0; total = 0; missing = 0; policy = $null; starter = $false; older = $null; tagged = $null; inUse = $false; checkedAtUtc = $null; problem = '' }
     $c = Get-EpsTgtContent -ConnectionString $ConnectionString
     # the groups this install manages that are not in the list above (older names, or no type chosen yet): their state in the tenant, their rule and
     # what may be done with them - exactly what the group actions offer, so an update takes no function away
@@ -818,7 +977,7 @@ function Get-EpsTgtTypeView {
         $o.managedOlder = @(foreach ($x in @($Overview.Rows | Where-Object { $_ -and $Shown -notcontains "$($_.name)" })) {
             $did = if ($x.kind -eq 'pilot') { "$(@($x.templates)[0])_Pilot" } elseif ($x.kind -eq 'exclude') { "$(@($x.templates)[0])_Excluded" } elseif ($x.kind -eq 'breakglass') { 'BreakGlassAccounts_All' } elseif ($x.kind -eq 'sspr') { 'SSPR_All' } else { "$($x.role)" }
             $xd = if ($did) { $c.Definitions[$did] }; $x.what = if ($xd) { Get-EpsTgtPurposeText -Definition $xd -Content $c } else { "$($x.description)" }; $x })
-        if (-not $nm.Chosen) {
+        if (-not $gt) {
             $o.unitsLegacy = $true
             $o.units = @(foreach ($u in @($Overview.AdminUnits)) { $un = "$($u.name)"; [ordered]@{ purpose = "$($u.purpose)"; name = $un; inTenant = "$($u.inTenant)"; error = $u.error; groups = @($Overview.Rows | Where-Object { $_.adminUnit -eq $un -and $_.inAdminUnit -eq $true }).Count } })
         } }
@@ -839,26 +998,24 @@ function Get-EpsTgtTypeView {
             foreach ($k in @(@(Get-EpsCaTemplateNeeds -Template $tl -Catalog $cat | ForEach-Object { "$($_.DefinitionId)" }) + @(Get-EpsCaTemplateRoles -TemplateIds @("$t") -Catalog $cat) | Select-Object -Unique)) { $used[$k] = 1; $need[$k] = @(@($need[$k]) + "$t" | Where-Object { $_ } | Select-Object -Unique) }
         }
     }
-    # no policy or assignment yet (a new tenant; the groups come first): the groups the shipped policies use - for Intune every shipped group.
-    # A policy's own pilot and exclusion group come with the policy
+    # the WHOLE package, always - used or not, with members or not (owner 2026-12-17: "ALL groups in the package must be created even though they have
+    # 0 members"); and the pilot and the exclusion group of every shipped policy, as a part of their own
+    foreach ($x in @($c.Definitions.Values | Where-Object { "$($_.package)" -eq $Package -and "$($_.role)" -ne 'Exclude' -and "$($_.lifecycle)" -notlike 'Pilot*' })) { $used["$($x.id)"] = 1 }
+    if ($Package -eq 'CA') { foreach ($k in @(@($cat.groupRoles.Keys) + @($cat.templates | ForEach-Object { "$($_.id)_Pilot"; "$($_.id)_Excluded" }))) { $used["$k"] = 1 } }
     $linked = [bool]@($mine | Where-Object { [int]$_.usedByCa + [int]$_.usedByIntune }).Count
     $starter = if ($Package -eq 'CA') { -not $need.Count } else { -not $linked }
-    if ($starter) {
-        if ($Package -eq 'CA') { foreach ($k in @(Get-EpsCaTemplateRoles -TemplateIds @($cat.templates | ForEach-Object { "$($_.id)" }) -Catalog $cat)) { $used[$k] = 1 } }
-        else { foreach ($x in @($c.Definitions.Values | Where-Object { "$($_.package)" -eq $Package -and "$($_.role)" -ne 'Exclude' -and "$($_.lifecycle)" -notlike 'Pilot*' })) { $used["$($x.id)"] = 1 } }
-    }
     $o.starter = $starter
     foreach ($r in $mine) { if ([int]$r.usedByCa + [int]$r.usedByIntune) { $k = & $idOf $r.definitionId; if ($k) { $used[$k] = 1 } } }
     $want = Get-EpsWantedGroups -ConnectionString $ConnectionString -Ids @(@($used.Keys) + @($mine | ForEach-Object { & $idOf $_.definitionId }) | Where-Object { $_ } | Select-Object -Unique) -GroupType $gt -Content $c
     $byName = @{}; foreach ($r in $mine) { $byName["$($r.name)".ToLowerInvariant()] = @(@($byName["$($r.name)".ToLowerInvariant()]) + @($r) | Where-Object { $_ }) }
     $ids = @($want.Keys | Where-Object { $want[$_].Name -and ($used.Contains($_) -or $byName["$($want[$_].Name)".ToLowerInvariant()]) } | Sort-Object)
-    $rd = Get-EpsDeployReady -ConnectionString $ConnectionString -Module $Package -Needs @($ids | ForEach-Object { @{ DefinitionId = $_; Role = $(if ("$($want[$_].Definition.role)" -eq 'Exclude') { 'exclude' } else { 'include' }) } })
+    $rd = Get-EpsDeployReady -ConnectionString $ConnectionString -Module $Package -GroupType $gt -Needs @($ids | ForEach-Object { @{ DefinitionId = $_; Role = $(if ("$($want[$_].Definition.role)" -eq 'Exclude') { 'exclude' } else { 'include' }) } })
     if ($ids.Count -and -not @($rd.Groups).Count) { $o.problem = "$($rd.Reason)" }
     $st = @{}; foreach ($g in @($rd.Groups)) { $st["$($g.DefinitionId)"] = $g }
     # what the Conditional Access group actions know of these groups: the rule as set, the administrative unit
     $man = @{}
     if ($Package -eq 'CA') {
-        $ov = Get-EpsGroupOverview -ConnectionString $ConnectionString -Names @($ids | ForEach-Object { $want[$_].Name })
+        $ov = Get-EpsGroupOverview -ConnectionString $ConnectionString -Names @($ids | ForEach-Object { $want[$_].Name }) -GroupType $gt
         foreach ($x in @($ov.Rows)) { $man["$($x.name)"] = $x }; $o.checkedAtUtc = $ov.CheckedAtUtc
         $unitN = @{}; foreach ($k in $ids) { $x = $man["$($want[$k].Name)"]; if ($x -and $x.inAdminUnit -eq $true) { $unitN["$($x.adminUnit)"] = 1 + [int]$unitN["$($x.adminUnit)"] } }
         . $keepOld $ov @($ids | ForEach-Object { "$($want[$_].Name)" })
@@ -892,18 +1049,22 @@ function Get-EpsTgtTypeView {
         $r.definitionId = $k; $r.state = $(switch ("$($g.State)") { 'ready' { 'ready' } 'missing' { 'missing' } 'wrong' { 'check' } default { 'unknown' } }); $r.stateText = "$($g.Reason)"
         if ($hit.Count -gt 1) { $r.state = 'check'; $r.stateText = "$($hit.Count) groups have this name - keep one, delete the others in Microsoft Entra" }
         if (($null -eq $r.actual -or $r.actual -is [DBNull]) -and $r.state -eq 'ready') { $r.actual = $g.Members }
-        $r.fixedType = [bool]($k -like 'BreakGlassAccounts*' -or $k -eq 'SSPR_All')
+        if ($g.Stale) { $r.actual = $null; $r.stale = $true }
+        $r.countedAtUtc = $g.CountedAtUtc   # 2.1.150: how old the count is, shown beside it   # 2.1.150: a count older than Entra Policy Suite's last write is not shown (being counted)
+        # 2.1.150 BG-LIST-FILL-1: under EPS-assigned the break-glass groups are Assigned, filled from the break-glass list (fillsFrom says it)
+        $r.fixedType = [bool]($k -like 'BreakGlassAccounts*' -and $gt -ne 'EpsAssigned')   # 2.1.151 SSPR-FOLLOWS-MODE-1: the SSPR group follows the choice
+        $r.fillsFrom = $(if (Test-EpsBreakGlassListFill -DefinitionId $k -GroupType $gt) { 'Filled only from the break-glass list (Get Started > Break-glass accounts) - a member added or removed by hand is put back on the next run, and an alert goes out. A policy that still uses the Entra dynamic break-glass group keeps it until the switch on this page moves it; the Entra dynamic group is not deleted.' } else { '' })
+        $r.part = $(if ($k -match '^CA\d{3}_(Pilot|Excluded)$') { 'policy' } else { 'package' })
         $r.neededBy = @($need[$k] | Where-Object { $_ }); $r.create = ''; $r.createWhy = ''; $r.createFrom = ''; $r.renameFrom = $null
         if ($r.state -eq 'missing') {
             $same = @($sib | Where-Object { "$($_.groupType)" -eq $w.Type })[0]; $dyn = @($sib | Where-Object { "$($_.groupType)" -eq 'Dynamic' })[0]
             if ($lib[$k]) { $r.create = 'ca' }
-            elseif ($same) { $r.createWhy = "$($same.name) does this job under its older name - rename it"; $r.renameFrom = [ordered]@{ objectId = "$($same.objectId)"; name = "$($same.name)" } }
-            elseif ($w.Type -eq 'Assigned' -and $dyn) { $r.create = 'twin'; $r.createFrom = "$($dyn.objectId)" }
             else { $r.create = 'one' }
         }
         $r.managed = $m
         $gid = "$($r.objectId)".ToLowerInvariant(); $asg = $w.Type -eq 'Assigned'
-        $hand = "$($r.assignMode)" -eq 'Manual' -or $(try { $null -eq (New-EpsTgtFilter -Definition $def -Stage 'Pilot1' -Content $c) } catch { $false })
+        $hand = $asg -and ("$($r.assignMode)" -eq 'Manual' -or $(try { $null -eq (New-EpsTgtFilter -Definition $def -Stage 'Pilot1' -Content $c) } catch { $false }))
+        $r.filledBy = $(if (-not $asg) { 'entra' } elseif ($hand) { 'hand' } else { 'eps' }); if (-not $r.Contains('uses')) { $r.uses = @() }
         $lt = Get-EpsTgtGroupLight -State $r.state -Why $r.stateText -Members $r.actual -Expected $r.expected -Missing $r.missing -Extra $r.extra -HandFilled:($asg -and $hand) -HandOk:($asg -and "$($r.assignMode)" -eq 'AutoAllowManual') `
             -New:([bool]$inst[$gid]) -Waiting:($asg -and [bool]$plan[$gid]) -Evaluating:(-not $asg -and "$($r.processingState)" -notin '', 'On', 'Paused') -Exclude:("$($def.role)" -eq 'Exclude')
         $r.light = $lt.Light; $r.word = $lt.Word; $r.lightText = $lt.Text; $r.handFilled = [bool]($asg -and $hand); $r.ok = $lt.Light -eq 'green' -or ($lt.Word -eq 'Filled by hand' -and [int]$r.actual -gt 0)
@@ -914,7 +1075,12 @@ function Get-EpsTgtTypeView {
         }
         [pscustomobject]$r
     })
-    $o.total = $o.rows.Count; $o.ready = @($o.rows | Where-Object { $_.ok }).Count   # the expected people, or filled by a person and not empty
+    # ready = the expected people, or filled by a person and not empty
+    $cnt = { param($part) $pr = @($o.rows | Where-Object { $_.part -eq $part }); [ordered]@{ ready = @($pr | Where-Object { $_.ok }).Count; total = $pr.Count; missing = @($pr | Where-Object { $_.state -eq 'missing' }).Count } }
+    $n1 = & $cnt 'package'; $o.ready = $n1.ready; $o.total = $n1.total; $o.missing = $n1.missing; $o.policy = & $cnt 'policy'
+    # groups a new version brought, and that are not created yet (the package against the tenant; the stored list only says which ones are "new")
+    $nw = @("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.NewGroups.$Package" -Default '')" -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $o.newGroups = @($o.rows | Where-Object { $_.state -eq 'missing' -and $nw -contains $_.definitionId } | ForEach-Object { $_.name })
     $wo = @($o.rows | Where-Object { $_.older })
     if ($wo.Count) {
         $cd = @($wo | Where-Object { $null -ne $_.older.onlyNew }); $sm = @($cd | Where-Object { -not ($_.older.onlyNew + $_.older.onlyOld) }).Count; $no = @($wo | Where-Object { $_.state -eq 'missing' }).Count
@@ -923,6 +1089,15 @@ function Get-EpsTgtTypeView {
     $o.otherIds = @($Rows | Where-Object { -not $taken["$($_.objectId)"] } | ForEach-Object { "$($_.objectId)" })
     $o.inUse = [bool]@($o.rows | Where-Object { [int]$_.usedByCa + [int]$_.usedByIntune }).Count
     $o.tagged = Get-EpsTgtAnybodyTagged -ConnectionString $ConnectionString
+    $oh = Get-EpsTgtOldHolds -ConnectionString $ConnectionString; $op = @($oh.people | Where-Object { $_ })   # OLD-HOLDS-1
+    $o.oldHolds = if ($oh -and "$($oh.status)" -eq 'open' -and $op.Count) { [ordered]@{ people = @($op | ForEach-Object { [ordered]@{ person = "$($_.person)"; group = "$($_.name)"; groupId = "$($_.group)" } }); expected = (Get-EpsTgtOldHoldsHash -People $op) } }
+    if ($Package -eq 'CA') { $o.nameOrder = [ordered]@{ todo = @((Get-EpsTgtOrderPlan -ConnectionString $ConnectionString).Items).Count; back = @((Get-EpsTgtOrderPlan -ConnectionString $ConnectionString -Back).Items).Count } }   # NAME-ORDER-1
+    $o.run = Get-EpsTgtGroupsRun -ConnectionString $ConnectionString -Package $Package
+    # 2.1.150 review B3: EPS-assigned chosen, but filling was STORED off - the page says so and offers "Start filling" (nothing starts by itself)
+    $o.fillsOff = [bool]($gt -eq 'EpsAssigned' -and -not (Get-EpsTgtFillsGroups -ConnectionString $ConnectionString))   # stored off, or nothing stored after an import
+    # how many policies (Intune objects) still use a group of the other kind: a switch that is not finished
+    $offG = @($mine | Where-Object { $w = $want[(& $idOf $_.definitionId)]; $w -and "$($_.groupType)" -ne $w.Type } | ForEach-Object { "$($_.objectId)" })
+    $o.usedOtherMode = if (-not $offG.Count) { 0 } else { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = (ConvertTo-Json -InputObject $offG -Compress); k = $Package } -Query "SELECT COUNT(DISTINCT l.TargetId) FROM eps.TgtLinkSnap l WHERE l.TargetKind = @k AND l.ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j)) AND (@k = N'Intune' OR EXISTS (SELECT 1 FROM eps.CaAdoption a WHERE a.PolicyId = TRY_CONVERT(UNIQUEIDENTIFIER, l.TargetId) AND a.Status = N'Adopted'))") }   # a policy Entra Policy Suite does not manage keeps its groups
     $o
 }
 
@@ -934,7 +1109,7 @@ function Invoke-EpsTgtGroupCreate {
       must still hold), who may (Test-EpsTgtGroupCreateAllowed), each name looked up LIVE first (never made twice), the POST with a
       look-up-by-name on a 503 / 504 (Invoke-EpsGraph -Lookup), read back (name, type, rule), the snapshot row written at once
       (eps.TgtGroupSnap) and an Assigned group's mode (eps.TgtGroupInstance: the definition's, else AutoReport) - the membership
-      engine fills it once the package is Live -, journaled. Behind TargetingSwitch.Enabled (off by default). Group.ReadWrite.All
+      engine fills it once the package is Live -, journaled. Behind no setting (2.1.148, owner 2026-12-17). Group.ReadWrite.All
       (already the engine's, the CA groups) - no new right.
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$DefinitionId, [Parameter(Mandatory)][string[]]$GroupTypes, [Parameter(Mandatory)][string]$Expected,
@@ -943,24 +1118,25 @@ function Invoke-EpsTgtGroupCreate {
           [string]$ApprovedBy,
           # 2.1.110 TGT-TWINS-ALL-1 (owner 2026-12-09: "just create them + cverify" / "they are side by side and impacts none"): the
           # engine's OWN creation of a missing twin (Invoke-EpsTgtAutoTwins, only while EPS fills groups is on) - one group type
-          # whose other type exists; not behind TargetingSwitch.Enabled and no second-approver wait (nothing is linked to a policy)
+          # whose other type exists; no second-approver wait (nothing is linked to a policy)
           [switch]$EngineTwin,
           # 2.1.116 GROUP-CREATE-BATCH-1 (Invoke-EpsTgtGroupCreateBatch): -CheckOnly = only the checks (the signed request, who may,
           # the plan and -Expected, the second approver's wait) -> @{ Result = 'ready'; Ready } or the answer; the batch makes the
           # groups. -Content: the content the batch read once (else read here)
           [switch]$CheckOnly, $Content)
     if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'a group is created only in the engine, from a signed request' } }
-    if ($EngineTwin -and @($GroupTypes).Count -ne 1) { return @{ Result = 'refused'; Reason = 'the engine creates one twin at a time' } }
-    $off = if ($EngineTwin) { $null } else { Get-EpsTgtFeatureOff -ConnectionString $ConnectionString -Key 'TargetingSwitch.Enabled' -What 'Creating targeting groups' }; if ($off) { return @{ Result = 'refused'; Reason = $off } }
+    if ($EngineTwin -and @($GroupTypes).Count -ne 1) { return @{ Result = 'refused'; Reason = 'the engine creates one other group at a time' } }
     $c = if ($Content) { $Content } else { Get-EpsTgtContent -ConnectionString $ConnectionString -NoCache }
     $d = $c.Definitions[$DefinitionId]; if (-not $d) { return @{ Result = 'refused'; Reason = 'no such definition (or it was removed)' } }
     $pkId = "$($d.package)"
     $who = Test-EpsTgtGroupCreateAllowed -RoleCheck (Test-EpsTgtPackageRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId -Action 'group.create' -PackageIds @($pkId) -AppRole $AppRole) -AppRole $AppRole `
-        -ManagersMayCreate ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name "Targeting.GroupCreate.Managers.$pkId" -Default 'false')" -eq 'true') -Exclude ("$($d.role)" -eq 'Exclude') -BreakGlass ("$(Get-EpsTgtPropValue $d.dims 'Persona')" -eq 'BreakGlassAccounts')
+        -ManagersMayCreate ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.GroupCreate.Managers.CA' -Default 'false')" -eq 'true') -Exclude ("$($d.role)" -eq 'Exclude') -BreakGlass ("$(Get-EpsTgtPropValue $d.dims 'Persona')" -eq 'BreakGlassAccounts')
     if (-not $who.Allowed) { return @{ Result = 'refused'; Reason = $who.Reason } }
     $pl = Get-EpsTgtCreatePlan -ConnectionString $ConnectionString -Definition $d -Content $c -GroupTypes $GroupTypes
     if (-not $pl.Ok) { return @{ Result = 'refused'; Reason = (@($pl.Reasons) -join '; ') } }
-    if ("$Expected" -ne "$($pl.Expected)") { return @{ Result = 'changed'; Reason = 'the definition gives other names or another rule than your preview' } }
+    # 2.1.148: a plan that differs from the preview (a group made meanwhile) does not stop a create: every name is looked up live and never made
+    # twice, and what is made now is new, empty and used by nothing
+    if ("$Expected" -ne "$($pl.Expected)") { & $Log 'Info' "create ${DefinitionId}: the groups to make changed since the preview - the ones still missing are made" }
     # 2.1.99 (coordinator, the owner's second-approver model): a package with a second approver keeps the create WAITING in the
     # existing approval flow (eps.TgtSwitch, Kind GroupCreate, AwaitingApproval - Targeting Groups > waiting changes); another
     # package Manager / SuperAdmin approves it (POST /api/targeting/proposals/<id>/approve -> Invoke-EpsTgtProposal, never the
@@ -1065,7 +1241,7 @@ function Format-EpsTgtGroupCreateResult {
     # PURE. The answer of one definition's create: ok / partial / failed with the groups created and read back, and the ones not
     # (-Used: the ones that were there already)
     param([object[]]$Items = @(), [string[]]$Done = @(), [string[]]$Bad = @(), $After = [ordered]@{}, [string[]]$Used = @())
-    $txt = "$(if ($Done.Count) { "Created and read back: $($Done -join '; ')." } else { '' })$(if ($Used.Count) { " Already there, used: $($Used -join '; ')." })$(if ($Bad.Count) { " Not created: $($Bad -join '; ')." })$(if (@($Items | Where-Object { $_.Type -eq 'Assigned' }).Count -and $Done.Count) { ' Entra Policy Suite fills the Assigned group from its own evaluation once the package is Live (Package settings).' })".Trim()
+    $txt = "$(if ($Done.Count) { "Created and read back: $($Done -join '; ')." } else { '' })$(if ($Used.Count) { " Already there, used: $($Used -join '; ')." })$(if ($Bad.Count) { " Not created: $($Bad -join '; ')." })$(if (@($Items | Where-Object { $_.Type -eq 'Assigned' }).Count -and $Done.Count) { ' Entra Policy Suite fills the EPS-assigned group from its own evaluation once the package is Live (Package settings).' })".Trim()
     if (-not $Done.Count -and -not $Used.Count) { return @{ Result = 'failed'; Text = $txt; Reason = ($Bad -join '; ') } }
     if ($Bad.Count) { return @{ Result = 'partial'; Text = $txt; Reason = ($Bad -join '; '); After = $After } }
     @{ Result = 'ok'; Text = $txt; After = $After }
@@ -1076,12 +1252,13 @@ function Format-EpsTgtGroupCreateResult {
 # read and the create is refused when it would pass the limit - or when the count cannot be read (fail closed, item 8).
 $script:EpsTgtDynamicGroupMax = 15000
 function Get-EpsTgtDynamicQuotaVerdict {
-    # PURE. -Count: the tenant's dynamic groups ($null = not read, -ReadError says why); -Needed: the Dynamic groups to make.
+    # PURE. -Count: the tenant's dynamic groups ($null = not read: nothing is held by it); -Needed: the Dynamic groups to make.
     # -> $null (room) or the reason nothing Dynamic is made
     param($Count, [int]$Needed, [int]$Limit = $script:EpsTgtDynamicGroupMax, [string]$ReadError)
     if ($Needed -le 0) { return $null }
-    if ($null -eq $Count -or "$Count" -notmatch '^\d+$') { return "the number of dynamic groups in the tenant could not be read$(if ($ReadError) { " ($ReadError)" }) - no Dynamic group is made until it can be (Entra allows $Limit per tenant)" }
-    if ([int]$Count + $Needed -gt $Limit) { return "the tenant has $Count dynamic groups and Entra allows $Limit - $Needed more would pass the limit, so no Dynamic group was made (an Assigned group is not counted)" }
+    # 2.1.148: not readable = go on; Entra itself refuses a group above its limit
+    if ($null -eq $Count -or "$Count" -notmatch '^\d+$') { return $null }
+    if ([int]$Count + $Needed -gt $Limit) { return "the tenant has $Count dynamic groups and Entra allows $Limit - $Needed more would pass the limit, so no Entra dynamic group was made (an EPS-assigned group is not counted)" }
     $null
 }
 function Test-EpsTgtDynamicQuota {
@@ -1089,7 +1266,7 @@ function Test-EpsTgtDynamicQuota {
     param([int]$Needed)
     if ($Needed -le 0) { return $null }
     $n = $null; $err = ''
-    try { $n = "$(Invoke-EpsGraph -Path "v1.0/groups/`$count?`$filter=$([uri]::EscapeDataString("groupTypes/any(c:c eq 'DynamicMembership')"))" -Eventual)".Trim() }
+    try { $n = "$(Invoke-EpsGraph -Path "groups/`$count?`$filter=$([uri]::EscapeDataString("groupTypes/any(c:c eq 'DynamicMembership')"))" -Eventual)".Trim() }
     catch { $err = (("$($_.Exception.Message)") -split '->')[-1].Trim(); $n = $null }
     Get-EpsTgtDynamicQuotaVerdict -Count $n -Needed $Needed -ReadError $err
 }
@@ -1283,7 +1460,7 @@ function Test-EpsTgtWebTwinPair {
     $ft ="$(if ($Names["$GroupObjectId".ToLowerInvariant()]) { $Names["$GroupObjectId".ToLowerInvariant()].GroupType })"
     $tt = "$(if ($Names["$TwinObjectId".ToLowerInvariant()]) { $Names["$TwinObjectId".ToLowerInvariant()].GroupType })"
     if (($ft -eq 'Dynamic' -and $tt -eq 'Assigned') -or ($ft -eq 'Assigned' -and $tt -eq 'Dynamic')) { return $null }
-    "a switch replaces a group by its twin of the other type (Dynamic or Assigned) - here $(if ($ft) { $ft } else { 'unknown' }) and $(if ($tt) { $tt } else { 'unknown' })"
+    "a switch replaces a group by its other group of the other type (Dynamic or Assigned) - here $(if ($ft) { $ft } else { 'unknown' }) and $(if ($tt) { $tt } else { 'unknown' })"
 }
 
 function Invoke-EpsTgtWebSwitch {
@@ -1297,7 +1474,6 @@ function Invoke-EpsTgtWebSwitch {
           [object[]]$Also = @())
     if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'a switch runs only in the engine, from a signed request' } }
     $cs = $Ctx.Ctx.ConnectionString
-    $off = Get-EpsTgtFeatureOff -ConnectionString $cs -Key 'TargetingSwitch.Enabled' -What 'Switching a group to its twin'; if ($off) { return @{ Result = 'refused'; Reason = $off } }
     $ln = Get-EpsTgtWebLink -ConnectionString $cs -Kind $TargetKind -TargetId $TargetId -GroupObjectId $GroupObjectId
     if (-not $ln) { return @{ Result = 'changed'; Reason = 'the group is not linked there any more' } }
     if ($ln.Error) { return @{ Result = 'refused'; Reason = $ln.Error } }
@@ -1320,7 +1496,7 @@ function Invoke-EpsTgtWebSwitch {
     $r = New-EpsTgtSwitchRequest -Ctx $Ctx -Kind $TargetKind -TargetId $TargetId -TargetType $tt -Slot $ln.Slot -FromGroupId $GroupObjectId -ToGroupId $TwinObjectId -Expected $Expected -RunsAtOnce -AlsoSwitchIds @($ids)
     if ("$($r.Result)" -ne 'queued') { & $cancel "$($r.Reason)" }
     if ("$($r.Result)" -eq 'queued') { $r = Invoke-EpsTgtWebRunRequest -ConnectionString $cs -RequestId "$($r.RequestId)" -ProofOf "$($Confirmation.RequestId)" }
-    ConvertTo-EpsTgtWebResult $r $(if ($back) { 'Switched back to the Dynamic twin and read back.' } else { 'Switched to the Assigned twin and read back.' })
+    ConvertTo-EpsTgtWebResult $r $(if ($back) { 'Switched back to the Entra dynamic group and read back.' } else { 'Switched to the EPS-assigned group and read back.' })
 }
 
 function Invoke-EpsTgtWebRollback {
@@ -1332,7 +1508,6 @@ function Invoke-EpsTgtWebRollback {
     # 2.1.111 review A re-check: rolling an Intune change back is a SuperAdmin's (the same as the stage move)
     if ($TargetKind -eq 'Intune' -and "$($Ctx.Role)" -ne 'SuperAdmin') { return @{ Result = 'refused'; Reason = 'rolling back a change of an Intune object needs the Entra Policy Suite SuperAdmin role' } }
     $cs = $Ctx.Ctx.ConnectionString
-    $off = Get-EpsTgtFeatureOff -ConnectionString $cs -Key 'TargetingSwitch.Enabled' -What 'Rolling back a switch'; if ($off) { return @{ Result = 'refused'; Reason = $off } }
     $d = New-EpsTgtRollbackDraft -ConnectionString $cs -SwitchId $ChangeId -Live
     if (-not $d.Ok) { return @{ Result = 'refused'; Reason = "$($d.Reason)" } }
     # 2.1.111 review A M5: the roll back of an Intune assign (link, stage move, unassign) = its backup put back exactly
@@ -1365,7 +1540,6 @@ function Invoke-EpsTgtWebIntuneAssign {
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string[]]$ObjectIds, [AllowEmptyString()][string]$GroupObjectId = '', [ValidateSet('Include', 'Exclude')][string]$Slot = 'Include',
           [string]$FilterId, [string]$FilterMode, $NewFilter, [string]$Intent, [string]$Expected, $Confirmation, [string[]]$RemoveGroupIds = @())
     if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'a link runs only in the engine, from a signed request' } }
-    $off = Get-EpsTgtFeatureOff -ConnectionString $Ctx.Ctx.ConnectionString -Key 'TargetingSwitch.Enabled' -What 'Linking a group to Intune objects'; if ($off) { return @{ Result = 'refused'; Reason = $off } }
     if ($NewFilter) { return @{ Result = 'refused'; Reason = 'making a new assignment filter is not available in this version yet - pick an existing filter' } }
     $cs = $Ctx.Ctx.ConnectionString
     $exp = @{}; if ("$Expected".Trim().StartsWith('{')) { $j = try { "$Expected" | ConvertFrom-Json -AsHashtable } catch { $null }; if ($j) { foreach ($k in $j.Keys) { $exp["$k".ToLowerInvariant()] = "$($j[$k])" } } }
@@ -1395,8 +1569,8 @@ function Invoke-EpsTgtProposal {
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$ProposalId, [Parameter(Mandatory)][ValidateSet('Approve', 'Reject')][string]$Decision, $Confirmation)
     if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'an approval runs only in the engine, from a signed request' } }
     $cs = $Ctx.Ctx.ConnectionString
-    $off = Get-EpsTgtFeatureOff -ConnectionString $cs -Key 'TargetingSwitch.Enabled' -What 'Approving a switch, roll back or Intune link'; if ($off) { return @{ Result = 'refused'; Reason = $off } }
     $w = @(Get-EpsTgtProposals -ConnectionString $cs | Where-Object { "$($_.id)" -eq "$ProposalId" })[0]
+    # a waiting create needs no setting; the other kinds wait for it
     if (-not $w) { return @{ Result = 'refused'; Reason = 'dimension and naming proposals are not available in this version yet - nothing is waiting under this number' } }
     # 2.1.99 (engine review 6): a waiting GROUP CREATE can be rejected by a second approver, or withdrawn by its requester -
     # else it waited for ever (and its alert mailed every day)
@@ -1440,8 +1614,8 @@ function Set-EpsTgtPackageSetting {
           [Parameter(Mandatory)][string]$Actor, [string]$ActorObjectId, [string]$AppRole, [string]$Reason)
     # 2.1.103 GUARDS-NOT-SWITCHES-1: EpsFillsGroups (the ONE switch, every package) replaces Mode / MembershipEnabled / LinkedGroups /
     # SecondApprover (SUPERSEDED: the per-package live switch, the linked-groups switch and the per-package second approver)
-    foreach ($old in 'Mode', 'MembershipEnabled', 'LinkedGroups', 'SecondApprover') { if ($Settings.Contains($old)) { return @{ Result = 'refused'; Reason = "$old is retired in 2.1.103 - EPS fills groups is the one switch (guards, not switches)" } } }
-    $act = if ($Settings.Contains('EpsFillsGroups') -and $Settings.EpsFillsGroups) { 'membership.live' } else { 'mode.set' }
+    foreach ($old in 'Mode', 'MembershipEnabled', 'LinkedGroups', 'SecondApprover', 'EpsFillsGroups') { if ($Settings.Contains($old)) { return @{ Result = 'refused'; Reason = "$old is retired in 2.1.103 / 2.1.148 - who fills the groups is one choice in Get Started" } } }
+    $act = 'mode.set'
     $chk = Test-EpsTgtPackageRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId -Action $act -PackageIds @($PackageId) -AppRole $AppRole
     if (-not $chk.Allowed) { return @{ Result = 'refused'; Reason = $chk.Reason } }
     $done = [System.Collections.Generic.List[string]]::new(); $notes = [System.Collections.Generic.List[string]]::new(); $after = [ordered]@{}
@@ -1451,11 +1625,7 @@ function Set-EpsTgtPackageSetting {
     # EPS SuperAdmin role whatever the package role says
     $bad = [System.Collections.Generic.List[string]]::new()
     $valid = { param($n, $v) $e = if (Get-Command Get-EpsSettingEntry -ErrorAction SilentlyContinue) { Get-EpsSettingEntry $n }; if (-not $e) { return @{ Ok = $true; Value = $(if ($v -is [bool]) { "$v".ToLowerInvariant() } else { "$v" }) } }; ConvertTo-EpsSettingValue -Entry $e -Value $v }
-    $glob = [ordered]@{ StopPercent = 'Targeting.Stop.Percent'; StopCount = 'Targeting.Stop.Absolute'; MassWipePercent = 'Targeting.MassWipe.Percent'; StopFloor = 'Targeting.Stop.Floor'
-        ExcludeAddPercent = 'Targeting.Stop.ExcludeAddPercent'; ExcludeAddAbsolute = 'Targeting.Stop.ExcludeAddAbsolute'; ResumeMaxMinutes = 'Targeting.Membership.ResumeMaxMinutes'; PartitionAbove = 'Targeting.Membership.PartitionAbove'
-        EpsFillsGroups = 'Targeting.Membership.EpsFillsGroups'; FirstFillReview = 'Targeting.Stop.FirstFill' }   # 2.1.111 GUARD-FIRSTFILL-SETTING-1
-    $wantGlob = @($glob.Keys | Where-Object { $Settings.Contains($_) })
-    if ($wantGlob.Count -and $AppRole -ne 'SuperAdmin') { return @{ Result = 'refused'; Reason = 'the safety settings that hold for every package need the Entra Policy Suite SuperAdmin role' } }
+    # (2.1.148: the removal limits, the first-fill review, the group types, the tuning numbers and the second switch are gone)
     # the name prefixes of the package's groups (owner 2026-12-06: new groups get the EPS- / EPS_ prefix; groups under the older
     # prefixes keep working): the accepted list and the one new groups get - only CA and Intune have them
     $pfx = @{ CA = @{ Accepted = 'Targeting.Prefixes.CA'; Target = 'Targeting.TargetPrefix.CA' }; Intune = @{ Accepted = 'Targeting.Prefixes.Intune'; Target = 'Targeting.TargetPrefix.Intune' } }
@@ -1488,30 +1658,18 @@ function Set-EpsTgtPackageSetting {
             if (@($ov.Errors).Count -or -not $tk.Ok) { $bad.Add("name tokens not changed: $(@(@($ov.Errors) + @($tk.Reasons)) -join '; ')") }
             else {
                 & $set "Targeting.Tokens.$PackageId" (@($ov.Items | ForEach-Object { "$($_.Dim)/$($_.Value)=$($_.Token)" }) -join '; ')
-                $done.Add('the name tokens'); $notes.Add('new names use them; a name with the old token still reads; a group''s name changes only through the rename preview, a Dynamic group''s rule only through its preview')
+                $done.Add('the name tokens'); $notes.Add('new names use them; a name with the old token still reads; a group''s name changes only through the rename preview, an Entra dynamic group''s rule only through its preview')
             }
         }
     }
     $refused = $null
-    $g = 0
-    foreach ($k in $wantGlob) {
-        $v = & $valid $glob[$k] $Settings[$k]
-        if (-not $v.Ok) { $bad.Add("$($glob[$k]): $($v.Error)"); continue }
-        & $set $glob[$k] $v.Value; $g++
-    }
-    if ($g) { $done.Add('the safety settings'); $notes.Add('the stop limits and EPS fills groups hold for every package') }
     # 2.1.145 SETTING-INFO-1: full syncs with matching members before a switch - saved per package, checked against the catalog
     # (a custom package by the Conditional Access package's entry, the same text)
-    if ($Settings.Contains('GreenSyncs') -and "$($Settings.GreenSyncs)" -ne '') {
-        $gsE = if (Get-Command Get-EpsSettingEntry -ErrorAction SilentlyContinue) { Get-EpsSettingEntry "Targeting.SwitchSyncs.$(if ($PackageId -eq 'Intune') { 'Intune' } else { 'CA' })" }
-        $gsV = if ($gsE) { ConvertTo-EpsSettingValue -Entry $gsE -Value "$($Settings.GreenSyncs)" } else { $gi = 0; @{ Ok = ([int]::TryParse("$($Settings.GreenSyncs)", [ref]$gi) -and $gi -ge 0 -and $gi -le 50); Value = "$gi"; Error = 'a whole number from 0 to 50' } }
-        if (-not $gsV.Ok) { $bad.Add("full syncs before a switch: $($gsV.Error)") } else { & $set "Targeting.SwitchSyncs.$PackageId" $gsV.Value; $done.Add('the full syncs before a switch') }
-    }
-    if ($Settings.Contains('AllowedTypes')) { & $set "Targeting.AllowedTypes.$PackageId" (@($Settings.AllowedTypes) -join ','); $done.Add('the allowed group types') }
-    # 2.1.99 TGT-GROUP-CREATE-1: whether the package's Managers may create its groups in the tenant (off = a SuperAdmin only)
+    # 2.1.99 TGT-GROUP-CREATE-1: whether the package's Managers may create its groups in the tenant (off = a SuperAdmin only). 2.1.148: one
+    # question for Conditional Access and Intune; what each one has stored stays until a SuperAdmin answers it (an update never gives a right)
     if ($Settings.Contains('ManagersCreateGroups')) {
         if ($AppRole -ne 'SuperAdmin') { $bad.Add('who may create groups is set by a SuperAdmin') }
-        else { & $set "Targeting.GroupCreate.Managers.$PackageId" $(if ($Settings.ManagersCreateGroups) { 'true' } else { 'false' }); $done.Add("Managers $(if ($Settings.ManagersCreateGroups) { 'may' } else { 'may not' }) create groups") }
+        else { foreach ($p0 in @(@('CA', 'Intune') + @($PackageId) | Select-Object -Unique)) { & $set "Targeting.GroupCreate.Managers.$p0" $(if ($Settings.ManagersCreateGroups) { 'true' } else { 'false' }) }; $done.Add("Managers $(if ($Settings.ManagersCreateGroups) { 'may' } else { 'may not' }) create groups") }
     }
     if ($bad.Count) { $refused = (@(@($refused) + @($bad)) | Where-Object { $_ }) -join '; ' }
     $text = "$PackageId package: $(if ($done.Count) { ($done -join ', ') + ' saved' } else { 'nothing saved' })$(if ($notes.Count) { " ($($notes -join '; '))" })."
@@ -1543,7 +1701,7 @@ function Set-EpsTgtPackageAccess {
                     $gs = @(Get-EpsGroupsNamed -Name $who)
                     if ($gs.Count -gt 1) { 'MANY' } elseif ($gs.Count -eq 1) { "$($gs[0].id)" } else { '' }
                 }
-                else { "$((Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString($who))?`$select=id").id)" }
+                else { "$((Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString($who))?`$select=id").id)" }
             } catch { '' }
         }
         if ($oid -eq 'MANY') { $bad.Add("$($who): more than one group has this name - pick the group in the list (its object id)"); continue }
@@ -1592,11 +1750,62 @@ function Invoke-EpsTgtWebIntuneGrant {
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$SwitchId, [string]$Right, [int]$Minutes = 60, $Confirmation)
     if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'a write grant is recorded only in the engine, from a signed request' } }
     $cs = $Ctx.Ctx.ConnectionString; $who = "$($Ctx.Caller.identity)"; $oid = "$($Ctx.Caller.objectId)"
-    $off = Get-EpsTgtFeatureOff -ConnectionString $cs -Key 'TargetingSwitch.Enabled' -What 'Recording an Intune write grant'; if ($off) { return @{ Result = 'refused'; Reason = $off } }
     if ("$SwitchId" -notmatch '^\d{1,18}$') { return @{ Result = 'refused'; Reason = 'no such prepared change' } }
     $row = @(Invoke-EpsSql -ConnectionString $cs -Parameters @{ i = [long]$SwitchId } -Query "SELECT SwitchId, TargetKind, TargetType, Status, RequestedBy FROM eps.TgtSwitch WHERE SwitchId = @i")[0]
+    # 2.1.156 AUTHREG-TAP-1: a prepared Temporary Access Pass change needs ONE grant (UserAuthMethod-TAP.ReadWrite.All) for this one
+    # change. It is only RECORDED here - never run: the passes are made from the page of the person who asked (the browser's one-time key)
+    if ($row -and "$($row.TargetType)" -in 'authRegTap', 'authRegTapBreakGlass') {
+        $tr = 'UserAuthMethod-TAP.ReadWrite.All'
+        if ("$($row.Status)" -ne 'NeedsDelegation') { return @{ Result = 'refused'; Reason = "this change is $($row.Status) - it does not wait for a write grant" } }
+        if ($Right -and $Right -ne $tr) { return @{ Result = 'refused'; Reason = "this change needs $tr, not $Right" } }
+        $mn = [math]::Max(5, [math]::Min(240, $Minutes))
+        $g = Add-EpsTgtWriteGrant -ConnectionString $cs -OperationId $SwitchId -Right $tr -Actor $who -ActorObjectId $oid -Minutes $mn -Reason "$($Ctx.Body.reason)"
+        if ("$($g.Result)" -ne 'ok') { return @{ Result = 'refused'; Reason = "$($g.Reason)" } }
+        [void](Invoke-EpsSql -ConnectionString $cs -NonQuery -Parameters @{ i = [long]$SwitchId; t = "write grant recorded by $who ($tr, $mn minutes) - $($row.RequestedBy) makes the passes on the page now" } -Query 'UPDATE eps.TgtSwitch SET ResultText = @t WHERE SwitchId = @i')
+        return @{ Result = 'ok'; Text = "The write grant for change $SwitchId is recorded ($tr, $mn minutes). $($row.RequestedBy) makes the passes on the page now - they are encrypted for that browser only."; After = @{ grantId = "$($g.GrantId)"; switchId = $SwitchId } }
+    }
+    # 2.1.152 AUTHREG-1: a prepared authentication registration change needs ONE grant (Policy.ReadWrite.AuthenticationMethod) for this
+    # one change; the requester runs it once it is granted (a SuperAdmin who is the requester: at once, here)
+    if ($row -and "$($row.TargetType)" -eq 'authRegistration') {
+        $ar = 'Policy.ReadWrite.AuthenticationMethod'
+        if ("$($row.Status)" -ne 'NeedsDelegation') { return @{ Result = 'refused'; Reason = "this change is $($row.Status) - it does not wait for a write grant" } }
+        if ($Right -and $Right -ne $ar) { return @{ Result = 'refused'; Reason = "this change needs $ar, not $Right" } }
+        $mn = [math]::Max(5, [math]::Min(240, $Minutes))
+        $g = Add-EpsTgtWriteGrant -ConnectionString $cs -OperationId $SwitchId -Right $ar -Actor $who -ActorObjectId $oid -Minutes $mn -Reason "$($Ctx.Body.reason)"
+        if ("$($g.Result)" -ne 'ok') { return @{ Result = 'refused'; Reason = "$($g.Reason)" } }
+        $txt = "The write grant for change $SwitchId is recorded ($ar, $mn minutes)."
+        if ("$($row.RequestedBy)" -ieq $who) {
+            $r = Approve-EpsTgtSwitchRequest -Ctx $Ctx -SwitchId $SwitchId
+            if ("$($r.Result)" -eq 'queued') { $r = Invoke-EpsTgtWebRunRequest -ConnectionString $cs -RequestId "$($r.RequestId)" -ProofOf "$($Confirmation.RequestId)" }
+            $x = ConvertTo-EpsTgtWebResult $r 'Applied - the report is on Conditional Access > Registration.'
+            $x.Text = "$txt $($x.Text)"; $x.After = @{ grantId = "$($g.GrantId)"; switchId = $SwitchId }; return $x
+        }
+        return @{ Result = 'ok'; Text = "$txt $($row.RequestedBy) runs it now on Administration > People & roles > Package access."; After = @{ grantId = "$($g.GrantId)"; switchId = $SwitchId } }
+    }
     if (-not $row -or "$($row.TargetKind)" -ne 'Intune') { return @{ Result = 'refused'; Reason = 'no such prepared Intune change' } }
     if ("$($row.Status)" -ne 'NeedsDelegation') { return @{ Result = 'refused'; Reason = "this change is $($row.Status) - it does not wait for a write grant" } }
+    # 2.1.152 INTUNE-BASELINE-1: a prepared [INV] baseline deploy needs one grant per Intune write right it uses (at most three), each for
+    # this one change; -Right names one, else the first that is missing. The requester runs it once every right is granted
+    if ("$($row.TargetType)" -eq 'intuneBaseline') {
+        $br = @(Invoke-EpsSql -ConnectionString $cs -Parameters @{ i = [long]$SwitchId } -Query "SELECT SwitchId, RequestJson FROM eps.TgtSwitch WHERE SwitchId = @i AND Kind = N'IntuneBaseline'")[0]
+        if (-not $br) { return @{ Result = 'refused'; Reason = 'no such prepared baseline change' } }
+        $gr0 = Get-EpsIbGrantRights -ConnectionString $cs -Row $br
+        $rt = if ($Right) { $Right } else { @($gr0.Missing)[0] }
+        if (-not $rt -or $gr0.Need -notcontains $rt) { return @{ Result = 'refused'; Reason = "this change needs $(@($gr0.Need) -join ', ')$(if ($Right) { ", not $Right" })" } }
+        $mn = [math]::Max(5, [math]::Min(240, $Minutes))
+        $g = Add-EpsTgtWriteGrant -ConnectionString $cs -OperationId $SwitchId -Right $rt -Actor $who -ActorObjectId $oid -Minutes $mn -Reason "$($Ctx.Body.reason)"
+        if ("$($g.Result)" -ne 'ok') { return @{ Result = 'refused'; Reason = "$($g.Reason)" } }
+        $left = @((Get-EpsIbGrantRights -ConnectionString $cs -Row $br).Missing)
+        $txt = "The write grant for change $SwitchId is recorded ($rt, $mn minutes)."
+        if ($left.Count) { return @{ Result = 'ok'; Text = "$txt It still needs: $($left -join ', ')."; After = @{ grantId = "$($g.GrantId)"; switchId = $SwitchId; missing = $left } } }
+        if ("$($row.RequestedBy)" -ieq $who) {
+            $r = Approve-EpsTgtSwitchRequest -Ctx $Ctx -SwitchId $SwitchId
+            if ("$($r.Result)" -eq 'queued') { $r = Invoke-EpsTgtWebRunRequest -ConnectionString $cs -RequestId "$($r.RequestId)" -ProofOf "$($Confirmation.RequestId)" }
+            $x = ConvertTo-EpsTgtWebResult $r 'The baseline deploy ran - its report is on Intune > Baseline.'
+            $x.Text = "$txt $($x.Text)"; $x.After = @{ grantId = "$($g.GrantId)"; switchId = $SwitchId }; return $x
+        }
+        return @{ Result = 'ok'; Text = "$txt $($row.RequestedBy) runs it now on Administration > People & roles > Package access."; After = @{ grantId = "$($g.GrantId)"; switchId = $SwitchId } }
+    }
     $col = $script:EpsTgtIntuneCollections["$($row.TargetType)"]
     if (-not $col) { return @{ Result = 'refused'; Reason = "$($row.TargetType) is not an Intune object type EPS can assign" } }
     if ($Right -and $Right -ne $col.Right) { return @{ Result = 'refused'; Reason = "this change needs $($col.Right), not $Right" } }
@@ -1766,7 +1975,7 @@ function Test-EpsTgtGroupGone {
 function Get-EpsTgtCaPoliciesUsingGroup {
     # ENGINE (Graph READ). The Conditional Access policies that name -Id in an include / exclude group list NOW (the live check of a delete)
     param([Parameter(Mandatory)][string]$Id)
-    @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies?$select=id,displayName,conditions' -All | Where-Object {
+    @(Invoke-EpsGraph -Path 'identity/conditionalAccess/policies?$select=id,displayName,conditions' -All | Where-Object {
         $u = $_.conditions.users; @(@($u.includeGroups) + @($u.excludeGroups) | Where-Object { "$_" -ieq $Id }).Count } | ForEach-Object { "$($_.displayName)" })
 }
 
@@ -1783,7 +1992,7 @@ function Test-EpsTgtNoIntunePlan {
 }
 function Test-EpsTgtTenantWithoutIntune {
     # ENGINE (Graph READ). $true only when the tenant's licences were read and prove no Intune; a failed read = $false. Never throws.
-    try { Test-EpsTgtNoIntunePlan -Skus @(Invoke-EpsGraph -Path 'v1.0/subscribedSkus?$select=skuPartNumber,servicePlans' -All) } catch { $false }
+    try { Test-EpsTgtNoIntunePlan -Skus @(Invoke-EpsGraph -Path 'subscribedSkus?$select=skuPartNumber,servicePlans' -All) } catch { $false }
 }
 
 function Get-EpsTgtIntuneUsingGroup {
@@ -1809,6 +2018,9 @@ function Get-EpsTgtIntuneUsingGroup {
             }
         } catch {
             $st = & $stOf $_
+            # 2.1.151 review A1: an optional kind the tenant does not have (400 / 403 / 404, as the targeting sync: EPS-TgtSync) cannot assign the
+            # group - it is skipped; a kind that is not optional stays fail closed (the delete stops)
+            if ($p0.Optional -and $st -in 400, 403, 404) { continue }
             return @{ Read = $false; Uses = @($hits); Reason = "Intune $($p0.Part): $(if ($st -in 401, 403) { "not readable, it needs $($p0.Right)" } else { "HTTP $st" })" }
         }
     }
@@ -1822,7 +2034,7 @@ function Get-EpsTgtGroupOtherUse {
        A read that fails is never "not used": the group is refused with what could not be read. Never throws. #>
     param([Parameter(Mandatory)][string]$Id)
     $why = { param($what, $er) "its $what could not be read now ($((("$($er.Exception.Message)") -split '->')[-1].Trim())) - a group is deleted only when nothing uses it, read live" }
-    try { $mo = @(Invoke-EpsGraph -Path "v1.0/groups/$Id/memberOf?`$select=id,displayName" -All | Where-Object { $_ }) } catch { return (& $why 'group memberships' $_) }
+    try { $mo = @(Invoke-EpsGraph -Path "groups/$Id/memberOf?`$select=id,displayName" -All | Where-Object { $_ }) } catch { return (& $why 'group memberships' $_) }
     # gate round 4 (reviewer A, LOW 2): memberOf lists administrative units too - only a #microsoft.graph.group is "nested in
     # another group"; an administrative unit is named as such; any other entry is named as what it is. Each one is still a use: refused.
     if ($mo.Count) {
@@ -1835,9 +2047,9 @@ function Get-EpsTgtGroupOtherUse {
                    if ($oth.Count) { "it is a member of $($oth.Count) other directory object(s): $(& $nm $oth)" })
         return ($parts -join '; ')
     }
-    try { $lic = @((Invoke-EpsGraph -Path "v1.0/groups/$Id`?`$select=id,assignedLicenses").assignedLicenses | Where-Object { $_ }) } catch { return (& $why 'licences' $_) }
+    try { $lic = @((Invoke-EpsGraph -Path "groups/$Id`?`$select=id,assignedLicenses").assignedLicenses | Where-Object { $_ }) } catch { return (& $why 'licences' $_) }
     if ($lic.Count) { return "it assigns $($lic.Count) licence(s) to its members" }
-    try { $ara = @(Invoke-EpsGraph -Path "v1.0/groups/$Id/appRoleAssignments?`$select=id,resourceDisplayName" -All | Where-Object { $_ }) } catch { return (& $why 'app role assignments' $_) }
+    try { $ara = @(Invoke-EpsGraph -Path "groups/$Id/appRoleAssignments?`$select=id,resourceDisplayName" -All | Where-Object { $_ }) } catch { return (& $why 'app role assignments' $_) }
     if ($ara.Count) { return "it gives access to $($ara.Count) app(s) (app role assignments): $(@($ara | Select-Object -First 5 | ForEach-Object { "$($_.resourceDisplayName)" } | Select-Object -Unique) -join ', ')" }
     ''
 }
@@ -1873,7 +2085,7 @@ function Invoke-EpsTgtGroupDelete {
                     elseif (-not ($iu = Get-EpsTgtIntuneUsingGroup -Id $it.Id).Read) { $stop = "its Intune assignments could not be read now ($($iu.Reason)) - a group is deleted only when nothing uses it, read live" }
                     elseif (@($iu.Uses).Count) { $stop = "an Intune assignment names it now: $(@($iu.Uses | Select-Object -First 10) -join ', ')$(if (@($iu.Uses).Count -gt 10) { ', ...' })" }
                     else {
-                        $mem = @(Invoke-EpsGraph -Path "v1.0/groups/$($it.Id)/members?`$select=id" -All | ForEach-Object { "$($_.id)" })
+                        $mem = @(Invoke-EpsGraph -Path "groups/$($it.Id)/members?`$select=id" -All | ForEach-Object { "$($_.id)" })
                         $bk = [ordered]@{ id = "$($g.id)"; displayName = "$($g.displayName)"; description = "$($g.description)"; mailNickname = "$($g.mailNickname)"; groupTypes = @($g.groupTypes)
                             membershipRule = "$($g.membershipRule)"; membershipRuleProcessingState = "$($g.membershipRuleProcessingState)"; members = $mem }
                         # the BACKUP first (no backup, no delete): the group as it is, journaled
@@ -1927,12 +2139,14 @@ function Get-EpsTgtGroupPausePlan {
         elseif ($RequireUnused -and $State -eq 'Paused' -and $r.Links.Count) { $no = "still used - $(Get-EpsTgtLinkText $r.Links). Migrate it first (step 3)" }
         elseif ($r.GroupType -eq 'Dynamic') { $how = 'rule'; $before = $(if ($r.Processing) { $r.Processing } else { 'On' }); if ($before -eq $State) { $how = 'skip' } }
         elseif ($r.Mode -match '^Auto') { $how = 'fill'; $before = $(if ($r.FillPaused) { 'Paused' } else { 'On' }); if ($before -eq $State) { $how = 'skip' } }
-        else { $no = 'a Manual group: nobody but a person fills it - nothing to pause' }
+        else { $no = 'a group filled by hand: nobody but a person fills it - nothing to pause' }
         @{ Id = $id; Name = $(if ($r) { $r.Name } else { $id }); How = $(if ($no) { 'refused' } else { $how }); Ok = -not $no; Reason = "$no"; Before = $before; After = $(if ($no) { $before } else { $State }); Used = $(if ($r) { Get-EpsTgtLinkText $r.Links } else { '' }) }
     })
-    foreach ($i in $items) { if (-not $i.Ok) { $why.Add("$($i.Name): $($i.Reason)") } }
-    if (-not @($items | Where-Object { $_.How -in 'rule', 'fill' }).Count -and -not $why.Count) { $why.Add("every group is $(if ($State -eq 'Paused') { 'paused' } else { 'running' }) already - nothing to change") }
-    @{ Ok = -not $why.Count; Reasons = @($why); Items = $items; Expected = (Get-EpsTgtOpsHash -Lines @($items | ForEach-Object { "pause|$($_.Id)|$($_.How)|$($_.Before)|$State" })) }
+    # 2.1.148: one group that cannot be changed does not stop the others - it is named (Left) and left as it is
+    $left = @($items | Where-Object { -not $_.Ok } | ForEach-Object { "$($_.Name): $($_.Reason)" }); $do = @($items | Where-Object { $_.How -in 'rule', 'fill' }).Count
+    if (-not $do) { foreach ($x in $left) { $why.Add($x) } }
+    if (-not $do -and -not $why.Count) { $why.Add("every group is $(if ($State -eq 'Paused') { 'paused' } else { 'running' }) already - nothing to change") }
+    @{ Ok = -not $why.Count; Reasons = @($why); Left = $left; Items = $items; Expected = (Get-EpsTgtOpsHash -Lines @($items | ForEach-Object { "pause|$($_.Id)|$($_.How)|$($_.Before)|$State" })) }
 }
 
 function Invoke-EpsTgtGroupPause {
@@ -1940,16 +2154,16 @@ function Invoke-EpsTgtGroupPause {
        (-Expected), then ONE group at a time: the package role ('group.pause' = Manager), a Dynamic group's rule processing PATCHed
        (Set-EpsTargetingGroupObject) and read back by id, or EPS's filling of an Assigned group switched (Targeting.Fill.Paused.<group>,
        journaled; the membership engine's Get-EpsTgtKillReason holds a paused group's writes). A resume of the filling asks part A's
-       guard set first (Get-EpsTgtFillGuardHook). Journaled. Stops at the first failure. #>
+       guard set first (Get-EpsTgtFillGuardHook). Journaled. A group that fails is named and the others go on (2.1.148). #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string[]]$GroupObjectIds, [Parameter(Mandatory)][ValidateSet('Paused', 'On')][string]$State, [Parameter(Mandatory)][string]$Expected, [bool]$RequireUnused,
           [Parameter(Mandatory)][string]$Actor, [string]$ActorObjectId, [string]$AppRole, [string]$Reason, $Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "  [targeting] $l $m" })
     if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'a group is paused or resumed only in the engine, from a signed request' } }
     $pl = Get-EpsTgtGroupPausePlan -ConnectionString $ConnectionString -GroupObjectIds $GroupObjectIds -State $State -AppRole $AppRole -RequireUnused $RequireUnused
     if (-not $pl.Ok) { return @{ Result = 'refused'; Reason = (@($pl.Reasons) -join '; ') } }
-    if ("$Expected" -ne "$($pl.Expected)") { return @{ Result = 'changed'; Reason = 'the groups are not as in your plan any more - open the plan again' } }
+    # 2.1.148: changed since the preview is no reason to stop - each group is set to the state the person asked for, and that can be undone
     $fill = @($pl.Items | Where-Object { $_.How -eq 'fill' } | ForEach-Object { $_.Id })
     if ($State -eq 'On' -and $fill.Count) { $h = Get-EpsTgtFillGuardHook -ConnectionString $ConnectionString -GroupObjectIds $fill -Action 'fill.resume'; if ($h) { return @{ Result = 'refused'; Reason = "the guard set holds it: $h" } } }
-    $done = [System.Collections.Generic.List[string]]::new()
+    $done = [System.Collections.Generic.List[string]]::new(); $bad = [System.Collections.Generic.List[string]]::new()
     foreach ($it in @($pl.Items | Where-Object { $_.How -in 'rule', 'fill' })) {
         $stop = $null
         try {
@@ -1970,9 +2184,11 @@ function Invoke-EpsTgtGroupPause {
                 $done.Add("$($it.Name): Entra Policy Suite $(if ($State -eq 'Paused') { 'stopped' } else { 'starts' }) filling it")
             }
         } catch { $e = (("$($_.Exception.Message)") -split '->')[-1].Trim(); if ($e -match '(?i)403|Authorization_RequestDenied|privilege') { $e += ' (the engine needs Group.ReadWrite.All - run the install again to grant it)' }; $stop = $e }
-        if ($stop) { & $Log 'Warning' "pause $($it.Name): $stop - stopped"; return @{ Result = $(if ($done.Count) { 'partial' } else { 'failed' }); Text = "$(if ($done.Count) { "Done and read back: $($done -join '; '). " })Stopped at $($it.Name): $stop."; Reason = "$($it.Name): $stop" } }
+        if ($stop) { & $Log 'Warning' "pause $($it.Name): $stop"; $bad.Add("$($it.Name): $stop") }
     }
-    @{ Result = 'ok'; Text = "Done and read back: $($done -join '; ').$(if ($State -eq 'On' -and @($pl.Items | Where-Object { $_.How -eq 'rule' }).Count) { ' Entra evaluates a resumed rule again: its members can change over the next hours.' })"; After = @{ state = $State; groups = @($done) } }
+    $leftT = $(if (@($pl.Left).Count) { " Left as they are: $(@($pl.Left) -join '; ')." })
+    if ($bad.Count) { return @{ Result = $(if ($done.Count) { 'partial' } else { 'failed' }); Text = "$(if ($done.Count) { "Done and read back: $($done -join '; '). " })Not changed: $($bad -join '; ').$leftT"; Reason = ($bad -join '; ') } }
+    @{ Result = 'ok'; Text = "Done and read back: $($done -join '; ').$leftT$(if ($State -eq 'On' -and @($pl.Items | Where-Object { $_.How -eq 'rule' }).Count) { ' Entra evaluates a resumed rule again: its members can change over the next hours.' })"; After = @{ state = $State; groups = @($done) } }
 }
 
 # ---- TARGETING-PREFIX-MIGRATE: apply the renames -----------------------------------------------------------------------------
@@ -2046,6 +2262,95 @@ COMMIT;
     @{ Result = 'ok'; Text = "Renamed and read back: $($done -join '; '). $($pl.Note)"; After = @{ renamed = @($done) } }
 }
 
+# ---- NAME-ORDER-1 (owner 2026-12-17: who it is for first, then the policy number) ----------------------------------------------
+function Get-EpsTgtOrderPlan {
+    <# SQL READ. The pilot and exclusion groups Entra Policy Suite made with the policy number first, each old -> new name; -Back: the ones it renamed, back
+       to the name they had. Told by the group's stored id and its definition, never by a name that only looks like it. Left = the ones that keep their
+       name, with the reason. A group with an older name (Entra-CA-...) and a group somebody else made are not touched. The break-glass groups have no
+       policy number: never in it. -GroupObjectIds: only these (a batch) - a group that has the new name already counts as done, so the same request
+       runs twice without harm. -> @{ Items = @(@{ Id; Name; NewName; DefinitionId; GroupType; Done }); Left; Batches = @(@{ ids; expected }); Expected } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$GroupObjectIds = @(), [switch]$Back)
+    $c = Get-EpsTgtContent -ConnectionString $ConnectionString; $pk = $c.Packages['CA']
+    $o = @{ Items = @(); Left = @(); Batches = @(); Expected = ''; Back = [bool]$Back }
+    if (-not $pk -or -not "$($pk.Raw.policyRefAfter)") { return $o }
+    $only = @($GroupObjectIds | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() })
+    $snap = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT CONVERT(NVARCHAR(40), ObjectId) AS OrderId, DisplayName, DefinitionId, GroupType, Unmanaged FROM eps.TgtGroupSnap WHERE PackageId = N'CA' AND DefinitionId IS NOT NULL")
+    $on = Get-EpsTgtOrderNames -Content $c; $taken = @{}; foreach ($x in $snap) { $taken["$($x.DisplayName)".ToLowerInvariant()] = 1 }
+    $rows = @(foreach ($x in $snap) {
+        $d = $c.Definitions["$($x.DefinitionId)"]; if (-not $d -or -not "$($d.policyRef)" -or "$($d.id)" -like 'BreakGlassAccounts*' -or $x.Unmanaged -eq $true) { continue }
+        $id = "$($x.OrderId)".ToLowerInvariant(); if ($only.Count -and $only -notcontains $id) { continue }
+        $e = $on["$($d.id)|$($x.GroupType)"]; if (-not $e) { continue }; $n1 = $e.Old; $n2 = $e.New
+        $from = if ($Back) { $n2 } else { $n1 }; $to = if ($Back) { $n1 } else { $n2 }; $now = "$($x.DisplayName)"
+        if ($now -cne $from -and -not ($only.Count -and $now -ceq $to)) { continue }
+        @{ Id = $id; Name = $from; NewName = $to; DefinitionId = "$($d.id)"; GroupType = "$($x.GroupType)"; Done = ($now -ceq $to) }
+    })
+    if (-not $rows.Count) { return $o }
+    # what Entra Policy Suite made (its journal, by id) - and for the way back what it renamed
+    $j = ConvertTo-Json -InputObject @($rows | ForEach-Object { $_.Id }) -Compress; $ok = @{}
+    $q = if ($Back) { "SELECT DISTINCT LOWER(c.EntityKey) AS OrderId FROM eps.ConfigChange c WHERE c.Entity = N'TgtGroup' AND c.Action = 'Update' AND c.EntityKey IN (SELECT value FROM OPENJSON(@j)) AND ISJSON(c.AfterJson) = 1 AND JSON_VALUE(c.AfterJson, '$.nameOrder') = N'who first'" }
+         else { "SELECT DISTINCT j.value AS OrderId FROM OPENJSON(@j) j JOIN eps.ConfigChange c ON c.Action = 'Create' AND ((c.Entity = 'TgtGroup' AND c.EntityKey = j.value) OR (c.Entity = 'Group' AND CASE WHEN ISJSON(c.AfterJson) = 1 THEN JSON_VALUE(c.AfterJson, '$.after.id') END = j.value))" }
+    foreach ($x in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $j } -Query $q)) { $ok["$($x.OrderId)".ToLowerInvariant()] = 1 }
+    $items = [System.Collections.Generic.List[object]]::new(); $left = [System.Collections.Generic.List[object]]::new()
+    foreach ($x in @($rows | Sort-Object { $_.Name })) {
+        if (-not $ok[$x.Id]) { if (-not $Back) { $left.Add(@{ Name = $x.Name; Reason = 'Entra Policy Suite did not make it' }) }; continue }
+        if (-not $x.Done -and $taken[$x.NewName.ToLowerInvariant()]) { $left.Add(@{ Name = $x.Name; Reason = 'a group with the new name is there already' }); continue }
+        $items.Add($x)
+    }
+    $hash = { param($l) Get-EpsTgtOpsHash -Lines @($l | ForEach-Object { "order|$($_.Id)|$($_.NewName)" }) }
+    $o.Items = @($items); $o.Left = @($left); $o.Expected = & $hash $items
+    $o.Batches = @(for ($i = 0; $i -lt $items.Count; $i += 25) { $part = @($items[$i..([math]::Min($items.Count, $i + 25) - 1)]); @{ ids = @($part | ForEach-Object { $_.Id }); expected = (& $hash $part) } })
+    $o
+}
+
+function Invoke-EpsTgtOrderRename {
+    <# ENGINE (POST /api/targeting/names/order, a SuperAdmin's signed request, one batch of the list the person saw). Per group: read live by its id (it has
+       the name of the list), the new name is free, the name written, read back by id; then the stored names follow in one step with the journal:
+       the group list, the last tenant check and a rule set by hand. Members, rule and id stay; a policy names a group by its id. Stops at the
+       first that fails; the same request again goes on with the rest. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$GroupObjectIds = @(), [Parameter(Mandatory)][string]$Expected, [switch]$Back,
+          [Parameter(Mandatory)][string]$Actor, [string]$ActorObjectId, [string]$AppRole, [string]$Reason, $Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "  [targeting] $l $m" })
+    if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'groups are renamed only in the engine, from a signed request' } }
+    if ($AppRole -ne 'SuperAdmin') { return @{ Result = 'refused'; Reason = 'renaming groups needs the Entra Policy Suite SuperAdmin role' } }
+    if (-not $GroupObjectIds.Count) { return @{ Result = 'refused'; Reason = 'no group was named' } }
+    $pl = Get-EpsTgtOrderPlan -ConnectionString $ConnectionString -GroupObjectIds $GroupObjectIds -Back:$Back
+    if ("$Expected" -ne "$($pl.Expected)") { return @{ Result = 'changed'; Reason = 'the groups are not the ones in the list any more' } }
+    $n = 0; $had = @($pl.Items | Where-Object { $_.Done }).Count; $todo = @($pl.Items | Where-Object { -not $_.Done })
+    foreach ($it in $todo) {
+        $stop = $null
+        try {
+            $g = Get-EpsGroupReadBackById -Id $it.Id -Waits @(); $now = "$($g.displayName)"
+            if ($now -cne $it.Name -and $now -cne $it.NewName) { $stop = "it is named $now in the tenant now" }
+            elseif ($now -cne $it.NewName) {
+                if (Get-EpsGroupByName -DisplayName $it.NewName) { $stop = "a group named $($it.NewName) is in the tenant already" }
+                else {
+                    & $Log 'Info' "rename group $($it.Name) -> $($it.NewName) (requested by $Actor)"
+                    Set-EpsTargetingGroupObject -Id $it.Id -Patch ([ordered]@{ displayName = $it.NewName })
+                    $b = Get-EpsGroupReadBackById -Id $it.Id -Waits @()
+                    if ("$($b.displayName)" -cne $it.NewName) { $stop = "read back: it is named $($b.displayName)" }
+                }
+            }
+            if (-not $stop) {
+                $p = @{ g = $it.Id; n = $it.NewName; o = $it.Name } + (New-EpsJournalParameters -Actor $Actor -Entity 'TgtGroup' -Key $it.Id -Action 'Update' -Before (@{ displayName = $it.Name } | ConvertTo-Json -Compress) -After ([ordered]@{ displayName = $it.NewName; nameOrder = $(if ($Back) { 'policy first' } else { 'who first' }); reason = $Reason } | ConvertTo-Json -Compress))
+                [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
+SET XACT_ABORT ON; BEGIN TRAN;
+UPDATE eps.TgtGroupSnap SET DisplayName = LEFT(@n, 256) WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g);
+UPDATE eps.TgtGroupInstance SET CurrentName = @n WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g);
+DELETE FROM eps.ManagedGroup WHERE Name = @n AND EXISTS (SELECT 1 FROM eps.ManagedGroup WHERE Name = @o);
+INSERT INTO eps.ManagedGroup (Name, ObjectId, Found, Dynamic, RuleInTenant, Processing, Members, AdminUnit, Error, CheckedAtUtc) SELECT @n, ObjectId, Found, Dynamic, RuleInTenant, Processing, Members, AdminUnit, Error, CheckedAtUtc FROM eps.ManagedGroup WHERE Name = @o;
+DELETE FROM eps.ManagedGroup WHERE Name = @o;
+INSERT INTO eps.GroupRuleOverride (Name, MembershipRule, SetBy, Reason, SetAtUtc) SELECT @n, MembershipRule, SetBy, Reason, SetAtUtc FROM eps.GroupRuleOverride WHERE Name = @o AND NOT EXISTS (SELECT 1 FROM eps.GroupRuleOverride WHERE Name = @n);
+DELETE FROM eps.GroupRuleOverride WHERE Name = @o;
+$(Get-EpsJournalSql)
+COMMIT;
+"@)
+                $n++
+            }
+        } catch { $e = (("$($_.Exception.Message)") -split '->')[-1].Trim(); if ($e -match '(?i)403|Authorization_RequestDenied|privilege') { $e += ' (the engine needs Group.ReadWrite.All - run the install again to grant it)' }; $stop = $e }
+        if ($stop) { & $Log 'Warning' "rename $($it.Name): $stop - stopped"; return @{ Result = $(if ($n) { 'partial' } else { 'failed' }); Text = "$n of $($todo.Count) groups renamed. Stopped at $($it.Name): $stop."; Reason = "$($it.Name): $stop" } }
+    }
+    @{ Result = 'ok'; Text = "$n groups renamed$(if ($had) { ", $had had the name already" }). They keep their members, and the policies still work."; After = @{ renamed = $n; nameOrder = $(if ($Back) { 'policy first' } else { 'who first' }) } }
+}
+
 # ---- MOVE-OFF-DYNAMIC-1 ------------------------------------------------------------------------------------------------------
 function Get-EpsTgtMoveRecord {
     # SQL READ. The move's verify / accept records of each group: Targeting.Move.Verify.<id> and Targeting.Move.Accept.<id> (JSON)
@@ -2082,6 +2387,9 @@ function Get-EpsTgtMoveRows {
     $rec = Get-EpsTgtMoveRecord -ConnectionString $ConnectionString
     # 2.1.110 TGT-TWINS-ALL-1: the engine's last own twin run, per group (created / not created and why / held)
     $auto = @{}; try { $aj = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $script:EpsTgtAutoTwinsKey -Default '')"; if ($aj) { $ax = $aj | ConvertFrom-Json -AsHashtable; foreach ($k in @($ax.groups.Keys)) { $auto["$k".ToLowerInvariant()] = $ax.groups[$k] } } } catch { }
+    # 2.1.148 HELD-LIVE-1: a stored "held" shows only while something holds it now
+    $hx = @($auto.Keys | Where-Object { "$($auto[$_].result)" -in 'held', 'queued' })
+    if ($hx.Count) { $hNow = "$(Get-EpsTgtFillGuardHook -ConnectionString $ConnectionString -Action 'twins.create')"; foreach ($k in $hx) { $r0 = Get-EpsTgtHeldNow -ConnectionString $ConnectionString -Result "$($auto[$k].result)" -Text "$($auto[$k].text)" -AtUtc "$(if ($auto[$k].atUtc -is [datetime]) { $auto[$k].atUtc.ToUniversalTime().ToString('o') } else { $auto[$k].atUtc })" -Hold $hNow; $auto[$k].result = $r0.Result; $auto[$k].text = $r0.Text } }
     @(foreach ($d in $dyn) {
         $id = "$($d.ObjectId)".ToLowerInvariant(); $v = if ($rec[$id]) { $rec[$id].Verify }; $ac = if ($rec[$id]) { $rec[$id].Accept }
         $all = @($asg["$($d.DefinitionId)"] | Where-Object { $_ }); $tw = Select-EpsTgtOfType -Groups $all -Type 'Assigned' -Prefix "$($pfx["$($d.PackageId)"])" -NewOnly:($script:EpsTgtNewNamesOnly -contains "$($d.PackageId)")
@@ -2116,16 +2424,18 @@ function Invoke-EpsTgtMoveVerify {
     $c = Get-EpsTgtContent -ConnectionString $ConnectionString -NoCache
     $objs = @{}; $synced = @{}; foreach ($t in 'user', 'device') { $objs[$t] = @(Get-EpsTgtScopeObjects -ConnectionString $ConnectionString -Type $t); $synced[$t] = $objs[$t].Count }
     $cache = @{}; $lines = [System.Collections.Generic.List[string]]::new()
+    $vN = @($GroupObjectIds | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique).Count; $vI = 0
     foreach ($id in @($GroupObjectIds | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)) {
+        Write-EpsRequestProgress -Step 'Comparing the members of the groups' -Done $vI -Total $vN; $vI++
         $r = $g[$id]
-        if (-not $r -or $r.GroupType -ne 'Dynamic') { $lines.Add("$(if ($r) { $r.Name } else { $id }): not a managed Dynamic group - skipped"); continue }
+        if (-not $r -or $r.GroupType -ne 'Dynamic') { $lines.Add("$(if ($r) { $r.Name } else { $id }): not a managed Entra dynamic group - skipped"); continue }
         $chk = Test-EpsTgtPackageRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId -Action 'preview' -GroupObjectId $id -AppRole $AppRole
         if (-not $chk.Allowed) { $lines.Add("$($r.Name): $($chk.Reason)"); continue }
         $def = $c.Definitions["$($r.DefinitionId)"]
         $tgt = if ($def -and "$($def.target)" -eq 'Device') { 'Device' } elseif ($def -and "$($def.target)" -eq 'Both') { 'Mixed' } else { 'User' }
         $rec = [ordered]@{ atUtc = [datetime]::UtcNow.ToString('o'); by = $Actor; computed = $false; equal = $false; eps = $null; entra = $null; missing = $null; extra = $null; missingSample = @(); extraSample = @(); hash = ''; reason = '' }
         try {
-            $rule = "$((Invoke-EpsGraph -Path "v1.0/groups/$id`?`$select=membershipRule").membershipRule)"
+            $rule = "$((Invoke-EpsGraph -Path "groups/$id`?`$select=membershipRule").membershipRule)"
             $ev = Get-EpsTgtGroupFilter -Definition $def -Content $c -Rule $rule -Target $tgt -Synced $synced -Cache $cache
             if (-not $ev.Ready) { throw "$($ev.Why)" }
             $want = @{}
@@ -2146,7 +2456,7 @@ function Invoke-EpsTgtMoveVerify {
             $rec.hash = Get-EpsTgtOpsHash -Lines @(@($miss | ForEach-Object { "m|$_" }) + @($ext | ForEach-Object { "x|$_" }))
         } catch { $rec.reason = (("$($_.Exception.Message)") -split '->')[-1].Trim() }
         Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name "Targeting.Move.Verify.$id" -Value ($rec | ConvertTo-Json -Compress -Depth 4) -Actor $Actor -Reason $Reason
-        $lines.Add("$($r.Name): $(if (-not $rec.computed) { "not computed - $($rec.reason)" } elseif ($rec.equal) { "the same $($rec.eps) member(s) - ready" } else { "Entra Policy Suite $($rec.eps), Entra $($rec.entra): $($rec.missing) only in Entra Policy Suite's, $($rec.extra) only in the Dynamic group" })")
+        $lines.Add("$($r.Name): $(if (-not $rec.computed) { "not computed - $($rec.reason)" } elseif ($rec.equal) { "the same $($rec.eps) member(s) - ready" } else { "Entra Policy Suite $($rec.eps), Entra $($rec.entra): $($rec.missing) only in Entra Policy Suite's, $($rec.extra) only in the Entra dynamic group" })")
         & $Log 'Info' "verify $($lines[-1])"
     }
     @{ Result = 'ok'; Text = "Verified (nothing in the tenant changed): $($lines -join '; ')." }
@@ -2167,7 +2477,7 @@ function Set-EpsTgtMoveAccept {
     if ($v.equal) { return @{ Result = 'refused'; Reason = 'no difference to accept - the group is ready' } }
     if ("$Expected" -ne "$($v.hash)") { return @{ Result = 'changed'; Reason = 'the differences are not the ones you looked at (a newer verify) - look again' } }
     Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name "Targeting.Move.Accept.$id" -Value ([ordered]@{ hash = "$($v.hash)"; by = $Actor; atUtc = [datetime]::UtcNow.ToString('o'); missing = $v.missing; extra = $v.extra; reason = $Reason } | ConvertTo-Json -Compress) -Actor $Actor -Reason $Reason
-    @{ Result = 'ok'; Text = "Accepted: $($v.missing) member(s) only in Entra Policy Suite's list and $($v.extra) only in the Dynamic group. The group is ready to move."; After = @{ hash = "$($v.hash)" } }
+    @{ Result = 'ok'; Text = "Accepted: $($v.missing) member(s) only in Entra Policy Suite's list and $($v.extra) only in the Entra dynamic group. The group is ready to move."; After = @{ hash = "$($v.hash)" } }
 }
 
 function Get-EpsTgtMoveBreakGlassLive {
@@ -2214,7 +2524,7 @@ function Get-EpsTgtMovePlan {
                     READY (verify equal or accepted), each slot's switch preview from the last read (Get-EpsTgtSwitchPreview: an include
                     slot needs green parity, an exclude slot zero missing) and, for a CA policy, the break-glass guard on the result
          (rollback - the one-click bulk way back - removed 2.1.116, MIGRATE-PER-POLICY-ONLY-1; migrate needs -PolicyId)
-       All or nothing: one refused group / slot refuses the plan. -> @{ Ok; Reasons; Items; Expected }
+       A slot that cannot switch refuses the plan; a twin that cannot be made is left out (2.1.150). -> @{ Ok; Reasons; Items; Expected }
        -PolicyId (CA-MOVE-ACTION-1, 2.1.110: a CA policy row's "Move to its EPS group ..."): migrate only THAT Conditional Access
        policy's slots of the groups - the same checks, the same switch path; the policy must use the group. #>
     # 2.1.111 CA-USE-EPS-GROUPS-1 (owner 2026-12-09: "it must be possible to swtich easy between eps assigned vs. entra dynamics groups in
@@ -2223,7 +2533,12 @@ function Get-EpsTgtMovePlan {
     # the same switch preview (the Dynamic group's members against the twin's), the break-glass guard on a CA policy, refused while the
     # Dynamic group's rule is paused (it would hold stale members)
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][ValidateSet('twins', 'migrate', 'back')][string]$Step, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$GroupObjectIds, [string]$PolicyId,
-          [ValidateSet('CA', 'Intune')][string]$TargetKind = 'CA', [switch]$Live)
+          [ValidateSet('CA', 'Intune')][string]$TargetKind = 'CA', [switch]$Live,
+          # 2.1.150 review A1: ONLY the switch of a whole package (the Groups page) takes the package switch's three stops; a per-policy migrate or back keeps the strict checks
+          [switch]$PackageSwitch)
+    $ps0 = $script:EpsTgtPackageSwitch; $script:EpsTgtPackageSwitch = [bool]($PackageSwitch -and $Step -ne 'twins')
+    $mode0 = $script:EpsTgtModeTo; $script:EpsTgtModeTo = $(if ($Step -eq 'twins') { $mode0 } else { @{ $TargetKind = $(if ($Step -eq 'back') { 'EntraDynamic' } else { 'EpsAssigned' }) } })   # 2.1.148: checked against the mode it goes to
+    try {
     $onlyPolicy = "$PolicyId".Trim().ToLowerInvariant()
     $ids = @($GroupObjectIds | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
     $why = [System.Collections.Generic.List[string]]::new(); $items = [System.Collections.Generic.List[object]]::new()
@@ -2241,24 +2556,31 @@ function Get-EpsTgtMovePlan {
     }
     foreach ($id in $ids) {
         $r = $rows[$id]
-        if (-not $r) { $why.Add("$(if ($g[$id]) { $g[$id].Name } else { $id }): not a managed Dynamic group with a definition"); continue }
-        # 2.1.146: the break-glass and the registration groups are always Entra dynamic (DESIGN 15.2): they stay in the policy as they are
-        if ($Step -in 'twins', 'migrate' -and "$($r.definitionId)" -match '^(BreakGlassAccounts|SSPR_All$)') { $items.Add(@{ Kind = 'skip'; Group = $id; Name = $r.name; Text = 'stays as it is: this group is always filled by Microsoft Entra' }); continue }
+        if (-not $r) { $why.Add("$(if ($g[$id]) { $g[$id].Name } else { $id }): not a managed Entra dynamic group with a definition"); continue }
+        # 2.1.146: the break-glass groups are always Entra dynamic (DESIGN 15.2): they stay in the policy as they are (2.1.151 SSPR-FOLLOWS-MODE-1:
+        # the registration group no longer - it moves like every other group)
+        # 2.1.150 BG-LIST-FILL-1: under EPS-assigned a policy's break-glass group moves to the list-filled one by the policy's own switch (migrate);
+        # its group is made on Groups (never a twin here); under Entra dynamic it stays as it is
+        $bgList = "$($r.definitionId)" -like 'BreakGlassAccounts*' -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.GroupType' -Default '')".Trim().Trim('"') -eq 'EpsAssigned'
+        if ($Step -eq 'twins' -and $bgList) { $items.Add(@{ Kind = 'skip'; Group = $id; Name = $r.name; Text = 'its EPS group is made on Groups and filled only from the break-glass list' }); continue }
+        # 2.1.151 SSPR-FOLLOWS-MODE-1: the SSPR registration group moves like every other group (its twin, the policy's own switch)
+        if ($Step -in 'twins', 'migrate' -and -not $bgList -and "$($r.definitionId)" -match '^BreakGlassAccounts') { $items.Add(@{ Kind = 'skip'; Group = $id; Name = $r.name; Text = 'stays as it is: this group is always filled by Microsoft Entra' }); continue }
         if ($Step -eq 'twins') {
-            if ($r.twinObjectId) { $items.Add(@{ Kind = 'skip'; Group = $id; Name = $r.name; Text = "has its twin $($r.twinName)" }); continue }
+            if ($r.twinObjectId) { $items.Add(@{ Kind = 'skip'; Group = $id; Name = $r.name; Text = "has its other group $($r.twinName)" }); continue }
             # 2.1.146: ONE EPS group per definition, also when several old groups share it
             $same = @($items | Where-Object { $_.Kind -eq 'twin' -and $_.DefinitionId -eq "$($r.definitionId)" })[0]
-            if ($same) { $items.Add(@{ Kind = 'skip'; Group = $id; Name = $r.name; Text = "shares the EPS group of $($same.Name)" }); continue }
-            $d = $c.Definitions["$($r.definitionId)"]; if (-not $d) { $why.Add("$($r.name): its definition is not there"); continue }
+            if ($same) { $items.Add(@{ Kind = 'skip'; Group = $id; Name = $r.name; Text = "shares the EPS-assigned group of $($same.Name)" }); continue }
+            # 2.1.150 (blockers row 51): a group whose other group cannot be made is left out with why; the others are made
+            $d = $c.Definitions["$($r.definitionId)"]; if (-not $d) { $items.Add(@{ Kind = 'skip'; Group = $id; Name = $r.name; Text = 'left out: its definition is not there' }); continue }
             $cp = Get-EpsTgtCreatePlan -ConnectionString $ConnectionString -Definition $d -Content $c -GroupTypes @('Assigned')
-            if (-not $cp.Ok) { $why.Add("$($r.name): $(@($cp.Reasons) -join '; ')"); continue }
+            if (-not $cp.Ok) { $items.Add(@{ Kind = 'skip'; Group = $id; Name = $r.name; Text = "left out: $(@($cp.Reasons) -join '; ')" }); continue }
             $items.Add(@{ Kind = 'twin'; Group = $id; Name = $r.name; DefinitionId = "$($r.definitionId)"; Expected = "$($cp.Expected)"; TwinName = (@($cp.Items | ForEach-Object { "$($_.Name)" }) -join ', '); Text = "creates $(@($cp.Items | ForEach-Object { $_.Name }) -join ', ') (Assigned, filled by Entra Policy Suite, used by nothing)" })
         } elseif ($Step -eq 'migrate') {
             # MIGRATE-PER-POLICY-ONLY-1 (2.1.116): a migrate is planned for ONE policy or Intune object only
-            if (-not $onlyPolicy) { $why.Add('moving to the EPS groups is done per policy or Intune object (its Actions menu: Use EPS groups ...)'); break }
+            if (-not $onlyPolicy) { $why.Add('moving to the EPS-assigned groups is done per policy or Intune object (its Actions menu: Use EPS-assigned groups ...)'); break }
             if ($onlyPolicy) { foreach ($l in @($g[$id].Links | Where-Object { $_ -and $_.Kind -eq $TargetKind -and "$($_.TargetId)".ToLowerInvariant() -eq $onlyPolicy })) { $needG.Add(@{ GroupId = "$($r.twinObjectId)"; DefinitionId = "$($r.definitionId)"; Role = "$($l.Slot)" }) } }
-            if (-not $r.twinObjectId) { $why.Add("$($r.name): no Assigned twin yet (step 1)"); continue }
-            if (-not $r.ready) { $why.Add("$($r.name): not ready yet - run step 2 (verify) or accept the differences"); continue }
+            if (-not $r.twinObjectId) { $why.Add("$($r.name): no EPS-assigned group yet - create it on Groups"); continue }
+            if (-not $r.ready -and -not (Test-EpsTgtModeSwitch)) { $why.Add("$($r.name): not ready yet - verify its members or accept the differences"); continue }
             $lk = @($g[$id].Links)
             if ($onlyPolicy) {
                 $lk = @($lk | Where-Object { $_.Kind -eq $TargetKind -and "$($_.TargetId)".ToLowerInvariant() -eq $onlyPolicy })
@@ -2283,8 +2605,8 @@ function Get-EpsTgtMovePlan {
             if (-not $onlyPolicy) { $why.Add('going back to the Entra dynamic groups is done per policy or Intune object'); break }
             # 2.1.146: the EPS group this policy uses now - with an old name too (the way back is never held by the name it leaves)
             $cand = @($r.assigned | Where-Object { $_ -and "$($_.id)" }); if (-not $cand.Count -and $r.twinObjectId) { $cand = @([pscustomobject]@{ id = "$($r.twinObjectId)"; name = "$($r.twinName)"; members = $r.twinMembers }) }
-            if (-not $cand.Count) { $why.Add("$($r.name): it has no EPS group (twin) - nothing to go back from"); continue }
-            if ("$($r.processingState)" -eq 'Paused') { $why.Add("needs: the rule of $($r.name) resumed (it is paused, so its members are not kept) - Resume it on Groups first"); continue }
+            if (-not $cand.Count) { $why.Add("$($r.name): it has no EPS-assigned group (twin) - nothing to go back from"); continue }
+            if ("$($r.processingState)" -eq 'Paused' -and -not (Test-EpsTgtModeSwitch)) { $why.Add("needs: the rule of $($r.name) resumed (it is paused, so its members are not kept) - Resume it on Groups first"); continue }
             $tg = Get-EpsTgtOpsGroups -ConnectionString $ConnectionString -GroupIds @($cand | ForEach-Object { "$($_.id)" })
             $lk = @()
             foreach ($cx in $cand) {
@@ -2292,7 +2614,7 @@ function Get-EpsTgtMovePlan {
                 if ($lk.Count) { $r = $r | Select-Object *; $r | Add-Member -Force -NotePropertyMembers @{ twinObjectId = "$($cx.id)"; twinName = "$($cx.name)"; twinMembers = $cx.members }; $rows[$id] = $r; break }
             }
             if ($onlyPolicy) { foreach ($l in $lk) { $needG.Add(@{ GroupId = $id; DefinitionId = "$($r.definitionId)"; Role = "$($l.Slot)" }) } }
-            if (-not $lk.Count) { $why.Add("$($r.twinName): this $(if ($TargetKind -eq 'CA') { 'policy' } else { 'Intune object' }) does not use the EPS group (read the policies again)"); continue }
+            if (-not $lk.Count) { $why.Add("$($r.twinName): this $(if ($TargetKind -eq 'CA') { 'policy' } else { 'Intune object' }) does not use the EPS-assigned group (read the policies again)"); continue }
             if ($TargetKind -eq 'CA') { $on = Get-EpsTgtOldNameWhy -ConnectionString $ConnectionString -GroupId $id; if ($on) { $why.Add("$on. To undo a switch, use Roll back in its Actions menu"); continue } }   # 2.1.146 NEW-NAMES-1
             if (-not $r.accepted) { $allAccepted = $false }; foreach ($l in $lk) { $pairs.Add(@{ Slot = "$($l.Slot)".ToLowerInvariant(); From = "$($r.twinObjectId)".ToLowerInvariant(); To = $id }) }
             foreach ($l in $lk) {
@@ -2322,6 +2644,7 @@ function Get-EpsTgtMovePlan {
         foreach ($rw in @($rows.Values)) { $k0 = "$($rw.objectId)".ToLowerInvariant(); $cnt[$k0] = $rw.members; $nms[$k0] = "$($rw.name)"; if ($rw.twinObjectId) { $k1 = "$($rw.twinObjectId)".ToLowerInvariant(); $cnt[$k1] = $rw.twinMembers; $nms[$k1] = "$($rw.twinName)" } }
         $readAgain = 'Read the members again on both groups (or wait for the next sync), then open the switch again'
         $scope = try { Get-EpsTgtMoveScope -ConnectionString $ConnectionString -Pairs @($pairs) -Counts $cnt -Names $nms } catch { $null }
+        $keep = @($why); $pkgSw = Test-EpsTgtModeSwitch   # the switch of a package: who gets it and who loses it is shown with names, it never waits for it
         if (-not $scope) {
             $scope = [ordered]@{ known = $false; readFailed = $true; why = 'could not be read'; measure = 'inScope'; before = 0; after = 0; same = $false; more = 0; fewer = 0; moreNames = @(); fewerNames = @(); groups = @(Get-EpsTgtScopeGroups -Pairs @($pairs) -Names $nms) }
             $why.Add("the users in scope could not be read - it waits until they can: $readAgain")
@@ -2351,10 +2674,12 @@ function Get-EpsTgtMovePlan {
             $why.Add("the $what are not the same people: $($scope.before) now, $($scope.after) after ($($scope.more) more / $($scope.fewer) fewer) - it waits until both groups hold the same people: $readAgain$acc")
         }
     }
+    if ($onlyPolicy -and $pairs.Count -and $pkgSw) { $why.Clear(); foreach ($x in $keep) { $why.Add($x) } }
     $rdy = if ($needG.Count) { Get-EpsTgtIntuneReady -ConnectionString $ConnectionString -Module $TargetKind -Groups @($needG) }   # the engine asks the same, live, right before the write
     if ($rdy -and -not $rdy.Ok) { $why.Insert(0, "$($rdy.Reason)") }
     if (-not $why.Count -and -not @($items | Where-Object { $_.Kind -ne 'skip' }).Count) { $why.Add('nothing to do for these groups') }
     @{ Ok = -not $why.Count; Reasons = @($why); Items = @($items); Scope = $scope; Deploy = (ConvertTo-EpsTgtDeployView $rdy); Expected = (Get-EpsTgtOpsHash -Lines @($items | ForEach-Object { "$Step|$($_.Kind)|$($_.Group)|$($_.TargetId)|$($_.Slot)|$($_.ChangeId)|$($_.Expected)" })) }
+    } finally { $script:EpsTgtModeTo = $mode0; $script:EpsTgtPackageSwitch = $ps0 }
 }
 
 function Get-EpsTgtScopeCompare {
@@ -2447,20 +2772,76 @@ function Invoke-EpsTgtMoveTwins {
     # a twin that cannot be made is said and the others are made (no longer "stops at the first failure")
     $tw = @($pl.Items | Where-Object { $_.Kind -eq 'twin' })
     $all = Invoke-EpsTgtGroupCreateBatch -ConnectionString $ConnectionString -Actor $Actor -ActorObjectId $ActorObjectId -AppRole $AppRole -Confirmation $Confirmation -Log $Log `
-        -Requests @(for ($i = 0; $i -lt $tw.Count; $i++) { @{ Key = "$i"; DefinitionId = $tw[$i].DefinitionId; GroupTypes = @('Assigned'); Expected = $tw[$i].Expected; Reason = "twin group of $($tw[$i].Name). $Reason" } })
+        -Requests @(for ($i = 0; $i -lt $tw.Count; $i++) { @{ Key = "$i"; DefinitionId = $tw[$i].DefinitionId; GroupTypes = @('Assigned'); Expected = $tw[$i].Expected; Reason = "EPS-assigned group of $($tw[$i].Name). $Reason" } })
     $bad = [System.Collections.Generic.List[string]]::new(); $kinds = [System.Collections.Generic.List[string]]::new()
     for ($i = 0; $i -lt $tw.Count; $i++) {
         $it = $tw[$i]; $r = $all["$i"]; $res = "$($r.Result)"
-        if ($res -eq 'ok') { $done.Add("$($it.Name): $($r.Text)"); $made.Add("$(if ($it.TwinName) { $it.TwinName } else { "$($it.Name) (Assigned twin)" })"); continue }
+        if ($res -eq 'ok') { $done.Add("$($it.Name): $($r.Text)"); $made.Add("$(if ($it.TwinName) { $it.TwinName } else { "$($it.Name) (EPS-assigned group)" })"); continue }
         if ($res -eq 'awaitingapproval') { $wait.Add("$($it.Name): $($r.Text)"); continue }
-        if ($res -eq 'partial') { $made.Add("$(if ($it.TwinName) { $it.TwinName } else { "$($it.Name) (Assigned twin)" })") }
+        if ($res -eq 'partial') { $made.Add("$(if ($it.TwinName) { $it.TwinName } else { "$($it.Name) (EPS-assigned group)" })") }
         $kinds.Add($res); $bad.Add("$($it.Name): $(if ($r.Reason) { $r.Reason } else { $r.Text })")
     }
     if ($bad.Count) {
         $res0 = if ($done.Count -or $wait.Count -or $made.Count) { 'partial' } elseif (@($kinds | Select-Object -Unique).Count -eq 1 -and $kinds[0] -in 'changed', 'refused') { $kinds[0] } else { 'failed' }
-        return @{ Result = $res0; Text = "$(if ($made.Count) { "Twin groups created: $($made -join ', '). " })$(if ($done.Count) { "$($done -join ' ') " })Not created: $($bad -join '; ').$(if ($wait.Count) { " Waiting for a second approver: $($wait -join ' ')" })"; Reason = ($bad -join '; '); After = @{ created = $done.Count; waiting = $wait.Count; failed = $bad.Count; names = @($made) } }
+        return @{ Result = $res0; Text = "$(if ($made.Count) { "EPS-assigned groups created: $($made -join ', '). " })$(if ($done.Count) { "$($done -join ' ') " })Not created: $($bad -join '; ').$(if ($wait.Count) { " Waiting for a second approver: $($wait -join ' ')" })"; Reason = ($bad -join '; '); After = @{ created = $done.Count; waiting = $wait.Count; failed = $bad.Count; names = @($made) } }
     }
-    @{ Result = 'ok'; Text = "$(if ($made.Count) { "Twin groups created: $($made -join ', '). " })$($done -join ' ')$(if ($wait.Count) { " Waiting for a second approver: $($wait -join ' ')" }) Next: verify (step 2)."; After = @{ created = $done.Count; waiting = $wait.Count; names = @($made) } }
+    @{ Result = 'ok'; Text = "$(if ($made.Count) { "EPS-assigned groups created: $($made -join ', '). " })$($done -join ' ')$(if ($wait.Count) { " Waiting for a second approver: $($wait -join ' ')" }) Next: verify the members."; After = @{ created = $done.Count; waiting = $wait.Count; names = @($made) } }
+}
+
+function Start-EpsTgtFillNow {
+    # ENGINE, after groups were made: the member run goes on when this request ends, in the same engine process - new groups never wait for the
+    # hourly one. 2.1.150 GO-ON-1: no eps.JobRequest row (a person's path, where only a verified proof runs) - Request-EpsTgtGoOn. Never throws
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Actor)
+    try {
+        if (-not (Get-EpsTgtFillsGroups -ConnectionString $ConnectionString)) { return $false }
+        Request-EpsTgtGoOn -Why 'Fill the new groups' -Actor $Actor
+    } catch { $false }
+}
+
+function Get-EpsTgtGroupsRun {
+    <# SQL READ. What runs for the groups of a package now, or ended in the last 15 minutes - for everybody who opens the page, also after leaving it:
+       -> $null | @{ what = create | fill | switch; state = waiting | running | done | failed; text; sinceUtc } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [ValidateSet('CA', 'Intune')][string]$Package = 'CA')
+    $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ p = $(if ($Package -eq 'CA') { '/api/groups/create' } else { '/api/targeting/groups/prepare' }) } -Query "SELECT TOP 1 Status AS RunStatus, StatusText, RequestedAtUtc, UpdatedAtUtc FROM eps.JobRequest WHERE Job = N'Config' AND RequestedAtUtc > DATEADD(hour, -2, SYSUTCDATETIME()) AND ISJSON(Scope) = 1 AND JSON_VALUE(Scope, '$.path') = @p ORDER BY RequestedAtUtc DESC")[0]
+    # 2.1.150 GO-ON-1: the fill the engine goes on with itself is a membership run (its Scope says go-on), never a request row
+    $f = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP 1 CASE Status WHEN N'Running' THEN N'Running' WHEN N'Failed' THEN N'Failed' ELSE N'Done' END AS RunStatus, ISNULL(HeldReason, N'') AS StatusText, StartedAtUtc AS RequestedAtUtc, ISNULL(EndedAtUtc, StartedAtUtc) AS UpdatedAtUtc FROM eps.Run WHERE Job = N'TargetingMembership' AND Scope LIKE N'%""trigger"":""go-on""%' AND StartedAtUtc > DATEADD(hour, -2, SYSUTCDATETIME()) ORDER BY StartedAtUtc DESC")[0]
+    $of = { param($x, $what) if (-not $x -or -not "$($x.RunStatus)") { return $null }
+        $st = switch -Regex ("$($x.RunStatus)") { '^Pending$|^Dispatched$' { 'waiting' } '^Running$' { 'running' } '^Done$' { 'done' } default { 'failed' } }
+        if ($st -in 'done', 'failed' -and ([datetime]::UtcNow - [datetime]$x.UpdatedAtUtc).TotalMinutes -gt 15) { return $null }
+        [ordered]@{ what = $what; state = $st; text = "$($x.StatusText)"; sinceUtc = [datetime]::SpecifyKind([datetime]$x.RequestedAtUtc, 'Utc').ToString('o') } }
+    $c = & $of $r 'create'; $g = & $of $f 'fill'
+    if ($c -and $c.state -in 'waiting', 'running') { return $c }
+    if ($g -and $g.state -in 'waiting', 'running') { return $g }
+    if ($c -and $c.state -eq 'failed') { return $c }
+    if ($c) { return $c }
+    $null
+}
+
+function Invoke-EpsTgtGroupPrepare {
+    <# ENGINE (POST /api/targeting/groups/prepare, the operator's signed request). 2.1.148: the missing groups of ONE package, of either type, in one go -
+       through the batched create (the same checks per group as one by one). A group whose name is not the one the person saw is not made; one that cannot be
+       made is said and the others go on. -Groups: @(@{ DefinitionId; Type; Name }) #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$PackageId, [Parameter(Mandatory)][object[]]$Groups, [string]$Actor, [string]$ActorObjectId, [string]$AppRole, [string]$Reason, $Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "  [targeting] $l $m" })
+    if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'groups are made only in the engine, from a signed request' } }
+    if ($AppRole -ne 'SuperAdmin' -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Targeting.GroupCreate.Managers.CA' -Default 'false')" -ne 'true') { return @{ Result = 'refused'; Reason = 'creating groups needs the Entra Policy Suite SuperAdmin role' } }
+    $c = Get-EpsTgtContent -ConnectionString $ConnectionString -NoCache
+    $bad = [System.Collections.Generic.List[string]]::new(); $rq = [System.Collections.Generic.List[object]]::new()
+    foreach ($g in $Groups) {
+        $d = $c.Definitions["$($g.DefinitionId)"]; if (-not $d -or "$($d.package)" -ne $PackageId) { $bad.Add("$($g.Name): not a group of this package"); continue }
+        $pl = Get-EpsTgtCreatePlan -ConnectionString $ConnectionString -Definition $d -Content $c -GroupTypes @("$($g.Type)")
+        if (-not $pl.Ok) { $bad.Add("$($g.Name): $(@($pl.Reasons) -join '; ')"); continue }
+        if ("$(@($pl.Items)[0].Name)" -cne "$($g.Name)") { $bad.Add("$($g.Name): its name is now $(@($pl.Items)[0].Name) - open the page again"); continue }
+        $rq.Add(@{ Key = "$($g.Name)"; DefinitionId = "$($g.DefinitionId)"; GroupTypes = @("$($g.Type)"); Expected = "$($pl.Expected)"; Reason = $Reason })
+    }
+    $hold = Get-EpsTgtFillGuardHook -ConnectionString $ConnectionString -Action 'twins.create'; if ($hold) { return @{ Result = 'refused'; Reason = "$hold" } }
+    $res = if ($rq.Count) { Invoke-EpsTgtGroupCreateBatch -ConnectionString $ConnectionString -Requests $rq.ToArray() -Actor $Actor -ActorObjectId $ActorObjectId -AppRole $AppRole -Confirmation $Confirmation -Log $Log } else { @{} }
+    $made = @($rq | Where-Object { "$($res[$_.Key].Result)" -eq 'ok' } | ForEach-Object { $_.Key }); $wait = @($rq | Where-Object { "$($res[$_.Key].Result)" -eq 'awaitingapproval' } | ForEach-Object { $_.Key })
+    foreach ($q in $rq) { $x = $res[$q.Key]; if ("$($x.Result)" -notin 'ok', 'awaitingapproval') { $bad.Add("$($q.Key): $(if ($x.Reason) { $x.Reason } elseif ($x.Text) { $x.Text } else { 'no answer from the create' })") } }
+    # EPS-assigned groups are filled from the moment they are there, whatever mode the package is on
+    if (@($rq | Where-Object { $made -contains $_.Key -and $_.GroupTypes -contains 'Assigned' }).Count -and -not (Get-EpsTgtFillsGroups -ConnectionString $ConnectionString)) { Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name $script:EpsTgtFillsKey -Value 'true' -Actor $Actor -Reason 'groups prepared' }
+    if (@($rq | Where-Object { $made -contains $_.Key -and $_.GroupTypes -contains 'Assigned' }).Count) { [void](Start-EpsTgtFillNow -ConnectionString $ConnectionString -Actor $Actor) }
+    $txt = "$(if ($made.Count) { "$($made.Count) group(s) created: $($made -join ', '). " })$(if ($wait.Count) { "Waiting for a second approver: $($wait -join ', '). " })$(if ($bad.Count) { "Not created: $($bad -join '; ')." })".Trim()
+    @{ Result = $(if (-not $bad.Count) { 'ok' } elseif ($made.Count -or $wait.Count) { 'partial' } else { 'refused' }); Text = $txt; Reason = ($bad -join '; '); After = @{ created = $made.Count; waiting = $wait.Count; failed = $bad.Count; names = $made } }
 }
 
 function Join-EpsTgtMoveSlots {
@@ -2479,6 +2860,21 @@ function Join-EpsTgtMoveSlots {
         $c })
 }
 
+function Invoke-EpsTgtMoveGranted {
+    <# ENGINE. 2.1.148 INTUNE-LIST-CONFIRM-1 - SECURITY CHANGE, reviewed as one. A person confirms the switch of the Intune objects of a list in one click; the
+       right does not change: each object comes as its OWN signed request of a SuperAdmin, bound to what the list showed (-Expected of that object, checked by the
+       caller), and gets its OWN write grant here - one change, one right, for a limited time that starts now, used once (Invoke-EpsTgtWebIntuneGrant, the same
+       check of who may record it, the same second approver, the same journal row). Nothing is granted for an object that is not in this request. The engine holds
+       no standing Intune right: without it the write is not made, and it is said. -> the switch's answer #>
+    param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string]$ObjectId, [Parameter(Mandatory)][string]$FromGroupId, [Parameter(Mandatory)][string]$ToGroupId, $Confirmation, $Answer)
+    $cs = $Ctx.Ctx.ConnectionString
+    $sid = Invoke-EpsSql -ConnectionString $cs -Scalar -Parameters @{ t = $ObjectId; f = $FromGroupId; g = $ToGroupId; w = "$($Ctx.Caller.identity)" } -Query "SELECT TOP 1 SwitchId FROM eps.TgtSwitch WHERE TargetKind = N'Intune' AND TargetId = @t AND FromObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @f) AND ToObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g) AND Status = N'NeedsDelegation' AND RequestedBy = @w ORDER BY SwitchId DESC"
+    if (-not $sid -or $sid -is [DBNull]) { return $Answer }   # it waits for something else (a second approver): as it is
+    $r = Invoke-EpsTgtWebIntuneGrant -Ctx $Ctx -SwitchId "$sid" -Minutes 60 -Confirmation $Confirmation
+    if ("$($r.Result)" -eq 'pending') { return @{ Result = 'refused'; Reason = "Entra Policy Suite has no right to change Intune right now. $(if ($r.Reason) { $r.Reason } else { $r.Text })" } }
+    $r
+}
+
 function Invoke-EpsTgtMoveMigrate {
     <# ENGINE (POST /api/targeting/move/migrate, a SuperAdmin's signed request) - "Use EPS groups ..." on ONE Conditional Access
        policy or Intune object (-PolicyId, -TargetKind): the plan again (-Expected: every slot checked by its switch preview and the
@@ -2489,14 +2885,17 @@ function Invoke-EpsTgtMoveMigrate {
        MIGRATE-PER-POLICY-ONLY-1 (owner 2026-12-09: "i have not accepted any migration and it will alwats be per policy"): no
        -PolicyId = refused; the bulk migrate of every policy of the groups and its one-click rollback are gone (2.1.116). #>
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string[]]$GroupObjectIds, [Parameter(Mandatory)][string]$Expected, $Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "  [targeting] $l $m" }, [string]$PolicyId,
-          [ValidateSet('CA', 'Intune')][string]$TargetKind = 'CA')
+          [ValidateSet('CA', 'Intune')][string]$TargetKind = 'CA', [switch]$Grant, [switch]$PackageSwitch)   # -Grant: INTUNE-LIST-CONFIRM-1; -PackageSwitch: the Groups page's switch of the package (review A1)
     # -PolicyId (CA-MOVE-ACTION-1, 2.1.110; required since 2.1.116): only that Conditional Access policy's slots (the plan was made the same way)
     # -TargetKind Intune (2.1.111 CA-USE-EPS-GROUPS-1): -PolicyId is an Intune object - only its slots
     if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'a migrate runs only in the engine, from a signed request' } }
-    if (-not "$PolicyId".Trim()) { return @{ Result = 'refused'; Reason = 'moving to the EPS groups is done per policy or Intune object (its Actions menu: Use EPS groups ...)' } }
+    if (-not "$PolicyId".Trim()) { return @{ Result = 'refused'; Reason = 'moving to the EPS-assigned groups is done per policy or Intune object (its Actions menu: Use EPS-assigned groups ...)' } }
     if ("$($Ctx.Role)" -ne 'SuperAdmin') { return @{ Result = 'refused'; Reason = 'moving Conditional Access policies and Intune assignments needs the Entra Policy Suite SuperAdmin role' } }
+    $ps0 = $script:EpsTgtPackageSwitch; $script:EpsTgtPackageSwitch = [bool]$PackageSwitch
+    $mode0 = $script:EpsTgtModeTo; $script:EpsTgtModeTo = @{ $TargetKind = 'EpsAssigned' }   # 2.1.148: checked against the mode it goes to
+    try {
     $cs = $Ctx.Ctx.ConnectionString
-    $pl = Get-EpsTgtMovePlan -ConnectionString $cs -Step 'migrate' -GroupObjectIds $GroupObjectIds -PolicyId $PolicyId -TargetKind $TargetKind -Live
+    $pl = Get-EpsTgtMovePlan -ConnectionString $cs -Step 'migrate' -GroupObjectIds $GroupObjectIds -PolicyId $PolicyId -TargetKind $TargetKind -Live -PackageSwitch:$PackageSwitch
     if (-not $pl.Ok) { return @{ Result = 'refused'; Reason = (@($pl.Reasons) -join '; ') } }
     if ("$Expected" -ne "$($pl.Expected)") { return @{ Result = 'changed'; Reason = 'the policies or groups are not as in your plan any more - open the plan again' } }
     $touched = @{}; $done = [System.Collections.Generic.List[string]]::new(); $wait = [System.Collections.Generic.List[string]]::new()
@@ -2512,6 +2911,7 @@ function Invoke-EpsTgtMoveMigrate {
         if ($it.Kind -eq 'CA') { foreach ($s in @($it) + @($it.Also)) { $bg = Test-EpsTgtMoveBreakGlass -ConnectionString $cs -PolicyId $s.TargetId -Slot $s.Slot -FromGroupId $s.Group -ToGroupId $s.Twin -Live; if (-not $bg.Ok) { return (& $stopAt $it $bg.Text) } } }
         & $Log 'Info' "move: $($it.Text)"
         $r = Invoke-EpsTgtWebSwitch -Ctx $Ctx -TargetKind $it.Kind -TargetId $it.TargetId -GroupObjectId $it.Group -TwinObjectId $it.Twin -Expected $exp -Confirmation $Confirmation -Also @($it.Also | ForEach-Object { @{ From = $_.Group; To = $_.Twin } })
+        if ($Grant -and $it.Kind -eq 'Intune' -and "$($r.Result)" -eq 'pending') { $r = Invoke-EpsTgtMoveGranted -Ctx $Ctx -ObjectId $it.TargetId -FromGroupId $it.Group -ToGroupId $it.Twin -Confirmation $Confirmation -Answer $r }
         $touched["$($it.Kind)|$($it.TargetId)"] = $true
         $res = "$($r.Result)"
         if ($res -eq 'ok') { $done.Add($it.Text); continue }
@@ -2520,7 +2920,8 @@ function Invoke-EpsTgtMoveMigrate {
         if (-not ($done.Count -or $wait.Count) -and $res -notin 'changed', 'refused') { $x.Result = 'failed' }
         return $x
     }
-    @{ Result = 'ok'; Text = "$(if ($done.Count) { "Switched and read back: $($done -join '; '). " })$(if ($wait.Count) { "Prepared (Intune is written under its write grant): $($wait -join '; '). " })Each policy was backed up before its change. Next: pause the Dynamic groups (step 4) once nothing uses them."; After = @{ switched = $done.Count; prepared = $wait.Count } }
+    @{ Result = 'ok'; Text = "$(if ($done.Count) { "Switched and read back: $($done -join '; '). " })$(if ($wait.Count) { "Prepared (Intune is written under its write grant): $($wait -join '; '). " })Each policy was backed up before its change. Next: pause the Entra dynamic groups once nothing uses them."; After = @{ switched = $done.Count; prepared = $wait.Count } }
+    } finally { $script:EpsTgtModeTo = $mode0; $script:EpsTgtPackageSwitch = $ps0 }
 }
 
 function Invoke-EpsTgtMoveBack {
@@ -2529,13 +2930,22 @@ function Invoke-EpsTgtMoveBack {
        then ONE slot at a time through the EXISTING switch path (Invoke-EpsTgtWebSwitch: Assigned -> its Dynamic twin, the switch rules on
        the members read LIVE, the backup, ONE PATCH / assign, the read back; the break-glass guard on the CA policy as it would be). #>
     param([Parameter(Mandatory)]$Ctx, [Parameter(Mandatory)][string[]]$GroupObjectIds, [Parameter(Mandatory)][string]$Expected, $Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "  [targeting] $l $m" },
-          [Parameter(Mandatory)][string]$PolicyId, [ValidateSet('CA', 'Intune')][string]$TargetKind = 'CA')
+          [Parameter(Mandatory)][string]$PolicyId, [ValidateSet('CA', 'Intune')][string]$TargetKind = 'CA', [switch]$Grant, [switch]$PackageSwitch)   # -Grant: INTUNE-LIST-CONFIRM-1; -PackageSwitch: the Groups page's switch of the package (review A1)
     if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'a switch back runs only in the engine, from a signed request' } }
     if ("$($Ctx.Role)" -ne 'SuperAdmin') { return @{ Result = 'refused'; Reason = 'switching Conditional Access policies and Intune assignments back to the Entra dynamic groups needs the Entra Policy Suite SuperAdmin role' } }
+    $ps0 = $script:EpsTgtPackageSwitch; $script:EpsTgtPackageSwitch = [bool]$PackageSwitch
+    $mode0 = $script:EpsTgtModeTo; $script:EpsTgtModeTo = @{ $TargetKind = 'EntraDynamic' }   # 2.1.148: checked against the mode it goes to
+    try {
     $cs = $Ctx.Ctx.ConnectionString
-    $pl = Get-EpsTgtMovePlan -ConnectionString $cs -Step 'back' -GroupObjectIds $GroupObjectIds -PolicyId $PolicyId -TargetKind $TargetKind -Live
+    $pl = Get-EpsTgtMovePlan -ConnectionString $cs -Step 'back' -GroupObjectIds $GroupObjectIds -PolicyId $PolicyId -TargetKind $TargetKind -Live -PackageSwitch:$PackageSwitch
     if (-not $pl.Ok) { return @{ Result = 'refused'; Reason = (@($pl.Reasons) -join '; ') } }
     if ("$Expected" -ne "$($pl.Expected)") { return @{ Result = 'changed'; Reason = 'the policy or its groups are not as in your plan any more - open the plan again' } }
+    # 2.1.148: a group with a paused rule has old members - the switch starts the rule again itself (a person asked for these groups)
+    $psd = @(@(Invoke-EpsSql -ConnectionString $cs -Parameters @{ j = (ConvertTo-Json -InputObject @($pl.Items | ForEach-Object { "$($_.To)" } | Where-Object { $_ } | Select-Object -Unique) -Compress) } -Query "SELECT CONVERT(NVARCHAR(40), ObjectId) AS PausedId FROM eps.TgtGroupSnap WHERE GroupType = N'Dynamic' AND ProcessingState = N'Paused' AND ObjectId IN (SELECT TRY_CONVERT(UNIQUEIDENTIFIER, value) FROM OPENJSON(@j))") | ForEach-Object { "$($_.PausedId)" } | Where-Object { $_ })
+    if ($psd.Count) {
+        $rs = Invoke-EpsTgtGroupPause -ConnectionString $cs -GroupObjectIds $psd -State 'On' -Expected 'the switch' -Actor "$($Ctx.Caller.identity)" -ActorObjectId "$($Ctx.Caller.objectId)" -AppRole "$($Ctx.Role)" -Reason 'the package switches to these groups' -Confirmation $Confirmation -Log $Log
+        if ("$($rs.Result)" -ne 'ok') { return @{ Result = 'refused'; Reason = "the rule of the new group is paused and could not be started: $($rs.Reason)" } }
+    }
     $touched = $false; $done = [System.Collections.Generic.List[string]]::new(); $wait = [System.Collections.Generic.List[string]]::new()
     foreach ($it in @(Join-EpsTgtMoveSlots -Items @($pl.Items))) {
         $exp = $it.Expected
@@ -2546,6 +2956,7 @@ function Invoke-EpsTgtMoveBack {
         if ($it.Kind -eq 'CA') { foreach ($s in @($it) + @($it.Also)) { $bg = Test-EpsTgtMoveBreakGlass -ConnectionString $cs -PolicyId $s.TargetId -Slot $s.Slot -FromGroupId $s.From -ToGroupId $s.To -Live; if (-not $bg.Ok) { return @{ Result = $(if ($done.Count) { 'partial' } else { 'refused' }); Text = "$(if ($done.Count) { "Switched back and read back: $($done -join '; '). " })Stopped at $($it.Text): $($bg.Text)."; Reason = "$($it.Text): $($bg.Text)" } } } }
         & $Log 'Info' "back: $($it.Text)"
         $r = Invoke-EpsTgtWebSwitch -Ctx $Ctx -TargetKind $it.Kind -TargetId $it.TargetId -GroupObjectId $it.From -TwinObjectId $it.To -Expected $exp -Confirmation $Confirmation -Also @($it.Also | ForEach-Object { @{ From = $_.From; To = $_.To } })
+        if ($Grant -and $it.Kind -eq 'Intune' -and "$($r.Result)" -eq 'pending') { $r = Invoke-EpsTgtMoveGranted -Ctx $Ctx -ObjectId $it.TargetId -FromGroupId $it.From -ToGroupId $it.To -Confirmation $Confirmation -Answer $r }
         $touched = $true
         $res = "$($r.Result)"
         if ($res -eq 'ok') { $done.Add($it.Text); continue }
@@ -2554,6 +2965,7 @@ function Invoke-EpsTgtMoveBack {
         return @{ Result = $(if ($done.Count -or $wait.Count) { 'partial' } elseif ($res -in 'changed', 'refused') { $res } else { 'failed' }); Text = "$(if ($done.Count) { "Switched back and read back: $($done -join '; '). " })Stopped at $($it.Text): $why0."; Reason = "$($it.Text): $why0" }
     }
     @{ Result = 'ok'; Text = "$(if ($done.Count) { "Switched back to the Entra dynamic groups and read back: $($done -join '; '). " })$(if ($wait.Count) { "Prepared (Intune is written under its write grant): $($wait -join '; '). " })It was backed up before the change."; After = @{ switchedBack = $done.Count; prepared = $wait.Count } }
+    } finally { $script:EpsTgtModeTo = $mode0; $script:EpsTgtPackageSwitch = $ps0 }
 }
 
 # ---- 2.1.111 INTUNE-STAGES-1 (owner 2026-12-09: "i'm missing the same action opportunity in intune with pilot, switch to other groups etc" /
@@ -2612,7 +3024,7 @@ function Get-EpsTgtIntuneStagePlan {
         $pilots = @('Pilot1', 'Pilot2', 'Pilot3')
         # 2.1.146 DEPLOY-READY-1 (gap walk row 25): the stage group has the chosen prefix and the chosen type - never the type or the name
         # of the group the object uses today
-        $want = Get-EpsTgtChosenType -ConnectionString $ConnectionString; $npx = "$((Get-EpsTgtPrefixes -ConnectionString $ConnectionString -Package 'Intune').Target)"
+        $want = Get-EpsTgtChosenType -ConnectionString $ConnectionString -Package 'Intune'; $npx = "$((Get-EpsTgtPrefixes -ConnectionString $ConnectionString -Package 'Intune').Target)"
         $to = $null; $needDef = ''
         if ($Stage -eq 'Prod') {
             if (-not (Test-EpsTgtWebGuid $ToGroupObjectId)) { $why.Add('pick the Production group the object goes to') }
@@ -2715,7 +3127,6 @@ function Invoke-EpsTgtWebIntuneStage {
     if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'a stage move runs only in the engine, from a signed request' } }
     if ("$($Ctx.Role)" -ne 'SuperAdmin') { return @{ Result = 'refused'; Reason = 'moving an Intune object between stages or unassigning a group needs the Entra Policy Suite SuperAdmin role' } }
     $cs = $Ctx.Ctx.ConnectionString
-    $off = Get-EpsTgtFeatureOff -ConnectionString $cs -Key 'TargetingSwitch.Enabled' -What 'Changing Intune assignments'; if ($off) { return @{ Result = 'refused'; Reason = $off } }
     $un = -not "$Stage"
     $pl = Get-EpsTgtIntuneStagePlan -ConnectionString $cs -ObjectId $ObjectId -Stage $Stage -ToGroupObjectId $ToGroupObjectId -RemoveGroupIds $RemoveGroupIds -Unassign:$un -RemoveAll:$RemoveAll
     if (-not $pl.Ok) { return @{ Result = 'refused'; Reason = (@($pl.Reasons) -join '; ') } }
@@ -2746,7 +3157,7 @@ function Get-EpsTgtTwinCompare {
     if ($WithObjectId -and -not (Test-EpsTgtWebGuid $WithObjectId)) { return @{ Ok = $false; Reason = 'the group to compare with' } }
     $me = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ g = "$GroupObjectId" } -Query 'SELECT CONVERT(NVARCHAR(36), ObjectId) AS Id, DisplayName, GroupType, DefinitionId, PackageId, MemberCount FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)')[0]
     if (-not $me) { return @{ Ok = $false; Reason = 'the group is not in the last read' } }
-    if (-not "$($me.DefinitionId)") { return @{ Ok = $false; Reason = 'the group has no definition, so it has no twin' } }
+    if (-not "$($me.DefinitionId)") { return @{ Ok = $false; Reason = 'the group has no definition, so it has no other group' } }
     $pair = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ d = "$($me.DefinitionId)" } -Query "SELECT CONVERT(NVARCHAR(36), ObjectId) AS Id, DisplayName, GroupType, MemberCount, SeenAtUtc FROM eps.TgtGroupSnap WHERE DefinitionId = @d AND Unmanaged = 0 AND GroupType IN (N'Dynamic', N'Assigned')")
     # 2.1.146: the group asked for, and its twin with the chosen prefix first
     $pxC = if ("$($me.PackageId)") { "$((Get-EpsTgtPrefixes -ConnectionString $ConnectionString -Package "$($me.PackageId)").Target)" } else { '' }
@@ -2756,7 +3167,7 @@ function Get-EpsTgtTwinCompare {
         $asg = @($pair | Where-Object { "$($_.Id)" -ieq $GroupObjectId })[0]; $dyn = @($pair | Where-Object { "$($_.Id)" -ieq $WithObjectId })[0]
         if (-not $dyn -or -not $asg) { return @{ Ok = $false; Reason = 'the two groups are not of the same definition' } }
     }
-    if (-not $dyn -or -not $asg) { return @{ Ok = $false; Reason = "$($me.DisplayName) has no twin yet (a Dynamic group and an Assigned group of the same definition)" } }
+    if (-not $dyn -or -not $asg) { return @{ Ok = $false; Reason = "$($me.DisplayName) has no other group yet (an Entra dynamic group and an EPS-assigned group of the same definition)" } }
     $side = { param($g) [ordered]@{ objectId = "$($g.Id)".ToLowerInvariant(); name = "$($g.DisplayName)"; members = $(if ($g.MemberCount -is [int]) { [int]$g.MemberCount } else { $null }) } }
     $dm = @(Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId "$($dyn.Id)"); $am = @(Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId "$($asg.Id)")
     if ($WithObjectId) {
@@ -2798,7 +3209,7 @@ function Get-EpsTgtGroupOpsPreview {
         $st = if ("$($Query.state)" -eq 'On') { 'On' } else { 'Paused' }
         $pl = Get-EpsTgtGroupPausePlan -ConnectionString $ConnectionString -GroupObjectIds $ids -State $st -AppRole $AppRole -RequireUnused ("$($Query.move)" -eq 'true')
         $checks = @($pl.Items | ForEach-Object { & $check $(if (-not $_.Ok) { 'fail' } elseif ($_.How -eq 'skip') { 'info' } else { 'ok' }) $_.Name $(if (-not $_.Ok) { $_.Reason } elseif ($_.How -eq 'skip') { "already $($_.Before)" } elseif ($_.How -eq 'rule') { "its Entra rule processing: $($_.Before) -> $st (the group, its rule and members are kept)" } else { "Entra Policy Suite $(if ($st -eq 'Paused') { 'stops' } else { 'starts' }) filling it" }) })
-        if ($st -eq 'On') { $checks += @(& $check 'warn' 'Resume' 'Entra evaluates a resumed rule again; an Assigned group is filled again within the safety stops') }
+        if ($st -eq 'On') { $checks += @(& $check 'warn' 'Resume' 'Entra evaluates a resumed rule again; an EPS-assigned group is filled again within the safety stops') }
         return @{ Ok = $pl.Ok; Reason = (@($pl.Reasons) -join '; '); Expected = $pl.Expected; Checks = $checks
             Objects = @($pl.Items | Where-Object { $_.How -in 'rule', 'fill' } | ForEach-Object { [ordered]@{ name = $_.Name; before = $_.Before; after = $st; note = $(if ($_.Used) { "used by $($_.Used)" } else { 'used by nothing' }) } })
             Summary = "$(if ($st -eq 'Paused') { 'Pauses' } else { 'Resumes' }) $(@($pl.Items | Where-Object { $_.How -in 'rule', 'fill' }).Count) group(s). $tenant" }
@@ -2817,20 +3228,18 @@ function Get-EpsTgtGroupOpsPreview {
         # 2.1.111 CA-USE-EPS-GROUPS-1: also the way back (moveback, policyId required) and an Intune object (targetKind Intune)
         $onePol = if ($step -in 'migrate', 'back' -and (Test-EpsTgtWebGuid "$($Query.policyId)")) { "$($Query.policyId)" } else { '' }
         $tk = if ("$($Query.targetKind)" -eq 'Intune') { 'Intune' } else { 'CA' }
-        $pl = Get-EpsTgtMovePlan -ConnectionString $ConnectionString -Step $step -GroupObjectIds $ids -PolicyId $onePol -TargetKind $tk
+        $pl = Get-EpsTgtMovePlan -ConnectionString $ConnectionString -Step $step -GroupObjectIds $ids -PolicyId $onePol -TargetKind $tk -PackageSwitch:("$($Query.packageSwitch)" -in '1', 'true')
         $checks = @(@($pl.Reasons | ForEach-Object { & $check 'fail' 'Can it be done' "$_" }) + @($pl.Items | ForEach-Object { & $check $(if ($_.Kind -eq 'skip') { 'info' } else { 'ok' }) $_.Name "$($_.Text)$(if ($_.BreakGlass) { " - break-glass: $($_.BreakGlass)" })" }))
         if ($step -in 'migrate', 'back') { $checks += @(& $check 'info' 'Backup and read back' 'each policy is backed up before its change and read back after it (the switch path); an Intune assignment is prepared and written under its per-change write grant') + @(& $check 'ok' 'Checked live again' $script:EpsTgtWebLiveNote) }
         $who = $step -in 'migrate', 'back' -and $AppRole -ne 'SuperAdmin'
         if ($who) { $checks = @(& $check 'fail' 'Who' 'moving policies needs the Entra Policy Suite SuperAdmin role') + $checks }
         # 2.1.103 review B: steps 1 and 3 run in the TargetingSwitch job - while it is off, the request would only wait: said in the plan, not sent
-        $swOff = $step -in 'twins', 'migrate', 'back' -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'TargetingSwitch.Enabled' -Default 'false')".Trim().ToLowerInvariant() -ne 'true'
-        if ($swOff) { $checks = @(& $check 'fail' 'Switched off' 'the setting "Run the operators'' switch, roll back and Intune link requests" (TargetingSwitch.Enabled) is off - a SuperAdmin switches it on in Settings') + $checks }
         $objs = @($pl.Items | Where-Object { $_.Kind -ne 'skip' } | ForEach-Object {
             $ob = $_   # 2.1.138: inside a switch $_ is the value switched on - the group names came out empty, "()"
-            $bf = switch ($_.Kind) { 'twin' { 'no Assigned twin' } 'resume' { 'rule paused' } 'switchback' { 'the Assigned twin' } default { "$($ob.Name) ($($ob.Slot))" } }
-            $af = switch ($_.Kind) { 'twin' { 'its Assigned twin, used by nothing' } 'resume' { 'rule On' } 'switchback' { "$($ob.Name)" } default { "$($ob.TwinName) ($($ob.Slot))" } }
+            $bf = switch ($_.Kind) { 'twin' { 'no EPS-assigned group' } 'resume' { 'rule paused' } 'switchback' { 'the EPS-assigned group' } default { "$($ob.Name) ($($ob.Slot))" } }
+            $af = switch ($_.Kind) { 'twin' { 'its EPS-assigned group, used by nothing' } 'resume' { 'rule On' } 'switchback' { "$($ob.Name)" } default { "$($ob.TwinName) ($($ob.Slot))" } }
             [ordered]@{ name = $(if ($_.TargetName) { "$($_.TargetName)" } else { $_.Name }); before = $bf; after = $af; note = "$($_.Text)" } })
-        $sum = switch ($step) { 'twins' { 'Step 1: creates the Assigned twins.' } 'migrate' { $(if ($onePol) { 'Uses the EPS groups here: each Entra dynamic group below is replaced by its twin, which Entra Policy Suite fills.' } else { 'Step 3: switches each policy and Intune assignment to the twin.' }) } 'back' { 'Uses the Entra dynamic groups here again: each EPS group below is replaced by its Entra dynamic group.' } default { 'Rollback: the rule resumed and each policy back on the Dynamic group.' } }
+        $sum = switch ($step) { 'twins' { 'Step 1: creates the EPS-assigned groups.' } 'migrate' { $(if ($onePol) { 'Uses the EPS-assigned groups here: each Entra dynamic group below is replaced by its other group, which Entra Policy Suite fills.' } else { 'Step 3: switches each policy and Intune assignment to the twin.' }) } 'back' { 'Uses the Entra dynamic groups here again: each EPS-assigned group below is replaced by its Entra dynamic group.' } default { 'Rollback: the rule resumed and each policy back on the Entra dynamic group.' } }
         # 2.1.133 CA-SWITCH-SCOPE-1: the users in scope now and after (Scope), and who gains or loses the policy by name (People) - so the
         # preview never says "nobody gains or loses" when the groups hold different people
         $sc = $pl.Scope; $ppl = @()
@@ -2841,7 +3250,7 @@ function Get-EpsTgtGroupOpsPreview {
             $ppl = @(@($sc.moreNames | ForEach-Object { [ordered]@{ name = "$_"; type = $ty; change = $(if ($ex) { 'now excluded' } else { 'gains it' }); what = $tn } }) +
                      @($sc.fewerNames | ForEach-Object { [ordered]@{ name = "$_"; type = $ty; change = $(if ($ex) { 'no longer excluded' } else { 'loses it' }); what = $tn } }))
         }
-        return @{ Ok = ($pl.Ok -and -not $who -and -not $swOff); Reason = (@(@($pl.Reasons) + @(if ($swOff) { 'TargetingSwitch.Enabled is off - a SuperAdmin switches it on in Settings' })) -join '; '); Expected = $pl.Expected; Checks = $checks; Objects = $objs; Summary = "$sum $tenant"; Scope = $sc; People = $ppl; Deploy = $pl.Deploy }
+        return @{ Ok = ($pl.Ok -and -not $who); Reason = (@(@($pl.Reasons)) -join '; '); Expected = $pl.Expected; Checks = $checks; Objects = $objs; Summary = "$sum $tenant"; Scope = $sc; People = $ppl; Deploy = $pl.Deploy }
     }
     @{ Ok = $false; Reason = "unknown plan '$Action'"; Checks = @(& $check 'fail' 'Can it be done' "unknown plan '$Action'") }
 }
@@ -2934,9 +3343,9 @@ function Invoke-EpsTgtUnlinkedDelete {
                     elseif (@($iu.Uses).Count) { $skip = "an Intune assignment uses it now: $(@($iu.Uses | Select-Object -First 10) -join ', ')" }
                     elseif ($ou = Get-EpsTgtGroupOtherUse -Id $it.Id) { $skip = $ou }   # 2.1.110 review round 1 (MEDIUM 3): nested in a group, licences, app roles
                     else {
-                        $mem = @(Invoke-EpsGraph -Path "v1.0/groups/$($it.Id)/members?`$select=id" -All | ForEach-Object { "$($_.id)" } | Where-Object { $_ })
+                        $mem = @(Invoke-EpsGraph -Path "groups/$($it.Id)/members?`$select=id" -All | ForEach-Object { "$($_.id)" } | Where-Object { $_ })
                         # review round 1 (MEDIUM 3): the owners are saved too, and put back on Restore
-                        $own = @(Invoke-EpsGraph -Path "v1.0/groups/$($it.Id)/owners?`$select=id" -All | ForEach-Object { "$($_.id)" } | Where-Object { $_ })
+                        $own = @(Invoke-EpsGraph -Path "groups/$($it.Id)/owners?`$select=id" -All | ForEach-Object { "$($_.id)" } | Where-Object { $_ })
                         $isDyn = @($g.groupTypes) -contains 'DynamicMembership'
                         $gj = [ordered]@{ mailNickname = "$($g.mailNickname)"; groupTypes = @($g.groupTypes); securityEnabled = $true; mailEnabled = $false; membershipRule = "$($g.membershipRule)"; membershipRuleProcessingState = "$($g.membershipRuleProcessingState)"; owners = @($own) }
                         # SAVED FIRST (no save, no delete): the group as it is - eps.TgtDeletedGroup (Restore for 30 days) and the journal
@@ -3165,6 +3574,65 @@ function Get-EpsTgtGroupOps110Preview {
 # ---- TGT-TWINS-ALL-1: the engine's own twins + verify ------------------------------------------------------------------------
 $script:EpsTgtAutoTwinsMax = 200   # at most this many twins per run (the rest the next run); verify takes the pairs last verified more than 24 h ago
 $script:EpsTgtAutoTwinsKey = 'targeting.move.autotwins'   # the last run's result per group (the move page reads it) - ENGINE STATE, not a setting a person sets: a lower-case row name like 'guard.strict' / 'proof-start.app', outside the catalog; the Settings page lists it under "Engine state" (2.1.110 gate round 3)
+# ---- 2.1.148 HELD-LIVE-1 / RELEASED-RUNS-1 (owner 2026-12-17: "a release in guards should reflect immediately in all views so it doesnt show
+# old data"): whether something is held is read from the open stops NOW, never from a text an earlier run stored -------------------------
+function Get-EpsTgtHeldNow {
+    <# SQL READ. The ONE function a page asks before it shows a stored "held" result (also one 2.1.146 / 2.1.147 stored). -Result / -Text /
+       -AtUtc: what is stored; -Action / -GroupObjectIds: as Get-EpsTgtFillGuardHold; -Hold: that answer when the caller has it already.
+       held = the hold as it is now, or nothing when nothing holds it any more; queued (released, its run was started) = for an hour;
+       every other result as stored. -> @{ Result; Text } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Result, [string]$Text, [string]$AtUtc, [string]$Action = 'twins.create', [string[]]$GroupObjectIds = @(), $Hold)
+    if ($Result -eq 'queued') {
+        $t = [datetime]::MinValue; $ok = [datetime]::TryParse($AtUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal', [ref]$t)
+        return @{ Result = $(if ($ok -and ([datetime]::UtcNow - $t).TotalMinutes -lt 60) { 'queued' } else { '' }); Text = $(if ($ok -and ([datetime]::UtcNow - $t).TotalMinutes -lt 60) { $Text } else { '' }) }
+    }
+    if ($Result -ne 'held') { return @{ Result = $Result; Text = $Text } }
+    $h = if ($PSBoundParameters.ContainsKey('Hold')) { "$Hold" } else { "$(Get-EpsTgtFillGuardHook -ConnectionString $ConnectionString -GroupObjectIds $GroupObjectIds -Action $Action)" }
+    if ($h) { @{ Result = 'held'; Text = $h } } else { @{ Result = ''; Text = '' } }
+}
+function Get-EpsTgtRequestHeldText {
+    <# PURE. 2.1.151 PENDING-QUEUE-1: what of a person's membership request is held -> the words for its request row, or '' (nothing held).
+       -Result: Invoke-EpsTgtMembership's result (Held / HeldReason / PartlyHeld); -Twins: Invoke-EpsTgtAutoTwins' result (Held / HeldText). #>
+    param($Result, $Twins)
+    $p = [System.Collections.Generic.List[string]]::new()
+    if ($Result -and $Result.Held) { $p.Add("Held: $(if ("$($Result.HeldReason)") { "$($Result.HeldReason)" } else { 'a safety stop holds the writes' })") }
+    elseif ($Result -and "$($Result.PartlyHeld)") { $p.Add("$($Result.PartlyHeld)") }
+    if ($Twins -and [int]$Twins.Held -gt 0) { $p.Add("$([int]$Twins.Held) EPS group(s) held$(if ("$($Twins.HeldText)") { ": $($Twins.HeldText)" })") }
+    $t = ($p -join '; ').Trim()
+    if ($t.Length -gt 900) { $t = $t.Substring(0, 900) }
+    $t
+}
+function Start-EpsTgtHeldAgain {
+    <# ENGINE. -MarkReleased = after a SuperAdmin's verified Guards release (the ONLY caller that passes it): the EPS groups a person asked for,
+       stored as held, are marked "Released" and made in the go-on run, and the person's requests that ended Held are marked Done ("Let through
+       by ..."). Without it (2.1.151 PENDING-QUEUE-1: after an approval or a setting change) only the go-on run starts: no held group is made,
+       no request changes - a request stays Held while a stop still holds it. The run writes only what every scheduled run writes, inside the
+       stops (2.1.150 GO-ON-1, no request row). Never throws. -> the sentence for the page #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Actor, [switch]$MarkReleased)   # 2.1.151: -MarkReleased ONLY from a Guards release
+    try {
+        if (-not (Get-EpsTgtFillsGroups -ConnectionString $ConnectionString)) { return '' }
+        $n = 0; $aj = "$(Get-EpsSetting -ConnectionString $ConnectionString -Name $script:EpsTgtAutoTwinsKey -Default '')"
+        if ($MarkReleased -and $aj -and -not (Get-EpsTgtFillGuardHook -ConnectionString $ConnectionString -Action 'twins.create')) {
+            $ax = try { $aj | ConvertFrom-Json -AsHashtable } catch { $null }
+            if ($ax -and $ax.groups) {
+                foreach ($k in @($ax.groups.Keys)) { if ("$($ax.groups[$k].result)" -eq 'held') { $ax.groups[$k].result = 'queued'; $ax.groups[$k].text = 'Released - it is being made now'; $ax.groups[$k].atUtc = [datetime]::UtcNow.ToString('o'); $n++ } }
+                if ($n) { Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name $script:EpsTgtAutoTwinsKey -Value ($ax | ConvertTo-Json -Compress -Depth 5) -Actor $Actor -Reason "released: $n EPS group(s) are made now" }
+            }
+        }
+        # 2.1.150 GO-ON-1: no eps.JobRequest row (a person's path, where only a verified proof runs - REQ-SIGNED-1): the engine goes on itself
+        # when this verified release ends, in this process (Request-EpsTgtGoOn -> Invoke-EpsConfigQueue -> Invoke-EpsTgtGoOnNow)
+        # 2.1.151 PENDING-QUEUE-1 (owner 2026-12-18: "and then it redo the queue"): the person's requests that ended Held are carried on by
+        # THIS release (a SuperAdmin's verified click) - each once only (only a Held row moves); Pending changes shows who let it through
+        # 2.1.151 review B: ONLY a Guards release (-MarkReleased) marks them; after an approval or a setting change the go-on run starts and
+        # the request stays Held (a stop may still hold it)
+        if ($MarkReleased) { try {
+            [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ t = "Let through by $Actor - what was held runs again now" } `
+                -Query "UPDATE eps.JobRequest SET Status = N'Done', StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE Job = N'TargetingMembership' AND Status = N'Held'")
+        } catch { } }
+        [void](Request-EpsTgtGoOn -Why $(if ($MarkReleased) { 'Write what was held (released on Guards)' } else { 'Write what was held (after an approval or a setting change)' }) -Actor $Actor -CreateTwins:([bool]$n))
+        "What was held runs now$(if ($n) { " ($n EPS group(s) to make)" })."
+    } catch { "It runs at the next scheduled run (it could not be started now: $((("$($_.Exception.Message)") -split "`n")[0]))." }
+}
 $script:EpsTgtAutoTwinsVerifyMax = 50   # 2.1.110 review round 1 (LOW 15): at most this many pairs verified per run (a forced request too)
 
 function Invoke-EpsTgtAutoTwins {
@@ -3177,29 +3645,29 @@ function Invoke-EpsTgtAutoTwins {
        (Invoke-EpsTgtMoveVerify) for every pair made now or last verified more than 24 h ago. Nothing is linked to a policy; no policy changes.
        The result per group is stored in the engine-state row targeting.move.autotwins (the move page). -> @{ Ran; Created; Failed; Verified; Text } #>
     param([Parameter(Mandatory)][string]$ConnectionString, [switch]$Force, [switch]$Create, [string]$RequestedBy, [scriptblock]$Log = { param($l, $m) Write-Host "  [targeting] $l $m" })
-    $out = @{ Ran = $false; Created = 0; Failed = 0; Verified = 0; Text = '' }
-    if (-not (Get-EpsTgtFillsGroups -ConnectionString $ConnectionString)) { $out.Text = 'EPS fills groups is off - no twin is created'; & $Log 'Info' "twins: $($out.Text)"; return $out }
+    $out = @{ Ran = $false; Created = 0; Failed = 0; Verified = 0; Held = 0; HeldText = ''; Text = '' }
+    if (-not (Get-EpsTgtFillsGroups -ConnectionString $ConnectionString)) { $out.Text = 'EPS fills groups is off - no other group is created'; & $Log 'Info' "EPS-assigned groups: $($out.Text)"; return $out }
     # 2.1.135 D9 (DESIGN §15.2): the automatic EPS copies run only under EPS-assigned - an install that chose Entra dynamic gets none; one
     # that has not chosen yet (from before 2.1.135, EPS fills groups on) keeps them as before
     $gtA = "$(Get-EpsTgtSettingOr -ConnectionString $ConnectionString -Name 'CA.GroupType' -Default '')".Trim()
-    if ($gtA -eq 'EntraDynamic') { $out.Text = 'Groups is set to Entra dynamic - no twin is created'; & $Log 'Info' "twins: $($out.Text)"; return $out }
+    if ($gtA -eq 'EntraDynamic' -and $Create) { $out.Text = 'Groups is set to Entra dynamic - no other group is created'; & $Log 'Info' "EPS-assigned groups: $($out.Text)"; return $out }
     $out.Ran = $true
     $actor = 'Entra Policy Suite engine'
-    $conf = @{ Allow = $true; Verified = $true; Identity = $actor; Text = 'the engine''s own twin (TGT-TWINS-ALL-1, EPS fills groups on)' }
+    $conf = @{ Allow = $true; Verified = $true; Identity = $actor; Text = 'the engine''s own twin (EPS fills groups is on)' }
     $rows = @(Get-EpsTgtMoveRows -ConnectionString $ConnectionString)
     $todo = @(); $shares = @{}
     if ($Create) {
         $seenD = @{}
-        $todo = @(foreach ($rw in @($rows | Where-Object { $_.step -eq 'build' -and "$($_.definitionId)" -notmatch '^(BreakGlassAccounts|SSPR_All$)' }))   # these two kinds are always Entra dynamic (as the plan of a switch says)
+        $todo = @(foreach ($rw in @($rows | Where-Object { $_.step -eq 'build' -and "$($_.definitionId)" -notmatch '^BreakGlassAccounts' }))   # the break-glass groups are never twinned here (as the plan of a switch says); 2.1.151: the SSPR group is, like the others
             { $dk = "$($rw.definitionId)"; if ($seenD.ContainsKey($dk)) { $shares["$($seenD[$dk])"] = @($shares["$($seenD[$dk])"] | Where-Object { $_ }) + @($rw); continue }; $seenD[$dk] = "$($rw.objectId)"; $rw })
-        if ($todo.Count -gt $script:EpsTgtAutoTwinsMax) { & $Log 'Warning' "twins: $($todo.Count) EPS groups to make - $($script:EpsTgtAutoTwinsMax) now; click again for the rest"; $todo = @($todo | Select-Object -First $script:EpsTgtAutoTwinsMax) }
+        if ($todo.Count -gt $script:EpsTgtAutoTwinsMax) { & $Log 'Warning' "EPS-assigned groups: $($todo.Count) EPS-assigned groups to make - $($script:EpsTgtAutoTwinsMax) now; click again for the rest"; $todo = @($todo | Select-Object -First $script:EpsTgtAutoTwinsMax) }
     }
     $c = Get-EpsTgtContent -ConnectionString $ConnectionString -NoCache
     $res = [ordered]@{}; $made = [System.Collections.Generic.List[string]]::new()
     for ($i = 0; $i -lt $todo.Count; $i += 50) {
         $batch = @($todo[$i..([math]::Min($todo.Count, $i + 50) - 1)])
         $h = Get-EpsTgtFillGuardHook -ConnectionString $ConnectionString -GroupObjectIds @($batch | ForEach-Object { $_.objectId }) -Action 'twins.create'
-        if ($h) { foreach ($b in $batch) { $res[$b.objectId] = [ordered]@{ name = $b.name; result = 'held'; text = "held by the guard set: $h"; atUtc = [datetime]::UtcNow.ToString('o') } }; & $Log 'Warning' "twins: $($batch.Count) held by the guard set - $h"; continue }
+        if ($h) { $out.Held += $batch.Count; $out.HeldText = "$h"; foreach ($b in $batch) { $res[$b.objectId] = [ordered]@{ name = $b.name; result = 'held'; text = "$h"; atUtc = [datetime]::UtcNow.ToString('o') } }; & $Log 'Warning' "EPS-assigned groups: $($batch.Count) held by the guard set - $h"; continue }
         # 2.1.116 GROUP-CREATE-BATCH-1: the twins of these 50 through ONE batched create (the same checks per twin; the look-ups,
         # creates and read-backs 20 per Graph $batch call) - 199 groups in about 2-3 min instead of 37 min one by one
         $pre = @{}; $reqs = [System.Collections.Generic.List[object]]::new()
@@ -3209,7 +3677,7 @@ function Invoke-EpsTgtAutoTwins {
                 if (-not $d) { $pre["$($b.objectId)"] = 'its definition is not there'; continue }
                 $cp = Get-EpsTgtCreatePlan -ConnectionString $ConnectionString -Definition $d -Content $c -GroupTypes @('Assigned')
                 if (-not $cp.Ok) { $pre["$($b.objectId)"] = (@($cp.Reasons) -join '; '); continue }
-                $reqs.Add(@{ Key = "$($b.objectId)"; DefinitionId = "$($b.definitionId)"; GroupTypes = @('Assigned'); Expected = "$($cp.Expected)"; Reason = "the EPS group of $($b.name), asked for$(if ($RequestedBy) { " by $RequestedBy" }) on Move to EPS groups" })
+                $reqs.Add(@{ Key = "$($b.objectId)"; DefinitionId = "$($b.definitionId)"; GroupTypes = @('Assigned'); Expected = "$($cp.Expected)"; Reason = "the EPS-assigned group of $($b.name), asked for$(if ($RequestedBy) { " by $RequestedBy" }) on Move to EPS groups" })
             } catch { $pre["$($b.objectId)"] = (("$($_.Exception.Message)") -split '->')[-1].Trim() }
         }
         $crs = @{}
@@ -3221,7 +3689,7 @@ function Invoke-EpsTgtAutoTwins {
             $why = $pre["$($b.objectId)"]; $cr = $crs["$($b.objectId)"]
             if (-not $why -and -not $cr) { $why = 'no answer from the create' }
             if (-not $why -and "$($cr.Result)" -ne 'ok') { $why = "$(if ($cr.Reason) { $cr.Reason } else { $cr.Text })" }
-            if ($why) { $out.Failed++; $res[$b.objectId] = [ordered]@{ name = $b.name; result = 'failed'; text = "not created: $why"; atUtc = [datetime]::UtcNow.ToString('o') }; & $Log 'Warning' "twins: $($b.name) - not created: $why (the others go on)"; continue }
+            if ($why) { $out.Failed++; $res[$b.objectId] = [ordered]@{ name = $b.name; result = 'failed'; text = "not created: $why"; atUtc = [datetime]::UtcNow.ToString('o') }; & $Log 'Warning' "EPS-assigned groups: $($b.name) - not created: $why (the others go on)"; continue }
             $out.Created++; $made.Add("$($b.objectId)"); $res[$b.objectId] = [ordered]@{ name = $b.name; result = 'created'; text = "$($cr.Text)"; atUtc = [datetime]::UtcNow.ToString('o') }
         }
     }
@@ -3232,15 +3700,15 @@ function Invoke-EpsTgtAutoTwins {
     $ver = @(@($made) + @($old) | Select-Object -Unique)
     # 2.1.110 review round 1 (LOW 15): at most $script:EpsTgtAutoTwinsVerifyMax pairs verified per run (the ones made now first) - a
     # person's request (-Force) may take pairs verified less than 24 h ago, still capped; the rest the next run
-    if ($ver.Count -gt $script:EpsTgtAutoTwinsVerifyMax) { & $Log 'Info' "twins: $($ver.Count) pair(s) to verify - $($script:EpsTgtAutoTwinsVerifyMax) now, the rest at the next run"; $ver = @($ver | Select-Object -First $script:EpsTgtAutoTwinsVerifyMax) }
+    if ($ver.Count -gt $script:EpsTgtAutoTwinsVerifyMax) { & $Log 'Info' "EPS-assigned groups: $($ver.Count) pair(s) to verify - $($script:EpsTgtAutoTwinsVerifyMax) now, the rest at the next run"; $ver = @($ver | Select-Object -First $script:EpsTgtAutoTwinsVerifyMax) }
     for ($i = 0; $i -lt $ver.Count; $i += 50) {
         $vb = @($ver[$i..([math]::Min($ver.Count, $i + 50) - 1)])
-        try { $v = Invoke-EpsTgtMoveVerify -ConnectionString $ConnectionString -GroupObjectIds $vb -Actor $actor -AppRole 'SuperAdmin' -Reason 'the engine''s verify of the twins (TGT-TWINS-ALL-1)' -Confirmation $conf -Log $Log; $out.Verified += $vb.Count }
-        catch { & $Log 'Warning' "twins: the verify of $($vb.Count) pair(s) failed - $((("$($_.Exception.Message)") -split "`n")[0])" }
+        try { $v = Invoke-EpsTgtMoveVerify -ConnectionString $ConnectionString -GroupObjectIds $vb -Actor $actor -AppRole 'SuperAdmin' -Reason 'the engine''s verify of the pairs' -Confirmation $conf -Log $Log; $out.Verified += $vb.Count }
+        catch { & $Log 'Warning' "EPS-assigned groups: the verify of $($vb.Count) pair(s) failed - $((("$($_.Exception.Message)") -split "`n")[0])" }
     }
-    $out.Text = "$($out.Created) twin(s) created, $($out.Failed) not created, $($out.Verified) pair(s) verified"
-    if ($res.Count) { try { Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name $script:EpsTgtAutoTwinsKey -Value ([ordered]@{ atUtc = [datetime]::UtcNow.ToString('o'); groups = $res } | ConvertTo-Json -Compress -Depth 5) -Actor $actor -Reason $out.Text } catch { & $Log 'Warning' "twins: the result could not be stored - $((("$($_.Exception.Message)") -split "`n")[0])" } }
-    & $Log $(if ($out.Failed) { 'Warning' } else { 'Info' }) "twins: $($out.Text)"
+    $out.Text = "$($out.Created) EPS-assigned group(s) created, $($out.Failed) not created, $($out.Verified) pair(s) verified"
+    if ($res.Count) { try { Set-EpsTgtSettingValue -ConnectionString $ConnectionString -Name $script:EpsTgtAutoTwinsKey -Value ([ordered]@{ atUtc = [datetime]::UtcNow.ToString('o'); groups = $res } | ConvertTo-Json -Compress -Depth 5) -Actor $actor -Reason $out.Text } catch { & $Log 'Warning' "EPS-assigned groups: the result could not be stored - $((("$($_.Exception.Message)") -split "`n")[0])" } }
+    & $Log $(if ($out.Failed) { 'Warning' } else { 'Info' }) "EPS-assigned groups: $($out.Text)"
     $out
 }
 
@@ -3285,7 +3753,7 @@ function Set-EpsTgtMovePicksAccept {
     $chk = Test-EpsTgtPackageRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId -Action 'move.accept' -GroupObjectId $id -AppRole $AppRole
     if (-not $chk.Allowed) { return @{ Result = 'refused'; Reason = $chk.Reason } }
     $r = @(Get-EpsTgtMoveRows -ConnectionString $ConnectionString | Where-Object { "$($_.twinObjectId)" -eq $id })[0]
-    if (-not $r) { return @{ Result = 'refused'; Reason = 'not the EPS group of a managed Entra dynamic group' } }
+    if (-not $r) { return @{ Result = 'refused'; Reason = 'not the EPS-assigned group of a managed Entra dynamic group' } }
     $d = Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $id -From @(Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $r.objectId) -To @(Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $id)
     if (-not @($d.Ids).Count) { return @{ Result = 'refused'; Reason = 'nobody added by hand makes the two groups differ - nothing to accept' } }
     $og = Get-EpsTgtOpsGroups -ConnectionString $ConnectionString -GroupIds @("$($r.objectId)", $id)
@@ -3376,7 +3844,7 @@ WHERE g.Unmanaged = 0 AND g.DefinitionId IS NOT NULL AND g.Lifecycle LIKE N'Pilo
             }
             if (-not @($mine).Count) {
                 $hasDef = [bool]($ref -and (Get-EpsTgtContent -ConnectionString $ConnectionString).Definitions["$($ref)_Pilot"])
-                $out.Add([ordered]@{ name = $name; why = $(if ($hasDef) { 'It has no pilot group yet' } else { 'It is not from a template, so it has no pilot' }); release = $(if ($hasDef) { 'Make it under EPS-assigned groups > Groups > Create groups' } else { 'Nothing to do' }) }); continue }
+                $out.Add([ordered]@{ name = $name; why = $(if ($hasDef) { 'It has no pilot group yet' } else { 'It is not from a template, so it has no pilot' }); release = $(if ($hasDef) { 'Make it on the Groups page: Create the missing groups' } else { 'Nothing to do' }) }); continue }
             foreach ($k in @($mine)) { & $take $k $name $used }
         }
     }

@@ -1,5 +1,133 @@
 # What's new in Entra Policy Suite
 
+## 2.1.158 · 2026-12-19 · Security
+
+A right that a Global Administrator gives for one change is now seen until it is taken away again, and the right to run scripts is given for a shorter time.
+
+### New features
+
+- **A right left behind is shown** - When a right given for one change is still there without a valid grant, Pending changes and Home show its name, since when, and the command that removes it. The line goes away when the right is gone.
+
+### Fixes
+
+- **A narrower right for platform scripts** - Linking a group to an Intune platform script no longer asks for the right to run scripts on every device. It asks for the right to change Intune configuration instead.
+- **Scripts: at most 60 minutes** - The grant for the right to run scripts is recorded for at most 60 minutes, and the grant window says what that right can do.
+- **The command shows the script's version** - The command in the grant window prints the version of the script it downloaded. If the script does not know the right, it says so and changes nothing.
+- **The report to Invardia is exact** - The setup report names a right given for one change only while that change waits or runs and its grant is valid.
+- **A busy image job no longer stops updates** - An update no longer stops because the image-update job is running at that moment. It finishes and names that job, and the next run of the update job moves it.
+
+## 2.1.157 · 2026-12-19 · Feature update
+
+One-time sign-in passes for the passkey rollout, a safer pass for a break-glass account, and two fixes to the passkey registration settings.
+
+### New features
+
+- **One-time passes for people still missing** - Give the people of a registration wave who have no passkey yet a Temporary Access Pass, so they can register one. You see who gets one and who is left out, and why, before anything is made.
+- **Passes only you can open** - The passes are opened in your browser only, once, as one file to download. Usable once and one hour by default, at most eight hours. Break-glass accounts never; admins only when you name them.
+- **A pass for one break-glass account** - Security > Break-glass makes a pass for one account at a time: you type the account again to confirm, it is usable once and lasts at most one hour.
+- **The grant window shows the command** - Record the write grant on Pending changes shows the command that gives the engine the right for that one change, and the command that takes it away again.
+
+### Fixes
+
+- **The registration campaign no longer shows as different** - After the passkey registration campaign was set, it no longer shows as different from the design, and applying it no longer says the result differs.
+- **New passkey profiles are made as Microsoft expects** - A new passkey profile is sent without an id of its own; Microsoft gives it one.
+- **Linking a group to an Intune script** - Linking a group to an Intune script now asks for the right that Microsoft requires for scripts, so the change can be made.
+- **The image update job follows the installed version** - After a release the job that takes Microsoft's new images could, in rare cases, go on with the older version until the next release. It is now moved to the installed version.
+
+## 2.1.156 · 2026-12-18 · Security
+
+The image update job waits instead of rolling back when a proof run has not finished, and new installations no longer get a standing right to change sign-in method settings.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **The image update job waits for its proof** - The image update job waits instead of rolling back when a proof run has not finished. After 24 hours without a run it keeps the new image and shows a warning.
+- **No standing right for sign-in method settings** - New installations do not get the right to change sign-in method settings. Registration, registration waves and the passkey strengths ask for it for one change at a time. The other authentication strengths work as before.
+- **An existing right is kept** - An installation that has the right from an earlier version keeps it. New installations do not get it. Pending changes shows the commands that give the right for one change and take it away again.
+
+## 2.1.155 · 2026-12-18 · Fix-only
+
+A missing permission no longer stops an update, the image update job has a new version, and a passkey policy stays protected on undo and edit.
+
+### New features
+
+None in this version.
+
+### Fixes
+
+- **Updates are not stopped by a missing permission** - A missing permission no longer stops an update; it is shown as a warning.
+- **A new version of the image update job** - The job that keeps the Microsoft image up to date has a new version. If an update cannot finish, it puts the released image back.
+- **Passkey policies stay protected on undo and edit** - Undo of a change, and an edit that takes the registration-based group out of a passkey policy, are refused while an MFA policy that is on still leaves that group out. Nobody is left without MFA.
+
+## 2.1.154 · 2026-12-18 · Feature update
+
+Registration waves for passkeys, registration-based groups, and passkey Conditional Access templates for internal, external and non-managed users.
+
+### New features
+
+- **Passkey policies for users** - New Conditional Access templates let internal, external and non-managed users register and sign in with a passkey. The MFA templates leave those users out only once their passkey policy is on at Prod, so nobody is left without MFA.
+- **Registration waves** - Ask people to register a passkey wave by wave. Automatic fills a nudge group by tag, group, department or a list and takes each person out once registered; Manual adds your own groups; Pilot adds a Pilot group.
+- **See each wave's progress** - Per wave: its people, who registered, who is missing and for how many days it has run. A deadline only lists who is missing. A running wave is read every 15 minutes.
+- **Registration-based groups** - A new group category, EPS-assigned (by registration), badge Registration-based: people with a passkey used or registered in the last 30 days. The passkey policy includes it; the MFA policy leaves it out once that policy is on at Prod.
+- **A passkey not used for a long time** - A passkey (device-bound or synced) that has not been used or registered in 30 days takes the person out of the registration-based group, back under the MFA policy, with a hint to give that person a Temporary Access Pass.
+
+### Fixes
+
+None in this version.
+
+## 2.1.153 · 2026-12-18 · Feature update
+
+An optional Intune baseline, passkey Conditional Access policies, a Registration page for passkeys and a Break-glass page.
+
+### New features
+
+- **Intune > Baseline** - An optional starting set of 30 Intune policies, all named [INV]. Check the tenant shows per policy what will be created, is there or is blocked. A SuperAdmin deploys only new [INV] policies, after their Intune write grant.
+- **Passkey policies** - New Conditional Access templates use passkeys: device-bound only for admins, break-glass and service accounts; synced allowed for shared-device users, shared-mailbox users and Teams rooms. Test a new version creates the passkey successor in report-only; Promote switches over.
+- **Conditional Access > Registration** - Your passkey settings, profiles, campaign and strengths, who has a device-bound, synced or no passkey, and each item against the best-practice design. Apply the design step by step; each step waits for its write grant.
+- **Security > Break-glass** - Each break-glass account's kind, sign-in methods, Global Administrator role and last sign-in, the break-glass policies and the Azure Monitor alarm's trusted admins. Weekly, it checks every account is enabled, left out of other policies and has its sign-in methods.
+- **Passkey strengths and checks** - Get started can create the four passkey strengths, after a write grant for that one change. Warnings show when device-bound people can register synced passkeys, or a device-bound strength has no key list. Nothing changes by itself.
+
+### Fixes
+
+None in this version.
+
+## 2.1.151 · 2026-12-18 · Feature update
+
+One Pending changes page for every change that waits, every kind of Intune policy and app with groups to link, and new groups named for who they are for first.
+
+### New features
+
+- **Operations > Jobs > Pending changes** - Every change that waits, who asked, why it waits and the result. Approve or refuse rule changes, cancel or try again here; Intune changes are approved on their own page. It replaces the two old waiting lists.
+- **Held changes go on by themselves** - A change that a safety limit holds stays held, not done. When it is let through, approved or a setting changes, it goes on by itself.
+- **Every kind of Intune policy and app** - Intune shows every kind of policy and app, also apps not assigned yet, app protection, Windows updates and Autopilot, and you can link groups to each. Each suggests the group it should have; nothing is linked by itself.
+- **Filter Intune and see the gap** - Filter Intune by assigned, not assigned, EPS groups or Entra dynamic groups - every tile is a filter. The Gap column is green only at 0, and you can sort and filter on it.
+- **Group names, and the password reset group** - New groups are named for who they are for first, then the policy number. Groups you have keep their names; a SuperAdmin can rename them with a way back. The password reset group can be EPS-assigned too.
+
+### Fixes
+
+- **Jobs with nothing to do are not failing** - A job that has nothing to do no longer shows as failing in the status Entra Policy Suite reports. For example, user tagging with no rules and no run in the last day.
+
+## 2.1.150 · 2026-12-18 · Feature update
+
+One Groups page: choose how each package's groups are filled, and Entra Policy Suite creates and checks them for you.
+
+### New features
+
+- **One Groups page, one choice per package** - Choose Entra dynamic or EPS-assigned for Conditional Access and for Intune. All groups of the package are created and their members checked by themselves. Switching either way runs a check first.
+- **Groups up to date within minutes** - New users and devices are in their groups within minutes, not after the nightly run. Under EPS-assigned, the break-glass groups are filled from your break-glass list.
+- **Far fewer settings** - Settings shows only what differs between installations. In Settings > Guards the tagging limits stay on; the limits on members leaving a group are removed. Break-glass accounts stay protected, and a used group is never emptied.
+- **Progress by name** - Everything that runs shows its progress by name: what is done, to what, and how far it is.
+- **Tagging > Users and devices** - See the tag values of every user and device, with search, filters and export, and read one again on request.
+
+### Fixes
+
+- **Half the memory** - The web app uses about half the memory.
+- **Security releases installed at once** - A security release is installed at the next 15-minute check instead of in the nightly window. Work that is running goes on.
+- **Microsoft Graph beta everywhere** - Every Microsoft Graph call uses the beta API.
+
 ## 2.1.149 · 2026-12-18 · Security
 
 Requests are checked more strictly. The image an install runs is reported within the hour.

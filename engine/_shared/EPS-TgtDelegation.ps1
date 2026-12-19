@@ -262,7 +262,7 @@ function Set-EpsTgtPackageRole {
     if (-not $chk.Allowed) { return @{ Result = 'refused'; Reason = $chk.Reason } }
     $warn = $null
     if ($PrincipalKind -eq 'group') {
-        $g = try { Invoke-EpsGraph -Path "v1.0/groups/$PrincipalId`?`$select=id,displayName,isAssignableToRole" } catch { $null }
+        $g = try { Invoke-EpsGraph -Path "groups/$PrincipalId`?`$select=id,displayName,isAssignableToRole" } catch { $null }
         if (-not $g) { return @{ Result = 'refused'; Reason = 'the group could not be read in the tenant' } }
         if (-not $DisplayName) { $DisplayName = "$($g.displayName)" }
         if (-not $g.isAssignableToRole) { $warn = "$($g.displayName) is not role-assignable: whoever owns the group decides who gets these EPS rights - protect it with PIM or use a role-assignable group" }
@@ -293,7 +293,7 @@ function Update-EpsTgtPrincipalGroups {
     $gids = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT DISTINCT CONVERT(NVARCHAR(36), PrincipalId) AS PrincipalId FROM eps.TgtPackageRole WHERE PrincipalType = 'Group'" | ForEach-Object { "$($_.PrincipalId)" })
     $failed = [System.Collections.Generic.List[string]]::new(); $users = 0
     foreach ($g in $gids) {
-        $ids = try { @(Invoke-EpsGraph -Path "v1.0/groups/$g/transitiveMembers/microsoft.graph.user?`$select=id&`$top=999" -All | ForEach-Object { "$($_.id)" }) } catch { $failed.Add($g); & $Log 'Warning' "package role group $g`: its members could not be read - its rights are withdrawn until the next read ($((("$($_.Exception.Message)") -split '->')[-1].Trim()))"; $null }
+        $ids = try { @(Invoke-EpsGraph -Path "groups/$g/transitiveMembers/microsoft.graph.user?`$select=id&`$top=999" -All | ForEach-Object { "$($_.id)" }) } catch { $failed.Add($g); & $Log 'Warning' "package role group $g`: its members could not be read - its rights are withdrawn until the next read ($((("$($_.Exception.Message)") -split '->')[-1].Trim()))"; $null }
         $json = if ($null -eq $ids) { '[]' } else { ConvertTo-Json -InputObject @($ids) -Compress }
         [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ g = [guid]$g; j = $json } -Query @'
 SET XACT_ABORT ON; BEGIN TRAN;

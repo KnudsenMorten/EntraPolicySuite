@@ -1,0 +1,42 @@
+{
+  "version": "2.1.157",
+  "date": "2026-12-19",
+  "type": "feature",
+  "summary": "One-time sign-in passes for the passkey rollout, a safer pass for a break-glass account, and two fixes to the passkey registration settings.",
+  "new": [
+    {
+      "title": "One-time passes for people still missing",
+      "text": "Give the people of a registration wave who have no passkey yet a Temporary Access Pass, so they can register one. You see who gets one and who is left out, and why, before anything is made."
+    },
+    {
+      "title": "Passes only you can open",
+      "text": "The passes are opened in your browser only, once, as one file to download. Usable once and one hour by default, at most eight hours. Break-glass accounts never; admins only when you name them."
+    },
+    {
+      "title": "A pass for one break-glass account",
+      "text": "Security > Break-glass makes a pass for one account at a time: you type the account again to confirm, it is usable once and lasts at most one hour."
+    },
+    {
+      "title": "The grant window shows the command",
+      "text": "Record the write grant on Pending changes shows the command that gives the engine the right for that one change, and the command that takes it away again."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "The registration campaign no longer shows as different",
+      "text": "After the passkey registration campaign was set, it no longer shows as different from the design, and applying it no longer says the result differs."
+    },
+    {
+      "title": "New passkey profiles are made as Microsoft expects",
+      "text": "A new passkey profile is sent without an id of its own; Microsoft gives it one."
+    },
+    {
+      "title": "Linking a group to an Intune script",
+      "text": "Linking a group to an Intune script now asks for the right that Microsoft requires for scripts, so the change can be made."
+    },
+    {
+      "title": "The image update job follows the installed version",
+      "text": "After a release the job that takes Microsoft's new images could, in rare cases, go on with the older version until the next release. It is now moved to the installed version."
+    }
+  ]
+}

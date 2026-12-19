@@ -820,6 +820,10 @@ function Set-EpsLicenceClaimState {
         -Query 'UPDATE eps.License SET ClaimAction = @a, ClaimMessage = LEFT(@m, 1000), ClaimAtUtc = SYSUTCDATETIME(), ClaimLicenceHash = @h WHERE Id = 1')
 }
 
+# 2.1.158 SECURITY-LANE-1: with 'Install new versions' off the pull says so (featureUpdatesOff = true), so that Invardia answers the newest
+# SECURITY release of the ring. OFF until Invardia says its side takes the field: off = the field is never sent
+$script:EpsFeatureUpdatesOffLive = $false
+
 function Get-EpsProUpdateTarget {
     <#
       The Pro channel (kind 'code', PIM's Invoke-PimInvardiaManifestPull through the shared verifier): with a Pro licence
@@ -830,13 +834,16 @@ function Get-EpsProUpdateTarget {
     #>
     param([Parameter(Mandatory)][string]$RunningVersion, [Parameter(Mandatory)][ValidateRange(0, 3)][int]$Ring, [scriptblock]$Http,
           [AllowEmptyString()][string]$InstallKey, [AllowEmptyString()][string]$LicenceText, [string]$Edition = 'community',
-          [string]$BaseUrl = $script:EpsLicenceBase, [int]$AppliedSequence = 0, [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys)
+          [string]$BaseUrl = $script:EpsLicenceBase, [int]$AppliedSequence = 0, [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys,
+          # 2.1.158: 'Install new versions' is off at this install (sent only while $script:EpsFeatureUpdatesOffLive, and only ever as true)
+          [switch]$FeatureUpdatesOff)
     $res = @{ State = 'community'; Version = ''; Sequence = 0; Reason = ''; Size = 0; Sha256 = ''; DownloadUrl = '' }
     if ($Edition -eq 'community' -or -not "$LicenceText".Trim()) { $res.Reason = 'no Pro licence: the Community channel'; return $res }
     if ("$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') { $res.Reason = 'no install key yet (claimed with the licence): the Community channel'; return $res }
     $base = "$BaseUrl".Trim().TrimEnd('/'); if ($base -notmatch '^(?i)https://') { $res.State = 'refused'; $res.Reason = 'the update address is not https'; return $res }
     $url = "$base/api/updates/$($script:EpsLicenceClaimProduct)/manifest"
     $pb = [ordered]@{ kind = 'code'; licence = "$LicenceText"; ring = $Ring }
+    if ($FeatureUpdatesOff -and $script:EpsFeatureUpdatesOffLive) { $pb.featureUpdatesOff = $true }
     $r = & $Http 'POST' $url $pb @{ 'X-Invardia-Install-Key' = "$InstallKey".Trim() }
     $st = 0; try { $st = [int]$r.status } catch { $st = 0 }
     if ($st -eq 204) { $res.State = 'current'; $res.Reason = "nothing Pro is released to ring $Ring yet"; return $res }
@@ -853,6 +860,10 @@ function Get-EpsProUpdateTarget {
         if ($vr) { $res.State = 'refused'; $res.Reason = $vr; return $res }
     }
     $res.Version = "$($v.version)"; $res.Sequence = [int]$v.sequence; $res.Size = [int64]$v.size; $res.Sha256 = "$($v.sha256)"; $res.DownloadUrl = "$($v.downloadUrl)"
+    # 2.1.150 SEC-15MIN-1: the SIGNED manifest's release notes (the verified bytes) - they say a security release (Test-EpsSecurityReleaseNotes)
+    $res.Notes = try { if ($v.manifest -and $v.manifest.PSObject.Properties['notes']) { "$($v.manifest.notes)" } else { '' } } catch { '' }
+    # 2.1.158 SECURITY-LANE-1: the lane of the SIGNED manifest (the verified bytes)
+    $res.SecurityLane = [bool]((Get-Command Test-EpsSignedSecurityLane -ErrorAction SilentlyContinue) -and (Test-EpsSignedSecurityLane -Manifest $v.manifest))
     # 2.1.141 RELEASE-CONTROL points 2 + 4 (conformance NO of 2026-12-15): the Pro answer reads the wave its SIGNED manifest names
     # ("wave": "<name>", the verified bytes - never the outer answer), as the Community answer does (Get-EpsUpdateTarget): kept
     # for the heartbeat's Wave and the "Ring <N> - Pre-release (<name>)" header (Save-EpsUpdateWave); anything else = no wave.

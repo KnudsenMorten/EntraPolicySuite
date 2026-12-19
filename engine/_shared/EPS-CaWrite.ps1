@@ -30,7 +30,7 @@ function Resolve-EpsCaStageIds {
                 $ids.Add([string]$g[0].id); $names["group|$("$($g[0].id)".ToLowerInvariant())"] = @{ Kind = 'group'; Name = [string]$g[0].displayName; Detail = $(if ($g[0].membershipRule) { [string]$g[0].membershipRule }) }
             } elseif ($x.kind -eq 'user') {
                 $id = @($Ctx.BreakGlass.Accounts | Where-Object { "$($_.Upn)" -ieq "$v" -and $_.Id } | ForEach-Object { "$($_.Id)" })[0]
-                if (-not $id) { try { $id = [string](Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString("$v"))?`$select=id").id } catch { return @{ Ok = $false; Reason = "the user $v could not be read: $($_.Exception.Message)" } } }
+                if (-not $id) { try { $id = [string](Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString("$v"))?`$select=id").id } catch { return @{ Ok = $false; Reason = "the user $v could not be read: $($_.Exception.Message)" } } }
                 $ids.Add($id); $names["user|$($id.ToLowerInvariant())"] = @{ Kind = 'user'; Name = "$v"; Detail = "$v".ToLowerInvariant() }
             } else { return @{ Ok = $false; Reason = "$path ($($x.kind)) is not a setting a stage move changes" } }
         }
@@ -82,7 +82,7 @@ function Invoke-EpsCaStageMove {
           [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
     $ad = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ p = $PolicyId } -Query 'SELECT Status FROM eps.CaAdoption WHERE PolicyId = @p')[0]
     if (-not $ad -or "$($ad.Status)" -ne 'Adopted') { return @{ Result = 'notadopted'; Reason = 'only an adopted policy moves through the stages - adopt it first' } }
-    $raw = try { Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return @{ Result = 'missing'; Reason = 'the policy is no longer in the tenant' } }; throw }
+    $raw = try { Invoke-EpsGraph -Path "identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return @{ Result = 'missing'; Reason = 'the policy is no longer in the tenant' } }; throw }
     $live = $raw | ConvertTo-Json -Depth 20 | ConvertFrom-Json -AsHashtable -Depth 20
     $hash = Get-EpsCaBodyHash $live
     if (-not $Expected -or $Expected -ne $hash) { return @{ Result = 'changed'; Reason = 'the policy in the tenant is not the one you looked at (it changed since the last read) - read the list again and look again' } }
@@ -136,7 +136,7 @@ function Invoke-EpsCaStageMove {
     }
     & $Log 'Info' "CA stage move: $($plan.displayNameBefore) $($plan.from) -> $To, requested by $Actor"
     # THE write (the only Conditional Access write in EntraPolicySuite)
-    try { [void](Invoke-EpsGraph -Method 'PATCH' -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" -Body $patch) }
+    try { [void](Invoke-EpsGraph -Method 'PATCH' -Path "identity/conditionalAccess/policies/$PolicyId" -Body $patch) }
     catch {
         $why = "the tenant refused the change: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"
         # item 13 B: the pilot group's rule was changed FIRST - put it back, so a refused policy change leaves nothing half done
@@ -234,17 +234,17 @@ function Get-EpsCaEditLookup {
                 return @{ Id = [string]$g[0].id; Name = [string]$g[0].displayName; Detail = $(if ($g[0].membershipRule) { [string]$g[0].membershipRule }) }
             }
             'user' {
-                $u = try { Invoke-EpsGraph -Path "v1.0/users/$([uri]::EscapeDataString("$v"))?`$select=id,userPrincipalName" } catch { $null }
+                $u = try { Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString("$v"))?`$select=id,userPrincipalName" } catch { $null }
                 if (-not $u -or -not $u.id) { return @{ Reason = "the user '$v' is not in the tenant" } }
                 return @{ Id = [string]$u.id; Name = "$($u.userPrincipalName)"; Detail = "$($u.userPrincipalName)".ToLowerInvariant() }
             }
             'role' {
-                $r = @(Invoke-EpsGraph -Path "v1.0/roleManagement/directory/roleDefinitions?`$filter=$([uri]::EscapeDataString("displayName eq '$esc'"))&`$select=id,displayName,templateId" -All | Where-Object { "$($_.displayName)" -ieq "$v" })
+                $r = @(Invoke-EpsGraph -Path "roleManagement/directory/roleDefinitions?`$filter=$([uri]::EscapeDataString("displayName eq '$esc'"))&`$select=id,displayName,templateId" -All | Where-Object { "$($_.displayName)" -ieq "$v" })
                 if ($r.Count -ne 1) { return @{ Reason = "the directory role '$v' is not known - give its id instead" } }
                 return @{ Id = $(if ($r[0].templateId) { [string]$r[0].templateId } else { [string]$r[0].id }); Name = [string]$r[0].displayName }
             }
             'location' {
-                $l = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/namedLocations' -All | Where-Object { "$($_.displayName)" -ieq "$v" })
+                $l = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/namedLocations' -All | Where-Object { "$($_.displayName)" -ieq "$v" })
                 if ($l.Count -ne 1) { return @{ Reason = $(if (-not $l.Count) { "the named location '$v' is not in the tenant" } else { "$($l.Count) named locations are called '$v' - give its id instead" }) } }
                 return @{ Id = [string]$l[0].id; Name = [string]$l[0].displayName }
             }
@@ -304,7 +304,7 @@ function Invoke-EpsCaPolicyEdit {
     if (-not $e.Ok) { return @{ Result = 'invalid'; Reason = $e.Reason } }
     $live = $LiveNow
     if (-not $live) {
-        $raw = try { Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return @{ Result = 'missing'; Reason = 'the policy is no longer in the tenant' } }; throw }
+        $raw = try { Invoke-EpsGraph -Path "identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return @{ Result = 'missing'; Reason = 'the policy is no longer in the tenant' } }; throw }
         $live = $raw | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable -Depth 30
     }
     $hash = Get-EpsCaBodyHash $live
@@ -316,11 +316,15 @@ function Invoke-EpsCaPolicyEdit {
     $x.Ctx.BreakGlass.PilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $x.Names -Catalog $x.Catalog); $x.Ctx.BreakGlass.BlockPilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $x.Names -Catalog $x.Catalog -ForBlock); $x.Ctx.BreakGlass.StrengthPilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $x.Names -Catalog $x.Catalog -ForStrength)   # 2.1.73 two-agent check: the edit's own groups too
     $plan = Get-EpsCaEditPlan -Live $live -Edit $rs.Body -Mode Edit -BreakGlass $x.Ctx.BreakGlass -IsBreakGlassPolicy $x.IsBreakGlassPolicy -Names $x.Names
     if (-not $plan.ok) { return @{ Result = 'refused'; Reason = $plan.reason; Plan = $plan } }
+    # 2.1.155 (the 2.1.154 security review's guard gap): an Edit that takes a passkey policy's registration-based group out of its include
+    # (or turns it off / off Prod) is refused while an ON policy still excludes that group
+    $g0 = Get-EpsCaPasskeyChangeGuardReason -TemplateId "$($x.Review.templateId)" -Before $live -Patch $plan.patch -Ctx $x.Ctx -Names $x.Names -Catalog $x.Catalog
+    if ($g0) { return @{ Result = 'refused'; Reason = $g0; Plan = $plan } }
     $bk = Backup-EpsCaBeforeWrite -ConnectionString $ConnectionString -Policies @($live) -Cause "before the edit of $($plan.displayNameBefore)" -Actor $Actor
     if (-not $bk.Ok) { return @{ Result = 'refused'; Reason = $bk.Reason; Plan = $plan } }
     & $Log 'Info' "CA edit: $($plan.displayNameBefore) ($(@($plan.patch.Keys) -join ', ')), requested by $Actor"
     # THE write: ONE PATCH of this policy with the parts that change
-    try { [void](Invoke-EpsGraph -Method 'PATCH' -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" -Body ($plan.patch | ConvertTo-Json -Depth 30 -Compress)) }
+    try { [void](Invoke-EpsGraph -Method 'PATCH' -Path "identity/conditionalAccess/policies/$PolicyId" -Body ($plan.patch | ConvertTo-Json -Depth 30 -Compress)) }
     catch { return @{ Result = 'failed'; Reason = "the tenant refused the change: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"; Plan = $plan } }
     # 2.1.70: a lagging read still shows the policy as it was - read again (up to a minute) until it reads as planned
     $now = Wait-EpsCaLivePolicy -PolicyId $PolicyId -Want there -Until { param($p) -not @(Get-EpsCaEditReadBack -Now $p -Plan $plan -Parts @($plan.patch.Keys)).Count }
@@ -381,7 +385,7 @@ function Invoke-EpsCaPolicyClone {
     if (-not $ad -or "$($ad.Status)" -ne 'Adopted') { return @{ Result = 'notadopted'; Reason = 'only an adopted policy is copied from here - adopt it first' } }
     $e = ConvertTo-EpsCaEditBody $Policy
     if (-not $e.Ok) { return @{ Result = 'invalid'; Reason = $e.Reason } }
-    $raw = try { Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return @{ Result = 'missing'; Reason = 'the policy is no longer in the tenant' } }; throw }
+    $raw = try { Invoke-EpsGraph -Path "identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return @{ Result = 'missing'; Reason = 'the policy is no longer in the tenant' } }; throw }
     $live = $raw | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable -Depth 30
     $hash = Get-EpsCaBodyHash $live
     if (-not $Expected -or $Expected -ne $hash) { return @{ Result = 'changed'; Reason = 'the policy in the tenant is not the one you looked at (it changed since the last read) - read the list again and look again' } }
@@ -390,7 +394,7 @@ function Invoke-EpsCaPolicyClone {
     if (-not $rs.Ok) { return @{ Result = 'refused'; Reason = $rs.Reason } }
     foreach ($k in $rs.Names.Keys) { $x.Names[$k] = $rs.Names[$k] }
     $x.Ctx.BreakGlass.PilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $x.Names -Catalog $x.Catalog); $x.Ctx.BreakGlass.BlockPilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $x.Names -Catalog $x.Catalog -ForBlock); $x.Ctx.BreakGlass.StrengthPilotGroupIds = @(Get-EpsCaBreakGlassPilotIds -Names $x.Names -Catalog $x.Catalog -ForStrength)   # 2.1.73 two-agent check: the edit's own groups too
-    $existing = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies?$select=id,displayName' -All | ForEach-Object { "$($_.displayName)" })
+    $existing = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/policies?$select=id,displayName' -All | ForEach-Object { "$($_.displayName)" })
     $plan = Get-EpsCaEditPlan -Live $live -Edit $rs.Body -Mode Clone -BreakGlass $x.Ctx.BreakGlass -IsBreakGlassPolicy $x.IsBreakGlassPolicy -Names $x.Names -ExistingNames $existing
     if (-not $plan.ok) { return @{ Result = 'refused'; Reason = $plan.reason; Plan = $plan } }
     $create = [ordered]@{}; foreach ($k in $script:EpsCaEditTop) { if ($plan.after.Contains($k) -and $null -ne $plan.after[$k]) { $create[$k] = $plan.after[$k] } }
@@ -398,7 +402,7 @@ function Invoke-EpsCaPolicyClone {
     if (-not $bk.Ok) { return @{ Result = 'refused'; Reason = $bk.Reason; Plan = $plan } }
     & $Log 'Info' "CA clone: $($plan.displayNameBefore) -> $($plan.displayNameAfter) (off), requested by $Actor"
     # THE write: ONE POST that creates the copy, off
-    $new = try { Invoke-EpsGraph -Method 'POST' -Path 'v1.0/identity/conditionalAccess/policies' -Body ($create | ConvertTo-Json -Depth 30 -Compress) -Lookup { Get-EpsCaPolicyByName -DisplayName "$($create.displayName)" } }   # 2.1.96 A-M2: a 503 / 504 looks the copy up by its new name first
+    $new = try { Invoke-EpsGraph -Method 'POST' -Path 'identity/conditionalAccess/policies' -Body ($create | ConvertTo-Json -Depth 30 -Compress) -Lookup { Get-EpsCaPolicyByName -DisplayName "$($create.displayName)" } }   # 2.1.96 A-M2: a 503 / 504 looks the copy up by its new name first
            catch { return @{ Result = 'failed'; Reason = "the tenant refused the copy: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"; Plan = $plan } }
     $newId = "$($new.id)"
     if ($newId -notmatch $script:EpsCaGuidRx) { return @{ Result = 'failed'; Reason = 'the tenant created the copy but did not return its id - read the policy list again'; Plan = $plan } }
@@ -483,7 +487,7 @@ COMMIT;
 function Get-EpsCaLivePolicy {
     # ONE policy read LIVE (GET), as a hashtable; $null when it is no longer in the tenant
     param([Parameter(Mandatory)][string]$PolicyId)
-    $raw = try { Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return $null }; throw }
+    $raw = try { Invoke-EpsGraph -Path "identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return $null }; throw }
     $raw | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable -Depth 30
 }
 
@@ -508,6 +512,7 @@ function Wait-EpsCaLivePolicy {
     }
 }
 
+$script:EpsCaGroupSleep = { param($s) Start-Sleep -Seconds $s }   # replaced by the tests
 function Invoke-EpsCaTemplateDeploy {
     <#
       Creates ONE policy from a template (the operator's request, applied by the engine) - v1's CAnnn.ps1 -Mode
@@ -517,7 +522,7 @@ function Invoke-EpsCaTemplateDeploy {
            looked at (-Expected), its template has a newer version, no version is under test next to it already
         2. the tenant's policies read: a template already in the tenant is not deployed again; a name taken is refused
         3. the plan (Get-EpsCaDeployPlan: the root before the name, only the new groups). 2.1.146 (DESIGN §15.2b): the names and the
-           type of groups chosen, and every group in the tenant - this deploy makes NO group; a person makes them in the dialog first.
+           type of groups chosen, and every group in the tenant. A missing one is made only when the person asked for it in the same request (-CreateGroups, 2.1.148).
            Checked live again right before the write (Get-EpsDeployReady -Live)
         4. every name -> its id (GET; one not found refuses); the authentication strength by its name
         5. the break-glass check on the RESULT by id (refused, never fixed)
@@ -525,8 +530,11 @@ function Invoke-EpsCaTemplateDeploy {
            its version; -VersionOf: the version pair recorded (eps.CaVersionPair, Testing)
       Returns @{ Result = ok | invalid | notadopted | missing | changed | refused | failed; Reason; Plan; NewId; Before; After; Groups; Verified; Differs }.
     #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [string]$TemplateId, [string]$Stage, [string]$VersionOf, [string]$Expected,
-          [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$TemplateId, [string]$Stage, [string]$VersionOf, [string]$Expected, [string]$AllowedPasskeys,
+          [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" },
+          # 2.1.148 (owner 2026-12-17): "Create the groups and deploy" - the person asked for both in ONE signed request: the missing groups (and their
+          # administrative units) first, the policy when every one of them is there
+          [switch]$CreateGroups)
     $cat = Get-EpsCaTemplateCatalog
     if (-not $Stage) { $Stage = $(if ($VersionOf) { 'Pilot1' } else { 'Initial' }) }
     $ad = $null; $oldLive = $null
@@ -541,13 +549,15 @@ function Invoke-EpsCaTemplateDeploy {
         $open = Get-EpsCaVersionPair -ConnectionString $ConnectionString -PolicyId ([guid]$VersionOf)
         if ($open -and "$($open.Status)" -in 'Testing', 'RolledBack') { return @{ Result = 'refused'; Reason = "a version is already being tested next to this policy ($($open.NewVersion)) - promote it, or roll it back" } }
         $TemplateId = $(if ($ad.TemplateId -isnot [DBNull] -and "$($ad.TemplateId)") { "$($ad.TemplateId)" } else { (Get-EpsCaNameMatch -DisplayName "$($oldLive.displayName)" -Catalog $cat).TemplateId })
+        if ($vi.replacement) { $TemplateId = "$($vi.replacement)" }   # 2.1.152 PASSKEY-1: the successor template, with its new number, next to the old policy
     }
     $t = $cat.ById["$TemplateId".ToUpperInvariant()]
     if (-not $t) { return @{ Result = 'invalid'; Reason = "$TemplateId is not in the template library" } }
+    if ($AllowedPasskeys) { try { $t = Get-EpsCaTemplateVariant -Template $t -AllowedPasskeys $AllowedPasskeys } catch { return @{ Result = 'invalid'; Reason = "$($_.Exception.Message)" } } }   # 2.1.152 PASSKEY-1
     # the tenant's policies, as they are now
     Use-EpsCaNameRoot -ConnectionString $ConnectionString
     $mine = @{}; foreach ($a in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT PolicyId FROM eps.CaAdoption WHERE Status = 'Adopted'")) { $mine["$($a.PolicyId)".ToLowerInvariant()] = 1 }
-    $existing = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies?$select=id,displayName' -All | ForEach-Object { $nm = Get-EpsCaNameMatch -DisplayName "$($_.displayName)" -Catalog $cat; @{ id = "$($_.id)"; own = ($mine.ContainsKey("$($_.id)".ToLowerInvariant()) -or [bool]$nm.Prefix); displayName = "$($_.displayName)"; templateId = $nm.TemplateId; versionCopy = $nm.VersionCopy } })
+    $existing = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/policies?$select=id,displayName' -All | ForEach-Object { $nm = Get-EpsCaNameMatch -DisplayName "$($_.displayName)" -Catalog $cat; @{ id = "$($_.id)"; own = ($mine.ContainsKey("$($_.id)".ToLowerInvariant()) -or [bool]$nm.Prefix); displayName = "$($_.displayName)"; templateId = $nm.TemplateId; versionCopy = $nm.VersionCopy } })
     # 2.1.128 BG-ID-STORE-1 v2 (review A BLOCKER): the engine builds the exclusions from the LIVE break-glass ids, never the stored ones
     $ctx0 = Get-EpsCaContext -ConnectionString $ConnectionString -Names @{} -Catalog $cat
     $plan = Get-EpsCaDeployPlan -Template $t -Stage $Stage -Ctx $ctx0 -Catalog $cat -Existing $existing -VersionCopy:([bool]$VersionOf)
@@ -555,6 +565,9 @@ function Invoke-EpsCaTemplateDeploy {
     if (-not $rd0.Ok) { return @{ Result = 'refused'; Reason = $rd0.Reason; Plan = $plan } }   # the names or the type of groups not chosen
     if (-not $plan.ok) { return @{ Result = 'refused'; Reason = $plan.reason; Plan = $plan } }
     if (-not $ctx0.NewDir) { return @{ Result = 'refused'; Reason = 'the group names could not be read'; Plan = $plan } }   # never an old v1 name
+    # 2.1.148: an app of the template that is not in the tenant, or Global Secure Access: said before any group is made
+    $lo = @(Get-EpsDeployLeftOut -Other @(Get-EpsDeployOther -ConnectionString $ConnectionString -Templates @("$($t.id)") -Live))
+    if ($lo.Count) { return @{ Result = 'refused'; Reason = (@($lo | ForEach-Object { "$($_.Name): $($_.Reason)$(if ($_.Line) { ": $($_.Line)" })" }) -join '; '); Plan = $plan } }
     # the groups it names: in the tenant (2.1.146: a missing one is not made here)
     $need = @($plan.groups | ForEach-Object { $_.name } | Select-Object -Unique)
     $live = @{}; foreach ($x in @(Read-EpsManagedGroupState -Names $need -ConnectionString $ConnectionString)) { $live["$($x.Name)"] = $x }
@@ -564,9 +577,30 @@ function Invoke-EpsCaTemplateDeploy {
     if ($unread.Count) { return @{ Result = 'failed'; Reason = "the groups could not be read: $(@($unread | ForEach-Object { "$_ ($($live[$_].Error))" }) -join '; ')"; Plan = $plan } }
     $missing = @($need | Where-Object { $live[$_].Found -eq $false })
     $created = @()
+    if ($missing.Count -and $CreateGroups) {
+        $gc = Invoke-EpsGroupChange -ConnectionString $ConnectionString -Action 'create' -Names $missing -Templates @("$($t.id)") -Actor $Actor -Reason "$(if ("$Reason".Trim()) { "$Reason - " })created for the deployment of $($t.id)" -Log $Log
+        if ($gc.Result -notin 'ok', 'partial') { return @{ Result = $(if ($gc.Result -eq 'refused') { 'refused' } else { 'failed' }); Reason = "the groups could not be created: $($gc.Reason)"; Plan = $plan } }
+        # read again by name until every one is there (a new group shows in the directory after some seconds)
+        for ($try = 0; $try -lt 12; $try++) {
+            foreach ($x in @(Read-EpsManagedGroupState -Names $missing -ConnectionString $ConnectionString)) { $live["$($x.Name)"] = $x }
+            $wait = @($missing | Where-Object { $live[$_].Found -ne $true }); if (-not $wait.Count) { break }
+            & $script:EpsCaGroupSleep 5
+        }
+        $created = @($missing | Where-Object { $live[$_].Found -eq $true }); $missing = @($missing | Where-Object { $live[$_].Found -ne $true })
+        if ($missing.Count) { return @{ Result = 'failed'; Reason = "$($created.Count) group$(if ($created.Count -ne 1) { 's' }) created, $($missing.Count) not there yet: $($missing -join ', ') - deploy again, it goes on from here$(if ("$($gc.Reason)") { " ($($gc.Reason))" })"; Plan = $plan; Groups = $created } }
+    }
     if ($missing.Count) {
         Save-EpsManagedGroupState -ConnectionString $ConnectionString -Rows @($missing | ForEach-Object { @{ Name = $_; Found = $false } })
         return @{ Result = 'refused'; Reason = "$($missing.Count) group$(if ($missing.Count -ne 1) { 's' }) not in the tenant: $($missing -join ', ') - create them first"; Plan = $plan }
+    }
+    # 2.1.148: the same click also makes the authentication strength or the denied-countries location the template uses, when none has its name
+    if ($CreateGroups -and (Get-Command Invoke-EpsOnboardChange -ErrorAction SilentlyContinue)) {
+        foreach ($o in @(Get-EpsDeployOther -ConnectionString $ConnectionString -Templates @("$($t.id)") -Live | Where-Object { $_.State -eq 'missing' -and "$($_.Reason)" -like '*create it' -and $_.Key -match '^(strength:(FIDO|WHfB)|location:DeniedCountries)$' })) {
+            $oc = if ($o.Key -like 'strength:*') { Invoke-EpsOnboardChange -ConnectionString $ConnectionString -Action 'strengths' -Names @($o.Key.Substring(9)) -Actor $Actor -Reason "created for the deployment of $($t.id)" -Log $Log }
+                  else { Invoke-EpsOnboardChange -ConnectionString $ConnectionString -Action 'deniedcountries' -Actor $Actor -Reason "created for the deployment of $($t.id)" -Log $Log }
+            if ($oc.Result -ne 'ok') { return @{ Result = $(if ($oc.Result -eq 'refused') { 'refused' } else { 'failed' }); Reason = "$($o.Name) could not be created: $($oc.Reason)"; Plan = $plan; Groups = $created } }
+            $created += $o.Name
+        }
     }
     # names -> ids; the authentication strength by its name
     $body = ConvertTo-Json -InputObject $plan.body -Depth 30 -Compress | ConvertFrom-Json -AsHashtable -Depth 30
@@ -575,7 +609,7 @@ function Invoke-EpsCaTemplateDeploy {
     $body = $rs.Body
     $asName = Get-EpsCaV $body 'grantControls.authenticationStrength.displayName'
     if ($asName) {
-        $hit = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/authenticationStrength/policies' -All | Where-Object { "$($_.displayName)" -ieq "$asName" })
+        $hit = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/authenticationStrength/policies' -All | Where-Object { "$($_.displayName)" -ieq "$asName" })
         if ($hit.Count -ne 1) { return @{ Result = 'refused'; Reason = "the authentication strength '$asName' is $(if ($hit.Count) { 'there more than once' } else { 'not in the tenant (Get started: authentication strengths)' })"; Plan = $plan; Groups = $created } }
         $body.grantControls.authenticationStrength = [ordered]@{ id = "$($hit[0].id)" }
     }
@@ -600,8 +634,9 @@ function Invoke-EpsCaTemplateDeploy {
     if ($odd.Count -or $inBody.Count -ne @($rdy.Groups).Count) { return @{ Result = 'refused'; Reason = 'the groups in the tenant are not the ones that were checked - read the groups again'; Plan = $plan } }
     & $Log 'Info' "CA $(if ($VersionOf) { "test of $($t.id) $($t.version) next to $($oldLive.displayName)" } else { "deploy of $($t.id) $($t.version)" }): $($plan.displayName) ($Stage), requested by $Actor"
     # THE write: ONE POST that creates the policy
-    $new = try { Invoke-EpsGraph -Method 'POST' -Path 'v1.0/identity/conditionalAccess/policies' -Body ($create | ConvertTo-Json -Depth 30 -Compress) -Lookup { Get-EpsCaPolicyByName -DisplayName "$($create.displayName)" } }   # 2.1.96 A-M2: a 503 / 504 looks the new policy up by its name first
-           catch { return @{ Result = 'failed'; Reason = "the tenant refused the new policy: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"; Plan = $plan; Groups = $created } }
+    $new = try { Invoke-EpsGraph -Method 'POST' -Path 'identity/conditionalAccess/policies' -Body ($create | ConvertTo-Json -Depth 30 -Compress) -Lookup { Get-EpsCaPolicyByName -DisplayName "$($create.displayName)" } }   # 2.1.96 A-M2: a 503 / 504 looks the new policy up by its name first
+           catch { $rw = Get-EpsCaRefusedWhy -Message "$($_.Exception.Message)" -Catalog $cat; if ($rw) { return @{ Result = 'refused'; Reason = $rw; Plan = $plan; Groups = $created } }
+               return @{ Result = 'failed'; Reason = "the tenant refused the new policy: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"; Plan = $plan; Groups = $created } }
     $newId = "$($new.id)"
     if ($newId -notmatch $script:EpsCaGuidRx) { return @{ Result = 'failed'; Reason = 'the tenant created the policy but did not return its id - read the policy list again'; Plan = $plan; Groups = $created } }
     $now = Wait-EpsCaLivePolicy -PolicyId $newId -Want there
@@ -625,14 +660,14 @@ function Invoke-EpsCaTemplateDeploy {
 function Invoke-EpsCaPairPatch {
     # the PATCH of ONE policy of a version pair (a promote, a roll back) - its only caller is Invoke-EpsCaVersionPair
     param([Parameter(Mandatory)][string]$PolicyId, [Parameter(Mandatory)]$Patch)
-    [void](Invoke-EpsGraph -Method 'PATCH' -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" -Body ($Patch | ConvertTo-Json -Depth 30 -Compress))
+    [void](Invoke-EpsGraph -Method 'PATCH' -Path "identity/conditionalAccess/policies/$PolicyId" -Body ($Patch | ConvertTo-Json -Depth 30 -Compress))
 }
 
 function Remove-EpsCaPolicyById {
     # the DELETE of ONE policy that is off - an old version that was promoted away (Invoke-EpsCaRemoveOldVersion) or one
     # picked for Remove policies (Invoke-EpsCaRemovePolicies); those two are its only callers
     param([Parameter(Mandatory)][string]$PolicyId)
-    [void](Invoke-EpsGraph -Method 'DELETE' -Path "v1.0/identity/conditionalAccess/policies/$PolicyId")
+    [void](Invoke-EpsGraph -Method 'DELETE' -Path "identity/conditionalAccess/policies/$PolicyId")
 }
 
 function Get-EpsCaPairLive {
@@ -671,6 +706,8 @@ function Invoke-EpsCaVersionPair {
         if ($sp.ok) { $rs = Resolve-EpsCaStageIds -Plan $sp -Ctx $xn.Ctx; if (-not $rs.Ok) { return @{ Result = 'refused'; Reason = $rs.Reason } }; foreach ($k in $rs.Names.Keys) { $xn.Names[$k] = $rs.Names[$k] } }
     }
     $plan = Get-EpsCaPairPlan -Action $Action -Pair $pair -Old $old -New $new -NewStagePlan $sp -Catalog $xn.Catalog
+    # 2.1.154 review A D1: the same guard at the write - a Roll back of a passkey version while an ON policy still excludes its group
+    if ($Action -eq 'Rollback' -and $plan.ok) { $g0 = Get-EpsCaPasskeyGuardReason -TemplateId "$($pair.TemplateId)" -Ctx $xn.Ctx -Catalog $xn.Catalog; if ($g0) { return @{ Result = 'refused'; Reason = $g0; Plan = $plan } } }
     if (-not $plan.ok) { return @{ Result = 'refused'; Reason = $plan.reason; Plan = $plan } }
     $users = { param($live, $set) $u = [ordered]@{}; $cur = Get-EpsCaV $live 'conditions.users'; foreach ($k in @($cur.Keys)) { if ("$k" -notlike '@odata*' -and $null -ne $cur[$k]) { $u[$k] = $cur[$k] } }; foreach ($p in @($set.Keys)) { $u[($p -split '\.')[-1]] = @($set[$p]) }; $u }
     # the one turned ON first, then the one turned OFF
@@ -843,13 +880,13 @@ COMMIT;
 function Set-EpsCaPolicyFromBackup {
     # the PATCH of ONE policy back to a stored body (the parts that differ) - its only caller is Invoke-EpsCaRestore
     param([Parameter(Mandatory)][string]$PolicyId, [Parameter(Mandatory)]$Patch)
-    [void](Invoke-EpsGraph -Method 'PATCH' -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" -Body ($Patch | ConvertTo-Json -Depth 30 -Compress))
+    [void](Invoke-EpsGraph -Method 'PATCH' -Path "identity/conditionalAccess/policies/$PolicyId" -Body ($Patch | ConvertTo-Json -Depth 30 -Compress))
 }
 
 function New-EpsCaPolicyFromBackup {
     # the POST that creates ONE policy again from a stored body, OFF - its only caller is Invoke-EpsCaRestore
     param([Parameter(Mandatory)]$Create)
-    Invoke-EpsGraph -Method 'POST' -Path 'v1.0/identity/conditionalAccess/policies' -Body ($Create | ConvertTo-Json -Depth 30 -Compress) -Lookup { Get-EpsCaPolicyByName -DisplayName "$($Create.displayName)" }   # 2.1.96 A-M2
+    Invoke-EpsGraph -Method 'POST' -Path 'identity/conditionalAccess/policies' -Body ($Create | ConvertTo-Json -Depth 30 -Compress) -Lookup { Get-EpsCaPolicyByName -DisplayName "$($Create.displayName)" }   # 2.1.96 A-M2
 }
 
 function Invoke-EpsCaRestore {
@@ -885,11 +922,14 @@ function Invoke-EpsCaRestore {
             if (-not $live) { $res.result = 'missing'; $res.text = 'the policy is no longer in the tenant - nothing was changed (a policy that is gone is put back from Backups)'; continue }
             $it.Body = Get-EpsCaPutBackBody -Live $live -Baseline $it.PutBackOf; $res.displayName = "$($live.displayName)"
         }
-        if ($mode -eq 'Restore' -and -not $live -and $null -eq $existing) { $existing = @(Invoke-EpsGraph -Path 'v1.0/identity/conditionalAccess/policies?$select=id,displayName' -All | ForEach-Object { "$($_.displayName)" }) }
+        if ($mode -eq 'Restore' -and -not $live -and $null -eq $existing) { $existing = @(Invoke-EpsGraph -Path 'identity/conditionalAccess/policies?$select=id,displayName' -All | ForEach-Object { "$($_.displayName)" }) }
         $x = Get-EpsCaEditContext -ConnectionString $ConnectionString -Live $(if ($live) { $live } else { $it.Body })
         $plan = Get-EpsCaRestorePlan -Backup $it.Body -Current $live -Mode $mode -BreakGlass $x.Ctx.BreakGlass -IsBreakGlassPolicy $x.IsBreakGlassPolicy -Names $x.Names -ExistingNames @($existing) -PolicyId $pid0
         if (-not $plan.ok) { $res.text = $plan.reason; continue }
         if ($plan.action -eq 'none') { $res.result = 'same'; $res.text = $plan.reason; continue }
+        # 2.1.155 (the 2.1.154 security review's guard gap): the passkey guard on the Undo (and every put-back of a stored body) - a passkey
+        # policy is not turned off / moved off Prod / its group taken out while an ON policy still excludes its registration-based group
+        if ($live -and $plan.action -eq 'patch') { $g0 = Get-EpsCaPasskeyChangeGuardReason -TemplateId "$($x.Review.templateId)" -Before $live -Patch $plan.patch -Ctx $x.Ctx -Names $x.Names -Catalog $x.Catalog; if ($g0) { $res.text = $g0; continue } }
         if ($live) {
             $bk = Backup-EpsCaBeforeWrite -ConnectionString $ConnectionString -Policies @($live) -Cause "before $Source of $($live.displayName)" -Actor $Actor
             if (-not $bk.Ok) { $res.text = "$($bk.Reason) - not changed"; continue }
@@ -966,7 +1006,7 @@ function Invoke-EpsTgtCaSlotSwap {
           [object[]]$More = @())
     # 2.1.138: SQL gives an id in upper case, Entra in lower case - sent the way Entra keeps it
     $FromGroupId = $FromGroupId.ToLowerInvariant(); $ToGroupId = $ToGroupId.ToLowerInvariant()
-    $raw = try { Invoke-EpsGraph -Path "v1.0/identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return @{ Result = 'missing'; Reason = 'the policy is no longer in the tenant' } }; throw }
+    $raw = try { Invoke-EpsGraph -Path "identity/conditionalAccess/policies/$PolicyId" } catch { if ("$_" -match '(?i)404|not ?found|ResourceNotFound') { return @{ Result = 'missing'; Reason = 'the policy is no longer in the tenant' } }; throw }
     $live = $raw | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable -Depth 30
     if (-not $Expected -or $Expected -ne (Get-EpsCaBodyHash $live)) { return @{ Result = 'changed'; Reason = 'the policy in the tenant is not the one you looked at (it changed since the last read) - read the list again and look again' } }
     $cond = $live.conditions | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable -Depth 30
@@ -983,4 +1023,62 @@ function Invoke-EpsTgtCaSlotSwap {
     $r = Invoke-EpsCaPolicyEdit -ConnectionString $ConnectionString -PolicyId $PolicyId -Policy @{ conditions = $cond } -Expected $Expected -Actor $Actor -Reason "Targeting: $($said -join '; '). $Reason" -Log $Log -LiveNow $live
     $r.SlotBefore = $sBefore; $r.SlotAfter = $sAfter
     $r
+}
+
+# ---- GRAPH-BETA-1 (2.1.150): the ONE take-over of the stored Conditional Access records (engine only: it writes eps.CaAdoption,
+# eps.CaFindingAccept, eps.CaFinding and eps.UplinkState; the pure helpers are in EPS-CaManage.ps1) ----
+function Invoke-EpsCaBetaTakeover {
+    <# ENGINE, ONCE (eps.UplinkState 'graph.version' = 'beta'), at the first read of the policies on beta, BEFORE that read is stored.
+       The stored records were made from Graph v1.0 reads; beta shows more fields and names the version in "...@odata.context":
+         - each adopted policy's record is taken over QUIETLY: the fields v1.0 knows as recorded, the beta-only fields as the live
+           policy has them now. Where the record and the policy agree on every v1.0 field it now equals the policy (no finding);
+           a real difference stays a finding.
+         - an accepted finding (eps.CaFindingAccept) and an open change finding keep their accept / alert when the policy did not
+           change: their hash (taken on v1.0) is moved to the beta hash only where the v1.0 fields are equal.
+       v1.0's field set = the fields of the policies as last read on v1.0 (eps.CaPolicy). Nothing in the tenant is changed.
+       -> @{ Done; Records; Accepts; Findings } #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [object[]]$Policies = @(), [scriptblock]$Log = { param($l, $m) })
+    $mark = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.UplinkState WHERE Name = N'graph.version'")"
+    if ($mark -eq 'beta') { return @{ Done = $false } }
+    $h = { param($o) if ($null -eq $o) { return $null }; ConvertTo-Json -InputObject $o -Depth 30 -Compress | ConvertFrom-Json -AsHashtable -Depth 30 }
+    $old = @{}
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT PolicyId, BodyJson FROM eps.CaPolicy')) {
+        if (-not $r.BodyJson -or $r.BodyJson -is [DBNull] -or "$($r.BodyJson)" -match '(?i)graph\.microsoft\.com/beta/') { continue }   # a body already read on beta is not v1.0's
+        $b = try { "$($r.BodyJson)" | ConvertFrom-Json -AsHashtable -Depth 30 } catch { $null }
+        # only a whole read (Graph returns every field, also the empty ones: the read-only three among them) tells v1.0's field set
+        if ($b -and $b.Contains('createdDateTime') -and $b.Contains('modifiedDateTime') -and $b.Contains('templateId')) { $old["$($r.PolicyId)".ToLowerInvariant()] = $b }
+    }
+    $nRec = 0; $nAcc = 0; $nFind = 0
+    if ($old.Count) {
+        $shape = Get-EpsGraphShape -Bodies @($old.Values)
+        $adopted = @{}; foreach ($a in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT PolicyId, AdoptedBodyJson, AdoptedBodyHash FROM eps.CaAdoption WHERE Status = 'Adopted'")) { $adopted["$($a.PolicyId)".ToLowerInvariant()] = $a }
+        foreach ($p in @($Policies)) {
+            $k = "$($p.id)".ToLowerInvariant(); $v1 = $old[$k]
+            if (-not $k -or -not $v1) { continue }
+            $live = & $h $p
+            $same = (Get-EpsCaBodyHash (Select-EpsGraphShape -Value $live -Shape $shape)) -eq (Get-EpsCaBodyHash $v1)
+            $oldHash = Get-EpsCaBodyHash $v1 -Legacy; $newHash = Get-EpsCaBodyHash $live
+            $a = $adopted[$k]
+            if ($a -and $a.AdoptedBodyJson -and $a.AdoptedBodyJson -isnot [DBNull]) {
+                $rec = try { "$($a.AdoptedBodyJson)" | ConvertFrom-Json -AsHashtable -Depth 30 } catch { $null }
+                if ($rec) {
+                    $m = Merge-EpsGraphRecord -Record $rec -Live $live -Shape $shape
+                    $mh = Get-EpsCaBodyHash $m
+                    if ($mh -ne "$($a.AdoptedBodyHash)") {
+                        $nRec += [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ p = [guid]$k; b = ((ConvertTo-EpsCaCanonical $m) | ConvertTo-Json -Compress -Depth 20); hn = $mh; ho = "$($a.AdoptedBodyHash)" } -Query @'
+UPDATE eps.CaAdoption SET AdoptedBodyJson = @b, AdoptedBodyHash = @hn WHERE PolicyId = @p AND Status = 'Adopted' AND AdoptedBodyHash = @ho;
+SELECT @@ROWCOUNT;
+'@)
+                    }
+                }
+            }
+            if ($same -and $oldHash -ne $newHash) {
+                $nAcc += [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ p = [guid]$k; hn = $newHash; ho = $oldHash } -Query 'UPDATE eps.CaFindingAccept SET PolicyHash = @hn WHERE PolicyId = @p AND EndedAtUtc IS NULL AND PolicyHash = @ho; SELECT @@ROWCOUNT;')
+                $nFind += [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ p = [guid]$k; hn = $newHash; ho = $oldHash } -Query "UPDATE eps.CaFinding SET DetailJson = JSON_MODIFY(DetailJson, '$.hash', @hn) WHERE PolicyId = @p AND Kind = 'Drift' AND Status = 'Open' AND ISJSON(DetailJson) = 1 AND JSON_VALUE(DetailJson, '$.hash') = @ho; SELECT @@ROWCOUNT;")
+            }
+        }
+    }
+    [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query "MERGE eps.UplinkState AS t USING (SELECT N'graph.version' AS Name) AS s ON t.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = N'beta', UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (N'graph.version', N'beta');")
+    & $Log 'Info' "Microsoft Graph beta: the stored Conditional Access records were taken over once ($nRec record(s), $nAcc accepted finding(s), $nFind open change finding(s) moved; a real difference stays a finding)"
+    @{ Done = $true; Records = $nRec; Accepts = $nAcc; Findings = $nFind }
 }

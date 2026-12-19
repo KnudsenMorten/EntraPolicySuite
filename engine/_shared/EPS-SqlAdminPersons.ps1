@@ -24,15 +24,15 @@ function Get-EpsSqlAdminPersonCount {
     try {
         $rid = "/subscriptions/$SubscriptionId/resourcegroups/$ResourceGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$DbInitName".ToLowerInvariant()
         $name = $DbInitName.Replace("'", "''")
-        $sp = @(& $get "v1.0/servicePrincipals?`$filter=$([uri]::EscapeDataString("displayName eq '$name'"))&`$select=id,alternativeNames" | Where-Object { @($_.alternativeNames | ForEach-Object { "$_".ToLowerInvariant() }) -contains $rid })
+        $sp = @(& $get "servicePrincipals?`$filter=$([uri]::EscapeDataString("displayName eq '$name'"))&`$select=id,alternativeNames" | Where-Object { @($_.alternativeNames | ForEach-Object { "$_".ToLowerInvariant() }) -contains $rid })
         if ($sp.Count -ne 1) { return (& $no "the database setup identity $DbInitName of this install was $(if ($sp.Count) { 'found more than once' } else { 'not found' }) in the directory") }
-        $groups = @(& $get "v1.0/servicePrincipals/$($sp[0].id)/memberOf?`$select=id" | Where-Object { (& $type $_) -eq '#microsoft.graph.group' })
+        $groups = @(& $get "servicePrincipals/$($sp[0].id)/memberOf?`$select=id" | Where-Object { (& $type $_) -eq '#microsoft.graph.group' })
         if (-not $groups.Count) { return (& $no "the database setup identity is in no group - nothing to check (the install puts it in the SQL admin group)") }
         $persons = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($g in $groups) {
             $gid = "$($g.id)"
-            $direct = @(& $get "v1.0/groups/$gid/members?`$select=id" | Where-Object { (& $type $_) -eq '#microsoft.graph.user' } | ForEach-Object { "$($_.id)" })
-            $sched = @(& $get "v1.0/identityGovernance/privilegedAccess/group/assignmentSchedules?`$filter=groupId eq '$gid'&`$expand=principal" | Where-Object { "$($_.accessId)" -eq 'member' -and (& $type $_.principal) -eq '#microsoft.graph.user' })
+            $direct = @(& $get "groups/$gid/members?`$select=id" | Where-Object { (& $type $_) -eq '#microsoft.graph.user' } | ForEach-Object { "$($_.id)" })
+            $sched = @(& $get "identityGovernance/privilegedAccess/group/assignmentSchedules?`$filter=groupId eq '$gid'&`$expand=principal" | Where-Object { "$($_.accessId)" -eq 'member' -and (& $type $_.principal) -eq '#microsoft.graph.user' })
             $standing = @($sched | Where-Object { "$($_.assignmentType)" -ne 'activated' } | ForEach-Object { "$($_.principalId)" })
             $activatedOnly = @($sched | Where-Object { "$($_.assignmentType)" -eq 'activated' } | ForEach-Object { "$($_.principalId)" } | Where-Object { $standing -notcontains $_ })
             foreach ($u in @($direct | Where-Object { $activatedOnly -notcontains $_ }) + $standing) { if ($u) { [void]$persons.Add($u) } }
@@ -73,7 +73,7 @@ function Get-EpsSupportAppPimSchedules {
         foreach ($gid in @($GroupIds | Where-Object { "$_" -match '^[0-9a-fA-F-]{36}$' })) {
             $f = "`$filter=groupId eq '$gid' and principalId eq '$SupportSpId'"
             foreach ($k in @(@{ Path = 'assignmentSchedules'; Kind = 'active' }, @{ Path = 'assignmentScheduleInstances'; Kind = 'active' }, @{ Path = 'eligibilitySchedules'; Kind = 'eligible' })) {
-                foreach ($s in @(& $get "v1.0/identityGovernance/privilegedAccess/group/$($k.Path)?$f")) {
+                foreach ($s in @(& $get "identityGovernance/privilegedAccess/group/$($k.Path)?$f")) {
                     if (-not $s -or "$($s.principalId)" -ne "$SupportSpId" -or "$($s.groupId)" -ne "$gid") { continue }
                     $acc = "$($s.accessId)".ToLowerInvariant()
                     if ($acc -in 'member', 'owner') { $h = "$acc $($k.Kind)"; if (-not $hits.Contains($h)) { $hits.Add($h) } }
@@ -93,11 +93,11 @@ function Get-EpsSupportSqlAdminCheck {
     $get = if ($Graph) { $Graph } else { { param($path) @(Invoke-EpsGraph -Path $path -All) } }
     try {
         $rid = "/subscriptions/$SubscriptionId/resourcegroups/$ResourceGroup/providers/Microsoft.ManagedIdentity/userAssignedIdentities/$DbInitName".ToLowerInvariant()
-        $sp = @(& $get "v1.0/servicePrincipals?`$filter=$([uri]::EscapeDataString("displayName eq '$($DbInitName.Replace("'", "''"))'"))&`$select=id,alternativeNames" | Where-Object { @($_.alternativeNames | ForEach-Object { "$_".ToLowerInvariant() }) -contains $rid })
+        $sp = @(& $get "servicePrincipals?`$filter=$([uri]::EscapeDataString("displayName eq '$($DbInitName.Replace("'", "''"))'"))&`$select=id,alternativeNames" | Where-Object { @($_.alternativeNames | ForEach-Object { "$_".ToLowerInvariant() }) -contains $rid })
         if ($sp.Count -ne 1) { return @{ Checked = $false; Hits = @(); Reason = "the database setup identity $DbInitName was $(if ($sp.Count) { 'found more than once' } else { 'not found' }) - the Support app's PIM-for-Groups schedules were not read" } }
-        $groups = @(& $get "v1.0/servicePrincipals/$($sp[0].id)/memberOf?`$select=id" | Where-Object { "$($_.'@odata.type')" -eq '#microsoft.graph.group' } | ForEach-Object { "$($_.id)" })
+        $groups = @(& $get "servicePrincipals/$($sp[0].id)/memberOf?`$select=id" | Where-Object { "$($_.'@odata.type')" -eq '#microsoft.graph.group' } | ForEach-Object { "$($_.id)" })
         if (-not $groups.Count) { return @{ Checked = $false; Hits = @(); Reason = 'the database setup identity is in no group - the Support app''s PIM-for-Groups schedules were not read' } }
-        $sa = @(& $get "v1.0/servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=id,appId")
+        $sa = @(& $get "servicePrincipals?`$filter=tags/any(t:t eq 'InvardiaSupport')&`$select=id,appId")
         if ($sa.Count -eq 0) { return @{ Checked = $true; Hits = @(); NoSupportApp = $true; Reason = 'SUPPORT-SQL-JIT-1: no Invardia Support app in this tenant - nothing to check' } }
         if ($sa.Count -gt 1) { return @{ Checked = $false; Hits = @(); Reason = 'more than one service principal carries the InvardiaSupport tag - the Support app''s PIM-for-Groups schedules were not read' } }
         Get-EpsSupportAppPimSchedules -GroupIds $groups -SupportSpId "$($sa[0].id)" -Graph $get
