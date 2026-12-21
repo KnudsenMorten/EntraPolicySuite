@@ -165,33 +165,44 @@ function ConvertFrom-EpsProPackageAnswer {
     param([int]$Status, $Body, [string]$ErrorText = '', [int]$Ring = 3)
     $why = "$($Body.message)".Trim(); if (-not $why) { $why = "$($Body.reason)$($Body.error)".Trim() }; if ($why.Length -gt 300) { $why = $why.Substring(0, 297) + '...' }
     $w = if ($why) { " ($why)" } else { '' }
+    $rn = if ($Ring -ge 0) { "ring $Ring" } else { "this install's ring" }   # -1 = no ring asked (Invardia's record of the install)
     switch ($Status) {
         200 { $o = $Body; if (-not "$($o.manifestB64)".Trim() -and $o.package) { $o = $o.package }
               if (-not "$($o.manifestB64)".Trim()) { return @{ ok = $false; reason = 'Invardia answered, but without a signed package' } }
               return @{ ok = $true; response = [pscustomobject]@{ manifestB64 = "$($o.manifestB64)"; signature = "$($o.signature)"; keyId = "$($o.keyId)"; downloadUrl = "$($o.downloadUrl)" }; reason = '' } }
-        204 { return @{ ok = $false; reason = "Invardia has no Entra Policy Suite Pro release for ring $Ring yet" } }
+        204 { return @{ ok = $false; reason = "Invardia has no Entra Policy Suite Pro release for $rn yet" } }
         401 { if ("$($Body.error)$($Body.reason)" -match 'notSignedIn' -and -not $script:EpsInstallNarrowToken) { return @{ ok = $false; reason = 'Invardia no longer accepts the sign-in of this installer - it needs updating: download Start-EpsInstall.ps1 again and run the same two lines' } }
               return @{ ok = $false; reason = "Invardia refused the sign-in$w - sign in with an administrator account of the tenant you install into" } }
         403 { return @{ ok = $false; reason = "Invardia refused the download for this tenant$w" } }
-        404 { return @{ ok = $false; reason = "Invardia has no Entra Policy Suite Pro package for this tenant and ring $Ring$w" } }
+        404 { return @{ ok = $false; reason = "Invardia has no Entra Policy Suite Pro package for this tenant and $rn$w" } }
         0   { return @{ ok = $false; reason = "Invardia could not be reached$(if ("$ErrorText".Trim()) { " ($("$ErrorText".Trim()))" })" } }
         default { return @{ ok = $false; reason = "Invardia answered HTTP $Status$w" } }
     }
 }
 function Get-EpsProPackage {
     # the Pro copy's whole download, every outside call a seam: -GetToken { param($t) }, -Http { param($url, $token) }, -Fetch { param($url, $file) }
-    param([Parameter(Mandatory)][string]$Tenant, [int]$Ring = 3, [string]$WantVersion = '', [scriptblock]$GetToken, [scriptblock]$Http, [Parameter(Mandatory)][scriptblock]$Fetch,
+    # INSTALL-1 point 4 (2.1.160): -Ring 0-3 = that ring is asked. -Ring -1 (the default, no -UpdateRing given) = NO ring is
+    # sent, so Invardia answers for the ring it has on record for this install (a new install: ring 3); the ring is then the
+    # one Invardia SIGNED in the manifest, and an answer whose own ring differs from the signed one is refused.
+    param([Parameter(Mandatory)][string]$Tenant, [int]$Ring = -1, [string]$WantVersion = '', [scriptblock]$GetToken, [scriptblock]$Http, [Parameter(Mandatory)][scriptblock]$Fetch,
           [object[]]$TrustedKeys = $script:InvardiaUpdateTrustedKeys, [string]$TempRoot = ([IO.Path]::GetTempPath()))
     $t = "$Tenant".Trim().ToLowerInvariant()
     if (-not $GetToken) { $GetToken = if ($script:EpsInstallNarrowToken) { { param($x) Get-EpsInstallPackageToken -Tenant $x } } else { { param($x) Get-EpsProSignInToken -Tenant $x } } }
     if (-not $Http) { $Http = { param($u, $k) try { $r = Invoke-WebRequest -Uri $u -Headers @{ Authorization = "Bearer $k"; 'User-Agent' = 'EntraPolicySuite-install' } -TimeoutSec 60 -UseBasicParsing -ErrorAction Stop; @{ status = [int]$r.StatusCode; body = $(if ("$($r.Content)".Trim()) { "$($r.Content)" | ConvertFrom-Json }) } } catch { $c = 0; try { $c = [int]$_.Exception.Response.StatusCode } catch { }; $b = $null; try { $b = "$($_.ErrorDetails.Message)" | ConvertFrom-Json } catch { }; @{ status = $c; body = $b; error = 'the request failed' } } } }
     $tok = ''; try { $tok = "$(& $GetToken $t)" } catch { $em = "$($_.Exception.Message)"; if ($em.StartsWith('INSTALL-CONSENT: ')) { return @{ ok = $false; reason = $em.Substring(17); consentLink = (Get-EpsInstallConsentLink -Tenant $t) } }; return @{ ok = $false; reason = "the sign-in for the download did not complete ($((($em) -split "`n")[0]))" } }
     if (-not $tok.Trim()) { return @{ ok = $false; reason = 'the sign-in for the download did not complete' } }
-    $a = $null; try { $a = & $Http "$($script:EpsProBase)/api/install/$($script:EpsProProduct)/package?ring=$Ring&tenantId=$t" $tok } catch { $a = @{ status = 0; error = 'the request failed' } }
+    $asked = $Ring -ge 0 -and $Ring -le 3; if (-not $asked) { $Ring = -1 }
+    $a = $null; try { $a = & $Http "$($script:EpsProBase)/api/install/$($script:EpsProProduct)/package?$(if ($asked) { "ring=$Ring&" })tenantId=$t" $tok } catch { $a = @{ status = 0; error = 'the request failed' } }
     $p = ConvertFrom-EpsProPackageAnswer -Status ([int]$a.status) -Body $a.body -ErrorText "$($a.error)" -Ring $Ring
     if (-not $p.ok) { return @{ ok = $false; reason = $p.reason } }
     $v = Test-InvardiaManifest -Response $p.response -TrustedKeys $TrustedKeys -Kind 'code' -Product $script:EpsProProduct -Ring $Ring
     if (-not $v.ok) { return @{ ok = $false; reason = "the package Invardia sent did not verify ($($v.reason)) - refused" } }
+    if (-not $asked) {
+        $mr = -1; if (-not [int]::TryParse("$($v.manifest.ring)", [ref]$mr) -or $mr -lt 0 -or $mr -gt 3) { return @{ ok = $false; reason = 'the package Invardia sent names no ring - refused' } }
+        $ar = "$(try { $a.body.ring } catch { '' })".Trim()
+        if ($ar -and $ar -ne "$mr") { return @{ ok = $false; reason = "Invardia answered for ring $ar, but the package it signed is for ring $mr - refused" } }
+        $Ring = $mr
+    }
     if ($v.hold) { return @{ ok = $false; reason = "the release Invardia holds for ring $Ring cannot be installed by this command ($($v.reason))" } }
     if ("$WantVersion".Trim() -and "$($v.version)" -ne "$WantVersion".Trim()) { return @{ ok = $false; reason = "ring $Ring holds Entra Policy Suite Pro $($v.version), not $WantVersion" } }
     $dir = Join-Path $TempRoot "eps-pro-$($v.version)-$([guid]::NewGuid().ToString('N').Substring(0, 6))"; [void][IO.Directory]::CreateDirectory($dir)
@@ -199,7 +210,7 @@ function Get-EpsProPackage {
     try { & $Fetch "$($v.downloadUrl)" $zip } catch { }
     $chk = if (Test-Path -LiteralPath $zip -PathType Leaf) { Test-InvardiaArchiveFile -Path $zip -ExpectedSha256 $v.sha256 -ExpectedSize $v.size } else { @{ ok = $false; reason = 'the download did not complete' } }
     if (-not $chk.ok) { try { [IO.Directory]::Delete($dir, $true) } catch { }; return @{ ok = $false; reason = "$($chk.reason) - nothing was installed, the folder is removed" } }
-    @{ ok = $true; reason = ''; dir = $dir; zip = $zip; version = "$($v.version)" }
+    @{ ok = $true; reason = ''; dir = $dir; zip = $zip; version = "$($v.version)"; ring = $Ring; ringSource = $(if ($asked) { 'asked' } elseif ("$(try { $a.body.ringSource } catch { '' })" -in 'record', 'new') { "$($a.body.ringSource)" } else { 'record' }) }
 }
 # >>> INLINE engine/_shared/InvardiaUpdate.verify.ps1 (the shared verifier, byte for byte; a test keeps it equal) >>>
 <#
@@ -508,10 +519,11 @@ if (-not $RunInstaller) { $RunInstaller = { param($script, $params) & $script @p
 
 if ($script:EpsInstallChannel -eq 'pro') {
     # the Pro copy: the signed package from Invardia (never GitHub); the installer is then run exactly as below
-    $pr = if ("$UpdateRing" -match '^[0-3]$') { [int]$UpdateRing } else { 3 }
+    # INSTALL-1 point 4 (2.1.160): no -UpdateRing = no ring sent (-1): Invardia's record of the install decides, never ring 3 by default
+    $pr = if ("$UpdateRing" -match '^[0-3]$') { [int]$UpdateRing } else { -1 }
     $pk = Get-EpsProPackage -Tenant "$TenantId" -Ring $pr -WantVersion "$Version" -Http $ProHttp -GetToken $ProToken -Fetch $(if ($ProFetch) { $ProFetch } else { { param($u, $f) Invoke-WebRequest -Uri $u -OutFile $f -Headers @{ 'User-Agent' = 'EntraPolicySuite-install' } } })
     if (-not $pk.ok) { Write-Host "Entra Policy Suite Pro: $($pk.reason)" -ForegroundColor Red; exit 3 }
-    Write-Host "Entra Policy Suite Pro $($pk.version) (ring $pr, signed by Invardia, SHA-256 checked)"
+    Write-Host "Entra Policy Suite Pro $($pk.version) (ring $($pk.ring)$(if ($pk.ringSource -eq 'record') { ', the ring Invardia has for this install' }), signed by Invardia, SHA-256 checked)"
     Expand-Archive -LiteralPath $pk.zip -DestinationPath $pk.dir -Force
     $installer = Get-ChildItem -LiteralPath $pk.dir -Recurse -Filter 'Install-EntraPolicySuite.ps1' -File | Select-Object -First 1
     if (-not $installer) { Write-Host 'The Pro package has no tools/setup/Install-EntraPolicySuite.ps1.' -ForegroundColor Red; exit 3 }

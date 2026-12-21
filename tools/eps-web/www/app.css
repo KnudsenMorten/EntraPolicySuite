@@ -113,11 +113,13 @@ table.grid td.wrap { min-width:16ch; white-space:pre-wrap; overflow-wrap:anywher
 table.grid tbody tr:hover td { background:var(--surface-alt); }
 .sev-High { color:var(--danger); font-weight:600; }
 .st-Failed, .st-Refused, .st-error, .st-refused { color:var(--danger); font-weight:600; }
-.st-Held, .st-PartlyFailed, .st-held { color:var(--warning); font-weight:600; }
+.st-Held, .st-PartlyFailed, .st-DonePartly, .st-held { color:var(--warning); font-weight:600; }
 .st-Succeeded, .st-Done, .st-ok { color:var(--good); }
 .pager { display:flex; gap:8px; align-items:center; margin-top:8px; }
 .empty { color:var(--text-muted); padding:16px; }
-.grp-prep { width:100%; max-width:520px; height:10px; accent-color:var(--accent-fill); } .load-again { margin-left:10px; } .refresh-note { font-size:13px; font-weight:400; } .refresh-line { margin:0 0 8px; }   /* 2.1.159 REFRESH-IN-PLACE-1 */
+progress { -webkit-appearance:none; appearance:none; height:8px; border:0; border-radius:4px; overflow:hidden; background:var(--border); }   /* 2.1.160: the same bar in light and dark */
+progress::-webkit-progress-bar { background:var(--border); } progress::-webkit-progress-value { background:var(--accent-fill); } progress::-moz-progress-bar { background:var(--accent-fill); }
+.grp-prep { width:100%; max-width:520px; } .load-again { margin-left:10px; } .refresh-note { font-size:13px; font-weight:400; } .refresh-line { margin:0 0 8px; }   /* 2.1.159 REFRESH-IN-PLACE-1 */
 pre.log { background:var(--code-bg); border:1px solid var(--border); padding:8px; max-height:420px; overflow:auto; font-size:13px; white-space:pre-wrap; }
 
 button { font-family:inherit; font-size:13.5px; padding:6px 14px; border-radius:5px; border:1px solid var(--accent-fill); background:var(--accent-fill); color:#fff; cursor:pointer; }
@@ -726,7 +728,10 @@ body.bg-on #noticeBar { bottom:auto; top:72px; }
 .bg-close { padding:0 4px; font-size:16px; line-height:1; }
 .bg-bar { height:4px; background:var(--surface-alt); border-radius:2px; margin:4px 0 2px; overflow:hidden; }
 .bg-fill { display:block; height:100%; background:var(--accent-fill); }
-.bg-fill-wait { width:15%; } .bg-fill-apply { width:55%; } .bg-fill-check { width:85%; }
+.bg-fill:not([style]) { width:25%; animation:bg-run 1.6s ease-in-out infinite alternate; } .bg-fill-wait:not([style]) { width:0; animation:none; }   /* 2.1.160: no number = a piece that moves, never a length that says something */
+@keyframes bg-run { from { margin-left:0; } to { margin-left:75%; } }
+@media (prefers-reduced-motion: reduce) { .bg-fill:not([style]) { animation:none; width:100%; opacity:.35; } .bg-fill-wait:not([style]) { width:0; } }
+.bg-part .bg-stage { color:var(--warning); } .bg-late .bg-stage { color:var(--text-muted); }
 .bg-eta { color:var(--text-muted); font-size:12px; }
 .bg-text { color:var(--text-secondary); font-size:12px; white-space:normal; }
 .bg-fail .bg-text { color:var(--danger); }
@@ -782,7 +787,15 @@ button.jobs-fold[aria-expanded="true"]::before { content:'\25BE'; }
 .bg-one-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .bg-one-st { white-space:nowrap; color:var(--text-muted); }
 .capmove .twrap { max-height:38vh; }
-.capmove progress { width:100%; height:8px; accent-color:var(--accent); }
+.capmove progress { width:100%; }
+/* 2.1.160: a window with a long list: the list scrolls inside it, and its buttons are always in sight */
+dialog.dlg-list[open] { display:flex; flex-direction:column; overflow:hidden; }
+.dlg-list > div, .dlg-list .dlg-fill { display:flex; flex-direction:column; min-height:0; } .dlg-list > .tgt-dlg-head { flex:none; flex-direction:row; } .dlg-list > div:last-child { flex:0 1 auto; overflow:auto; }
+.dlg-list .dlg-fill, .dlg-list .tbl-host { flex:0 1 auto; } .dlg-list > div:last-child > *, .dlg-list .dlg-fill > * { flex:none; }
+.dlg-list > div:last-child > .dlg-fill, .dlg-list > div:last-child > .tbl-host, .dlg-list .dlg-fill > .tbl-host { flex:0 1 auto; display:flex; flex-direction:column; min-height:0; }
+.dlg-list > div:last-child > .tbl-host, .dlg-list .dlg-fill > .tbl-host { min-height:100px; }
+.dlg-list .tbl-host > * { flex:none; } .dlg-list .tbl-host > .twrap { flex:0 1 auto; min-height:60px; max-height:none; } .dlg-list .tbl-host + .toolbar, .dlg-list p + .toolbar { margin:10px 0 0; }
+.grp-check { list-style:none; padding-left:0; } .grp-left, .grp-order { margin:0 0 10px; }
 /* 2.1.150 (owner "consider to collapse to save space"): a part that is all ready is one line that opens on a click */
 .grp-fold { margin:8px 0 12px; }
 .grp-fold > summary { cursor:pointer; padding:6px 0; font-size:15px; }

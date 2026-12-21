@@ -484,10 +484,10 @@
     },
     {
       "key": "TamperMonitor.AutoRestore", "page": false, "group": "TamperMonitor", "label": "Restore foreign changes automatically", "type": "boolean", "offBar": true, "default": "true", "role": "Admin",
-      "confirm": [ { "when": "on", "title": "Restore every foreign change automatically?", "body": "The engine writes its own value back as soon as it has sent the alert - also when the change was legitimate. A known writer (an HR app) should be on the allow list first." } ],
+      "confirm": [ { "when": "on", "title": "Restore every foreign change automatically?", "body": "The engine writes its own value back at once and then sends the alert - also when the change was legitimate. A known writer (an HR app) should be on the allow list first." } ],
       "info": {
         "what": "Whether the monitor puts the engine's value back by itself after every foreign change it finds, instead of waiting for an admin to choose Accept or Restore.",
-        "enabled": "On (the default): straight after the alert, in the same run, each open event is restored; the restore is in Tag changes and the event shows as Restored on Tamper Detection.",
+        "enabled": "On (the default): in the same run, before the alert, each open event is restored; the alert says what was put back. The restore is in Tag changes and the event shows as Restored on Tamper Detection.",
         "disabled": "Off: events stay Open until an admin accepts or restores them on the Tamper page.",
         "risk": "A legitimate writer that is not on the allow list gets its change undone every 15 minutes, and the value flips back and forth. Reversible: switch it off; values already restored stay.",
         "requires": "Admin. 'Tamper monitor' switched on.",
@@ -772,7 +772,7 @@
       }
     },
     {
-      "key": "CA.AuthStrengthFidoName", "group": "CA", "label": "Authentication strength name (FIDO2)", "type": "text", "pick": "authStrength", "maxLength": 200, "default": "", "role": "Admin",
+      "key": "CA.AuthStrengthFidoName", "group": "CA", "label": "Authentication strength name (FIDO2)", "type": "text", "pick": "authStrength", "maxLength": 30, "default": "", "role": "Admin",
       "info": {
         "what": "The name of the authentication strength that requires FIDO2. The Conditional Access page expects it in the templates that require FIDO2.",
         "enabled": "Used from the engine's next read of the policy list, when it compares each policy with its template. Read only: no authentication strength is changed.",
@@ -784,7 +784,7 @@
       }
     },
     {
-      "key": "CA.AuthStrengthWhfbName", "group": "CA", "label": "Authentication strength name (Windows Hello)", "type": "text", "pick": "authStrength", "maxLength": 200, "default": "", "role": "Admin",
+      "key": "CA.AuthStrengthWhfbName", "group": "CA", "label": "Authentication strength name (Windows Hello)", "type": "text", "pick": "authStrength", "maxLength": 30, "default": "", "role": "Admin",
       "info": {
         "what": "The name of the authentication strength that requires Windows Hello for Business. The Conditional Access page expects it in the templates that require it.",
         "enabled": "Used from the engine's next read of the policy list, when it compares each policy with its template. Read only: no authentication strength is changed.",
@@ -799,7 +799,7 @@
       "key": "CA.PasskeyDeviceBoundAaguids", "group": "CA", "label": "Device-bound passkeys: allowed key models (AAGUIDs)", "type": "text", "maxLength": 4000, "default": "", "role": "Admin",
       "info": {
         "what": "The key models the device-bound passkey strength allows, as AAGUIDs separated by commas: your security keys and Microsoft Authenticator. Empty = the list Entra Policy Suite ships (Microsoft Authenticator for iOS and Android and 11 common security keys).",
-        "enabled": "Used when Get started creates the strength Passkey (device-bound only) & TAP. A strength that is there already is never changed: change it in Microsoft Entra.",
+        "enabled": "Used when Get started creates the strength Passkey device-bound & TAP. A strength that is there already is never changed: change it in Microsoft Entra.",
         "disabled": "Empty: the shipped list.",
         "risk": "A model not in the list cannot sign in to the policies that ask for this strength. Device-bound only is enforced by the passkey profile together with this list. Reversible.",
         "requires": "Admin.",
@@ -943,7 +943,7 @@
       "key": "IdentityReport.LogAnalytics.Enabled", "page": false, "group": "IdentityReport", "label": "Send the report to Log Analytics (and read the exposure lists)", "type": "boolean", "default": "false", "role": "SuperAdmin",
       "confirm": [ { "when": "on", "title": "Send every user's report row to Log Analytics?", "body": "After each report run, every user's row goes to the table EntraUsersMetadata_CL in the workspace Initialize-EpsLogAnalytics.ps1 set up, and the exposure lists are read back from it with the sign-in logs. Anyone who can read that workspace can read the rows." } ],
       "info": {
-        "what": "The Log Analytics integration: after every identity report run the users go to the custom table EntraUsersMetadata_CL, and the exposure lists are read back from it with the Entra sign-in logs - service accounts and shared device users signing in from trusted / non-trusted locations, their sign-ins, and those with no sign-in in 90 days. They show on the Identity page (Exposure) and export to Excel.",
+        "what": "The Log Analytics integration: after every identity report run the users go to the custom table EntraUsersMetadata_CL, and the exposure lists are read back from it with the Entra sign-in logs - service accounts and shared device users signing in from trusted / non-trusted locations, their sign-ins, sign-ins where the log gives no location, and those with no sign-in attempt in 90 days. They show on the Identity page (Exposure) and export to Excel.",
         "enabled": "From the next report run, on its own after each run. Needs the target set up first (Initialize-EpsLogAnalytics.ps1); until then the run says 'not set up yet'.",
         "disabled": "Off (the default): nothing leaves Entra Policy Suite; the exposure lists are not built.",
         "risk": "Every user's report row (names, tags, MFA and sign-in state, licences) is stored in the workspace: who can read the workspace can read them. The engine holds only 'Monitoring Metrics Publisher' on the one rule and 'Log Analytics Reader' on the one workspace. Reversible: switching off stops sending; rows already sent stay until the workspace's retention removes them.",
@@ -980,7 +980,7 @@
     {
       "key": "IdentityReport.InactiveDays", "group": "IdentityReport", "label": "Inactive after N days", "type": "int", "min": 1, "max": 3650, "default": "90", "role": "Admin",
       "info": {
-        "what": "The view \"No sign-in for 90 days\": enabled users of the active classifications with no cloud and no AD sign-in in this many days.",
+        "what": "The view \"No sign-in for 90 days\": enabled accounts with no sign-in and no attempt, in the cloud or in AD, in this many days. People, admins, service accounts and shared device accounts; not guests, mailbox accounts, break-glass accounts and accounts made in the last 30 days. The views \"Only failed attempts in 90 days\" and \"Never signed in\" use the same number.",
         "enabled": "Used from the next report run.",
         "disabled": "90 days.",
         "risk": "Report only. Reversible.",
@@ -992,7 +992,7 @@
     {
       "key": "IdentityReport.LongInactiveDays", "page": false, "group": "IdentityReport", "label": "Long inactive after N days", "type": "int", "min": 1, "max": 3650, "default": "365", "role": "Admin",
       "info": {
-        "what": "The view \"No sign-in for a year\": the same as the inactive view, with this longer window.",
+        "what": "The view \"No sign-in for a year\": the same as the inactive view, with this longer window. An account that is not that old yet is left out.",
         "enabled": "Used from the next report run.",
         "disabled": "365 days.",
         "risk": "Report only. Reversible.",
@@ -1004,7 +1004,7 @@
     {
       "key": "IdentityReport.GuestInactiveDays", "group": "IdentityReport", "label": "Guests inactive after N days", "type": "int", "min": 1, "max": 3650, "default": "90", "role": "Admin",
       "info": {
-        "what": "The view \"Guests without a recent sign-in\": enabled guests with no cloud sign-in in this many days.",
+        "what": "The view \"Guests without a recent sign-in\": enabled guests with no sign-in and no attempt in the cloud in this many days.",
         "enabled": "Used from the next report run.",
         "disabled": "90 days.",
         "risk": "Report only. Reversible.",
@@ -1040,9 +1040,9 @@
     {
       "key": "IdentityReport.AdOu.User", "pick": "adOu", "group": "IdentityReport", "label": "AD validation: user OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
       "info": {
-        "what": "Which AD location is right for an AD-synced user (views 'AD users in the right / wrong OU' and the shared device user views). A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
+        "what": "Which AD location is right for an AD-synced user (views 'AD users in the right / wrong OU'). A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
         "enabled": "Used from the next report run.",
-        "disabled": "Empty: every AD-synced user is listed as in the wrong OU.",
+        "disabled": "Empty: the two views stay empty.",
         "risk": "Report only. A wrong pattern only moves users between the two views. Reversible.",
         "requires": "Admin.",
         "recommended": "The OU your user accounts are created in.",
@@ -1054,7 +1054,7 @@
       "info": {
         "what": "Which AD location is right for an AD-synced service account. A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
         "enabled": "Used from the next report run.",
-        "disabled": "Empty: every AD-synced service account is listed as in the wrong OU.",
+        "disabled": "Empty: the two views stay empty.",
         "risk": "Report only. Reversible.",
         "requires": "Admin.",
         "recommended": "The OU your service accounts live in.",
@@ -1064,9 +1064,9 @@
     {
       "key": "IdentityReport.AdOu.SharedUser", "pick": "adOu", "group": "IdentityReport", "label": "AD validation: shared user OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
       "info": {
-        "what": "Which AD location is right for a shared user (a column of the user list). A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
+        "what": "Which AD location is right for an AD-synced shared device user (views 'Shared device users in the right / wrong OU'). A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
         "enabled": "Used from the next report run.",
-        "disabled": "Empty: no user is validated by it.",
+        "disabled": "Empty: the two views stay empty.",
         "risk": "Report only. Reversible.",
         "requires": "Admin.",
         "recommended": "The OU your shared users live in.",
@@ -1076,9 +1076,9 @@
     {
       "key": "IdentityReport.AdOu.SharedMailbox", "pick": "adOu", "group": "IdentityReport", "label": "AD validation: shared mailbox OU pattern", "type": "text", "maxLength": 400, "default": "", "role": "Admin",
       "info": {
-        "what": "Which AD location is right for a shared mailbox account (a column of the user list). A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
+        "what": "Which AD location is right for an AD-synced shared mailbox account (views 'Shared mailbox users in the right / wrong OU'). A regular expression matched against the user's on-premises distinguished name (e.g. OU=Users,OU=Corp). Empty: nobody is validated by this rule.",
         "enabled": "Used from the next report run.",
-        "disabled": "Empty: no user is validated by it.",
+        "disabled": "Empty: the two views stay empty.",
         "risk": "Report only. Reversible.",
         "requires": "Admin.",
         "recommended": "The OU your shared mailbox accounts live in.",
@@ -1098,7 +1098,8 @@
       }
     },
     {
-      "key": "Uplink.Enabled", "page": false, "group": "Uplink", "label": "Invardia support link", "type": "boolean", "offBar": true, "default": "true", "role": "SuperAdmin",
+      "key": "Uplink.Enabled", "page": false, "group": "Uplink", "label": "Invardia support link", "type": "boolean", "offBar": true,
+      "note": "When you switch this off, Invardia is told once that reports are off for this installation. No reports are sent after that. The installation still asks for updates.", "default": "true", "role": "SuperAdmin",
       "confirm": [ { "when": "off", "title": "Turn off the Invardia support link?", "body": "Invardia no longer sees that this install runs, which runs failed or the support state - it marks the install silent, and a failure is only found when you report it." } ],
       "info": {
         "what": "Sends Entra Policy Suite's health and run results to Invardia support, so support can see problems and updates can roll out. Turning it off sends one last heartbeat that says the support link is off, then stops all reports to Invardia support. Every hour the Invardia support link job tells Invardia that this install runs (a heartbeat with counts and the state of the jobs), and sends one record per finished run. Open findings, held runs, setup state and data health are sent too, each with its own switch below. Only with the per-install key Invardia issued, kept in the install's own Key Vault: without that key the support link sends nothing. The records are counts and states, plus what identifies this install itself, such as its tenant id, web address and alert mail sender. No field is made to hold a device, group, policy or tag value, or a user other than who opened a support session.",
@@ -1277,7 +1278,7 @@
       "default": "90",
       "role": "Admin",
       "info": {
-        "what": "Pro. A user or guest whose last sign-in (interactive, non-interactive or on-premises) is older than this many days is on the stale identities list for review.",
+        "what": "Pro. A user or guest whose last sign-in or attempt (by a person, by an app or in AD) is older than this many days is on the stale identities list for review.",
         "enabled": "The list uses the new number at once.",
         "disabled": "90 days (the default).",
         "risk": "The list only proposes: nothing is disabled without an Admin's mark and a SuperAdmin's approval. Reversible.",
@@ -1538,6 +1539,7 @@
     {"key":"Targeting.Report.IntunePilot.Schedule","group":"Targeting", "page": false,"label":"Report schedule: Intune objects in pilot","type":"enum","values":["Off","Daily","Weekly","Monthly"],"default":"Weekly","role":"Admin","info":{"what":"How often the report 'Intune objects in pilot' is made, kept as a file and mailed (the TargetingReports job must be on).","enabled":"Weekly (Mondays, the default), Daily or Monthly: the report is made once in each period.","disabled":"Off: it is made only with Send now.","risk":"Read only: nothing changes in the tenant. The report lists people and devices. Reversible.","requires":"Admin.","recommended":"Weekly.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Report.IntunePilot.Schedule/"}},
     {"key":"Targeting.Report.IntuneUnassigned.Schedule","group":"Targeting", "page": false,"label":"Report schedule: Intune objects without assignments","type":"enum","values":["Off","Daily","Weekly","Monthly"],"default":"Weekly","role":"Admin","info":{"what":"How often the report 'Intune objects without assignments' is made, kept as a file and mailed (the TargetingReports job must be on).","enabled":"Weekly (Mondays, the default), Daily or Monthly: the report is made once in each period.","disabled":"Off: it is made only with Send now.","risk":"Read only: nothing changes in the tenant. The report lists people and devices. Reversible.","requires":"Admin.","recommended":"Weekly.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Report.IntuneUnassigned.Schedule/"}},
     {"key":"Targeting.Report.CoverageGap.Schedule","group":"Targeting", "page": false,"label":"Report schedule: Coverage gap","type":"enum","values":["Off","Daily","Weekly","Monthly"],"default":"Weekly","role":"Admin","info":{"what":"How often the report 'Coverage gap' is made, kept as a file and mailed (the TargetingReports job must be on).","enabled":"Weekly (Mondays, the default), Daily or Monthly: the report is made once in each period.","disabled":"Off: it is made only with Send now.","risk":"Read only: nothing changes in the tenant. The report lists people and devices. Reversible.","requires":"Admin.","recommended":"Weekly.","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Report.CoverageGap.Schedule/"}},
+    {"key":"Targeting.Shadow.Days","group":"Targeting", "page": false,"label":"Watch a moved group pair for (days)","type":"int","min":1,"max":90,"default":"14","role":"Admin","info":{"what":"After a policy is moved from a group Microsoft Entra fills to its EPS-assigned twin, the old group is kept and compared with the twin for this many days. If the two stop holding the same people, the pair turns amber on Groups > Group pairs and an alert is sent.","enabled":"A higher number watches longer.","disabled":"A lower number ends the watch sooner. An admin can also end the watch of one pair on Group pairs.","risk":"Nothing in your tenant changes either way; Roll back works while the old group exists. Reversible.","requires":"Admin.","recommended":"14 (the default).","docUrl":"https://invardia.com/docs/eps/settings/Targeting.Shadow.Days/"}},
     {
       "key": "ProLicenseOpt.UnusedDays", "proFeature": "licence-optimisation", "group": "ProLicenseOpt", "label": "A license counts as unused after this many days without a sign-in", "type": "int", "min": 7, "max": 365, "default": "90", "role": "Admin",
       "info": {

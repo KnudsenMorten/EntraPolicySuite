@@ -2,9 +2,10 @@
 #
 #   Owner 2026-12-18: "make a new concept with new naming with [INV] in the display name and dump new concept to json + include into
 #   eps package for intune as an optional configuration where i can deploy a baseline to a customer if they dont have any, operator
-#   controlled". The concept is Invardia's (engine/intune/inv-intune-baseline.json, copied unchanged - Invardia stays its source).
+#   controlled". The concept is this product's file engine/intune/inv-intune-baseline.json - the ONLY source of the [INV] baseline
+#   (Invardia confirmed 2026-12-20: it keeps no copy). It changes only in an EPS release (2.1.162: concept v2).
 #
-#   The rules this file keeps (Invardia's deployRules + the approved EPS design):
+#   The rules this file keeps (the concept's deployRules + the approved EPS design):
 #     * operator controlled: nothing here runs by itself. The deploy runs ONLY from a SuperAdmin's signed request (eps.TgtSwitch Kind
 #       IntuneBaseline, Job TargetingSwitch), under the per-change Intune write grant (eps.TgtWriteGrant, the same path as an Intune
 #       assign) - no standing right. An update never starts it.
@@ -43,7 +44,8 @@ $script:EpsIbCollections = [ordered]@{
     'deviceAppManagement/androidManagedAppProtections'     = @{ Name = 'displayName'; Right = 'DeviceManagementApps.ReadWrite.All'; Assign = 'assignments' }
 }
 # the tenant switches a policy needs (read, shown, never changed): policy key -> prerequisite keys
-$script:EpsIbNeeds = @{ 'win-es-laps' = @('entraLaps'); 'win-es-edr' = @('mdeConnector'); 'win-cmp-mde' = @('mdeConnector') }
+#   (2.1.162: concept v2 adds win-es-tamper - tamper protection from Intune needs the Defender connector too)
+$script:EpsIbNeeds = @{ 'win-es-laps' = @('entraLaps'); 'win-es-edr' = @('mdeConnector'); 'win-cmp-mde' = @('mdeConnector'); 'win-es-tamper' = @('mdeConnector') }
 $script:EpsIbPrereqNames = [ordered]@{
     entraLaps        = 'Microsoft Entra LAPS is on (Entra ID > Devices > Device settings)'
     mdeConnector     = 'The Microsoft Defender for Endpoint connector in Intune is on'
@@ -53,7 +55,7 @@ $script:EpsIbPrereqNames = [ordered]@{
 
 # ---- PURE ---------------------------------------------------------------------------------------------------------------------
 function Get-EpsIbConcept {
-    # PURE (a file read). The concept as Invardia delivered it.
+    # PURE (a file read). The concept as this release ships it (the product file is its only source).
     param([string]$Path = (Join-Path $script:EpsIbDir 'inv-intune-baseline.json'))
     Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json -Depth 100
 }
@@ -169,7 +171,7 @@ function Get-EpsIbSummary {
 
 function Add-EpsIbTemplateReferences {
     <# PURE. Each setting of a configurationPolicies body gets its settingInstanceTemplateReference from the template's settingTemplates,
-       matched by settingDefinitionId. A definition the template does not know = not Ok (the policy is not created; Invardia fixes the JSON).
+       matched by settingDefinitionId. A definition the template does not know = not Ok (the policy is not created; an EPS release fixes the JSON).
        -> @{ Ok; Reason; Body } #>
     param([Parameter(Mandatory)]$Body, [object[]]$SettingTemplates = @())
     $map = @{}; foreach ($t in @($SettingTemplates | Where-Object { $_ })) { $i = $t.settingInstanceTemplate; if ($i -and $i.settingDefinitionId) { $map["$($i.settingDefinitionId)".ToLowerInvariant()] = $i } }
@@ -411,7 +413,7 @@ function Invoke-EpsIbDeploy {
                         $body.settings = @($td.Settings); if ($td.Left) { $o.notes += "$($td.Left) template setting(s) without a simple default left at Microsoft's default" }
                     } else {
                         $tr = Add-EpsIbTemplateReferences -Body $body -SettingTemplates $st
-                        if (-not $tr.Ok) { $o.result = 'blocked'; $o.reason = "$($tr.Reason) - sent back to Invardia to fix the baseline"; $report.Add($o); continue }
+                        if (-not $tr.Ok) { $o.result = 'blocked'; $o.reason = "$($tr.Reason) - the baseline needs a fix in a new release"; $report.Add($o); continue }
                         $body = $tr.Body
                     }
                 }
@@ -486,7 +488,7 @@ function Get-EpsIbWebView {
     $plan = Get-EpsIbPlan -Concept $c -Picked $pick -Existing $ex -Proven $proven -Prereqs $pq -Resolved $rv -Unread $unread
     $grp = @(try { Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (300) CONVERT(NVARCHAR(36), ObjectId) AS id, DisplayName AS name FROM eps.TgtGroupSnap WHERE DisplayName LIKE N'EPS[_]Intune[_]%' ORDER BY DisplayName" } catch { @() }) | ForEach-Object { [ordered]@{ id = "$($_.id)"; name = "$($_.name)" } }
     $chg = @(try { Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (10) SwitchId, Status, ResultText, RequestedBy, RequestedAtUtc, AppliedAtUtc, AfterJson FROM eps.TgtSwitch WHERE Kind = N'IntuneBaseline' ORDER BY SwitchId DESC" } catch { @() }) | ForEach-Object {
-        [ordered]@{ id = "$($_.SwitchId)"; status = "$($_.Status)"; text = "$($_.ResultText)"; by = "$($_.RequestedBy)"; atUtc = $_.RequestedAtUtc; appliedAtUtc = $(if ($_.AppliedAtUtc -is [DateTime]) { $_.AppliedAtUtc }); report = $(if ($_.AfterJson -is [string] -and "$($_.AfterJson)".Trim()) { try { @((ConvertFrom-Json "$($_.AfterJson)" -Depth 20).report) } catch { @() } } else { @() }) } }
+        [ordered]@{ id = "$($_.SwitchId)"; status = "$($_.Status)"; text = "$($_.ResultText)"; by = "$($_.RequestedBy)"; atUtc = $_.RequestedAtUtc; appliedAtUtc = $(if ($_.AppliedAtUtc -is [DateTime]) { $_.AppliedAtUtc }); report = @(if ($_.AfterJson -is [string] -and "$($_.AfterJson)".Trim()) { try { @((ConvertFrom-Json "$($_.AfterJson)" -Depth 20).report) } catch { @() } } else { @() }) } }
     [ordered]@{
         name = "$($c.name)"; version = "$($c.version)"; generated = "$($c.generated)"; namingPattern = "$($c.namingScheme.pattern)"
         policies = @(Get-EpsIbOrder @($c.policies) | ForEach-Object { [ordered]@{ key = "$($_.key)"; displayName = "$($_.displayName)"; description = "$($_.description)"; platform = "$($_.platform)"; area = "$($_.area)"; deployment = "$($_.deployment)"; risk = "$($_.risk)"; deployOrder = [int]$_.deployOrder; verifyBeforeDeploy = ($_.verifyBeforeDeploy -eq $true); proven = ($proven -contains "$($_.key)"); legacy = [bool]"$($_.legacyReason)" } })

@@ -71,7 +71,7 @@ $script:EpsHttp = if ($global:EPS_HttpOverride) { $global:EPS_HttpOverride } els
             $p.Body = $rb.Body; $p.ContentType = $rb.ContentType
         }
         $r = Invoke-WebRequest @p
-        # 2.1.106 (SUP-2026-00961): a file served as bytes (download.microsoft.com's ServiceTags_Public_<n>.json is
+        # 2.1.106: a file served as bytes (download.microsoft.com's ServiceTags_Public_<n>.json is
         # application/octet-stream) is DECODED as UTF-8 text - [string] on a byte[] gave "239 187 191 123 ..." (the BOM's bytes)
         @{ Status = [int]$r.StatusCode; Headers = $r.Headers; Body = (ConvertTo-EpsHttpText $r.Content) }
     }
@@ -128,6 +128,7 @@ function Invoke-EpsHttpRead {
     }
 }
 
+$script:EpsGraphUse = @{ Calls = 0; Waits = 0; WaitSeconds = 0 }   # this process: calls sent, "too many requests" answers, seconds waited for them (the numbers of a run)
 function Invoke-EpsGraph {
     <#
     .SYNOPSIS
@@ -153,12 +154,13 @@ function Invoke-EpsGraph {
             # a GET only reads: one with no answer at all is sent once more (Invoke-EpsHttpRead); a write never is
             $r = try { if ($Method -eq 'GET') { Invoke-EpsHttpRead $Method $uri $h $json } else { & $script:EpsHttp $Method $uri $h $json } }
                  catch { if (-not (Test-EpsTransportError $_)) { throw }; throw (New-EpsNoAnswerError -What "Graph $Method $($uri -replace '\?.*$', '')" -ErrorRecord $_) }
+            $script:EpsGraphUse.Calls++; if ($r.Status -eq 429) { $script:EpsGraphUse.Waits++ }
             if ($r.Status -in 429, 503, 504 -and $try -lt $MaxRetry) {
                 if ($postOnce -and $r.Status -ne 429 -and -not $Lookup) { break }   # a creating POST: never sent again blindly
                 $try++
                 $wait = 0; $ra = if ($r.Headers) { $r.Headers['Retry-After'] }
                 if (-not [int]::TryParse([string](@($ra)[0]), [ref]$wait)) { $wait = [math]::Min(60, [math]::Pow(2, $try)) }
-                Start-Sleep -Seconds ([math]::Max(1, $wait))
+                $script:EpsGraphUse.WaitSeconds += [math]::Max(1, $wait); Start-Sleep -Seconds ([math]::Max(1, $wait))
                 if ($postOnce -and $r.Status -ne 429) {
                     $found = & $Lookup
                     if ($found) { Write-Warning "Graph POST $($uri -replace '\?.*$', '') answered $($r.Status), but the object is there - taken, not sent again"; return $found }
@@ -187,6 +189,54 @@ function Invoke-EpsGraph {
     }
     # the items, one by one (", $items" made "-All | Where-Object" see ONE object: the list; "@(...)[0]" the whole list)
     $items.ToArray()
+}
+
+function Read-EpsGraphPages {
+    <#
+      SCALE-OUT-1 (owner 2026-12-19: "you cannot have 1000000 users in memory"): a Graph list of ANY size, one page at a time. Each page's
+      objects go to -OnPage { param($Rows) }; nothing is collected here, so the memory is one page. Every page is one Invoke-EpsGraph call:
+      the same retry, throttling, token and error handling. A list that does not come whole throws - the caller never takes half a list for
+      all of it. Returns @{ Pages; Rows; DeltaLink }. (The names in here start with epsPg: the block sees them.)
+    #>
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][scriptblock]$OnPage, [switch]$Eventual, [int]$MaxRetry = 6)
+    $epsPgOut = [pscustomobject]@{ Pages = 0; Rows = 0L; DeltaLink = '' }
+    $epsPgNext = $Path
+    while ($epsPgNext) {
+        # the bearer token goes to Graph only, and only to the ONE base (beta)
+        if ($epsPgNext -match '^https?://' -and (([uri]$epsPgNext).Host -ne ([uri]$script:EpsGraphRoot).Host -or -not (Test-EpsGraphLinkOnBase -Link $epsPgNext))) { throw "Graph returned a next page on another address ($(([uri]$epsPgNext).Host)$(([uri]$epsPgNext).AbsolutePath -replace '^(/[^/]*).*$', '$1')) - refused" }
+        $epsPgObj = Invoke-EpsGraph -Path $epsPgNext -Eventual:$Eventual -MaxRetry $MaxRetry
+        if ($null -eq $epsPgObj -or -not $epsPgObj.PSObject.Properties['value']) { throw "Graph GET $($epsPgNext -replace '\?.*$', ''): page $($epsPgOut.Pages + 1) came without a list - the read is not complete" }
+        $epsPgRows = @(foreach ($epsPgRow in $epsPgObj.value) { if ($null -ne $epsPgRow) { $epsPgRow } })
+        $epsPgPrev = $epsPgNext; $epsPgNext = $epsPgObj.'@odata.nextLink'
+        if ($epsPgObj.'@odata.deltaLink') { $epsPgOut.DeltaLink = [string]$epsPgObj.'@odata.deltaLink' }
+        $epsPgObj = $null
+        $epsPgOut.Pages++; $epsPgOut.Rows += $epsPgRows.Count
+        $null = & $OnPage $epsPgRows
+        if ($epsPgNext -and $epsPgNext -ceq $epsPgPrev) { throw "Graph GET $($Path -replace '\?.*$', ''): page $($epsPgOut.Pages) names itself as the next one - the read is not complete" }
+    }
+    $epsPgOut
+}
+
+function Send-EpsGraphListToParts {
+    <#
+      SCALE-OUT-1: the PRODUCER. Streams a Graph list into the parts of a new run of -Step and puts one message per part on the queue
+      (engine/_shared/parts - load PartSql.ps1 from there first). -CountPath ('users/$count'): the list's size, read first, so the parts follow
+      the objects' ids; a size that cannot be read = the parts are cut by size as the rows come. -Key: the property that names an object.
+      Returns @{ RunId; Parts; Rows; Pages; DeltaLink }. A list that does not come whole: the run is stopped, nothing of it is used, and it throws.
+    #>
+    param([Parameter(Mandatory)]$Account, [Parameter(Mandatory)][string]$Step, [Parameter(Mandatory)][string]$Path, [string]$CountPath = '', [string]$Key = 'id', [switch]$Eventual,
+          [int]$RowsPerPart = 0, [long]$BlockBytes = 0, [long]$BufferBytes = 0, [string]$Producer = '', [int]$MaxRetry = 6)
+    if (-not (Get-Command New-PartRun -ErrorAction SilentlyContinue)) { throw 'the parts are not loaded (engine/_shared/parts/PartSql.ps1)' }
+    $epsLpCount = 0L
+    if ($CountPath) {
+        try { $epsLpCount = [long](Invoke-EpsGraph -Path $CountPath -Eventual) } catch { Write-Warning "the size of the list could not be read ($($_.Exception.Message)) - the parts are cut by size" }
+    }
+    $epsLpRun = New-PartRun -Account $Account -Step $Step -Rows $epsLpCount -RowsPerPart $RowsPerPart -BlockBytes $BlockBytes -BufferBytes $BufferBytes -Producer $Producer
+    $epsLpKey = $Key
+    try { $epsLpRead = Read-EpsGraphPages -Path $Path -Eventual:$Eventual -MaxRetry $MaxRetry -OnPage { param($epsLpRows) Add-PartPage -Run $epsLpRun -Rows $epsLpRows -Key $epsLpKey } }
+    catch { Stop-PartRun -Run $epsLpRun -Why "the list was not read to its end: $($_.Exception.Message)"; throw }
+    $epsLpMan = Complete-PartRun -Run $epsLpRun
+    [pscustomobject]@{ RunId = $epsLpRun.RunId; Parts = [int]$epsLpMan.Parts; Rows = [long]$epsLpMan.Objects; Pages = $epsLpRead.Pages; DeltaLink = $epsLpRead.DeltaLink }
 }
 
 function Test-EpsGraphNotFound {

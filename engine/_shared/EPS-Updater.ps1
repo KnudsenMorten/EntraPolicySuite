@@ -767,7 +767,8 @@ function Send-EpsForceFinalReport {
         $k = if ($GetKey) { & $GetKey $vault } else { Get-EpsUplinkKey -VaultName $(if ($vault) { $vault } else { Get-EpsUplinkVaultName }) }
         if (-not "$($k.Key)") { return @{ Ok = $false; Reason = "no install key ($($k.Reason))" } }
         $from = if ("$InstalledVersion".Trim()) { "$InstalledVersion".Trim() } else { "$Version" }
-        $tr = Open-EpsUpdateRunTrack -InstallKey "$($k.Key)" -Ring $ring -FromVersion $from -ToVersion "$Version" -Http $Http
+        if ("$InstalledVersion".Trim()) { [void]@(Send-EpsRunEnds -ConnectionString $ConnectionString -InstallKey "$($k.Key)" -RunningVersion $from -Http $Http) }   # 2.1.160: before a new run is opened
+        $tr = Open-EpsUpdateRunTrack -InstallKey "$($k.Key)" -Ring $ring -FromVersion $from -ToVersion "$Version" -Http $Http -WaitSeconds 12 -TryWaitMs 500, 1500   # (the engine's check: short - a final that was not taken is sent again by a later check)
         if (-not $tr.Ok) { return @{ Ok = $false; Reason = "$($tr.Reason)" } }
         $text = "urgent update (raised $RaisedAt): $Words"
         if ("$Kind" -in 'done', 'updated') { & $tr.Emit 'done' 'ok' $text } else { & $tr.Emit 'failed' 'failed' $text }
@@ -1967,36 +1968,283 @@ function Send-EpsSetupRunReport {
     } catch { & $no "the setup run could not be reported ($((("$($_.Exception.Message)") -split "`n")[0]))" }
 }
 
+# ---- 2.1.160 UPDATE-STAGES-RETRY (Invardia's rule for all products, 2026-12-19): a stage report that gets no answer is tried again, one lost or refused stage never
+# stops the rest, and the END of an update is sent until it was taken - without holding the update:
+#   - a thread of its own opens the update run and sends the stages, one after another, WHILE the update works. The update only puts a stage in the queue.
+#   - no answer (nothing, 429, 5xx): up to 3 tries, a random 15-25 s between them. Invardia away after that: the next stage gets one try, until something answers.
+#     An answer that refuses the stage (another 4xx) is final for that stage; the next one is sent.
+#   - the update waits for this in two places only, together at most $script:EpsStageWaitSeconds (60 s), whatever the number of stages: up to 5 s at the start, so the
+#     log can name the update run, and the rest after the work is done and the jobs run again. Then it goes on, whatever is left.
+#   - the update run (its id) and its END (the outcome, the words, the time) are kept in eps.UplinkState 'update.run-ends' until the end was taken. NO TOKEN is kept
+#     (Invardia's decision, 2026-12-19): the next start of the update job sends the same end with the install key - their server takes it from the installation's own
+#     identity, for a run of it that is still open, once. A run whose process died before its end gets one there, from what this install runs then
+$script:EpsStageWaitSeconds = 60
+$script:EpsStageOpenWaitSeconds = 5
+$script:EpsRunEndsName = 'update.run-ends'
+$script:EpsRunEndKeepDays = 7
+# the late end is sent only when this is $true. LIVE at Invardia since 2026-12-19 18:36Z (1.0.2004), with the route and the fields New-EpsLateEndRequest builds.
+# $false: the ends are kept (the newest 3, a week) and nothing is sent
+$script:EpsLateEndLive = $true
+$script:EpsStageSpentMs = 0   # what the late ends of this start have cost: taken off the one minute of the update run that is opened after them
+if (-not ('EpsStageSender' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Net.Http;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+public sealed class EpsStageSender {
+    class Item { public string Step, Json; public bool End; }
+    readonly LinkedList<Item> _q = new LinkedList<Item>();
+    readonly object _lock = new object();
+    readonly AutoResetEvent _signal = new AutoResetEvent(false);
+    readonly ManualResetEventSlim _openDone = new ManualResetEventSlim(false), _done = new ManualResetEventSlim(false);
+    readonly HttpClient _http; readonly Random _rnd = new Random();
+    readonly string _runsUrl, _key, _openJson; readonly int _min, _max;
+    volatile bool _closing, _away;
+    string _url, _hdr = "X-Invardia-Install-Token", _token = "", _runId = "";
+    volatile bool _opened, _refused; volatile int _openStatus;
+    public readonly List<string> Log = new List<string>();      // "<step>: taken | refused <n> | no answer"
+    volatile bool _endTaken, _endRefused;
+    public string RunId { get { return _runId; } } 
+    // (the run's token never leaves this object: it is in no table, log or answer)
+    public bool Opened { get { return _opened; } } public bool Refused { get { return _refused; } } public int OpenStatus { get { return _openStatus; } }
+    public bool EndTaken { get { return _endTaken; } } public bool EndRefused { get { return _endRefused; } }
+    public string[] LogLines() { lock (_lock) return Log.ToArray(); }
+
+    public EpsStageSender(string runsUrl, string eventsUrl, string key, string openJson, int minWaitMs, int maxWaitMs, int timeoutMs) {
+        _runsUrl = runsUrl; _url = eventsUrl; _key = key; _openJson = openJson; _min = Math.Max(1, minWaitMs); _max = Math.Max(_min + 1, maxWaitMs);
+        _http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMilliseconds(timeoutMs) };
+        var t = new Thread(Run) { IsBackground = true, Name = "eps-update-stages" }; t.Start();   // background: it never keeps a finished job alive
+    }
+    public void Add(string step, string json, bool end) { lock (_lock) { _q.AddLast(new Item { Step = step, Json = json, End = end }); } _signal.Set(); }
+    public bool WaitOpen(int ms) { return _openDone.Wait(Math.Max(0, ms)); }
+    // no more stages: what is left gets one try, the end its three; true = the thread is through
+    public bool Close(int ms) { _closing = true; _signal.Set(); return _done.Wait(Math.Max(0, ms)); }
+
+    int Post(string url, string header, string value, string json, out string body) {
+        body = "";
+        try {
+            using (var m = new HttpRequestMessage(HttpMethod.Post, url)) {
+                m.Headers.TryAddWithoutValidation(header, value);
+                m.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(json)); m.Content.Headers.TryAddWithoutValidation("Content-Type", "application/json; charset=utf-8");
+                using (var r = _http.SendAsync(m).GetAwaiter().GetResult()) { body = r.Content.ReadAsStringAsync().GetAwaiter().GetResult(); return (int)r.StatusCode; }
+            }
+        } catch { return 0; }
+    }
+    static bool NoAnswer(int s) { return s < 200 || s == 429 || s >= 500; }
+    void Pause(bool forEnd) {   // the random wait between two tries; the close of the queue ends it, except for the end's own tries
+        int ms; lock (_rnd) ms = _rnd.Next(_min, _max);
+        if (forEnd) Thread.Sleep(ms); else { var until = DateTime.UtcNow.AddMilliseconds(ms); while (!_closing && DateTime.UtcNow < until) Thread.Sleep(Math.Min(100, ms)); }
+    }
+    void Note(string s) { lock (_lock) Log.Add(s); }
+
+    bool TryOpen(int tries, bool forEnd) {
+        for (int i = 1; i <= tries && !_opened && !_refused; i++) {
+            string b; int s = Post(_runsUrl, "X-Invardia-Install-Key", _key, _openJson, out b); _openStatus = s;
+            if (s == 201) {
+                try {
+                    using (var d = JsonDocument.Parse(b)) {
+                        JsonElement v; var e = d.RootElement;
+                        if (e.TryGetProperty("runId", out v)) _runId = v.ToString();
+                        if (e.TryGetProperty("tokenHeader", out v) && Regex.IsMatch(v.ToString(), "^X-Invardia-[A-Za-z-]+$")) _hdr = v.ToString();
+                        if (e.TryGetProperty("eventsUrl", out v) && v.ToString().StartsWith("https://")) _url = v.ToString();
+                        if (e.TryGetProperty("token", out v)) _token = v.ToString();
+                    }
+                } catch { _token = ""; }
+                if (_token != "") { _opened = true; _away = false; } else _refused = true;
+            }
+            else if (!NoAnswer(s)) _refused = true;
+            else { _away = true; _openDone.Set(); if (i < tries) Pause(forEnd); }
+        }
+        _openDone.Set();
+        return _opened;
+    }
+    void Run() {
+        try {
+            TryOpen(3, false);
+            while (true) {
+                Item it = null; bool endWaits; lock (_lock) { if (_q.Count > 0) it = _q.First.Value; endWaits = _q.Count > 0 && _q.Last.Value.End; }
+                if (it == null) { if (_closing) break; _signal.WaitOne(1000); continue; }
+                if (_refused) break;                                                          // Invardia does not take this update run: nothing can be sent for it
+                if (!_opened) {
+                    bool last = _closing && endWaits;
+                    if (!TryOpen(last ? 3 : 1, last)) { if (_refused || _closing) break; _signal.WaitOne(); continue; }   // tried again with the next stage, and at the end
+                }
+                int tries = it.End ? 3 : (_closing || _away) ? 1 : 3; int s = 0; string body;
+                for (int i = 1; i <= tries; i++) { s = Post(_url, _hdr, _token, it.Json, out body); if (!NoAnswer(s)) break; _away = true; if (i < tries && !(_closing && !it.End)) Pause(it.End); else if (_closing && !it.End) break; }
+                if (!NoAnswer(s)) _away = false;
+                bool taken = s >= 200 && s < 300;
+                Note(it.Step + ": " + (taken ? "taken" : NoAnswer(s) ? "no answer" : "refused " + s));
+                if (it.End) { _endTaken = taken; _endRefused = !taken && !NoAnswer(s); }
+                lock (_lock) {
+                    _q.Remove(it);
+                    // away while the update is over: only the end is worth the rest of the time
+                    if (_closing && _away && !it.End) { var n = _q.First; while (n != null) { var x = n.Next; if (!n.Value.End) { Log.Add(n.Value.Step + ": no answer"); _q.Remove(n); } n = x; } }
+                }
+                if (it.End) break;
+            }
+        } catch (Exception e) { Note("stopped: " + e.GetType().Name); }
+        finally { _openDone.Set(); _done.Set(); }
+    }
+}
+'@
+}
+
+function Get-EpsRunEnds {
+    # SQL READ. The update runs whose end Invardia has not taken yet, oldest first: @{ notBefore (after a 503 with Retry-After); id (Invardia's run id); run (the job run here);
+    # from; to; at (opened); outcome (done | failed | rolledback; '' = not known yet); words; endUtc }. Nothing in it is a secret
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    try { @("$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsRunEndsName } -Query 'SELECT Value FROM eps.UplinkState WHERE Name = @n')" | ConvertFrom-Json -AsHashtable | ForEach-Object { $_ } | Where-Object { $_ -is [System.Collections.IDictionary] -and "$($_.id)" }) } catch { @() }
+}
+function Save-EpsRunEnd {
+    # ENGINE. Keeps (or with -Remove takes away) one update run's row: at most the newest 3, inside the column's 4,000 characters. Never throws: an update is never stopped by it
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][System.Collections.IDictionary]$Entry, [switch]$Remove)
+    try {
+        $l = @(Get-EpsRunEnds -ConnectionString $ConnectionString | Where-Object { "$($_.id)" -cne "$($Entry.id)" }); if (-not $Remove) { $l += $Entry }
+        $l = @($l | Select-Object -Last 3); $j = '[]'
+        while ($l.Count) { $j = ConvertTo-Json -InputObject @($l) -Compress -Depth 4; if ($j.Length -le 3900) { break }; $l = @($l | Select-Object -Skip 1); $j = '[]' }
+        Set-EpsUplinkState -ConnectionString $ConnectionString -Name $script:EpsRunEndsName -Value $j
+    } catch { }
+}
+function New-EpsStageBody {
+    # PURE. One stage of an update run as Invardia takes it
+    param([int]$Seq, [string]$Step, [string]$State, [AllowEmptyString()][string]$Message, [datetime]$NowUtc = [datetime]::UtcNow)
+    $t = if ($script:EpsUpdateApplySteps -and $script:EpsUpdateApplySteps.Contains($Step)) { $script:EpsUpdateApplySteps[$Step] } else { $Step }
+    [ordered]@{ seq = $Seq; step = @{ id = $Step; title = $t }; state = $State; at = $NowUtc.ToString('o'); message = "$Message" }
+}
+
+function New-EpsLateEndRequest {
+    # PURE. The late end of ONE update run as Invardia takes it from the installation's own identity (the install key, as when a run is opened). The route and the
+    # fields are agreed with Invardia (2026-12-19); if a name changes it comes with their "live" ($script:EpsLateEndLive), and this is the one place to set it
+    param([Parameter(Mandatory)]$Entry, [Parameter(Mandatory)][string]$InstallKey, [string]$BaseUrl = $script:EpsUpdateBase)
+    $b = [ordered]@{ product = $script:EpsUpdateProduct; outcome = "$($Entry.outcome)"; message = "$($Entry.words)"; time = "$($Entry.endUtc)" }
+    foreach ($k in 'step', 'errorClass') { if ("$($Entry.$k)") { $b[$k] = "$($Entry.$k)" } }   # a failed end: the stage that failed and its class, when they were at hand
+    $RunPart = [uri]::EscapeDataString("$($Entry.id)"); $base = "$BaseUrl".Trim().TrimEnd('/')
+    @{ Method = 'POST'; Url = "$base/api/install/runs/$RunPart/end"; Headers = @{ 'X-Invardia-Install-Key' = "$InstallKey".Trim() }
+       Body = $b }
+}
+
+function Send-EpsRunEnds {
+    <#
+      ENGINE (the start of the update job). The ends Invardia has not taken yet. A run without an end, whose process is gone (its own run row does not say Running any
+      more), gets one now - from what this install runs: the version the run was going to = done, else failed - and keeps it, so a later try never says something else.
+      With $script:EpsLateEndLive each is sent with the install key: ONE try (10 s), until it is taken. Taken, refused for good (also: the run is closed already) or
+      older than $script:EpsRunEndKeepDays days = the row goes; no answer, or the key not taken now (401 / 403) = it stays. A 503
+      with Retry-After = it stays and is not asked before that time. A 503 or no answer: this start asks nothing more and goes on at once, so an Invardia that is away
+      costs one try, not one per end. A 422 (the body is wrong) is never sent again unchanged: it goes, and the field Invardia names is in the line.
+      It runs BEFORE a new update run is opened: opening one closes the older open one at Invardia with words of their own. Never throws. -> lines for the log.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [AllowEmptyString()][string]$InstallKey = '', [Parameter(Mandatory)][string]$RunningVersion, [string]$OwnRunId = '', [scriptblock]$Http, [string]$BaseUrl = $script:EpsUpdateBase, [datetime]$NowUtc = [datetime]::UtcNow)
+    $iso = { param($d) ([datetime]$d).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) }
+    foreach ($e in @(Get-EpsRunEnds -ConnectionString $ConnectionString)) {
+        try {
+            $what = "the end of the update run $($e.from) -> $($e.to)"; $at = [datetime]::Parse("$($e.at)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
+            if (($NowUtc.ToUniversalTime() - $at).TotalDays -ge $script:EpsRunEndKeepDays) { Save-EpsRunEnd -ConnectionString $ConnectionString -Entry $e -Remove; if ($script:EpsLateEndLive) { "$what was not taken within $($script:EpsRunEndKeepDays) days - not sent any more" }; continue }
+            if ("$($e.run)" -and "$($e.run)" -ne $OwnRunId) { $rs = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ r = [guid]"$($e.run)" } -Query 'SELECT Status FROM eps.Run WHERE RunId = @r')"; if ($rs -eq 'Running') { continue } }   # it may still work, and it sends its own end
+            if (-not "$($e.outcome)") {
+                $there = "$($e.to)" -eq $RunningVersion; $e.outcome = $(if ($there) { 'done' } else { 'failed' }); $e.endUtc = (& $iso $NowUtc); if (-not $there) { $e.errorClass = 'ended-unknown' }
+                $e.words = $(if ($there) { "this installation runs $($e.to). The update job ended before it could say so" } else { "the update job ended in the middle, before it could say why. This installation runs $RunningVersion" })
+                Save-EpsRunEnd -ConnectionString $ConnectionString -Entry $e
+            }
+            if (-not $script:EpsLateEndLive -or "$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') { continue }   # kept, not sent
+            if ("$($e.notBefore)" -and [datetime]::Parse("$($e.notBefore)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') -gt $NowUtc.ToUniversalTime()) { continue }
+            $e.endUtc = & $iso $(if ($e.endUtc -is [datetime]) { $e.endUtc } else { [datetime]::Parse("$($e.endUtc)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal') })
+            $q = New-EpsLateEndRequest -Entry $e -InstallKey $InstallKey -BaseUrl $BaseUrl
+            $tw = [Diagnostics.Stopwatch]::StartNew()
+            $r = if ($Http) { & $Http $q.Method $q.Url $q.Body $q.Headers } else { Invoke-EpsUpdateHttpOnce -Method $q.Method -Url $q.Url -Body $q.Body -Headers $q.Headers -TimeoutSec 10 }
+            $script:EpsStageSpentMs += [int]$tw.ElapsedMilliseconds
+            $s = [int]$r.status
+            if ($s -eq 503) {
+                $ra = 0; [void][int]::TryParse("$($r.retryAfter)", [ref]$ra)
+                if ($ra -gt 0) { $e.notBefore = & $iso $NowUtc.AddSeconds([math]::Min($ra, 86400)); Save-EpsRunEnd -ConnectionString $ConnectionString -Entry $e }
+                "$what was not taken yet (HTTP 503$(if ($ra -gt 0) { ", not before $($e.notBefore)" })) - a later start sends it again"; break
+            }
+            if ($s -lt 200 -or $s -eq 429 -or $s -ge 500) { "$what was not taken yet ($(if ($s) { "HTTP $s" } else { 'no answer' })) - the next start sends it again"; break }
+            if ($s -in 401, 403) { "$what was not taken yet (HTTP $s) - the next start sends it again"; continue }
+            Save-EpsRunEnd -ConnectionString $ConnectionString -Entry $e -Remove
+            if ($s -lt 300) { "$what was taken by Invardia now" } elseif ($s -eq 422) { "WARNING $what was refused: the field(s) $(@($r.body.fields | Where-Object { $_ } | ForEach-Object { "$_" -replace '[^A-Za-z0-9_.-]', '' }) -join ', ') (HTTP 422) - not sent again" } elseif ($s -notin 404, 409) { "WARNING $what was refused (HTTP $s) - not sent again" } else { "$what is not open at Invardia any more (HTTP $s)" }
+        } catch { "an earlier update run's end: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    }
+}
+
 function Open-EpsUpdateRunTrack {
     <#
       Framework §8.8 for an APPLY: opens the update run (POST /api/install/runs kind 'update') and returns an emitter
-      { param($step, $state, $message) } that posts each stage as it happens (SI's step ids: check, download, verify,
-      build, migrate, apply, health, done, failed). Best effort, 10 s; the first refused event stops the tracking (SI's
-      rule) - the update itself never waits on Invardia. @{ Ok; RunId; Emit; Reason }.
+      { param($step, $state, $message) } for each stage as it happens (SI's step ids: check, download, verify, build, migrate, apply, health, done, failed). 2.1.160
+      UPDATE-STAGES-RETRY (above): the sending is beside the update (EpsStageSender); ~~the first refused event stops the tracking~~ a lost or refused stage never stops the
+      rest. One end per run: a second one is not sent. @{ Ok; RunId; Emit; Finish; Sent; Reason }:
+        Finish  waits for the rest, inside what is left of the one minute; -> 'taken' | 'kept' (the next start of the update job sends the end again) | 'refused' | 'none'
+        Sent    Finish, and was the END taken (a forced order's final counts as reported only then)
+      -ConnectionString + -JobRunId: the run's id and its end are kept until the end was taken (never its token). -WaitSeconds: the whole time this may cost. -TryWaitMs: the
+      random wait between two tries. -Http = a test's own transport: the same order, tries and end, no thread and no waits.
     #>
     param([AllowEmptyString()][string]$InstallKey, [Parameter(Mandatory)][int]$Ring, [Parameter(Mandatory)][string]$FromVersion, [Parameter(Mandatory)][string]$ToVersion,
-          [scriptblock]$Http, [string]$BaseUrl = $script:EpsUpdateBase)
+          [scriptblock]$Http, [string]$BaseUrl = $script:EpsUpdateBase, [string]$ConnectionString = '', [string]$JobRunId = '', [int]$WaitSeconds = $script:EpsStageWaitSeconds, [int[]]$TryWaitMs = @(15000, 25000), [int]$TimeoutMs = 10000)
     $none = { param($s, $st, $m) }
-    # round 7 AA L2 / L3: Sent = the LAST event was taken by Invardia (2xx) - a final counts as reported only then. (Emit itself
+    # round 7 AA L2 / L3: Sent = the END was taken by Invardia (2xx) - a final counts as reported only then. (Emit itself
     # returns nothing: it is called as a statement inside the apply, where a returned status would join the apply's result.)
-    $noneSent = { $false }
-    if ("$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') { return @{ Ok = $false; RunId = ''; Emit = $none; Sent = $noneSent; Reason = 'no install key: the update run is not reported' } }
-    $base = "$BaseUrl".Trim().TrimEnd('/')
-    $send = { param($m, $u, $b, $h) if ($Http) { & $Http $m $u $b $h } else { Invoke-EpsUpdateHttp -Method $m -Url $u -Body $b -Headers $h -TimeoutSec 10 } }.GetNewClosure()
-    $o = & $send 'POST' "$base/api/install/runs" ([ordered]@{ productId = $script:EpsUpdateProduct; kind = 'update'; ring = $Ring; fromVersion = $FromVersion; toVersion = $ToVersion }) @{ 'X-Invardia-Install-Key' = "$InstallKey".Trim() }
-    if ([int]$o.status -ne 201 -or -not "$($o.body.token)") { return @{ Ok = $false; RunId = ''; Emit = $none; Sent = $noneSent; Reason = "Invardia did not open the update run (HTTP $([int]$o.status))" } }
-    $st = @{ Seq = 0; Stopped = $false; Last = 0; Hdr = $(if ("$($o.body.tokenHeader)" -match '^X-Invardia-[A-Za-z-]+$') { "$($o.body.tokenHeader)" } else { 'X-Invardia-Install-Token' })
-             Url = $(if ("$($o.body.eventsUrl)" -match '^https://') { "$($o.body.eventsUrl)" } else { "$base/api/install/events" }); Token = "$($o.body.token)"; Titles = $script:EpsUpdateApplySteps }
+    if ("$InstallKey".Trim() -notmatch '^inv-[A-Za-z0-9_-]{20,100}$') { return @{ Ok = $false; RunId = ''; Emit = $none; Finish = { 'none' }; Sent = { $false }; Reason = 'no install key: the update run is not reported' } }
+    $base = "$BaseUrl".Trim().TrimEnd('/'); $key = "$InstallKey".Trim()
+    $openBody = [ordered]@{ productId = $script:EpsUpdateProduct; kind = 'update'; ring = $Ring; fromVersion = $FromVersion; toVersion = $ToVersion }
+    $clock = [Diagnostics.Stopwatch]::new()   # the time the update itself waited for this, in all
+    $st = @{ Seq = 0; End = ''; Outcome = ''; Words = ''; EndUtc = ''; EndState = ''; Saved = ''; Http = $Http; Sender = $null; Url = "$base/api/install/events"; Hdr = 'X-Invardia-Install-Token'; Token = ''; RunId = ''; Clock = $clock
+             Cs = $ConnectionString; Job = $JobRunId; From = $FromVersion; To = $ToVersion; At = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture); Budget = [math]::Max(0, 1000 * $WaitSeconds - $script:EpsStageSpentMs) }; $script:EpsStageSpentMs = 0
+    $reason = 'opened'
+    if ($Http -or $script:EpsUpdateHttpTransport) {
+        $o = if ($Http) { & $Http 'POST' "$base/api/install/runs" $openBody @{ 'X-Invardia-Install-Key' = $key } } else { Invoke-EpsUpdateHttpOnce -Method 'POST' -Url "$base/api/install/runs" -Body $openBody -Headers @{ 'X-Invardia-Install-Key' = $key } -TimeoutSec 10 }
+        if ([int]$o.status -ne 201 -or -not "$($o.body.token)") { return @{ Ok = $false; RunId = ''; Emit = $none; Finish = { 'none' }; Sent = { $false }; Reason = "Invardia did not open the update run (HTTP $([int]$o.status))" } }
+        $st.RunId = "$($o.body.runId)"; $st.Token = "$($o.body.token)"
+        if ("$($o.body.tokenHeader)" -match '^X-Invardia-[A-Za-z-]+$') { $st.Hdr = "$($o.body.tokenHeader)" }; if ("$($o.body.eventsUrl)" -match '^https://') { $st.Url = "$($o.body.eventsUrl)" }
+    } else {
+        $st.Sender = [EpsStageSender]::new("$base/api/install/runs", $st.Url, $key, (ConvertTo-Json -Compress -InputObject $openBody), $TryWaitMs[0], $TryWaitMs[1], $TimeoutMs)
+        $clock.Start(); [void]$st.Sender.WaitOpen([math]::Min(1000 * $script:EpsStageOpenWaitSeconds, $st.Budget)); $clock.Stop()
+        if ($st.Sender.Refused) { return @{ Ok = $false; RunId = ''; Emit = $none; Finish = { 'none' }; Sent = { $false }; Reason = "Invardia did not open the update run (HTTP $($st.Sender.OpenStatus))" } }
+        if (-not $st.Sender.Opened) { $reason = 'Invardia does not answer now: tried again beside the update, which goes on' }
+    }
+    # the row that outlives this process: written when the run is open, again with its end (before the end is sent), gone when the end was taken
+    $keep = { param([switch]$Gone)
+        if ($st.Sender) { $st.RunId = $st.Sender.RunId }
+        if (-not $st.Cs -or -not $st.RunId) { return }
+        $want = if ($Gone) { 'gone' } elseif ($st.End) { 'end' } else { 'open' }; if ($st.Saved -eq $want) { return }
+        if ($Gone -and -not $st.Saved) { return }
+        $row = [ordered]@{ id = $st.RunId; run = $st.Job; from = $st.From; to = $st.To; at = $st.At; outcome = $st.Outcome; words = $st.Words; endUtc = $st.EndUtc }
+        if ($st.Outcome -eq 'failed') {
+            $row.step = $st.End
+            try { $fb = Get-EpsRunFallbackCode -Job 'Update' -Text "stopped at '$($st.End)': $($st.Words)" -ErrorClass "$((Get-EpsUplinkErrorClass -Status 'Failed' -Text $st.Words -Job 'Update').ErrorClass)"; if ("$($fb.CauseClass)") { $row.errorClass = "$($fb.CauseClass)" } } catch { }
+        }
+        Save-EpsRunEnd -ConnectionString $st.Cs -Entry $row -Remove:$Gone
+        $st.Saved = $want
+    }.GetNewClosure()
+    $noAnswer = { param($s) [int]$s -lt 200 -or [int]$s -eq 429 -or [int]$s -ge 500 }
     $emit = {
         param($step, $state, $message)
-        if ($st.Stopped) { $st.Last = 0; return }
+        if ($st.End) { return }   # one end per run: nothing after it, and never a second one that says something else
         $st.Seq++
-        $r = & $send 'POST' $st.Url ([ordered]@{ seq = $st.Seq; step = @{ id = $step; title = $(if ($st.Titles -and $st.Titles.Contains($step)) { $st.Titles[$step] } else { $step }) }; state = $state; at = [datetime]::UtcNow.ToString('o'); message = "$message" }) @{ $st.Hdr = $st.Token }
-        $st.Last = [int]$r.status
-        if ([int]$r.status -notin 200, 201, 202, 204) { $st.Stopped = $true }
+        $isEnd = "$step" -in 'done', 'rollback', 'failed' -or "$state" -in 'failed', 'completed'
+        $msg = "$message"; if ($isEnd -and $msg.Length -gt 600) { $msg = $msg.Substring(0, 597) + '...' }
+        $b = New-EpsStageBody -Seq $st.Seq -Step $step -State $state -Message $msg
+        if ($isEnd) { $st.End = "$step"; $st.Words = $msg; $st.EndUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture); $st.Outcome = if ("$step" -eq 'rollback') { 'rolledback' } elseif ("$state" -eq 'failed' -or "$step" -eq 'failed') { 'failed' } else { 'done' } }
+        [void](& $keep)
+        if ($st.Sender) { $st.Sender.Add("$step", (ConvertTo-Json -Compress -Depth 4 -InputObject $b), [bool]$isEnd); return }
+        foreach ($i in 1..3) {
+            $r = if ($st.Http) { & $st.Http 'POST' $st.Url $b @{ $st.Hdr = $st.Token } } else { Invoke-EpsUpdateHttpOnce -Method 'POST' -Url $st.Url -Body $b -Headers @{ $st.Hdr = $st.Token } -TimeoutSec 10 }
+            if (-not (& $noAnswer $r.status)) { break } }
+        if ($isEnd) { $st.EndState = if (& $noAnswer $r.status) { 'kept' } elseif ([int]$r.status -lt 300) { 'taken' } else { 'refused' } }
     }.GetNewClosure()
-    $sentNow = { -not $st.Stopped -and [int]$st.Last -in 200, 201, 202, 204 }.GetNewClosure()
-    @{ Ok = $true; RunId = "$($o.body.runId)"; Emit = $emit; Sent = $sentNow; Reason = 'opened' }
+    $finish = {
+        if ($st.Sender) {
+            $st.Clock.Start(); [void]$st.Sender.Close([int][math]::Max(0, $st.Budget - $st.Clock.ElapsedMilliseconds)); $st.Clock.Stop()
+            $st.EndState = if (-not $st.End) { '' } elseif ($st.Sender.EndTaken) { 'taken' } elseif ($st.Sender.EndRefused -or $st.Sender.Refused) { 'refused' } else { 'kept' }
+        }
+        if (-not $st.End) { [void](& $keep -Gone); return 'none' }   # the update came to its end without one to send (the engine's check gave it): nothing is kept
+        if ($st.EndState -eq 'kept') { [void](& $keep); return 'kept' }
+        [void](& $keep -Gone); $st.EndState
+    }.GetNewClosure()
+    @{ Ok = $true; RunId = $(if ($st.Sender) { $st.Sender.RunId } else { $st.RunId }); Emit = $emit; Finish = $finish; Sent = { (& $finish) -eq 'taken' }.GetNewClosure(); Sender = $st.Sender; Clock = $clock; Reason = $reason }
 }
 
 # 2.1.89 (the heartbeat hourly): an existing install's support link row still on the OLD default 'every 4h' moves to the new
@@ -2302,6 +2550,8 @@ function Invoke-EpsUpdateCheck {
             & $Log 'Warning' "licence refused: $($lc.Refused.Text) - alert to Invardia: $($lra.Reason)"
         }
     }
+    # 2.1.160 UPDATE-STAGES-RETRY: the end of an earlier update that Invardia has not taken yet (or that its process never gave) - one short try each
+    if (-not $CheckOnly -and "$InstallKey") { foreach ($l in @(Send-EpsRunEnds -ConnectionString $ConnectionString -InstallKey "$InstallKey" -RunningVersion $Version -OwnRunId "$RunId" -Http $Http)) { & $Log $(if ("$l" -like 'WARNING*') { 'Warning' } else { 'Info' }) "update run to Invardia: $l" } }
     # RING-AUTHORITY-1 (2.1.83): the ring comes from Invardia's record (/head without a ring); the own ring only on the
     # fallbacks Resolve-EpsUpdateRing names; a refusal installs nothing. The head answer is the one "update now" reads.
     # 2.1.106 IMAGE-PATCH-FOR-RUNNING-CODE-1 pt 4: the applied sequence this install stored (0 = none, as before)
@@ -2320,6 +2570,15 @@ function Invoke-EpsUpdateCheck {
             if ($pt.State -ne 'community') { $t = $pt; $fromPro = $true }
         }
     }
+    # 2.1.160: a download link lives 2 hours at Invardia - an expired one (410 linkExpired) is no failure: Save-EpsReleaseArchive asks for a new link of the SAME
+    # release here (the same version and SHA-256) and downloads again, once
+    $relRing = $ringN; $relVer = $Version; $relHttp = $Http; $relKeys = $TrustedKeys; $relRow = $appliedRow; $relPro = $fromPro; $relOff = [bool]$UpdatesOff; $relLic = $licHttp; $relKey = "$InstallKey"; $relText = $proLicence; $relEd = $proEdition
+    $script:EpsReleaseRelink = {
+        param($ver, $sha)
+        $n = if ($relPro) { Get-EpsProUpdateTarget -RunningVersion $relVer -Ring $relRing -FeatureUpdatesOff:$relOff -Http $relLic -InstallKey $relKey -LicenceText $relText -Edition $relEd -TrustedKeys $relKeys -AppliedSequence (Get-EpsAppliedSequence -Applied $relRow -RunningVersion $relVer -Channel 'pro' -Ring $relRing) }
+             else { Get-EpsUpdateTarget -RunningVersion $relVer -Ring $relRing -Http $relHttp -TrustedKeys $relKeys -AppliedSequence (Get-EpsAppliedSequence -Applied $relRow -RunningVersion $relVer -Channel 'community' -Ring $relRing) }
+        if ("$($n.Version)" -eq "$ver" -and "$($n.Sha256)" -eq "$sha" -and "$($n.DownloadUrl)" -match '^https://') { "$($n.DownloadUrl)" } else { '' }
+    }.GetNewClosure()
     # 2.1.158 SECURITY-LANE-1: the switch is off and this is no release the signed lane lets through = the report-only end, before anything is
     # written (a Converge run installs nothing and goes on; an urgent update is judged by $enterForce, which refuses it the same way)
     if ($UpdatesOff -and -not $Converge -and -not $Force -and -not (Test-EpsLaneInstallable -Target $t)) {
@@ -2925,7 +3184,8 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
             if ($osTf.Final) { & $Log 'Warning' "urgent update: the engine check already gave this order its final ($($osTf.Kind)) - this run's outcome is not sent (one final per raisedAt)"; 'sent' }
             else {
                 try {
-                    $ftr = Open-EpsUpdateRunTrack -InstallKey $InstallKey -Ring $ringN -FromVersion $Version -ToVersion "$($Force.Version)" -Http $Http
+                    foreach ($l in @(Send-EpsRunEnds -ConnectionString $ConnectionString -InstallKey "$InstallKey" -RunningVersion $Version -OwnRunId "$RunId" -Http $Http)) { & $Log 'Info' "update run to Invardia: $l" }   # before a new run is opened
+                    $ftr = Open-EpsUpdateRunTrack -InstallKey $InstallKey -Ring $ringN -FromVersion $Version -ToVersion "$($Force.Version)" -Http $Http -WaitSeconds 12 -TryWaitMs 500, 1500   # (short: 'pending' = a later engine check sends it once more)
                     & $ftr.Emit $osStep $osState "urgent update (raised $($Force.RaisedAt)): $($forceRes.Outcome)"
                     $track = @{ Ok = $ftr.Ok; Reason = "urgent update outcome reported: $($ftr.Reason)" }
                     if ($ftr.Ok -and $ftr.Sent -and (& $ftr.Sent)) { 'sent' } else { 'pending' }
@@ -3233,7 +3493,7 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
             }
             if ($quiet.Go) {
                 & $Log 'Info' "update hold: no work job runs$(if ($quiet.Waited -gt 0) { " (waited $($quiet.Waited) min)" }) - installing"
-                $tr = Open-EpsUpdateRunTrack -InstallKey $InstallKey -Ring $ringN -FromVersion $Version -ToVersion $t.Version -Http $Http
+                $tr = Open-EpsUpdateRunTrack -InstallKey $InstallKey -Ring $ringN -FromVersion $Version -ToVersion $t.Version -Http $Http -ConnectionString $ConnectionString -JobRunId "$RunId"
                 & $Log 'Info' "update run to Invardia: $($tr.Reason)"
                 # RIGHTS-WARN-1 (owner 2026-12-18): a missing / unread right is named in the update run's text - a warning, the install goes on
                 & $tr.Emit 'check' 'ok' "$($t.Version) is approved for ring $ringN$(if ($rightsWarn) { $rwT = ". $($rightsWarn.Reason)"; if ($rwT.Length -gt 900) { $rwT.Substring(0, 897) + '...' } else { $rwT } })"
@@ -3336,6 +3596,10 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
         $g = @{ Go = $false; Running = @($quiet.Running); Reason = $why }
     } elseif ($applied) {
         $track = @{ Ok = $tr.Ok; Reason = $tr.Reason }
+        # 2.1.160 UPDATE-STAGES-RETRY: the work is done and the jobs run again - the rest of the stages goes out, inside what is left of the one minute
+        $fin = try { & $tr.Finish } catch { 'kept' }
+        if ($fin -eq 'kept') { & $Log 'Warning' 'update run to Invardia: the end of this update was not taken yet - it is kept for a later start of this job' }
+        $miss = @(if ($tr.Sender) { $tr.Sender.LogLines() | Where-Object { $_ -notlike '*: taken' } }); if ($miss.Count) { & $Log 'Info' "update run to Invardia: stages not taken: $($miss -join ', ') - the update itself is not touched by that" }
         # SEC-LANE-1: an image-only swap that read back healthy waits for its PROOF (a job succeeding on the new image) before
         # its previous images go - marked here; the tick starts this job when the proof run is there
         # review: a NORMAL update since a waiting swap makes that mark stale - [2.1.76: REPLACED - it now writes its OWN mark]
@@ -3409,7 +3673,8 @@ WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Upda
                     [void](Set-EpsForceOrderOutcome -ConnectionString $ConnectionString -Version "$($osg.Version)" -RaisedAt "$($osg.RaisedAt)" -Outcome 'updated' -Text $otext)
                     $omk =[ordered]@{ version = "$($t.Version)"; raisedAt = "$($osg.RaisedAt)"; atUtc = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture) } | ConvertTo-Json -Compress
                     Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsForce.FullRunSetting; v = $omk } -Query "MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (update job)' WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Update', @v, N'engine (update job)');" | Out-Null
-                    $otr = Open-EpsUpdateRunTrack -InstallKey $InstallKey -Ring $ringN -FromVersion $Version -ToVersion "$($t.Version)" -Http $Http
+                    foreach ($l in @(Send-EpsRunEnds -ConnectionString $ConnectionString -InstallKey "$InstallKey" -RunningVersion "$($t.Version)" -OwnRunId "$RunId" -Http $Http)) { & $Log 'Info' "update run to Invardia: $l" }   # before a new run is opened
+                    $otr = Open-EpsUpdateRunTrack -InstallKey $InstallKey -Ring $ringN -FromVersion $Version -ToVersion "$($t.Version)" -Http $Http -WaitSeconds 12 -TryWaitMs 500, 1500
                     & $otr.Emit 'done' 'ok' "urgent update (raised $($osg.RaisedAt)): $otext + full run marked"
                     # (round 7 AA L3: the row's final after the send - 'pending' when it did not go out, so a later check sends it once more)
                     [void](Set-EpsForceRowFinal -ConnectionString $ConnectionString -Version "$($osg.Version)" -RaisedAt "$($osg.RaisedAt)" -Kind 'updated' -Words $otext -RunId $RunId -Sent $(if ($otr.Ok -and $otr.Sent -and (& $otr.Sent)) { 'sent' } else { 'pending' }))

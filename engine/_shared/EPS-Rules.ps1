@@ -98,7 +98,7 @@ function Get-EpsRuleShadowHints {
 }
 
 # ---- PRIORITY-1 (2.1.94, owner 2026-12-06: "remember to make support for the priority to match the order it is processed
-# in the gui + grid mode"; SUP-2026-00940: "v1 took the csv file from top to bottom, first hit wins") --------------------
+# in the gui + grid mode"; "v1 took the csv file from top to bottom, first hit wins") --------------------
 # A rule's PRIORITY = its place in the processing order among the rules of its tag type (1 = tried first). The engine
 # (Invoke-EpsTagPlan) sorts the cards by Order and, on an equal Order, keeps the order they came in (Read-EpsTagRules and
 # Read-EpsRuleCardsForEdit both read [Order], RuleId); a First tag type takes the first match, Last the last, Multiple all.

@@ -1830,21 +1830,46 @@ function Get-EpsTgtIntuneView {
     $sugRd = $null
     if ($sugDefs.Count) { try { $sugRd = Get-EpsDeployReady -ConnectionString $ConnectionString -Module 'Intune' -Needs @($sugDefs | ForEach-Object { @{ DefinitionId = $_; Role = 'include' } }) } catch { $sugRd = $null } }
     $sugG = @{}; if ($sugRd) { foreach ($g in @($sugRd.Groups)) { if ($g) { $sugG["$($g.DefinitionId)"] = $g } } }
+    # 2.1.162 INTUNE-MOVE-1 (DESIGN 24.11, owner 2026-12-20 on this list: EPS_Intune_Windows_Client_All_Assigned suggested for an object on
+    # Intune_Autopilot_ENT_Windows_Client_EntraJoined_Tier2_Danish_Dynamic, "Gap 0" and "Targeting check OK"): an object that uses an Entra dynamic group is
+    # suggested ONLY that group's exact twin (the EPS-assigned group of the same definition: the same people), with the member difference against it from the
+    # stored lists, by count - never a wider or narrower group. No twin = no suggestion, said. The kind / platform default stays for an object on no dynamic group.
+    $twinOf = @{}; $twinDiff = @{}
+    try {
+        foreach ($mr in @(Get-EpsTgtMoveRows -ConnectionString $ConnectionString)) { $tw = "$($mr.twinObjectId)"; if ($tw -and -not @($mr.assigned | Where-Object { "$($_.id)" -ieq $tw }).Count) { $tw = '' }; $twinOf["$($mr.objectId)".ToLowerInvariant()] = @{ To = $tw; ToName = "$($mr.twinName)" } }
+        if (Get-Command Get-EpsCaMovePairDiff -ErrorAction SilentlyContinue) {
+            $tp = @(foreach ($l in $ln) { $k0 = "$($l.ObjectId)".ToLowerInvariant(); $t0 = $twinOf[$k0]; if ($t0 -and $t0.To) { @{ Slot = "$($l.Role)".ToLowerInvariant(); From = $k0; To = $t0.To } } })
+            $twinDiff = Get-EpsCaMovePairDiff -ConnectionString $ConnectionString -Pairs $tp
+        }
+    } catch { $twinOf = @{}; $twinDiff = @{} }
     $rows = @(foreach ($o in $objs) {
         $a = @($by["$($o.ObjectId)".ToLowerInvariant()] | Where-Object { $_ })
         $inc = @($a | Where-Object Role -eq 'Include')
         $items = @(foreach ($x in $a) { ConvertTo-EpsTgtLinkItem -Link $x -Context $lc -Package 'Intune' })
         $warn = @($items | Where-Object { $_.unmanaged } | ForEach-Object { "$(if ($_.name) { $_.name } else { $_.objectId }) is not a managed targeting group" }) + @($items | Where-Object { $_.allowed -eq $false } | ForEach-Object { "$($_.name): a $($_.groupType) group is not allowed in this package" })
+        $sd = "$($sugOf["$($o.ObjectId)"])"; $sg = $sugG[$sd]
+        $sName = if ($sg -and "$($sg.Name)") { "$($sg.Name)" } else { $sd }; $sId = if ($sg -and "$($sg.ObjectId)") { "$($sg.ObjectId)" } else { '' }
+        $sState = Get-EpsTgtSuggestedState -DefinitionId $sd -Ready $sugRd -Group $sg -Assignments $items
+        # 2.1.162 INTUNE-MOVE-1 (DESIGN 24.11): on an Entra dynamic group = the exact twin only, with its difference (twinGap: people only in one of the two, summed;
+        # $null = not known), never the kind / platform default
+        $dl = @($a | Where-Object { $twinOf.ContainsKey("$($_.ObjectId)".ToLowerInvariant()) })
+        $tws = @(foreach ($l in $dl) { $k0 = "$($l.ObjectId)".ToLowerInvariant(); $t0 = $twinOf[$k0]; $d0 = if ($t0.To) { $twinDiff["$("$($l.Role)".ToLowerInvariant())|$k0|$("$($t0.To)".ToLowerInvariant())"] }
+            [ordered]@{ slot = "$($l.Role)".ToLowerInvariant(); fromId = $k0; fromName = "$($l.DisplayName)"; toId = "$($t0.To)"; toName = "$(if ($t0.To) { $t0.ToName })"; known = [bool]($d0 -and $d0.Known); onlyOld = $(if ($d0 -and $d0.Known) { [int]$d0.OnlyOld }); onlyNew = $(if ($d0 -and $d0.Known) { [int]$d0.OnlyNew }) } })
+        $sKind = 'default'; $twinGap = $null
+        if ($tws.Count) {
+            $sKind = 'twin'; $sd = ''; $mk = @($tws | Where-Object { $_.toId }); $none = @($tws | Where-Object { -not $_.toId } | ForEach-Object { $_.fromName })
+            $sName = (@($mk | ForEach-Object { $_.toName } | Select-Object -Unique) -join ', '); $sId = $(if ($mk.Count) { $mk[0].toId } else { '' })
+            if ($mk.Count -and -not @($mk | Where-Object { -not $_.known }).Count) { $twinGap = [int](@($mk | ForEach-Object { [int]$_.onlyOld + [int]$_.onlyNew }) | Measure-Object -Sum).Sum }
+            $sState = "$(if (-not $mk.Count) { '' } elseif ($null -eq $twinGap) { 'members not known' } elseif ($twinGap -eq 0) { 'the same people' } elseif ($twinGap -eq 1) { '1 person differs' } else { "$twinGap people differ" })$(if ($none.Count) { "$(if ($mk.Count) { '; ' })no EPS-assigned twin yet for $($none -join ', ')" })"
+        }
         [pscustomobject]@{ objectId = "$($o.ObjectId)"; name = "$($o.Name)"; objectType = "$($o.ObjectType)"; platform = "$($o.Platform)"; readable = [bool]$o.Readable; reason = "$($o.Reason)"
             assignments = $items
             lifecycle = $(if (@($inc | Where-Object { "$($_.Lifecycle)" -like 'Pilot*' }).Count) { 'Pilot' } elseif ($inc.Count) { 'Prod' } else { '' })
             targetingCheck = $(if (-not $a.Count) { '' } elseif ($warn.Count) { 'warning' } else { 'ok' }); targetingWarnings = @($warn)
             parity = $(if ($lc.Full) { Get-EpsTgtWorstColour @($items | Where-Object { $_.role -eq 'Include' } | ForEach-Object { $_.parity }) } else { $null })
             lastModified = $o.LastModifiedUtc
-            suggestedDefinitionId = "$($sugOf["$($o.ObjectId)"])"
-            suggestedGroup = $(if ($sugG[$sugOf["$($o.ObjectId)"]] -and "$($sugG[$sugOf["$($o.ObjectId)"]].Name)") { "$($sugG[$sugOf["$($o.ObjectId)"]].Name)" } else { "$($sugOf["$($o.ObjectId)"])" })
-            suggestedGroupId = $(if ($sugG[$sugOf["$($o.ObjectId)"]] -and "$($sugG[$sugOf["$($o.ObjectId)"]].ObjectId)") { "$($sugG[$sugOf["$($o.ObjectId)"]].ObjectId)" } else { '' })
-            suggestedState = $(Get-EpsTgtSuggestedState -DefinitionId "$($sugOf["$($o.ObjectId)"])" -Ready $sugRd -Group $sugG[$sugOf["$($o.ObjectId)"]] -Assignments $items) }
+            suggestedDefinitionId = $sd; suggestedGroup = $sName; suggestedGroupId = $sId; suggestedState = $sState
+            suggestedKind = $sKind; twins = @($tws); twinGap = $twinGap }
     })
     [pscustomobject]@{ readable = -not $refused.Count -and [bool]$parts.Count; reason = $(if (-not $parts.Count) { 'not read yet - the targeting sync has not run' } elseif ($refused.Count) { (@($refused | ForEach-Object { "$($_.Part): $($_.Reason)" }) -join '; ') } else { '' }); microsoftDefaults = ($nAll - $objs.Count); rows = $rows }
 }

@@ -31,7 +31,7 @@ function Get-EpsMailLink {
     # MAIL-2 item 1: a STABLE deep link to one page of the web app (its #page route), never a session URL. '' when the
     # install has no web address (the install sets EPS_WEB_URL on every job) or the page id is not a plain id.
     param([string]$WebUrl = $env:EPS_WEB_URL, [string]$Page = '')
-    # MAIL-LINK-1 (2.1.108, owner ticket SUP-2026-00962 "Add link to open result in the mail"): only the support link and
+    # MAIL-LINK-1 (2.1.108, owner ticket "Add link to open result in the mail"): only the support link and
     # update jobs carry EPS_WEB_URL; every other job (CA analyzer, identity report, tagging, the tick) uses the address
     # those jobs stored (Get-EpsMailWebUrl, read by Get-EpsMailConfig). Unknown = no link, never a guess.
     if (-not "$WebUrl") { $WebUrl = "$script:EpsMailWebUrl" }
@@ -796,6 +796,21 @@ SELECT @n AS Cleared;
     } catch { @{ Promoted = $false; Reason = "the From is as before ($ProvenFrom): the switch to $Sender could not be saved ($($_.Exception.Message)) - send the test mail again" } }
 }
 
+function Get-EpsSupportActionEnd {
+    <# PURE. 2.1.160: how a change by Invardia Support ended -> done | partly | notShown | refused | failed | open. -Result =
+       "<Status> - <the route's answer>". A partly done change and one Microsoft does not show yet have the status Done: their answer says it
+       at its begin. -EndJson (eps.JobRequest.EndJson, once the engine writes it) is the same as data and wins. #>
+    param([string]$Result, [string]$EndJson = '')
+    $m = [regex]::Match("$Result", '^\s*(Done|Refused|Failed|Running|Pending)\b\s*(?:-\s*)?(.*)$', 'Singleline')
+    $st = $m.Groups[1].Value; $txt = $m.Groups[2].Value.Trim()
+    if ($st -eq 'Refused') { return 'refused' }; if ($st -eq 'Failed') { return 'failed' }; if ($st -ne 'Done') { return 'open' }
+    $j = if ("$EndJson".Trim()) { try { "$EndJson" | ConvertFrom-Json } catch { $null } }
+    if ($j) { if ($j.partial -or "$($j.state)" -eq 'partial') { return 'partly' }; if ($j.notShown -or "$($j.state)" -in 'unsure', 'notShown') { return 'notShown' }; if ("$($j.state)" -eq 'different') { return 'failed' }; return 'done' }
+    if ($txt -match '^(Only )?partly done\b') { return 'partly' }
+    if ($txt -match '^(Microsoft (has )?accepted|Accepted by Microsoft)') { return 'notShown' }
+    'done'
+}
+
 function Send-EpsSupportActionMail {
     <#
       §12.30 / §12.32 (owner 2026-11-16): every change the Invardia Support app makes here (a catalogued fix, on a ticket) is
@@ -807,7 +822,8 @@ function Send-EpsSupportActionMail {
     # -OldValue / -NewValue (2.1.110 SUPPORT-SETTABLE-1): a SETTING the Support app changed (What = PUT /api/settings/<key>) is
     # mailed as "changed the setting <key> from <old> to <new>", never as "applied a fix"
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$RequestedBy, [string]$What, [string]$Reason, [string]$Result, [string]$Version = '2.0.0', [datetime]$At = [datetime]::UtcNow,
-          [AllowNull()][AllowEmptyString()][string]$OldValue, [AllowNull()][AllowEmptyString()][string]$NewValue)
+          [AllowNull()][AllowEmptyString()][string]$OldValue, [AllowNull()][AllowEmptyString()][string]$NewValue,
+          [AllowNull()][AllowEmptyString()][string]$EndJson)   # -EndJson (2.1.160): how the change ended, as data (eps.JobRequest.EndJson); without it the begin of the answer says it
     try {
         $sup = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT Value FROM eps.Setting WHERE Name = N'Security.SupportApp'")".Trim().ToLowerInvariant()
         if (-not $sup -or "$RequestedBy".ToLowerInvariant() -ne "app:$sup") { return @{ Sent = $false; Reason = 'not the Support app' } }
@@ -832,13 +848,32 @@ function Send-EpsSupportActionMail {
         }
         $ticket = if ("$Reason" -match '\bSUP-\d{4}-\d{5}\b') { $Matches[0] } else { 'no ticket id' }
         $setKey = if ("$What" -match '^PUT /api/settings/([A-Za-z.]{3,200})$') { $Matches[1] } else { '' }
-        $summary = if ($setKey) { "Invardia Support changed the setting $setKey from $(if ("$OldValue".Trim()) { "$OldValue".Trim() } else { 'its default' }) to $(if ("$NewValue".Trim()) { "$NewValue".Trim() } else { 'unknown' }) in Entra Policy Suite on ticket $ticket, during a support session you allowed. It can only change a short, fixed list of settings, through the same checks and audit trail as a person." }
-                   else { "Invardia Support applied a fix in Entra Policy Suite on ticket $ticket. It can only apply a fix Entra Policy Suite offers for a reported failure, through the same checks and audit trail as a person." }
+        # 2.1.160: the first sentence says how it ENDED (Get-EpsSupportActionEnd), never "applied" for a change that was refused or failed
+        $end = Get-EpsSupportActionEnd -Result $Result -EndJson $EndJson
+        $fromTo = "from $(if ("$OldValue".Trim()) { "$OldValue".Trim() } else { 'its default' }) to $(if ("$NewValue".Trim()) { "$NewValue".Trim() } else { 'unknown' })"
+        $doing = if ($setKey) { "the setting $setKey $fromTo" } else { 'a fix' }
+        $did = switch ($end) {
+            'done'     { if ($setKey) { "Invardia Support changed $doing in Entra Policy Suite on ticket $ticket." } else { "Invardia Support applied a fix in Entra Policy Suite on ticket $ticket." } }
+            'partly'   { "Invardia Support made only a part of a change in Entra Policy Suite on ticket $($ticket): $doing. The result below says what is not done." }
+            'notShown' { "Invardia Support made a change in Entra Policy Suite on ticket $($ticket): $doing. Microsoft accepted it but does not show it yet." }
+            'refused'  { "Invardia Support asked to change something in Entra Policy Suite on ticket $($ticket): $doing. Entra Policy Suite refused it. Nothing was changed." }
+            'failed'   { "Invardia Support tried to change something in Entra Policy Suite on ticket $($ticket): $doing. It failed. The result below says what happened." }
+            default    { "Invardia Support asked for a change in Entra Policy Suite on ticket $($ticket): $doing. The result below says how far it is." }
+        }
+        $summary = "$did $(if ($setKey) { 'This was during a support session you allowed. Invardia Support can only change a short, fixed list of settings, through the same checks and audit trail as a person.' } else { 'Invardia Support can only apply a fix Entra Policy Suite offers for a reported failure, through the same checks and audit trail as a person.' })"
+        # a notice sent again later: the setting may have another value by now
+        if ($setKey -and $end -eq 'done' -and ([datetime]::UtcNow - $(if ($At.Kind -eq 'Local') { $At.ToUniversalTime() } else { $At })).TotalMinutes -gt 10) {
+            $cur = try { $cv = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $setKey } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n'; if ($null -eq $cv -or $cv -is [DBNull]) { 'its default' } else { "$cv".Trim() } } catch { $null }
+            if ($null -ne $cur -and $cur -cne "$NewValue".Trim()) { $summary = "$summary The setting has been changed again since: it is now $cur." }
+        }
         $html = New-EpsMailBody -Summary $summary `
             -Rows @([pscustomobject]@{ Ticket = $ticket; Fix = $(if ($setKey) { "setting $setKey`: $(if ("$OldValue".Trim()) { "$OldValue".Trim() } else { 'default' }) -> $("$NewValue".Trim())" } else { "$What" }); Result = "$Result"; When = $(if ($At.Kind -eq 'Local') { $At.ToUniversalTime() } else { $At }).ToString('yyyy-MM-dd HH:mm') + ' UTC' }) -Columns 'Ticket', 'Fix', 'Result', 'When' `
-            -WhatToDo 'Nothing, if you asked for it. If you did not, remove the Support app''s assignment (Set-EpsApiAuth.ps1 -SupportApp -Remove) and contact Invardia. The audit trail shows every call.' -ButtonText 'Open the audit trail' -ButtonPage 'audit' `
+            -WhatToDo "$(if ($end -eq 'refused') { 'Nothing: nothing was changed.' } elseif ($end -in 'partly', 'failed') { 'Nothing, if you asked for it: Invardia Support sees the same result.' } else { 'Nothing, if you asked for it.' }) If you did not ask for it, remove the Support app''s assignment (Set-EpsApiAuth.ps1 -SupportApp -Remove) and contact Invardia. The audit trail shows every call." -ButtonText 'Open the audit trail' -ButtonPage 'audit' `
             -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
-        Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What $(if ($setKey) { "Invardia Support changed the setting $setKey ($ticket)" } else { "Invardia Support applied a fix ($ticket)" })) -Html $html
+        Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What $(switch ($end) {
+            'done' { if ($setKey) { "Invardia Support changed the setting $setKey ($ticket)" } else { "Invardia Support applied a fix ($ticket)" } }
+            'partly' { "A change by Invardia Support is only partly done ($ticket)" } 'notShown' { "Invardia Support made a change, not shown by Microsoft yet ($ticket)" }
+            'refused' { "A change by Invardia Support was refused ($ticket)" } 'failed' { "A change by Invardia Support failed ($ticket)" } default { "Invardia Support asked for a change ($ticket)" } })) -Html $html
     } catch { @{ Sent = $false; Reason = "not mailed: $($_.Exception.Message)" } }
 }
 
@@ -922,37 +957,85 @@ ORDER BY UpdatedAtUtc
     $out
 }
 
+function Get-EpsTamperLiveValue {
+    <# 2.1.160: the value of a watched tag in Microsoft Entra NOW, right before the mail about it -> @{ Read; Value }. Never throws (not read =
+       the mail says what the last read said). #>
+    param([Parameter(Mandatory)]$Row)
+    try {
+        $dev = "$($Row.ObjectType)" -eq 'Device'; $ext = if ($dev) { 'extensionAttributes' } else { 'onPremisesExtensionAttributes' }
+        $o = Invoke-EpsGraph -Path "$(if ($dev) { 'devices' } else { 'users' })/$([uri]::EscapeDataString("$($Row.ObjectId)"))?`$select=id,$ext"
+        if (-not $o -or -not "$($o.id)") { return @{ Read = $false; Value = '' } }
+        @{ Read = $true; Value = "$($o.$ext.("$($Row.Attribute)"))" }
+    } catch { @{ Read = $false; Value = '' } }
+}
+
+function Get-EpsTamperMailState {
+    <# PURE. 2.1.160: what is true of ONE changed tag at the time of the mail -> @{ State = need | back | waiting | done | accepted; Text }.
+       -Live = Get-EpsTamperLiveValue's answer. #>
+    param([Parameter(Mandatory)]$Row, $Live = @{ Read = $false; Value = '' })
+    $mk = Get-EpsRestoreMarker -Detail "$($Row.Detail)"
+    $at = { param($v) if ($v -and $v -isnot [DBNull]) { "$(([datetime]$v).ToString('yyyy-MM-dd HH:mm')) UTC" } else { 'an unknown time' } }
+    $same = { param($a, $b) [string]::Equals("$a", "$b", [StringComparison]::OrdinalIgnoreCase) }
+    switch ("$($Row.Status)") {
+        'Accepted' { return @{ State = 'accepted'; Text = "Accepted by $($Row.ResolvedBy) at $(& $at $Row.ResolvedAtUtc). The new value stays." } }
+        'Restored' {
+            if ($Live.Read -and (& $same $Live.Value $Row.NewValue)) { return @{ State = 'done'; Text = "Put back at $(& $at $Row.ResolvedAtUtc) by $($Row.ResolvedBy). Microsoft accepted it but still shows the changed value; that can take some minutes." } }
+            return @{ State = 'done'; Text = "Put back at $(& $at $Row.ResolvedAtUtc) by $($Row.ResolvedBy)." }
+        }
+    }
+    if ($mk.Kind -in 'queued', 'syncWait') { return @{ State = 'waiting'; Text = $(if ($mk.Kind -eq 'syncWait') { 'Being put back: written in Active Directory, waiting for the directory sync.' } else { 'Being put back: the hybrid worker writes the value to Active Directory.' }) } }
+    if ($Live.Read -and -not (& $same $Live.Value $Row.NewValue) -and (& $same $Live.Value $Row.OldValue)) { return @{ State = 'back'; Text = 'The value from before is back, not through Entra Policy Suite. The entry is still open on the Tamper page.' } }
+    if ($mk.Kind -eq 'notApplied') { return @{ State = 'need'; Text = "Could not be put back: $(($mk.Text -replace '^restore not applied:\s*', '').TrimEnd('.'))." } }
+    @{ State = 'need'; Text = $(if ($Live.Read -and -not (& $same $Live.Value $Row.NewValue)) { "Open. The value is now '$($Live.Value)'." } else { 'Open. Not put back.' }) }
+}
+
 function Send-EpsTamperAlert {
     <#
     .SYNOPSIS
-        The tamper monitor's alert (DESIGN §5.7a): ONE mail for the OPEN events of a run that were not alerted yet, the
-        HIGH ones first, each with what it means; the events are then marked AlertedAtUtc (an event is alerted once, a
+        The tamper monitor's alert (DESIGN §5.7a): ONE mail about the changed tags that were not told yet, the ones that need a person
+        first (the HIGH ones first), each with what it means; the events are then marked AlertedAtUtc (an event is alerted once, a
         failed send is tried again by the next run). Allowed writers' changes are never alerted. A security alert: mailed at
         every alert level (ALERT-MAIL-1 pt 3). Not mailed (every recipient switched it off) = Skipped, never marked alerted.
-        Returns @{ Events; Sent; Skipped; Reason }. (A break-glass account deleted, disabled or made again in Entra is no changed tag: it has its
+        2.1.160: sent AFTER the automatic restore (Invoke-EpsTamperAutoRestore) and it says what is true then, read again right before the
+        send: put back at ..., being put back, could not be put back, accepted. "Action needed" only when one of them needs a person. A change
+        that was told and is settled later (the restore was read back or could not be written, somebody restored or accepted it) is told once
+        more: its AlertedAtUtc is cleared when it is settled.
+        Returns @{ Events; Need; Sent; Skipped; Reason }. (A break-glass account deleted, disabled or made again in Entra is no changed tag: it has its
         own mail, Send-EpsBreakGlassGoneAlert.)
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version = '2.0.0')
-    $open = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT * FROM eps.TamperEvent WHERE Status = 'Open' AND AlertedAtUtc IS NULL AND Attribute NOT IN (N'breakGlassGone', N'breakGlassAccount') ORDER BY CASE Severity WHEN 'High' THEN 0 ELSE 1 END, FoundAtUtc")
-    if (-not $open.Count) { return @{ Events = 0; Sent = $false; Reason = 'nothing new to alert' } }
+    $due = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT * FROM eps.TamperEvent WHERE AlertedAtUtc IS NULL AND Attribute NOT IN (N'breakGlassGone', N'breakGlassAccount') AND (Status = 'Open' OR (Status IN ('Restored', 'Accepted') AND ResolvedAtUtc > DATEADD(hour, -24, SYSUTCDATETIME()))) ORDER BY CASE Severity WHEN 'High' THEN 0 ELSE 1 END, FoundAtUtc")
+    if (-not $due.Count) { return @{ Events = 0; Need = 0; Sent = $false; Reason = 'nothing new to alert' } }
+    $n = 0
+    $items = @(foreach ($e in $due) {
+        $live = if ("$($e.Status)" -ne 'Accepted' -and $n -lt 50) { $n++; Get-EpsTamperLiveValue -Row $e } else { @{ Read = $false; Value = '' } }
+        $s = Get-EpsTamperMailState -Row $e -Live $live
+        [pscustomobject]@{ E = $e; State = $s.State; Text = $s.Text }
+    })
+    $need = @($items | Where-Object State -eq 'need'); $wait = @($items | Where-Object State -eq 'waiting'); $done = @($items | Where-Object State -in 'done', 'back'); $acc = @($items | Where-Object State -eq 'accepted')
     $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
-    $high = @($open | Where-Object Severity -eq 'High').Count
-    $what = "$($open.Count) change(s) to watched tags not made by the engine$(if ($high) { ", $high HIGH" })"
-    $subject = New-EpsMailSubject -Environment $cfg.Environment -What $what -Severity 'Action needed'
-    $rows = @(foreach ($e in $open) { [pscustomobject]@{ Severity = $e.Severity; Object = $e.ObjectName; Tag = "$($e.TagType) ($($e.Attribute))"; Change = "'$($e.OldValue)' -> '$($e.NewValue)'"; Who = $(if ($e.Initiator) { $e.Initiator } else { 'unknown' }); Found = ([datetime]$e.FoundAtUtc).ToString('yyyy-MM-dd HH:mm') + ' UTC' } })
-    $html = New-EpsMailBody -Summary "The Entra Policy Suite tamper monitor found $what. The tags drive the dynamic groups and the Conditional Access policies that read them, so a changed tag can move a user out of a policy (a break-glass value or a cleared Authentication tag takes the user out of MFA)." `
-        -Rows $rows -Columns 'Severity', 'Object', 'Tag', 'Change', 'Who', 'Found' `
-        -WhatToDo 'Check each change on the Tamper page. Restore puts the engine''s value back; a known writer (e.g. an HR provisioning app) can be added to the allow list in Settings > Tamper monitor.' -ButtonText 'Open the Tamper page' -ButtonPage 'tamper' `
+    $highNeed = @($need | Where-Object { $_.E.Severity -eq 'High' }).Count; $high = @($due | Where-Object Severity -eq 'High').Count
+    $parts = @($(if ($need.Count) { "$($need.Count) change(s) to watched tags not made by the engine$(if ($highNeed) { ", $highNeed HIGH" })" }), $(if ($done.Count) { "$($done.Count) changed tag(s) put back" }),
+               $(if ($wait.Count) { "$($wait.Count) changed tag(s) being put back" }), $(if ($acc.Count) { "$($acc.Count) changed tag(s) accepted" })) | Where-Object { $_ }
+    $what = $parts -join ', '
+    $subject = New-EpsMailSubject -Environment $cfg.Environment -What $what -Severity $(if ($need.Count) { 'Action needed' } else { '' })
+    $rows = @(foreach ($i in @($need + $wait + $done + $acc)) { $e = $i.E; [pscustomobject]@{ Severity = $e.Severity; Object = $e.ObjectName; Tag = "$($e.TagType) ($($e.Attribute))"; Change = "'$($e.OldValue)' -> '$($e.NewValue)'"; Who = $(if ($e.Initiator) { $e.Initiator } else { 'unknown' }); Found = ([datetime]$e.FoundAtUtc).ToString('yyyy-MM-dd HH:mm') + ' UTC'; Now = $i.Text } })
+    $said = @($(if ($need.Count) { "$($need.Count) need(s) you" }), $(if ($done.Count) { "$($done.Count) put back" }), $(if ($wait.Count) { "$($wait.Count) being put back" }), $(if ($acc.Count) { "$($acc.Count) accepted" })) | Where-Object { $_ }
+    $html = New-EpsMailBody -Summary "The Entra Policy Suite tamper monitor found $($items.Count) tag(s) that somebody or something else than Entra Policy Suite changed: $($said -join ', '). The tags drive the dynamic groups and the Conditional Access policies that read them, so a changed tag can move a user out of a policy (a break-glass value or a cleared Authentication tag takes the user out of MFA)." `
+        -Rows $rows -Columns 'Severity', 'Object', 'Tag', 'Change', 'Who', 'Found', 'Now' `
+        -WhatToDo $(if ($need.Count) { "Open the Tamper page and look at the $($need.Count) that need(s) you: Restore puts the engine's value back, Accept keeps the new one. A known writer (e.g. an HR provisioning app) can be added to the allow list in Settings > Tamper monitor." }
+                    elseif ($wait.Count) { 'Nothing now. You get one more mail when the values are back, or when one could not be put back.' }
+                    else { 'Nothing. If you do not know who made the change, the Tamper page has the details.' }) -ButtonText 'Open the Tamper page' -ButtonPage 'tamper' `
         -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version; PortalEnvironmentId = "$($cfg.InvardiaEnvironmentId)" }
     # 2.1.142 MAIL-2 pts 1 + 2: each recipient's Notifications settings (Tamper Detection on / off, his severity floor); a HIGH value
-    # is the pinned security alert eps.tamper.high - it reaches everyone it is addressed to
-    $r = Send-EpsMail -Config $cfg -Subject $subject -Html $html -Importance $(if ($high) { 'high' } else { 'normal' }) -PrefType 'tamper' -Severity $(if ($high) { 'critical' } else { 'warning' }) -AlertId $(if ($high) { 'eps.tamper.high' } else { '' }) -SecurityAlert
+    # is the pinned security alert eps.tamper.high - it reaches everyone it is addressed to (also when it was put back: somebody changed it)
+    $r = Send-EpsMail -Config $cfg -Subject $subject -Html $html -Importance $(if ($highNeed) { 'high' } else { 'normal' }) -PrefType 'tamper' -Severity $(if ($high) { 'critical' } else { 'warning' }) -AlertId $(if ($high) { 'eps.tamper.high' } else { '' }) -SecurityAlert
     $mailed = [bool]$r.Sent -and -not $r.Skipped   # 2.1.145: AlertedAtUtc = mailed (the heartbeat's lastMail reads it)
     if ($mailed) {
-        $ids = (@($open | ForEach-Object { [long]$_.EventId }) -join ',')
+        $ids = (@($due | ForEach-Object { [long]$_.EventId }) -join ',')
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query "UPDATE eps.TamperEvent SET AlertedAtUtc = SYSUTCDATETIME() WHERE EventId IN ($ids)" | Out-Null
     }
-    @{ Events = $open.Count; High = $high; Sent = $mailed; Skipped = [bool]$r.Skipped; Reason = $r.Reason; Subject = $subject }
+    @{ Events = $due.Count; Need = $need.Count; High = $high; Sent = $mailed; Skipped = [bool]$r.Skipped; Reason = $r.Reason; Subject = $subject }
 }
 
 # ==== REPORT-MAIL-1 (2.1.99, owner 2026-12-07) =========================================================================
@@ -977,7 +1060,7 @@ $script:EpsAlertKinds = [ordered]@{
     # 2.1.117 (review C M1): the customer's own root certificate alerts (eps.trust.*) stay under 'runs' but are NOT notice-only -
     # cert-expiry names the certificate's SUBJECT, not-mounted names the parts: they go to ROLE-HOLDERS only, never to a plain
     # address or a group, also in a notification-only subscription ($script:EpsAlertDataPrefixes, Test-EpsAlertNoticeOnly).
-    runs      = @{ Label = 'Runs needing attention'; Prefix = @('eps.job.', 'eps.update.', 'eps.uplink.', 'eps.trust.'); Area = ''; Notice = $true }
+    runs      = @{ Label = 'Runs needing attention'; Prefix = @('eps.job.', 'eps.update.', 'eps.uplink.', 'eps.trust.', 'eps.licence.'); Area = ''; Notice = $true }
     tamper    = @{ Label = 'Tamper Detection of Attribute Changes'; Prefix = @('eps.tamper.'); Area = ''; Notice = $false }
     worker    = @{ Label = 'Hybrid worker not reporting'; Prefix = @('eps.worker.'); Area = ''; Notice = $true }
     ca        = @{ Label = 'Conditional Access findings'; Prefix = @('eps.ca.'); Area = 'CA'; Notice = $false }
@@ -985,7 +1068,7 @@ $script:EpsAlertKinds = [ordered]@{
     outofstep = @{ Label = 'Target groups out of sync'; Prefix = @('eps.targeting.out-of-step'); Area = 'any'; Notice = $false }
 }
 # 2.1.117 (review C M1): alerts inside a Notice kind that DO carry customer data - mailed to role-holders only
-$script:EpsAlertDataPrefixes = @('eps.trust.')
+$script:EpsAlertDataPrefixes = @('eps.trust.', 'eps.licence.refused')   # 2.1.160: why a licence was refused can name a tenant; that it ends names a date only
 function Test-EpsAlertNoticeOnly {
     <# PURE. May ONE alert go to a plain address (a mail-enabled group, an address outside the tenant)? Its kind is a Notice
        kind with no area, and it is not one of the data alerts inside it ($script:EpsAlertDataPrefixes: eps.trust.*). #>
@@ -1096,13 +1179,13 @@ function Test-EpsReportMailDue {
 # 2.1.138 ALERTS-READ-1: the sources the open alerts are read from, and the alert ids each one gives. A source that could not be READ is
 # not "nothing open": its alerts are neither resolved nor reminded, and the heartbeat's Alerts block is not complete
 $script:EpsAlertParts = [ordered]@{
-    'job runs'               = @('eps.job.repeat-failure', 'eps.job.throttle-stuck', 'eps.job.failed-daily')
+    'job runs'               = @('eps.job.repeat-failure', 'eps.job.throttle-stuck', 'eps.job.failed-daily', 'eps.job.stopped-outside')
     'stuck threshold'        = @('eps.job.throttle-stuck')
     'job schedules'          = @('eps.job.failed-daily')
     'running jobs'           = @('eps.job.silent-run')
     'update stops'           = @('eps.update.stopped')
     'update waits'           = @('eps.update.blocked')
-    'licence'                = @('eps.licence.refused')
+    'licence'                = @('eps.licence.refused', 'eps.licence.ends')
     'signed requests'        = @('eps.security.mode-changed-outside')   # 2.1.139 SIGNED-MODE-VISIBLE-1 (raised only once Invardia lists the id)
     'root certificates'      = @('eps.trust.*')
     'support link'           = @('eps.uplink.refused')
@@ -1120,8 +1203,82 @@ function Test-EpsAlertPartFailed {
     $false
 }
 
+function Get-EpsAlertObjectOf {
+    <# PURE. 2.1.160: WHAT an alert is about, for the alerts that can change their name while the fault is the same one: the job of an
+       eps.job.* alert (<alert id>|<job>, or -Object), 'Update' for an eps.update.* one; '' for every other (its id is the problem). #>
+    param([string]$Key, [string]$Object = '', [string]$Text = '')
+    $p = "$Key" -split '\|', 2
+    if ($p[0] -like 'eps.update.*') { return 'Update' }
+    if ($p[0] -notlike 'eps.job.*') { return '' }
+    if ($p.Count -gt 1 -and $p[1]) { return $p[1] }
+    if ($Object) { return $Object }
+    if ("$Text" -cmatch '^The ([A-Za-z]+) (job|run) ') { return $Matches[1] }   # mailed before 2.1.160: only its text names the job
+    ''
+}
+
+function Get-EpsAlertEnd {
+    <# 2.1.160: an alert that was mailed is not open any more - WAS IT SEEN SOLVED? -> @{ Solved; Text (what was seen, '' = nothing to add) }.
+       A job or an update alert ends also when the job stands still or its runs are too old to be read: solved only when the job's newest
+       finished run ended well. Records Invardia refused only grow old: never seen solved. Every other alert is read from what is there now
+       (a tag, a policy, a worker): gone = solved. A read that fails = not seen solved. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Key, [string]$Text = '')
+    if ($Key -like 'eps.uplink.refused*') { return @{ Solved = $false; Text = 'Nothing more was refused in the last 24 hours.' } }
+    if ($Key -like 'eps.licence.ends*') {
+        try {
+            $l = Get-EpsLicenceNow -ConnectionString $ConnectionString
+            if ($l -and "$($l.Status)" -eq 'Valid') { return @{ Solved = $true; Text = "The licence is valid until $(([datetime]$l.ValidTo).ToString('yyyy-MM-dd'))." } }
+            return @{ Solved = $false; Text = $(if ($l -and $l.ValidTo) { "The licence ended on $(([datetime]$l.ValidTo).ToString('yyyy-MM-dd')) and no new one came, so only the Community features go on." } else { 'There is no valid licence here now, so only the Community features go on.' }) }
+        } catch { return @{ Solved = $false; Text = '' } }
+    }
+    if ($Key -notlike 'eps.job.*' -and $Key -notlike 'eps.update.*') { return @{ Solved = $true; Text = '' } }
+    $job = Get-EpsAlertObjectOf -Key $Key -Text $Text
+    if (-not $job) { return @{ Solved = $false; Text = '' } }
+    try {
+        $r = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $job } -Query "SELECT TOP (1) Job, Status, HeldReason, EndedAtUtc, CASE WHEN ISJSON(SummaryJson) = 1 THEN JSON_VALUE(SummaryJson, '$.PartialKind') END AS PartialKind FROM eps.Run WHERE Job = @j AND EndedAtUtc IS NOT NULL AND Status NOT IN ('Running', 'Cancelled') ORDER BY EndedAtUtc DESC")[0]
+    } catch { return @{ Solved = $false; Text = '' } }
+    if (-not $r -or -not (Get-Command Test-EpsRunIncomplete -ErrorAction SilentlyContinue)) { return @{ Solved = $false; Text = '' } }
+    $jn = if ($job -eq 'Tick') { 'engine check' } else { "$job run" }
+    $at = "$(([datetime]$r.EndedAtUtc).ToString('yyyy-MM-dd HH:mm')) UTC"
+    $bad = Test-EpsRunIncomplete -Job $job -Status "$($r.Status)" -HeldReason "$($r.HeldReason)" -PartialKind "$($r.PartialKind)"
+    if (-not $bad -and $job -eq 'Update' -and "$($r.HeldReason)" -match 'not installed|waits for the database setup identity|the check did not complete|waited \d{1,4} min') { $bad = $true }
+    if ($bad) { return @{ Solved = $false; Text = "The last $jn ended $at and did not complete." } }
+    @{ Solved = $true; Text = "The last $jn completed at $at." }
+}
+
+function Get-EpsAlertToldText {
+    <# 2.1.160: does the mail say that Invardia support knows? Only what is so: the support link and its alerts are on, and the record of
+       this fault was taken - the alert itself (eps.UplinkState 'alert:<id>', not one Invardia refused) or the failed run (the job's
+       'watermark:' is past the time the fault began, and nothing was skipped since). The link works (a heartbeat was taken in the last day)
+       but has not sent it yet = it says that. Else it says that nobody was told. #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Alert, [datetime]$NowUtc = [datetime]::UtcNow)
+    $no = 'Invardia support has not been told. If you need help, send Invardia support the log of the run.'
+    try {
+        foreach ($n in 'Uplink.Enabled', 'Uplink.Alerts.Enabled') { if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name $n -Default 'true')" -ne 'true') { return $no } }
+        $job = Get-EpsAlertObjectOf -Key "$(if ($Alert.Key) { $Alert.Key } else { $Alert.AlertId })" -Object "$($Alert.Object)"
+        $st = @{}; foreach ($x in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ a = "alert:$($Alert.AlertId)"; w = "watermark:$(Get-EpsUplinkJobId $job)" } -Query "SELECT Name, Value FROM eps.UplinkState WHERE Name IN (@a, @w, N'uplink.skipped', N'heartbeat')")) { if ($x.Value -isnot [DBNull]) { $st["$($x.Name)"] = "$($x.Value)" } }
+        $from = if ($Alert.FirstSeenUtc) { [datetime]::SpecifyKind([datetime]$Alert.FirstSeenUtc, 'Utc') }
+        $ep = try { "$($st["alert:$($Alert.AlertId)"])" | ConvertFrom-Json } catch { $null }
+        # one alert record names ONE job: with several failing jobs only the run record proves that this one was told
+        $one = "$($Alert.AlertId)" -like 'eps.update.*'
+        $sent = if ($ep -and $ep.refused -ne $true) { ConvertFrom-EpsUplinkTime "$($ep.sentUtc)" }
+        $mark = ConvertFrom-EpsUplinkTime "$($st["watermark:$(Get-EpsUplinkJobId $job)"])"
+        $skip = try { ConvertFrom-EpsUplinkTime "$(("$($st['uplink.skipped'])" | ConvertFrom-Json).lastUtc)" } catch { $null }
+        $told = ($one -and $sent) -or ($mark -and $from -and $mark -ge $from -and -not ($skip -and $skip -ge $from))
+        if (-not $told) {
+            $beat = ConvertFrom-EpsUplinkTime "$($st['heartbeat'])"
+            return $(if ($beat -and ($NowUtc - $beat).TotalHours -lt 24 -and -not ($skip -and $from -and $skip -ge $from)) { 'Invardia support has not been told yet. The support link sends it at its next run, within about an hour.' } else { $no })
+        }
+        if ($one) { 'Invardia support has been told; no action is needed on your side unless support asks.' } else { 'Invardia support has been told.' }
+    } catch { $no }
+}
+
 function Get-EpsReportMailAlertPlan {
     <#
+      PURE. 2.1.160: one fault, one problem - an alert that only changes its name (a daily job's first failure, then three in a row; an
+      update that waited, then stopped) goes on as the same problem: no "resolved", and a new mail only when it became critical. An update
+      alert takes the place of the job alert of the Update job. -Hidden = alerts that are open but not wanted at this level now: kept
+      silently, never "resolved". -Ends (key -> Get-EpsAlertEnd's answer) for what was mailed and is gone: not seen solved = Kind 'ended'
+      (it says so), never 'resolved'; not given = solved, as before.
       PURE. ALERT-MAIL-1 pt 2 + ALERT-QUIET-1 for one alert subscription. -Open = the open alerts it wants now (AlertId,
       Severity, ActionText, Page); -State = what it mailed before (alertId -> @{ first; last; n; sev; text; page }).
       One problem, one mail: a NEW problem is mailed once; while it stays open at most ONE "still happening (N checks)"
@@ -1135,7 +1292,12 @@ function Get-EpsReportMailAlertPlan {
       failing job is mailed while the first is still open. What was mailed before this release (kept under the id alone) goes on as the
       job(s) its text names: no second "new" mail and no false "resolved".
     #>
-    param([object[]]$Open = @(), [System.Collections.IDictionary]$State = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [string[]]$Failed = @())
+    param([object[]]$Open = @(), [System.Collections.IDictionary]$State = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [string[]]$Failed = @(), [string[]]$Hidden = @(), [System.Collections.IDictionary]$Ends = @{})
+    $keyOf = { param($a) if ("$($a.Key)") { "$($a.Key)" } else { "$($a.AlertId)" } }
+    $Open = @($Open | Where-Object { $_ -and "$($_.AlertId)" })
+    $upd = [bool]@($Open | Where-Object { "$($_.AlertId)" -like 'eps.update.*' }).Count
+    if ($upd) { $Open = @($Open | Where-Object { -not ("$($_.AlertId)" -like 'eps.job.*' -and (Get-EpsAlertObjectOf -Key (& $keyOf $_) -Object "$($_.Object)") -eq 'Update') }) }
+    $openKeys = @($Open | ForEach-Object { & $keyOf $_ }); $rank = @{ info = 0; warning = 1; critical = 2 }
     $mails = [System.Collections.Generic.List[object]]::new(); $new = [ordered]@{}
     $now = $NowUtc.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'")
     $txt = { param($a) $t = "$($a.ActionText)"; if ($t.Length -gt 600) { $t.Substring(0, 600) } else { $t } }
@@ -1144,6 +1306,21 @@ function Get-EpsReportMailAlertPlan {
         if (-not $a -or -not "$($a.AlertId)") { continue }
         $id = if ("$($a.Key)") { "$($a.Key)" } else { "$($a.AlertId)" }; $s = $was[$id]
         if (-not $s -and "$($a.Key)" -and $was.ContainsKey("$($a.AlertId)") -and "$($was["$($a.AlertId)"].text)" -cmatch "(?<![A-Za-z])$([regex]::Escape("$($a.Object)"))(?![A-Za-z])") { $s = $was["$($a.AlertId)"]; $moved["$($a.AlertId)"] = $true }
+        if (-not $s) {
+            # the same job (or the update) under another alert name: the problem goes on
+            $ob = Get-EpsAlertObjectOf -Key $id -Object "$($a.Object)"
+            # every earlier alert of the same object goes on in this one (an update that waited, then failed as a job, then stopped = ONE problem); the one of the same kind first
+            $froms = if ($ob) { @($was.Keys | Where-Object { $openKeys -notcontains $_ -and $Hidden -notcontains $_ -and -not $moved[$_] -and (Get-EpsAlertObjectOf -Key $_ -Text "$($was[$_].text)") -eq $ob } | Sort-Object { if (("$_" -split '\.')[1] -eq ("$($a.AlertId)" -split '\.')[1]) { 0 } else { 1 } }, { $_ }) } else { @() }
+            $froms = @($froms | Where-Object { $_ }); $from = if ($froms.Count) { $froms[0] } else { $null }
+            if ($from) {
+                $s = $was[$from]; foreach ($f2 in $froms) { $moved[$f2] = $true }
+                if ([int]$rank["$($a.Severity)"] -gt [int]$rank["$($s.sev)"]) {
+                    $mails.Add(@{ Kind = 'new'; Alert = $a; Count = [int]$s.n + 1; Since = "$($s.first)"; Key = $id })
+                    $new[$id] = [ordered]@{ first = "$($s.first)"; last = $now; n = [int]$s.n + 1; sev = "$($a.Severity)"; text = (& $txt $a); page = "$($a.Page)" }
+                    continue
+                }
+            }
+        }
         if (-not $s) {
             $mails.Add(@{ Kind = 'new'; Alert = $a; Count = 1; Since = $now })
             $new[$id] = [ordered]@{ first = $now; last = $now; n = 1; sev = "$($a.Severity)"; text = (& $txt $a); page = "$($a.Page)" }
@@ -1170,7 +1347,10 @@ function Get-EpsReportMailAlertPlan {
         if ($new.Contains("$id") -or $moved["$id"]) { continue }
         $s = $State[$id]
         if (Test-EpsAlertPartFailed -AlertId "$id" -Failed $Failed) { $new["$id"] = $s; continue }   # not read is not resolved
-        $mails.Add(@{ Kind = 'resolved'; Alert = @{ AlertId = ("$id" -split '\|', 2)[0]; Severity = "$($s.sev)"; ActionText = "$($s.text)"; Page = "$($s.page)" }; Count = [int]$s.n; Since = "$($s.first)" })
+        if ($upd -and "$id" -like 'eps.job.*' -and (Get-EpsAlertObjectOf -Key "$id" -Text "$($s.text)") -eq 'Update') { continue }   # 2.1.160: both were mailed before: the update alert goes on alone
+        if ($Hidden -contains "$id") { $new["$id"] = $s; continue }   # 2.1.160: still open, only not wanted at this level
+        $end = $Ends["$id"]
+        $mails.Add(@{ Key = "$id"; End = "$($end.Text)"; Kind = $(if ($end -and -not $end.Solved) { 'ended' } else { 'resolved' }); Alert = @{ AlertId = ("$id" -split '\|', 2)[0]; Severity = "$($s.sev)"; ActionText = "$($s.text)"; Page = "$($s.page)" }; Count = [int]$s.n; Since = "$($s.first)" })
     }
     @{ Mails = @($mails); State = $new }
 }
@@ -1218,6 +1398,20 @@ function Get-EpsReportMailAlerts {
                 ActionText = "$red target group(s) are out of sync: their members differ from who the dimensions say should be in them by more than 5 %. Open the group to see who is missing or extra; an Entra dynamic group catches up by itself after Entra processes its rule." })
         }
     } catch { & $miss 'targeting groups' $_ }
+    # 2.1.162 GROUP-PAIRS-1 (DESIGN 24.4, the shadow after a move): a pair a policy was moved onto whose old group and EPS-assigned twin drifted apart in the
+    # shadow time - the same kind (Target groups out of sync), its own problem (Key), so it is mailed once, reminded daily and said resolved when they agree again
+    try {
+        if (Get-Command Get-EpsGroupPairShadowAlert -ErrorAction SilentlyContinue) {
+            $sha = Get-EpsGroupPairShadowAlert -ConnectionString $ConnectionString
+            if ($sha.Count) {
+                $out.Add(@{ AlertId = 'eps.targeting.out-of-step'; Key = 'eps.targeting.out-of-step|shadow'; Severity = 'warning'; Page = 'targeting/pairs'
+                    ActionText = "$($sha.Count) group pair(s) that Conditional Access policies or Intune objects were moved onto no longer hold the same people: $(@($sha.Names) -join '; '). Open Groups > Group pairs, Show the difference; if one must go back, Roll back is under Conditional Access > Move to EPS groups or Intune > Move to EPS groups." })
+            }
+        }
+    } catch { & $miss 'targeting groups' $_ }
+    # 2.1.160: "Invardia support has been told" only where it is so (the faults of the product itself: a job that fails again and again, an
+    # update that stopped) - said beside the alert's own text (Told), never in what Invardia gets
+    foreach ($a in $out) { if ("$($a.AlertId)" -in 'eps.job.repeat-failure', 'eps.update.stopped') { $a.Told = Get-EpsAlertToldText -ConnectionString $ConnectionString -Alert $a -NowUtc $NowUtc } }
     foreach ($p in @($Failed.Keys)) { Write-Host "  [alerts] WARNING: the $p could not be read ($($Failed[$p])) - their alerts stay as they were" }
     @($out)
 }
@@ -1240,11 +1434,22 @@ function New-EpsReportMailContext {
        Body = [pscustomobject]@{ source = $Source; filter = $Filter }; Correlation = [guid]::NewGuid(); Headers = @{}; Via = 'reportmail' }
 }
 
+function Test-EpsReportMailRuleStart {
+    <# PURE. 2.1.160: a mail "when its rows change" of an identity list was last compared with a list made by OLDER rules of Entra Policy
+       Suite: the rows differ because the rule changed, not because the tenant did. $true = take the new list as the start, no mail. A
+       subscription that never mailed (no hash) mails as always. -State: the subscription's State text ({ "identityRules": n }, none = 1). #>
+    param([string]$Source, [string]$Frequency, [AllowNull()][string]$LastHash, [AllowNull()][string]$State, [int]$Rules)
+    if ($Source -ne '/api/identity/export' -or $Frequency -ne 'changes' -or -not "$LastHash".Trim()) { return $false }
+    $was = try { [int](("$State" | ConvertFrom-Json -ErrorAction Stop).identityRules) } catch { 0 }
+    [math]::Max(1, $was) -lt $Rules
+}
+
 function Invoke-EpsReportMailReport {
     <#
       One report subscription (Kind report): per recipient the grid's export AS HIM (CSV for the summary and the change
       check, then Excel for the attachment), ONE mail each - his rows only. "when it changes": mailed only when the rows
-      differ from the last mail (a hash of every recipient's rows). Returns @{ Sent; Hash; Unchanged; Text }.
+      differ from the last mail (a hash of every recipient's rows). Returns @{ Sent; Hash; Unchanged; Text; State; Start }: State =
+      the identity report's rule number the hash belongs to; Start = only the hash is new, nothing was mailed (Test-EpsReportMailRuleStart).
     #>
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$Row, [string]$Version, [datetime]$NowUtc = [datetime]::UtcNow)
     $filter = @{}; try { $f = "$($Row.Filter)" | ConvertFrom-Json -AsHashtable; if ($f -is [System.Collections.IDictionary]) { $filter = $f } } catch { }
@@ -1269,7 +1474,15 @@ function Invoke-EpsReportMailReport {
     $sha = [Security.Cryptography.SHA256]::Create()
     $hash = [Convert]::ToHexString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes((@($built | Sort-Object { $_.To } | ForEach-Object { "$($_.To)`n$($_.Csv)" }) -join "`n--`n"))))
     $sha.Dispose()
-    if ("$($Row.Frequency)" -eq 'changes' -and "$($Row.LastHash)" -eq $hash) { return @{ Sent = 0; Hash = $hash; Unchanged = $true; Text = 'no change since the last mail' } }
+    $state = $null
+    if ("$($Row.Source)" -eq '/api/identity/export' -and (Get-Command Get-EpsIdentityRuleNumber -ErrorAction SilentlyContinue)) {
+        $rules = Get-EpsIdentityRuleNumber -ConfigJson (Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT TOP (1) ConfigJson FROM eps.IdentitySnapshot ORDER BY CreatedAtUtc DESC')
+        $state = "{`"identityRules`":$rules}"
+        if ("$($Row.LastHash)" -ne $hash -and (Test-EpsReportMailRuleStart -Source "$($Row.Source)" -Frequency "$($Row.Frequency)" -LastHash "$($Row.LastHash)" -State "$($Row.State)" -Rules $rules)) {
+            return @{ Sent = 0; Hash = $hash; State = $state; Start = $true; Text = 'no mail: this list is made with new rules since the last mail. It is the start for the next comparison' }
+        }
+    }
+    if ("$($Row.Frequency)" -eq 'changes' -and "$($Row.LastHash)" -eq $hash) { return @{ Sent = 0; Hash = $hash; Unchanged = $true; State = $state; Text = 'no change since the last mail' } }
     $sent = 0
     foreach ($b in $built) {
         $f2 = @{}; foreach ($fk in @($filter.Keys)) { $f2["$fk"] = $filter[$fk] }; $f2['format'] = 'xlsx'
@@ -1289,7 +1502,7 @@ function Invoke-EpsReportMailReport {
         $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What "Report: $($Row.Name) - $($b.Rows) row(s)") -Html $html -Attachments $att
         if ($r.Sent) { $sent++ } else { $skip.Add("$($b.To): $($r.Reason)") }
     }
-    @{ Sent = $sent; Hash = $(if ($sent) { $hash }); Text = "$sent of $($rcpt.Count) recipient(s) mailed$(if ($skip.Count) { "; not mailed: $($skip -join '; ')" })" }
+    @{ Sent = $sent; Hash = $(if ($sent) { $hash }); State = $(if ($sent) { $state }); Text = "$sent of $($rcpt.Count) recipient(s) mailed$(if ($skip.Count) { "; not mailed: $($skip -join '; ')" })" }
 }
 
 function Invoke-EpsReportMailAlerts {
@@ -1309,7 +1522,14 @@ function Invoke-EpsReportMailAlerts {
     # 2.1.110 mail rate limit FAIL CLOSED: the state IS the limit (one mail per problem, one reminder a day) - a state that
     # cannot be read would mail every open problem as new at every hourly check; no mail instead, said (the state is kept)
     if ($null -eq $state) { throw 'the mail limit of this subscription (what it mailed before) could not be read - NO mail is sent (fail closed); an Admin removes the subscription and adds it again to start it fresh' }
-    $plan = Get-EpsReportMailAlertPlan -Open $open -State $state -NowUtc $NowUtc -Failed $Failed
+    # 2.1.160: what was mailed and is not in the list now - hidden by the level (still open), of a kind that is not ticked any more (dropped
+    # silently: nobody asked for it), or over: then it is looked up whether it was SEEN solved
+    $all = @($Alerts | Where-Object { $_ } | ForEach-Object { if ("$($_.Key)") { "$($_.Key)" } else { "$($_.AlertId)" } })
+    foreach ($k in @($state.Keys)) { if ((Get-EpsAlertKindOf (("$k" -split '\|', 2)[0])) -notin $kinds) { $state.Remove($k) } }
+    $openK = @($open | ForEach-Object { if ("$($_.Key)") { "$($_.Key)" } else { "$($_.AlertId)" } })
+    $hidden = @($state.Keys | Where-Object { $openK -notcontains "$_" -and $all -contains "$_" })
+    $ends = @{}; foreach ($k in @($state.Keys | Where-Object { $openK -notcontains "$_" -and $hidden -notcontains "$_" })) { $ends["$k"] = Get-EpsAlertEnd -ConnectionString $ConnectionString -Key "$k" -Text "$($state[$k].text)" }
+    $plan = Get-EpsReportMailAlertPlan -Open $open -State $state -NowUtc $NowUtc -Failed $Failed -Hidden $hidden -Ends $ends
     if (-not $plan.Mails.Count) { return @{ Sent = 0; State = $plan.State; Text = "$($open.Count) open, nothing new to mail$(if (@($Failed).Count) { " (not read this time, nothing of it counts as resolved: $(@($Failed) -join ', '))" })" } }
     # WIZARD-1 v2 option A: a NOTIFICATION-ONLY subscription (only Notice kinds - no tenant or report data in its mails) also goes
     # to an address with no EPS role (a mail-enabled group, an address outside the tenant): $plain. Any other stays role-holders
@@ -1333,7 +1553,7 @@ function Invoke-EpsReportMailAlerts {
         $people.Add($pp)
     }
     $cfg0 = Get-EpsMailConfig -ConnectionString $ConnectionString
-    $sent = 0; $nobody = [System.Collections.Generic.List[string]]::new()
+    $sent = 0; $nobody = [System.Collections.Generic.List[string]]::new(); $again = [System.Collections.Generic.List[string]]::new()
     foreach ($ml in $plan.Mails) {
         $a = $ml.Alert; $aKey = if ("$($a.Key)") { "$($a.Key)" } else { "$($a.AlertId)" }; $k = Get-EpsAlertKindOf "$($a.AlertId)"; $area = "$($script:EpsAlertKinds[$k].Area)"; $label = "$($script:EpsAlertKinds[$k].Label)"
         $to = @($people | Where-Object { -not $area -or ($area -eq 'CA' -and $_.CA) -or ($area -eq 'any' -and ($_.CA -or $_.Intune)) } | ForEach-Object { $_.Upn })
@@ -1346,15 +1566,17 @@ function Invoke-EpsReportMailAlerts {
         # ALERT-MAIL-1 pt 1: what happened, what the product does itself, ONE next step with its link
         $first = "$($a.ActionText)" -replace '\s+', ' '
         # (2.1.114: an alert with a shared Title - CT-MAIL-5 - takes it as the subject of its first mail, byte for byte)
-        $subj = switch ($ml.Kind) { 'new' { if ("$($a.Title)") { "$($a.Title)" } else { "$label - $first" } } 'reminder' { "Still happening ($($ml.Count) checks): $label" } default { "Resolved: $label" } }
+        $subj = switch ($ml.Kind) { 'new' { if ("$($a.Title)") { "$($a.Title)" } else { "$label - $first" } } 'reminder' { "Still happening ($($ml.Count) checks): $label" } 'ended' { "No longer reported: $label" } default { "Resolved: $label" } }
         # BRAND-2.10: "since" in the install's time zone, named (never a bare UTC time in a mail)
         $sinceTxt = Format-EpsMailTime -Utc $ml.Since -TimeZone "$($cfg0.TimeZone)"; if (-not $sinceTxt) { $sinceTxt = "$($ml.Since)" }
+        $told = if ("$($a.Told)") { " $($a.Told)" } else { '' }; $seenEnd = if ("$($ml.End)") { " $($ml.End)" } else { '' }
         $summary = switch ($ml.Kind) {
-            'new' { "$first" }
-            'reminder' { "Still open since $sinceTxt ($($ml.Count) hourly checks): $first" }
-            default { "Resolved - this problem is gone (it was open since $sinceTxt): $first" }
+            'new' { "$first$told" }
+            'reminder' { "Still open since $sinceTxt ($($ml.Count) hourly checks): $first$told" }
+            'ended' { "This is not reported any more, but Entra Policy Suite has not seen it solved.$seenEnd It was open since ${sinceTxt}: $first" }
+            default { "Resolved - this problem is gone (it was open since $sinceTxt).$seenEnd The mail said: $first" }
         }
-        $did = if ($ml.Kind -eq 'resolved') { 'Entra Policy Suite checked it again and it is no longer open. Nothing more to do.' } else { 'Entra Policy Suite checks this every hour. It mails you once per problem, at most one reminder a day while it lasts, and once when it is resolved.' }
+        $did = if ($ml.Kind -eq 'resolved') { 'Entra Policy Suite checked it again and it is no longer open. Nothing more to do.' } elseif ($ml.Kind -eq 'ended') { 'Open the page and look at the last run. If the job is switched off on purpose, there is nothing to do.' } else { 'Entra Policy Suite checks this every hour. It mails you once per problem, at most one reminder a day while it lasts, and once when it is resolved.' }
         $anySent = $false; $tried = $false; $offBy = 0
         foreach ($grp in @(@{ To = $to; Tid = "$($cfg0.TenantId)" }, @{ To = $toPlain; Tid = '' })) {
             if (-not @($grp.To).Count) { continue }
@@ -1369,15 +1591,17 @@ function Invoke-EpsReportMailAlerts {
                 $html = New-EpsMailBody -Summary $summary -WhatToDo $did -ButtonText $(if ($abtn) { $abtn.Text } elseif ($ml.Kind -eq 'resolved') { 'Open Entra Policy Suite' } else { 'Open the page' }) -ButtonPage $(if ($abtn) { $abtn.Page } elseif ("$($a.Page)" -match '^[a-z]+(/[A-Za-z0-9._-]+)?$') { "$($a.Page)" } else { 'overview' }) `
                     -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $grp.Tid; Version = $Version; PortalEnvironmentId = "$($cfg0.InvardiaEnvironmentId)" }
                 $tried = $true
-                $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What $subj -Severity $(if ($ml.Kind -eq 'resolved') { '' } else { $sev })) -Html $html -Importance $(if ("$($a.Severity)" -eq 'critical' -and $ml.Kind -ne 'resolved') { 'high' } else { 'normal' })
+                $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What $subj -Severity $(if ($ml.Kind -in 'resolved', 'ended') { '' } else { $sev })) -Html $html -Importance $(if ("$($a.Severity)" -eq 'critical' -and $ml.Kind -ne 'resolved') { 'high' } else { 'normal' })
                 if ($r.Sent) { $anySent = $true } else { $skip.Add("$($a.AlertId) to $(@($sg.To) -join ', '): $($r.Reason)") }
             }
         }
         if ($offBy -and -not $tried) { $skip.Add("$($a.AlertId): switched off on the Notifications page by every recipient") }
         # a problem every recipient switched off is handled (not tried again each hour); a send that failed is tried again
-        if ($anySent) { $sent++ } elseif ($ml.Kind -eq 'new' -and $tried) { $nobody.Add($aKey) }
+        # 2.1.160: "it is over" that could not be sent is tried again too (the problem stays in the state until the mail went)
+        if ($anySent) { $sent++ } elseif ($ml.Kind -eq 'new' -and $tried) { $nobody.Add($aKey) } elseif ($ml.Kind -in 'resolved', 'ended' -and $tried) { $again.Add("$($ml.Key)") }
     }
     $st = $plan.State; foreach ($id in $nobody) { if ($st.Contains($id)) { $st.Remove($id) } }   # a new problem nobody got: tried again next check
+    foreach ($id in $again) { if ($state.Contains($id)) { $st[$id] = $state[$id] } }
     @{ Sent = $sent; State = $st; Text = "$($open.Count) open; $sent mail(s)$(if ($skip.Count) { "; not mailed: $($skip -join '; ')" })" }
 }
 
@@ -1391,13 +1615,15 @@ function Invoke-EpsReportMailSchedule {
     param([Parameter(Mandatory)][string]$ConnectionString, [string]$Version, [datetime]$NowUtc = [datetime]::UtcNow, [scriptblock]$Log = { param($l, $m) })
     $rows = @(try { Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Id, Name, Kind, Source, Filter, Frequency, Recipients, AlertKinds, AlertLevel, LastSentUtc, LastHash, State FROM eps.ReportMail WHERE Enabled = 1 ORDER BY Id' } catch { & $Log 'Warning' "alerts & reports: the subscriptions could not be read: $($_.Exception.Message)"; @() })
     if (-not $rows.Count) { return @() }
-    $alerts = $null; $notRead = [ordered]@{}
+    $alerts = $null; $alertsAt = [datetime]::MinValue; $notRead = [ordered]@{}
     $instLevel = Get-EpsInstallAlertLevel -ConnectionString $ConnectionString   # 2.1.142 ALERT-MAIL-1 pt 3 ('' = never saved)
     foreach ($r in $rows) {
         $id = [int]$r.Id
         try {
             if ("$($r.Kind)" -eq 'alerts') {
-                if ($null -eq $alerts) {
+                # 2.1.160: read again right before the send when other mails took more than a minute since the last read
+                if ($null -eq $alerts -or ([datetime]::UtcNow - $alertsAt).TotalSeconds -gt 60) {
+                    $notRead = [ordered]@{}; $alertsAt = [datetime]::UtcNow
                     $alerts = @(Get-EpsReportMailAlerts -ConnectionString $ConnectionString -NowUtc $NowUtc -Failed $notRead -PerJob)
                     foreach ($p in @($notRead.Keys)) { & $Log 'Warning' "alerts & reports: the $p could not be read ($($notRead[$p])) - no resolved and no reminder mail for their alerts in this check" }   # 2.1.138
                 }
@@ -1407,8 +1633,8 @@ function Invoke-EpsReportMailSchedule {
             } else {
                 if (-not (Test-EpsReportMailDue -Frequency "$($r.Frequency)" -LastSentUtc $r.LastSentUtc -NowUtc $NowUtc)) { continue }
                 $x = Invoke-EpsReportMailReport -ConnectionString $ConnectionString -Row $r -Version $Version -NowUtc $NowUtc
-                Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = $id; t = "$($x.Text)".Substring(0, [math]::Min(1000, "$($x.Text)".Length)); n = [int]$x.Sent; h = $(if ($x.Hash) { "$($x.Hash)" } else { [DBNull]::Value }) } `
-                    -Query 'UPDATE eps.ReportMail SET LastCheckUtc = SYSUTCDATETIME(), LastResult = @t, LastSentUtc = CASE WHEN @n > 0 THEN SYSUTCDATETIME() ELSE LastSentUtc END, LastHash = CASE WHEN @n > 0 THEN @h ELSE LastHash END WHERE Id = @i' | Out-Null
+                Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ i = $id; t = "$($x.Text)".Substring(0, [math]::Min(1000, "$($x.Text)".Length)); n = [int]$x.Sent; h = $(if ($x.Hash) { "$($x.Hash)" } else { [DBNull]::Value }); st = $(if ($x.State) { "$($x.State)" } else { [DBNull]::Value }); b = [int][bool]$x.Start } `
+                    -Query 'UPDATE eps.ReportMail SET LastCheckUtc = SYSUTCDATETIME(), LastResult = @t, LastSentUtc = CASE WHEN @n > 0 THEN SYSUTCDATETIME() ELSE LastSentUtc END, LastHash = CASE WHEN @n > 0 OR @b = 1 THEN @h ELSE LastHash END, State = COALESCE(@st, State) WHERE Id = @i' | Out-Null
             }
             if ([int]$x.Sent -gt 0) { [void](Write-EpsAuditEvent -ConnectionString $ConnectionString -Action 'report.mail.send' -Actor 'engine' -ActorSource 'job' -Target "ReportMail|$id" -After @{ name = "$($r.Name)"; kind = "$($r.Kind)"; mails = [int]$x.Sent; result = "$($x.Text)" }) }
             & $Log 'Info' "alerts & reports: $($r.Kind) '$($r.Name)': $($x.Text)"

@@ -226,6 +226,9 @@ BEGIN
   DROP ROLE [$r];
 END
 IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$u' AND type NOT IN ('R', 'A', 'G')) DROP USER [$u];
+-- 2.1.160: read back - a DROP that failed does not stop a batch, so the proof (which lets the updater remove the old job) is recorded only when both are gone
+IF DATABASE_PRINCIPAL_ID(N'$r') IS NOT NULL OR EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'$u' AND type NOT IN ('R', 'A', 'G'))
+  THROW 51060, N'the role $r or the user $u is still there after their removal - the proof is not recorded; the next run tries again', 1;
 MERGE eps.UplinkState AS t USING (SELECT N'$($script:EpsSupportQueryProvenName)' AS Name) AS s ON t.Name = s.Name WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (s.Name, CONVERT(nvarchar(30), SYSUTCDATETIME(), 127));
 "@
 }

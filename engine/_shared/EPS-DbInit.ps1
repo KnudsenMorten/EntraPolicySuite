@@ -288,7 +288,7 @@ function Test-EpsDbInitGrantsOnly {
 
 function Get-EpsDbInitRefusalText {
     <#
-      PURE. 2.1.97 (fix requests 596a967e / fbdc2667, SUP-2026-00943): the log line of a database setup step that failed. A
+      PURE. 2.1.97 (fix requests 596a967e / fbdc2667): the log line of a database setup step that failed. A
       step SQL REFUSED (a SqlException anywhere in the chain: its error number) = "failed: SQL refused the step '<step>' (SQL
       error <n>): <message>" - the uplink classes it sql with its own code eps-run-0104 (Get-EpsUplinkErrorClass /
       Get-EpsRunFallbackCode). Anything else keeps "failed: <message>".
@@ -385,7 +385,7 @@ function Invoke-EpsDbInit {
         $in.Principals = @($in.Principals | Where-Object { $_.Role -ne $script:EpsSupportReadOld.Role })
         & $Log "the support query has proved itself: SUP-02's role $($script:EpsSupportReadOld.Role) and user $($script:EpsSupportReadOld.User) $(if ($grantsOnly) { 'are not made again (grants only)' } else { 'are removed' })"
     }
-    $step = $null   # 2.1.97 (SUP-2026-00943): the step SQL is running, so a refusal names it
+    $step = $null   # 2.1.97: the step SQL is running, so a refusal names it
     try {
         if ($grantsOnly) {
             $step = 'the schema version read'
@@ -420,7 +420,7 @@ function Invoke-EpsDbInit {
         $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query $script:EpsDbInitReadBackSql)
         & $pg $pgAll $pgAll
     } catch {
-        # 2.1.97 (fix requests 596a967e / fbdc2667, SUP-2026-00943): a step SQL REFUSED (a SqlException: its error number) is
+        # 2.1.97 (fix requests 596a967e / fbdc2667): a step SQL REFUSED (a SqlException: its error number) is
         # said as such, with the step - the uplink gives it class sql and its own catalogue code (eps-run-0104), never
         # "unclassified" (Get-EpsDbInitRefusalText)
         & $Log (Get-EpsDbInitRefusalText -Step $step -Exception $_.Exception)

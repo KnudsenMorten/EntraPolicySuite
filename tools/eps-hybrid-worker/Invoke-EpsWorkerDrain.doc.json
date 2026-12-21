@@ -5,6 +5,7 @@
   "title": "Drain the hybrid worker before its server is patched",
   "purpose": "The patch flow's step on the worker server: it asks this worker to take no new work and waits until nothing runs, so a patch or a restart never interrupts a change in Active Directory. The drain ends by itself after the server restarts, or when its hold ends.",
   "whenToRun": "On the worker server, right before the patch step of your patch automation, from the worker's own folder (<root>\\app\\tools\\eps-hybrid-worker). Again with -Clear after a patch that needed no restart.",
+  "standalone": false,
   "runAs": [
     {
       "kind": "other",

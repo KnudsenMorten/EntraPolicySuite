@@ -19,7 +19,7 @@ One person can do all of it when that person has the roles. The right and the wr
 
 ## What must be true first
 
-1. **Temporary Access Pass is on in your tenant.** The Registration page shows what its last read found; click **Read the tenant** there to read it again. While it is off, no pass can be made. Turn it on in the Microsoft Entra admin center, under **Authentication methods > Policies > Temporary Access Pass**. Check there that the people are in its scope, and how long a pass may last.
+1. **Temporary Access Pass is on in your tenant.** The Authentication methods page shows what its last read found; click **Read the tenant** there to read it again. While it is off, no pass can be made. Turn it on in the Microsoft Entra admin center, under **Authentication methods > Policies > Temporary Access Pass**. Check there that the people are in its scope, and how long a pass may last.
 2. **You have a strong sign-in method of your own.** To make a pass, you sign in to Entra Policy Suite with a passkey or security key, Windows Hello for Business or the Microsoft Authenticator app, at most 15 minutes before. A one-time code from an authenticator app or from a small code device also counts, after your password. A text message, a phone call, a certificate or a Temporary Access Pass does not count. If you only have those, register a passkey or the Authenticator app for yourself first.
 3. **The sign-in log of Microsoft Entra shows your sign-in.** Microsoft writes this log, and it can be some minutes late. Sometimes it is later than that. See [The sign-in log is late](#the-sign-in-log-is-late).
 4. **The wave has started.** Its people are read when it starts.
@@ -30,7 +30,7 @@ Plan about an hour the first time: a new right can take about 30 minutes to reac
 
 ### 1. Prepare
 
-1. Open **Conditional Access > Registration** and go to **Temporary Access Pass for the missing**. Only a SuperAdmin sees this part.
+1. Open **Conditional Access > Authentication methods** and go to **Temporary Access Pass for the missing**. Only a SuperAdmin sees this part.
 2. Pick the **Wave**. The list shows how many people are missing in each.
 3. Set how many minutes a pass is valid: 60 by default, from 10 minutes to 480 (8 hours). Your tenant's own maximum also applies.
 4. Leave **usable once** on, unless people need the pass more than one time.
@@ -55,7 +55,7 @@ If the window says **The names could not be read**, do not record the grant. Clo
 
 1. Sign in to Entra Policy Suite again with your passkey, security key, Windows Hello for Business or the Authenticator app. If Microsoft does not ask for it, sign in from a new private browser window: there it does.
 2. Wait a few minutes for Microsoft's sign-in log.
-3. Open **Conditional Access > Registration** and click **Make the passes** on the change, within 15 minutes of signing in.
+3. Open **Conditional Access > Authentication methods** and click **Make the passes** on the change, within 15 minutes of signing in.
 4. **Keep the page open** until it has the passes. Only this page in this browser can open them. Do not reload it, and do not go to another page.
 
 The people are read once more right before the passes are made. Someone who got a passkey in the meantime is left out, and the list says so.
@@ -155,6 +155,6 @@ Test the account afterwards. The page shows the account's sign-in methods and wh
 
 The audit trail keeps who got a pass, when, how long it was valid, whether it was usable once, who asked, how many were made, and who was left out or not made. It never holds a pass. See [Access and audit](access-and-audit).
 
-On **Pending changes**, **Jobs** and **Runs**, only a SuperAdmin sees who a pass is for. The list on the Registration page shows the changes of the last 7 days, and every change that still waits.
+On **Pending changes**, **Jobs** and **Runs**, only a SuperAdmin sees who a pass is for. The list on the Authentication methods page shows the changes of the last 7 days, and every change that still waits.
 
 Verified against Entra Policy Suite 2.1.159 on 2026-12-19

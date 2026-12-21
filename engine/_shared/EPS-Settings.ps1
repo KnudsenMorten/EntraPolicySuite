@@ -194,6 +194,13 @@ function Get-EpsSettingGetStartedSteps {
     $m
 }
 
+function Get-EpsSettingNote {
+    # PURE. 2.1.160: the sentence beside a switch. The support link's last sentence ("still asks for updates") is left out where updates are off too
+    param([string]$Key, [string]$Note, [bool]$UpdatesOff)
+    if (-not $Note) { return $null }
+    if ($Key -eq 'Uplink.Enabled' -and $UpdatesOff) { return ($Note -replace '\s*The installation still asks for updates\.$', '') }
+    $Note
+}
 function Get-EpsSettingsView {
     # the Settings page: every catalog entry with its current value, plus any stored setting the catalog does not know
     # (shown read-only, so nothing is hidden)
@@ -204,6 +211,7 @@ function Get-EpsSettingsView {
     # EPS PRO: a Pro feature's settings (proFeature) are listed only when the licence enables that feature
     $proOn = @{}
     $gsStep = Get-EpsSettingGetStartedSteps
+    $updOff = "$(if ($stored['Update.Enabled']) { $stored['Update.Enabled'].Value })".Trim() -eq 'false'
     $rows = foreach ($s in @($cat.Catalog.settings)) {
         if ($s.proFeature) {
             if (-not $proOn.ContainsKey("$($s.proFeature)")) { $proOn["$($s.proFeature)"] = [bool]((Get-Command Test-EpsProFeature -ErrorAction SilentlyContinue) -and (Test-EpsProFeature -ConnectionString $ConnectionString -Feature "$($s.proFeature)").Enabled -eq $true) }
@@ -214,7 +222,7 @@ function Get-EpsSettingsView {
         $dflt = $s.default; if (-not $r -and (Get-Command Get-EpsInstallAwareDefault -ErrorAction SilentlyContinue)) { $ia = Get-EpsInstallAwareDefault -ConnectionString $ConnectionString -Name $s.key -Stored $stored; if ($null -ne $ia) { $dflt = $ia } }
         [ordered]@{ key = $s.key; group = $s.group; label = $s.label; type = $s.type; values = $s.values; valueLabels = $s.valueLabels; min = $s.min; max = $s.max; maxLength = $s.maxLength
             maxItems = $s.maxItems; itemHint = $s.itemHint; default = $dflt; role = $s.role; editable = ($s.editable -ne $false); setBy = $s.setBy; pick = $s.pick
-            note = $s.note; limit = $s.limit; limitLabel = $s.limitLabel; hidden = $false; shownWith = $null; pickNames = $null; warnOnly = $null
+            note = $(Get-EpsSettingNote -Key $s.key -Note "$($s.note)" -UpdatesOff $updOff); limit = $s.limit; limitLabel = $s.limitLabel; hidden = $false; shownWith = $null; pickNames = $null; warnOnly = $null
             active = ($s.active -ne $false); page = ($s.page -ne $false); confirm = @($s.confirm | Where-Object { $_ }); info = $s.info
             # 2.1.150 (coordinator): a setting Get Started sets and the page does not list says "Set in Get Started", with the step - no Use default there
             setIn = $(if ($s.page -eq $false -and $gsStep[$s.key]) { $gsStep[$s.key] })

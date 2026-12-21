@@ -62,7 +62,7 @@ function Read-EpsOnboardWriteState {
     $s
 }
 
-# 2.1.135 (support fix 47cd165a, SUP-2026-01071): a named location just created or changed is not readable at once - the engine
+# 2.1.135 (support fix 47cd165a): a named location just created or changed is not readable at once - the engine
 # read the list back too early, found nothing, and reported a failure for a location it HAD made. Now the create's reply (its id)
 # is kept and namedLocations/<id> is read every 5 s for up to 60 s, a 404 meaning "not there yet" (as Wait-EpsCaLivePolicy does
 # for a policy). A write Graph accepted is never reported as "not changed": on the timeout it is "created / changed, could not be
@@ -344,12 +344,12 @@ function Invoke-EpsCaObjectRestore {
 $script:EpsServiceTagApi = '2022-05-01'   # v1's $apiVersion
 $script:EpsServiceTagPages = @('https://www.microsoft.com/en-us/download/details.aspx?id=56519', 'https://www.microsoft.com/en-us/download/confirmation.aspx?id=56519')
 
-# 2.1.106 (fix requests ef6bc60b / ac286129, SUP-2026-00961: the first NamedLocations run at a customer-like install failed - the
+# 2.1.106 (fix requests ef6bc60b / ac286129: the first NamedLocations run at a customer-like install failed - the
 # published file's bytes were read as "239 187 191 ..." and every tag was skipped, eps-run-0102 unclassified): the file is read
 # as text whatever its content type, the download page's link is found also when the page carries it JSON-escaped, and a run
 # that could read NO service-tag source is its own catalogue code (eps-src-0105, no-data-source, support) - it writes nothing.
 $script:EpsServiceTagUnreadCode = 'eps-src-0105'
-# 2.1.109 (fix requests ef6bc60b / ac286129, SUP-2026-00961): a service-tag named location Entra did not take is its own code,
+# 2.1.109 (fix requests ef6bc60b / ac286129): a service-tag named location Entra did not take is its own code,
 # never eps-run-0102 unclassified. Microsoft's limits for ONE named location (learn.microsoft.com, Conditional Access network
 # assignment): at most 2000 IP ranges, and only CIDR masks greater than /8. A tag over a limit is NOT sent (Entra refuses the
 # whole location) - the run names the tag, its count and the next step (a smaller, e.g. regional, tag); never split into

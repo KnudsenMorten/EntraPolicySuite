@@ -101,6 +101,8 @@ $script:EpsAuditActions = @(
     # PASSKEY-SCOPE-1 (2.1.99): an Admin puts a persona in / out of the passkey rollout, or one person (with a reason); the
     # per-person list downloaded (personal data: who is ready, how, last sign-in)
     'pro.passkey.scope', 'pro.passkey.person', 'pro.passkey.export'
+    # 2.1.160 PASSKEY-MOVE-1: Move to passkeys - an Admin keeps the plan (who, how fast, how long; nothing in the tenant) / its people or its change log downloaded
+    'pro.passkeymove.save', 'pro.passkeymove.export'
     # REPORT-MAIL-1 (2.1.99): "Mail this" - a report subscription saved / removed (recipients, how often, the view, the alert
     # kinds); the engine's mail of a report or an alert digest (job)
     'report.mail.change', 'report.mail.delete', 'report.mail.send'
@@ -125,6 +127,7 @@ $script:EpsAuditActions = @(
     # stops, kill switch, package settings and access)
     'targeting.sync.request', 'targeting.report.send', 'targeting.groups.export', 'targeting.members.export', 'targeting.ca.export', 'targeting.intune.export', 'targeting.report.export'
     'targeting.trace.view', 'targeting.plan.view'
+    'targeting.pairs.export', 'targeting.pairs.shadow'   # 2.1.162 GROUP-PAIRS-1: the Group pairs export; the end of a moved pair's watch
     'targeting.ca.guidance', 'targeting.ca.switch', 'targeting.ca.rollback', 'targeting.intune.assign', 'targeting.intune.switch', 'targeting.intune.rollback', 'targeting.members'
     'targeting.intune.grant'   # review M: a SuperAdmin records the Intune write grant of ONE prepared change
     'targeting.proposal.new', 'targeting.proposal.approve', 'targeting.proposal.reject', 'targeting.stop.release', 'targeting.members.undo', 'targeting.killswitch', 'targeting.package.settings', 'targeting.package.access'
@@ -143,9 +146,18 @@ $script:EpsAuditActions = @(
     # 2.1.152 AUTHREG-1: Authentication registration - its view and preview (a READ mark), Read the tenant (reads), Apply EPS settings (a prepared change)
     'authreg.view', 'authreg.check', 'authreg.deploy',
     # 2.1.153 AUTHREG-WAVES-1: a registration wave saved / started / ended, registration-based groups made
-    'authreg.wave.save', 'authreg.wave.start', 'authreg.wave.end', 'authreg.reggroup.create',
+    'authreg.wave.save', 'authreg.wave.start', 'authreg.wave.end', 'authreg.reggroup.create', 'authreg.help',
     # 2.1.156 AUTHREG-TAP-1: Temporary Access Pass - the view (a READ mark), prepare (a change that waits for its grant), make the passes, the one read of the sealed passes
     'authreg.tap.view', 'authreg.tap.prepare', 'authreg.tap.issue', 'authreg.tap.read'
+    # 2.1.160 EXPOSURE-CLEANUP-1 (owner decision 411ad035; "full audit and reprting of fx cleanup" / "full chg log"): the facts viewed and
+    # exported (READ marks), the sign-off rules, an account sent for sign-off (with the facts shown), each answer and comment, the
+    # disable / delete / enable-again clicks (one row per account, Microsoft's answer and the read-back in AfterJson), the report exports
+    'exposure.view', 'exposure.export', 'exposure.rule.change', 'exposure.send', 'exposure.answer', 'exposure.comment'
+    'exposure.disable', 'exposure.delete', 'exposure.reenable'
+    # SIGNIN-WATCH-1 (DESIGN 24.9, "everything in the change log"): an issue acknowledged / resolved by a person, closed by itself,
+    # escalated; who is told (a default or a persona's override); a watch started after a change, changed or ended; the issues exported
+    'signin.issue.ack', 'signin.issue.resolve', 'signin.issue.close', 'signin.issue.escalate', 'signin.rule.change'
+    'signin.watch.start', 'signin.watch.change', 'signin.watch.end', 'signin.export'
 )
 
 function Get-EpsAuditActions { $script:EpsAuditActions }

@@ -309,12 +309,9 @@ function Select-EpsCaSlotName {
 function Get-EpsCaRegGroupName {
     # PURE. 2.1.153 AUTHREG-WAVES-1: a registration-based group's name for a template reference <Persona>_<Kind>_Registered, from
     # -Ctx.RegGroups ("<persona>_<kind>" -> name, the rows of eps.AuthRegGroup, Get-EpsCaRegGroups) -> the name, or '' (not made yet)
-    # 2.1.154 review A D1 ("nobody may be left without MFA"): -Exclude = the {groupIfExists:} place - the group counts ONLY while it is
-    # ACTIVE (Ctx.RegActive: an adopted passkey policy that includes it is ON at Prod, Get-EpsCaRegState); else '' = the exclusion is left out
-    param([string]$Role, $Ctx, [switch]$Exclude)
+    param([string]$Role, $Ctx)
     if ("$Role" -notmatch '^(?<p>[A-Za-z0-9_]+)_(?<k>PasskeyDeviceBound|PasskeySynced)_Registered$') { return '' }
-    $key = if ($Exclude) { 'RegActive' } else { 'RegGroups' }
-    $rg = if ($Ctx -is [System.Collections.IDictionary] -and $Ctx.Contains($key)) { $Ctx[$key] } else { $null }
+    $rg = if ($Ctx -is [System.Collections.IDictionary] -and $Ctx.Contains('RegGroups')) { $Ctx.RegGroups } else { $null }
     if (-not $rg) { return '' }
     "$($rg["$($Matches.p)_$($Matches.k)".ToLowerInvariant()])"
 }
@@ -327,37 +324,23 @@ function Get-EpsCaPasskeyIncludeRole {
     if ($m.Success) { $m.Groups[1].Value } else { '' }
 }
 
-function Test-EpsCaRegActiveRow {
-    # PURE. 2.1.154 review A D1: does this link row make the registration-based group ACTIVE? An adopted policy (eps.CaAdoption, Adopted) of a
-    # template whose Prod includes the group, ON (enabled - not report-only, not off) and at Prod by its name (a Prod name, or v1's name with no
-    # stage), and the group in its INCLUDE (the targeting read's link) - state AND stage AND the link, never the link alone
-    param($Row, [string]$Role, $Catalog)
-    if ("$($Row.Role)" -ne 'Include' -or "$($Row.State)" -ne 'enabled' -or "$($Row.AdoptStatus)" -ne 'Adopted') { return $false }
-    $t = $Catalog.ById["$($Row.TemplateId)"]; if (-not $t -or (Get-EpsCaPasskeyIncludeRole $t) -ne $Role) { return $false }
-    $st = (Get-EpsCaNameMatch -DisplayName "$($Row.PolicyName)" -Catalog $Catalog).NameStage
-    [bool](-not $st -or $st -eq 'Prod')
-}
-
 function Get-EpsCaRegState {
     <# SQL READ. 2.1.153 / 2.1.154 review A: the registration-based groups -> @{ Made ("<persona>_<kind>" -> name, every group made on the
-       Registration page); Active (the same keys, only those an adopted passkey policy includes ON at Prod - Test-EpsCaRegActiveRow);
-       ExcludedBy (key -> @(names of the ON policies that exclude the group)); Error ('' or why the groups could not be read) }.
-       A read that fails = nothing made, nothing active (an optional exclusion is left out - fail safe: everyone keeps MFA), said by Error #>
-    param([Parameter(Mandatory)][string]$ConnectionString, $Catalog = (Get-EpsCaTemplateCatalog))
-    $o = @{ Made = @{}; Active = @{}; ExcludedBy = @{}; Error = '' }
+       Registration page); ExcludedBy (key -> @(names of the ON policies that still exclude the group)); Error ('' or why the groups could not be read) }.
+       2.1.160 (Invardia 2026-12-19): the MFA templates leave nobody out any more. A policy made from an older template may still hold the exclusion
+       until somebody updates it: ExcludedBy is for the guard below. #>
+    param([Parameter(Mandatory)][string]$ConnectionString)
+    $o = @{ Made = @{}; ExcludedBy = @{}; Error = '' }
     try {
         $rows = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query @'
-SELECT g.Persona, g.Kind, g.Name, l.Role AS LinkRole, c.DisplayName AS PolicyName, c.State AS PolicyState, a.TemplateId, a.Status AS AdoptStatus
+SELECT g.Persona, g.Kind, g.Name, l.Role AS LinkRole, c.DisplayName AS PolicyName, c.State AS PolicyState
 FROM eps.AuthRegGroup g
 LEFT JOIN eps.TgtLinkSnap l ON l.ObjectId = g.GroupObjectId AND l.TargetKind = N'CA'
 LEFT JOIN eps.TgtCaSnap c ON c.PolicyId = l.TargetId
-LEFT JOIN eps.CaAdoption a ON a.PolicyId = TRY_CONVERT(UNIQUEIDENTIFIER, l.TargetId)
 '@) | Where-Object { $_ }
     } catch { $o.Error = "the registration-based groups could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))"; return $o }
     foreach ($r in $rows) {
         $k = "$($r.Persona)_$($r.Kind)".ToLowerInvariant(); $o.Made[$k] = "$($r.Name)"
-        $row = @{ Role = "$($r.LinkRole)"; State = "$($r.PolicyState)"; AdoptStatus = "$($r.AdoptStatus)"; TemplateId = "$($r.TemplateId)"; PolicyName = "$($r.PolicyName)" }
-        if (Test-EpsCaRegActiveRow -Row $row -Role "$($r.Persona)_$($r.Kind)_Registered" -Catalog $Catalog) { $o.Active[$k] = "$($r.Name)" }
         if ("$($r.LinkRole)" -eq 'Exclude' -and "$($r.PolicyState)" -eq 'enabled') { if (-not $o.ExcludedBy[$k]) { $o.ExcludedBy[$k] = [System.Collections.Generic.List[string]]::new() }; $o.ExcludedBy[$k].Add("$($r.PolicyName)") }
     }
     $o
@@ -372,7 +355,7 @@ function Get-EpsCaPasskeyGuardReason {
     $by = if ($Ctx -is [System.Collections.IDictionary] -and $Ctx.Contains('RegExcludedBy') -and $Ctx.RegExcludedBy) { @($Ctx.RegExcludedBy[$k]) } else { @() }
     $by = @($by | Where-Object { $_ })
     if (-not $by.Count) { return $null }
-    "$($by -join ', ') still exclude$(if ($by.Count -eq 1) { 's' }) the registration-based group of this policy - take the group out of $(if ($by.Count -eq 1) { 'its' } else { 'their' }) exclusions first (Edit; the template asks for that exclusion only while this policy is on at Prod), else its people would have no MFA"
+    "$($by -join ', ') still exclude$(if ($by.Count -eq 1) { 's' }) the registration-based group of this policy - take the group out of $(if ($by.Count -eq 1) { 'its' } else { 'their' }) exclusions first (press ""Make it like the template ..."" on it: the template leaves nobody out of MFA any more), else its people would have no MFA"
 }
 
 function Test-EpsCaPasskeyBodyActive {
@@ -442,11 +425,8 @@ function Resolve-EpsCaTemplateSlots {
         '^\{authStrength:(\w+)\}$' { $k = $Matches[1]; & $one @($(if ($Ctx.AuthStrength -and $Ctx.AuthStrength[$k]) { $Ctx.AuthStrength[$k] } else { $Catalog.authStrengthDefaults[$k] })); break }
         '^\{namedLocation:(\w+)\}$' { $k = $Matches[1]; & $one @($(if ($Ctx.NamedLocation -and $Ctx.NamedLocation[$k]) { $Ctx.NamedLocation[$k] } else { $Catalog.namedLocationDefaults[$k] })); break }
         # 2.1.153 AUTHREG-WAVES-1 (coordinator's decision (a), 2026-12-18): a registration-based group (EPS-assigned (by registration),
-        # eps.AuthRegGroup, made on Conditional Access > Registration). {groupIfExists:<Persona>_<Kind>_Registered} - only in EXCLUDE lists:
-        # not made yet = NO slot (the exclusion is left out, the deploy goes on; "matches template" then holds without it, and once the
-        # group exists the policy shows "differs" with it to add). {registeredGroup:...} - an include: not made yet = not resolvable
-        '^\{groupIfExists:(\w+)\}$' { $n = Get-EpsCaRegGroupName -Role $Matches[1] -Ctx $Ctx -Exclude; if ($n) { & $one @($n) }; break }
-        '^\{registeredGroup:(\w+)\}$' { $n = Get-EpsCaRegGroupName -Role $Matches[1] -Ctx $Ctx; & $one @($(if ($n) { $n } else { "$Item (the registration-based group is not made yet - make it on Conditional Access > Registration)" })); break }
+        # eps.AuthRegGroup, made on Conditional Access > Registration). {registeredGroup:<Persona>_<Kind>_Registered} - an include: not made yet = not resolvable
+        '^\{registeredGroup:(\w+)\}$' { $n = Get-EpsCaRegGroupName -Role $Matches[1] -Ctx $Ctx; & $one @($(if ($n) { $n } else { "$Item (the registration-based group is not made yet - make it on Conditional Access > Authentication methods)" })); break }
         '^\{.*\}$' { & $one @("$Item (not resolvable)"); break }
         default { & $one @($Item) }
     }
@@ -1010,7 +990,7 @@ function Get-EpsCaStagePlan {
     # while an ON policy still excludes that group (its people would have no MFA)
     if ($from -eq 'Prod' -and $To -ne 'Prod') { $g0 = Get-EpsCaPasskeyGuardReason -TemplateId "$($Review.templateId)" -Ctx $Ctx -Catalog $Catalog; if ($g0) { return & $no $g0 } }
     # 2.1.154 review A minor 4: enforcing a passkey policy blocks the people of its target who have no passkey yet
-    if ($To -in 'Pilot2', 'Pilot3', 'Prod' -and (Get-EpsCaPasskeyIncludeRole $Catalog.ById["$($Review.templateId)"])) { $plan.notes.Add('This is a passkey policy: from this stage it is enforced, so pilot members who have not registered a passkey are blocked. Run a registration wave for them first (Conditional Access > Registration) and check who is missing.') }
+    if ($To -in 'Pilot2', 'Pilot3', 'Prod' -and (Get-EpsCaPasskeyIncludeRole $Catalog.ById["$($Review.templateId)"])) { $plan.notes.Add('This is a passkey policy: from this stage it is enforced, so pilot members who have not registered a passkey are blocked. Run a registration wave for them first (Conditional Access > Authentication methods) and check who is missing.') }
     $fi = [array]::IndexOf($script:EpsCaStageOrder, $from); $ti = [array]::IndexOf($script:EpsCaStageOrder, $To)
     if ($fi -ge 0 -and $ti -ge 0 -and [math]::Abs($ti - $fi) -gt 1) {
         $skip = @($script:EpsCaStageOrder[([math]::Min($fi, $ti) + 1)..([math]::Max($fi, $ti) - 1)] | Where-Object { $_ -ne 'Initial' })
@@ -1434,9 +1414,6 @@ function Get-EpsCaDeployPlan {
             return , @($names)
         }
         $v }
-    # 2.1.153 AUTHREG-WAVES-1: an optional exclusion of a registration-based group that is not made yet is left out - said
-    # 2.1.154 review A: said when the group is not made, its passkey policy is not on at Prod yet, or the groups could not be read
-    foreach ($m0 in [regex]::Matches((ConvertTo-Json -InputObject $t.body -Depth 30 -Compress), '\{groupIfExists:(\w+)\}')) { if (-not (Get-EpsCaRegGroupName -Role $m0.Groups[1].Value -Ctx $Ctx -Exclude)) { $plan.notes.Add($(if ($Ctx.RegError) { "The registration-based groups could not be read ($($Ctx.RegError)) - the exclusion of $($m0.Groups[1].Value) is left out, so its people keep MFA." } else { "The registration-based group ($($m0.Groups[1].Value)) is left out of the exclusions: it is not made yet, or its passkey policy is not on at Prod yet; it is excluded once it is." })) } }
     $script:EpsCaDeployBad = $null
     $src = ConvertTo-Json -InputObject $t.body -Depth 30 -Compress | ConvertFrom-Json -AsHashtable -Depth 30
     $resolved = & $walk $src ''
@@ -2285,8 +2262,8 @@ function Get-EpsCaContext {
     $s = Get-EpsCaStoredContext -ConnectionString $ConnectionString
     $tg = $s.TargetGroups
     $ctx = @{ Method = $s.Method; GroupType = $s.GroupType; Dir = $s.Dir; NewDir = $s.NewDir; HaveNames = $s.HaveNames; NameRoot = $s.NameRoot; TargetGroups = $tg; AuthStrength = $s.AuthStrength; NamedLocation = $s.NamedLocation }   # 2.1.135 D9: GroupType, Dir
-    $rs0 = Get-EpsCaRegState -ConnectionString $ConnectionString -Catalog $Catalog   # 2.1.153 AUTHREG-WAVES-1 + 2.1.154 review A D1: {groupIfExists:...} / {registeredGroup:...} / the passkey guard
-    $ctx.RegGroups = $rs0.Made; $ctx.RegActive = $rs0.Active; $ctx.RegExcludedBy = $rs0.ExcludedBy; $ctx.RegError = $rs0.Error
+    $rs0 = Get-EpsCaRegState -ConnectionString $ConnectionString   # 2.1.153 AUTHREG-WAVES-1: {registeredGroup:...} / the passkey guard
+    $ctx.RegGroups = $rs0.Made; $ctx.RegExcludedBy = $rs0.ExcludedBy; $ctx.RegError = $rs0.Error
     if ($rs0.Error) { & $note $rs0.Error }
     # the break-glass group(s): the target group the templates exclude, both its Dynamic and its Assigned name
     $bgNames = @{}; $relNames = @{}; $mfaNames = @{}; $fidoNames = @{}
@@ -2762,13 +2739,15 @@ function Get-EpsCaCheckState {
 }
 function Set-EpsCaCheckState {
     # ENGINE only. -Ok: a check that completed (the failure, if any, is over); else -Why = why it failed (kept until a check completes)
-    param([Parameter(Mandatory)][string]$ConnectionString, [switch]$Ok, [string]$Why, [string]$By, [int]$Policies = -1, [switch]$Alerted)
+    param([Parameter(Mandatory)][string]$ConnectionString, [switch]$Ok, [string]$Why, [string]$By, [int]$Policies = -1, [switch]$Alerted, [switch]$BackTold)
     $s = try { Get-EpsCaCheckState -ConnectionString $ConnectionString } catch { @{} }
     $at = [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     $s.lastTryUtc = $at; if ($By) { $s.by = $By }
-    if ($Ok) { $s.lastOkUtc = $at; $s.failedUtc = $null; $s.failedWhy = $null; $s.alertedFailUtc = $null; if ($Policies -ge 0) { $s.policies = $Policies } }
+    # 2.1.160: fails = the failed checks in a row; backFrom = a failure that was mailed is over and the "works again" mail has not gone yet
+    if ($BackTold) { $s.backFrom = $null }
+    elseif ($Ok) { if ($s.alertedFailUtc) { $s.backFrom = $s.alertedFailUtc }; $s.fails = 0; $s.lastOkUtc = $at; $s.failedUtc = $null; $s.failedWhy = $null; $s.alertedFailUtc = $null; if ($Policies -ge 0) { $s.policies = $Policies } }
     elseif ($Alerted) { $s.alertedFailUtc = $at }
-    else { if (-not $s.failedUtc) { $s.failedUtc = $at }; $w = "$Why".Trim(); if ($w.Length -gt 400) { $w = $w.Substring(0, 400) }; $s.failedWhy = $(if ($w) { $w } else { 'the read did not complete' }) }
+    else { $s.fails = [int]$s.fails + 1; if ($s.backFrom) { $s.alertedFailUtc = $s.backFrom; $s.backFrom = $null }; if (-not $s.failedUtc) { $s.failedUtc = $at }; $w = "$Why".Trim(); if ($w.Length -gt 400) { $w = $w.Substring(0, 400) }; $s.failedWhy = $(if ($w) { $w } else { 'the read did not complete' }) }
     [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsCaCheckStateName; v = (ConvertTo-Json -InputObject $s -Compress -Depth 3) } -Query @"
 MERGE eps.UplinkState WITH (HOLDLOCK) AS t USING (SELECT @n AS Name) AS s ON t.Name = s.Name
 WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME()
@@ -2791,12 +2770,20 @@ function Test-EpsCaCheckFallbackJob {
     [bool]($Job -and $Job -notin 'Tick', 'Wake', 'Web', 'DbInit', 'SupportAccess', 'SupportRead', 'MailProbe', 'Config', 'Update', 'Uplink', 'CAPolicyAnalyzer', 'TargetingSync')
 }
 function Send-EpsCaCheckFailedAlert {
-    # ONE mail per failure (the first failed check after a completed one); a failed send is tried at the next run. Never throws.
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Why, [string]$Version = '2.0.0')
+    # ONE mail per failure; a failed send is tried at the next run. Never throws. 2.1.160: only when the check failed TWICE in a row (one failed read that
+    # works an hour later is no news; the app shows it at once) - and -Back, once, when a failure that was mailed is over
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$Why = '', [string]$Version = '2.0.0', [int]$Fails = 2, [string]$SinceUtc = '', [switch]$Back)
     try {
         $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
-        $html = New-EpsMailBody -Summary "The scheduled check of your Conditional Access policies could not read them: $Why. Until a check completes, a policy that does not leave out the break-glass accounts or an adopted policy that changed is NOT found. Entra Policy Suite changed nothing." `
-            -Rows @() -Columns @() -WhatToDo 'Open the Conditional Access page and use Read the policy list. If it fails again, the run''s log under Runs says why.' -ButtonText 'Open Conditional Access' -ButtonPage 'capolicies' `
+        $sinceT = try { "$(([datetime]::Parse($SinceUtc, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')).ToString('yyyy-MM-dd HH:mm')) UTC" } catch { '' }
+        if ($Back) {
+            $hb = New-EpsMailBody -Summary "The scheduled check of your Conditional Access policies works again. It just read and checked every policy.$(if ($sinceT) { " You were told at $sinceT that it failed." }) If it found something while it checked, you get a mail about that of its own." `
+                -Rows @() -Columns @() -WhatToDo 'Nothing to do.' -ButtonText 'Open Conditional Access' -ButtonPage 'capolicies' -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
+            $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What 'Conditional Access: the policy check works again') -Html $hb -PrefType 'ca' -Severity 'critical' -Pinned
+            return @{ Sent = [bool]$r.Sent; Reason = $r.Reason }
+        }
+        $html = New-EpsMailBody -Summary "The scheduled check of your Conditional Access policies failed $Fails times in a row$(if ($sinceT) { ", the first time at $sinceT" }): $Why. Until a check completes, a policy that does not leave out the break-glass accounts or an adopted policy that changed is NOT found. Entra Policy Suite changed nothing." `
+            -Rows @() -Columns @() -WhatToDo 'Open the Conditional Access page and use Read the policy list. If it fails again, the run''s log under Runs says why. The check is tried again by itself, and you get one mail when it works again.' -ButtonText 'Open Conditional Access' -ButtonPage 'capolicies' `
             -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version }
         $r = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What 'Conditional Access: the policy check failed' -Severity 'Action needed') -Html $html -Importance 'high' -PrefType 'ca' -Severity 'critical' -Pinned   # 2.1.142 MAIL-2; review 2.1.142: PINNED like the break-glass alert it guards - no person can switch it off
         @{ Sent = [bool]$r.Sent; Reason = $r.Reason }
@@ -2820,6 +2807,14 @@ function Invoke-EpsCaScheduledCheck {
     } catch { $why = "the policies could not be read: $((("$($_.Exception.Message)") -split "`n")[0])" }
     if (-not $why) {
         try { Set-EpsCaCheckState -ConnectionString $ConnectionString -Ok -By $By -Policies $pol.Count } catch { & $Log 'Warning' "Conditional Access check: the time of the check was not stored ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+        # 2.1.160: a failure that was mailed is over: said once; an unsent one goes with the next completed check
+        try {
+            $sb = Get-EpsCaCheckState -ConnectionString $ConnectionString
+            if ($sb.backFrom) {
+                $mb = Send-EpsCaCheckFailedAlert -ConnectionString $ConnectionString -Back -SinceUtc $(if ($sb.backFrom -is [datetime]) { ([datetime]$sb.backFrom).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { "$($sb.backFrom)" }) -Version $Version
+                if ($mb.Sent) { Set-EpsCaCheckState -ConnectionString $ConnectionString -BackTold; & $Log 'Info' '  mailed: the check works again' } else { & $Log 'Warning' "  the mail that the check works again was NOT sent - $($mb.Reason); tried again at the next check" }
+            }
+        } catch { & $Log 'Warning' 'Conditional Access check: the mail that it works again was not sent; tried again at the next check' }
         & $Log 'Info' "Conditional Access check: $($pol.Count) policies read and checked (read only) - $([int]$inv.Monitor.Open) open finding(s), $([int]$inv.Monitor.New) new"
         return @{ Ran = $true; Ok = $true; Policies = $pol.Count; Open = [int]$inv.Monitor.Open; New = [int]$inv.Monitor.New }
     }
@@ -2827,8 +2822,9 @@ function Invoke-EpsCaScheduledCheck {
     try {
         Set-EpsCaCheckState -ConnectionString $ConnectionString -Why $why -By $By
         $st = Get-EpsCaCheckState -ConnectionString $ConnectionString
-        if (-not $st.alertedFailUtc) {
-            $m = Send-EpsCaCheckFailedAlert -ConnectionString $ConnectionString -Why $why -Version $Version
+        if (-not $st.alertedFailUtc -and [int]$st.fails -lt 2) { & $Log 'Info' '  not mailed: one failed check; it is mailed when the next one fails too' }
+        elseif (-not $st.alertedFailUtc) {
+            $m = Send-EpsCaCheckFailedAlert -ConnectionString $ConnectionString -Why $why -Fails ([int]$st.fails) -SinceUtc $(if ($st.failedUtc -is [datetime]) { ([datetime]$st.failedUtc).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { "$($st.failedUtc)" }) -Version $Version
             if ($m.Sent) { Set-EpsCaCheckState -ConnectionString $ConnectionString -Alerted; & $Log 'Info' '  alert: mailed' } else { & $Log 'Warning' "  alert: NOT mailed - $($m.Reason); tried again next run" }
         }
     } catch { & $Log 'Warning' "Conditional Access check: the failure could not be recorded ($((("$($_.Exception.Message)") -split "`n")[0]))" }

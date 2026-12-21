@@ -1,0 +1,50 @@
+{
+  "version": "2.1.160",
+  "date": "2026-12-19",
+  "type": "feature",
+  "summary": "Move to passkeys plans your move from MFA to passkeys, Exposure Clean-up shows which accounts are a risk, one click takes a person who lost the phone back to MFA, and the MFA policy stays on for everybody.",
+  "new": [
+    {
+      "title": "Move to passkeys",
+      "text": "Pro: on Conditional Access > Registration > Move to passkeys, a wizard plans the move of one group from MFA to passkeys at the pace your helpdesk can take. Each wave starts only when you start it."
+    },
+    {
+      "title": "Exposure Clean-up",
+      "text": "Exposure Clean-up shows the facts of each account in plain words, per persona. Pro adds the sign-off by the right people, then Disable with one click. Delete only after 30 days; Microsoft Entra keeps it restorable."
+    },
+    {
+      "title": "Back to MFA after a lost phone",
+      "text": "On Conditional Access > Registration, Back to MFA takes one person out of the registration-based groups at once; a Temporary Access Pass can follow. A wave with the campaign off offers one change that turns it on."
+    },
+    {
+      "title": "Groups open at once",
+      "text": "The Groups page and the window that moves policies to the new groups show what was last read, with As of and its time. The newest numbers follow."
+    },
+    {
+      "title": "How a change ended",
+      "text": "Every change ends as Done, Partly done, or Accepted, not shown yet, in the Changes box and under Operations. A change that did not happen says Failed."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Nobody without MFA",
+      "text": "The MFA templates for users no longer leave people with a passkey out. A policy made from the version before shows differs; its preview puts them back under MFA when you save it."
+    },
+    {
+      "title": "Large waves",
+      "text": "Over 5,000 people, nobody new is put in, but whoever no longer uses a passkey is still taken out. A wave cut at 5,000 says so."
+    },
+    {
+      "title": "Waves that end and start",
+      "text": "A campaign change that Microsoft did not show yet counts as written. People of an ended wave leave the nudge group however late the check runs. Break-glass groups are left out of the campaign."
+    },
+    {
+      "title": "The identity report says not known",
+      "text": "An account Microsoft has no registration data for is no longer counted as without a method. Admins whose methods are not known have their own list and a line on Home. No sign-in now covers every account."
+    },
+    {
+      "title": "A switch that stopped half way",
+      "text": "The Groups page says how many policies still use the other groups, and offers to go on with the switch or to go back. You see each one before it moves."
+    }
+  ]
+}

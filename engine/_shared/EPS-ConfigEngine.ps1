@@ -102,6 +102,47 @@ function Limit-EpsRequestText {
     $Text.Substring(0, $Max - 3 - $tail.Length) + '...' + $tail
 }
 
+function Get-EpsRequestEndJson {
+    # PURE. 2.1.160: how a request ended, as data (eps.JobRequest.EndJson), from the route's answer: partial, notShown, state (unsure | different), why (what is
+    # not done) and end (the parts of a move, the count of a renaming). '' = nothing more to say than its status. A request about a Temporary Access Pass
+    # names people: only its state is kept
+    param([string]$Path, $Body)
+    if ($null -eq $Body) { return '' }
+    $o = [ordered]@{}; $st = "$($Body.state)"
+    if ($Body.partial -eq $true) { $o.state = 'partial' } elseif ($st -in 'unsure', 'different') { $o.state = $st } elseif ($Body.notShown -eq $true) { $o.state = 'notShown' }
+    if ($st -in 'unsure', 'different') { $o.stop = $st }
+    if ($Body.notShown -eq $true) { $o.notShown = $true }
+    if ("$Path" -notmatch '^/api/(authreg|breakglass)/tap(/|$)') {
+        if (($o.state -or $Body.end -is [System.Collections.IDictionary]) -and "$($Body.why)") { $o.why = "$($Body.why)" }
+        if ($Body.end -is [System.Collections.IDictionary]) { foreach ($k in 'done', 'total', 'parts', 'short') { if ($null -ne $Body.end[$k] -and ($k -ne 'short' -or "$($Body.end[$k])")) { $o[$k] = $Body.end[$k] } } }
+        # 2.1.161 STRENGTH-IN-PLACE-1: the strength's "Create it" goes on in its own dialog - the change it prepared (switchId), and what the run made and read back
+        # (made: name, id, result) - only for these two answers
+        if ("$Path" -in '/api/onboarding/strengths', '/api/targeting/intune/grant') {
+            $sw0 = if ("$($Body.switchId)" -match '^\d{1,18}$') { "$($Body.switchId)" } elseif ($Body.end -is [System.Collections.IDictionary] -and "$($Body.end['switchId'])" -match '^\d{1,18}$') { "$($Body.end['switchId'])" } else { '' }
+            if ($sw0) { $o.switchId = $sw0 }
+            if ($Body.end -is [System.Collections.IDictionary] -and $null -ne $Body.end['made']) { $o.made = @($Body.end['made']) }
+        }
+    }
+    if ($o.Count) { $o | ConvertTo-Json -Depth 5 -Compress } else { '' }
+}
+
+function Get-EpsRequestEndKind {
+    <# PURE. 2.1.160: how ONE change a person asked for ended, for the run and for Invardia:
+         done | partly | notShown            it was applied (partly: a part is not done; notShown: Microsoft took it, but does not show it yet)
+         refused                             Entra Policy Suite refused it (a role, a limit, a value): the check did its job
+         msRefused | msRight | msPause       Microsoft refused it (it exists, it is used, a value) | the engine lacks a right there | Microsoft slowed it down or did not answer
+         msBad                               Microsoft refused a call it could not read (400 ...): not the person's fault and not a failed job - the product's to correct
+         failed                              it failed in Entra Policy Suite
+       -EndJson (eps.JobRequest.EndJson, when the engine writes it) wins over the words for partly / notShown. #>
+    param([Parameter(Mandatory)][string]$Status, [AllowEmptyString()][string]$Text = '', [string]$EndJson = '')
+    if ($Status -eq 'Refused') { return 'refused' }
+    if ($Status -eq 'Done') { $e = if (Get-Command Get-EpsSupportActionEnd -ErrorAction SilentlyContinue) { Get-EpsSupportActionEnd -Result "Done - $Text" -EndJson $EndJson } else { 'done' }; return $(if ($e -in 'partly', 'notShown') { $e } else { 'done' }) }
+    if ((Get-Command Get-EpsServiceFaultKind -ErrorAction SilentlyContinue) -and (Get-EpsServiceFaultKind -Text $Text) -in 'throttled', 'no-answer') { return 'msPause' }
+    $m = [regex]::Match($Text, '(?i)\b(?:Graph|Exchange)\b[^\r\n]{0,400}?->\s*(4\d\d)\b')
+    if (-not $m.Success) { return 'failed' }
+    switch ([int]$m.Groups[1].Value) { { $_ -in 401, 403 } { return 'msRight' } { $_ -in 404, 405, 409, 412, 422, 423 } { return 'msRefused' } }
+    'msBad'
+}
 function Invoke-EpsConfigQueue {
     <#
     .SYNOPSIS
@@ -132,6 +173,7 @@ function Invoke-EpsConfigQueue {
         $pgSt.At = & $Now
         try { $more = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query $script:EpsConfigWaitingSql); & $Progress $done ($taken + $more) } catch { } }
     $runId = [guid]::NewGuid()
+    $ends = [ordered]@{}; $msLast = ''   # 2.1.160: how the changes ended (Get-EpsRequestEndKind), for the run record
     $n = 0; $cDone = 0; $cFailed = 0; $cRefused = 0; $cLast = ''; $claimErr = ''; $claimBad = 0; $once = @{ Bound = $false }
     Reset-EpsRunItems   # 2.1.116 RUN-ITEMS-1: the requests and what they made (groups created ...) are the run's items
     # the access grants without an object id are bound once per run - at the start (the Config job, as before) or before the
@@ -165,7 +207,7 @@ function Invoke-EpsConfigQueue {
             break
         }
         & $bind
-        $n++; & $pg ($n - 1) $n; $sm = $null; $claimed = $false; $sc = $null
+        $n++; & $pg ($n - 1) $n; $sm = $null; $claimed = $false; $sc = $null; $end = ''
         $gate = Confirm-EpsJobRequest -Request $q -ConnectionString $ConnectionString -ChangesOutside
         $st = 'Refused'; $txt = $gate.Text
         if ($gate.Verified) {
@@ -178,6 +220,7 @@ function Invoke-EpsConfigQueue {
             # 2.1.90 (owner 2026-12-05 "messages is not customer fiendly"): the person sees the answer only; the route
             # stays in the run log and the Support mail (What)
             $txt = "$($r.Text)"; if (-not $txt.Trim()) { $txt = $(if ($st -eq 'Done') { 'Done.' } else { "Not done ($st)." }) }
+            $end = try { Get-EpsRequestEndJson -Path "$($sc.path)" -Body $r.Body } catch { '' }   # (the change is made: its status is written whatever this says)
             & $Say "request $($q.RequestId): $($sc.method) $($sc.path)"
         } else { $txt = "REFUSED (a configuration change must carry a verified signature): $($gate.Text)" }
         if ($txt.Length -gt 1000) {
@@ -198,7 +241,10 @@ function Invoke-EpsConfigQueue {
             $sm = Send-EpsSupportActionMail -ConnectionString $ConnectionString -RequestedBy "$($q.RequestedBy)" -What "$(if ($sc0) { "$($sc0.method) $($sc0.path)" })" -Reason "$(if ($sc0.body) { $sc0.body.reason })" -Result "$st - $txt" -Version $Version -OldValue "$(if ($sc0.body) { $sc0.body.expected })" -NewValue "$(if ($sc0.body) { $sc0.body.value })"
             if ($sm.Reason -ne 'not the Support app') { & $Say "Support action mail: $(if ($sm.Sent) { 'sent' } else { 'NOT sent' }) ($($sm.Reason))" }
         }
-        switch ($st) { 'Done' { $cDone++ } 'Failed' { $cFailed++; $cLast = $pub } default { $cRefused++ } }
+        # 2.1.160: what MICROSOFT refused or made wait is the answer to this person, not a failed job: it never makes the run failed and never counts in a streak
+        $kind = try { Get-EpsRequestEndKind -Status $st -Text $txt } catch { '' }
+        if ($kind -in 'partly', 'notShown', 'msRefused', 'msRight', 'msBad', 'msPause') { $ends[$kind] = [int]$ends[$kind] + 1 }
+        switch ($st) { 'Done' { $cDone++ } 'Failed' { if ($kind -like 'ms*') { $msLast = $pub } else { $cFailed++; $cLast = $pub } } default { $cRefused++ } }
         # 2.1.151 PENDING-QUEUE-1 (owner 2026-12-18: "and then it redo the queue"): after an approval or a setting change a person made
         # (verified), the held work goes on by itself - the same go-on as after a guard release, inside the stops (never throws)
         if ($st -eq 'Done' -and $gate.Verified -and $sc -and (Test-EpsPendingRedoAfter -Method "$($sc.method)" -Path "$($sc.path)") -and (Get-Command Start-EpsTgtHeldAgain -ErrorAction SilentlyContinue)) {
@@ -212,7 +258,7 @@ function Invoke-EpsConfigQueue {
         # 2.1.138 (review A of 2.1.136): this UPDATE and another execution's claim can meet the other way round (a deadlock) - the change IS
         # applied, so its answer is written again (3 tries), never left Running for the sweep to call it failed
         foreach ($try in 1..3) { try {
-            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId; s = $st; t = $txt; ns = [int][bool]($sm -and $sm.Sent) } -Query 'UPDATE eps.JobRequest SET Status = @s, StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME(), NoticeSentAtUtc = CASE WHEN @ns = 1 THEN SYSUTCDATETIME() ELSE NoticeSentAtUtc END, NoticeClaimAtUtc = NULL WHERE RequestId = @id' | Out-Null
+            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $q.RequestId; s = $st; t = $txt; e = "$end"; ns = [int][bool]($sm -and $sm.Sent) } -Query 'UPDATE eps.JobRequest SET Status = @s, StatusText = @t, EndJson = NULLIF(@e, N''''), UpdatedAtUtc = SYSUTCDATETIME(), NoticeSentAtUtc = CASE WHEN @ns = 1 THEN SYSUTCDATETIME() ELSE NoticeSentAtUtc END, NoticeClaimAtUtc = NULL WHERE RequestId = @id' | Out-Null
             break } catch { if ($try -eq 3 -or "$($_.Exception.Message)" -notmatch '(?i)deadlock') { throw }; & $Say "request $($q.RequestId): its answer met a deadlock - written again"; & $Sleep 1 } }
         $lastWork = & $Now
     }
@@ -228,13 +274,13 @@ function Invoke-EpsConfigQueue {
     if ($claimBad -lt 2) { $claimErr = '' }   # one failed try, no second one (the wake job's time was used): not a failure
     if ($n -or $claimErr) {
         $cst = if (-not $cFailed -and -not $claimErr) { 'Succeeded' } elseif ($cDone) { 'PartlyFailed' } else { 'Failed' }
-        $text = if ($claimErr) { "$($script:EpsConfigClaimFailText)$claimErr$(if ($cFailed) { "; also $cFailed of $n request(s) failed; last: $cLast" })" } elseif ($cFailed) { "$cFailed of $n request(s) failed; last: $cLast" } else { $null }
+        $text = if ($claimErr) { "$($script:EpsConfigClaimFailText)$claimErr$(if ($cFailed) { "; also $cFailed of $n request(s) failed; last: $cLast" })" } elseif ($cFailed) { "$cFailed of $n request(s) failed; last: $cLast" } elseif ($msLast) { "$([int]$ends['msRefused'] + [int]$ends['msRight'] + [int]$ends['msBad'] + [int]$ends['msPause']) of $n request(s) not done by Microsoft; last: $msLast" } else { $null }
         if ($text -and $text.Length -gt 1000) { $text = $text.Substring(0, 997) + '...' }
         $ij = Get-EpsRunItemsJson
         # 2.1.135 D10: the run row has the RunId every request it applied names, and says which job applied them (AppliedBy)
-        $sj = '{"AppliedBy":"' + $AppliedBy + '"' + $(if ($ij) { ',"Items":' + $ij } else { '' }) + '}'
+        $sj = '{"AppliedBy":"' + $AppliedBy + '"' + $(if ($ij) { ',"Items":' + $ij } else { '' }) + $(if ($ends.Count) { if ($msLast) { $ends['last'] = $(if ($msLast.Length -gt 400) { $msLast.Substring(0, 400) } else { $msLast }) }; ',"Ends":' + (ConvertTo-Json -InputObject $ends -Compress) } else { '' }) + '}'
         try {
-            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; j = 'Config'; t = $StartedUtc; s = $cst; h = $(if ($text) { $text } else { $null }); a = $cDone; f = $cFailed; k = $cRefused; sj = $sj } `
+            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; j = 'Config'; t = $StartedUtc; s = $cst; h = $(if ($text) { $text } else { $null }); a = $cDone; f = $cFailed + [int]$ends['msRefused'] + [int]$ends['msRight'] + [int]$ends['msBad'] + [int]$ends['msPause']; k = $cRefused; sj = $sj } `
                 -Query "INSERT INTO eps.Run (RunId, Job, Mode, StartedAtUtc, EndedAtUtc, Status, HeldReason, Applied, Failed, Skipped, SummaryJson) VALUES (@id, @j, 'Apply', @t, SYSUTCDATETIME(), @s, @h, @a, @f, @k, @sj)" | Out-Null
         } catch { & $Say "could not record the run: $((("$($_.Exception.Message)") -split "`n")[0])" }
     }
@@ -318,7 +364,7 @@ function Invoke-EpsEngineConfigRequest {
         $areaRole = Get-EpsWebAreaRole -Context @{ Ctx = @{ ConnectionString = $ConnectionString }; Caller = @{ identity = $Identity; objectId = $ObjectId }; Role = $role } -Area $area
         # fail closed (2.1.96 review): who is named could not be read and there is no last good read = refused, never "nobody named"
         if (-not $areaRole -and $script:EpsWebNamedReadFailed) { & $audit @{} 'refused' "the $area package's named people could not be read"; return @{ Status = 503; Text = "refused for now: who may use the $area package could not be read - the request is not applied" } }
-        if (-not $areaRole -or -not (Test-EpsWebRole -Have $areaRole -Need $route.Role)) { & $audit @{} 'refused' "needs $($route.Role) in the $area package, is $(if ($areaRole) { $areaRole } else { 'not named' }) there now"; return @{ Status = 403; Text = "refused: this needs the $($route.Role) role in the $area package ($Identity is $(if ($areaRole) { $areaRole } else { 'not named in it' }) there now)" } }
+        if (-not $areaRole -or -not (Test-EpsWebRole -Have $areaRole -Need $route.Role)) { & $audit @{} 'refused' "needs $($route.Role) in the $area package, is $(if ($areaRole) { $areaRole } else { 'not named' }) there now"; return @{ Status = 403; Text = "refused: this needs the $($route.Role) role for $(if ($area -eq 'CA') { 'Conditional Access' } else { $area }) ($Identity $(if ($areaRole) { "has the $areaRole role" } else { 'has no access' }) there now)" } }
         $role = $areaRole
     }
     # §12.31, checked again here: an APPLICATION's request reaches the engine only for a tier 1 change (a setting that is

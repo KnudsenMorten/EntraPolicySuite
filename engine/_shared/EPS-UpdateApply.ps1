@@ -226,7 +226,9 @@ function Save-EpsReleaseArchive {
     # -RanVersion (2.1.119 review D M2): the version the install ran before this update - the component list counts only when
     # it was made against that version (Read-EpsChangedComponents); not given = unknown = every component changed
     param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$Sha256, [int64]$Size = 0, [Parameter(Mandatory)][string]$Version, [scriptblock]$Fetch,
-          [string]$WorkDir = (Join-Path ([IO.Path]::GetTempPath()) "eps-update-$([guid]::NewGuid().ToString('N').Substring(0, 8))"), [string]$RanVersion)
+          [string]$WorkDir = (Join-Path ([IO.Path]::GetTempPath()) "eps-update-$([guid]::NewGuid().ToString('N').Substring(0, 8))"), [string]$RanVersion,
+          # 2.1.160: { param($version, $sha256) } -> a NEW link of the same release ('' = none) when the link expired (410 linkExpired, a link lives 2 hours)
+          [scriptblock]$Relink = $script:EpsReleaseRelink)
     if ($Url -notmatch '^https://') { return @{ Ok = $false; Reason = 'the download link is not https' } }
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
     $zip = Join-Path $WorkDir 'release.zip'
@@ -237,11 +239,20 @@ function Save-EpsReleaseArchive {
         try { if ($epsDl.Fetch) { $null = & $epsDl.Fetch $epsDl.Url $epsDl.Zip } else { $null = Invoke-WebRequest -Uri $epsDl.Url -OutFile $epsDl.Zip -TimeoutSec 600 -UseBasicParsing }; @{ status = 200; error = '' } }
         catch {
             $code = 0; try { if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode } } catch { $code = 0 }
+            if (-not $code -and "$($_.Exception.Message)" -match '\b410\b|linkExpired') { $code = 410 }
             $ra = -1; try { if ($_.Exception.Response -and (Get-Command Get-EpsResponseRetryAfter -ErrorAction SilentlyContinue)) { $ra = Get-EpsResponseRetryAfter -Response $_.Exception.Response } } catch { $ra = -1 }
             @{ status = $(if ($code) { $code } else { -1 }); error = ((("$($_.Exception.Message)") -split "`n")[0]); retryAfter = $ra }
         }
     }
     $dl = if (Get-Command Invoke-EpsInvardiaRetry -ErrorAction SilentlyContinue) { Invoke-EpsInvardiaRetry -Call $dlOnce } else { & $dlOnce }
+    if ([int]$dl.status -eq 410) {
+        # 2.1.160: the link expired (it lives 2 hours) - not a failure: a new link of the same release, once
+        $nu = if ($Relink) { try { "$(& $Relink $Version $Sha256)" } catch { '' } } else { '' }
+        if ($nu -notmatch '^https://') { return @{ Ok = $false; Expired = $true; Reason = 'the download link expired and no new link was given now - the download link expired, asked for again at the next run' } }
+        $epsDl.Url = $nu
+        $dl = if (Get-Command Invoke-EpsInvardiaRetry -ErrorAction SilentlyContinue) { Invoke-EpsInvardiaRetry -Call $dlOnce } else { & $dlOnce }
+        if ([int]$dl.status -eq 410) { return @{ Ok = $false; Expired = $true; Reason = 'the new download link expired too - the download link expired, asked for again at the next run' } }
+    }
     if ([int]$dl.status -ne 200) { return @{ Ok = $false; Reason = "the download failed: $($dl.error)$(if ("$($dl.retryGaveUp)") { " - $($dl.retryGaveUp)" })" } }
     $len = (Get-Item -LiteralPath $zip).Length
     if ($Size -gt 0 -and $len -ne $Size) { Remove-Item -LiteralPath $zip -Force; return @{ Ok = $false; Reason = "the download is $len bytes, the signed release says $Size" } }
@@ -1294,8 +1305,14 @@ function Invoke-EpsSupportQueryConverge {
         $oldJ = Invoke-EpsArm -Path $oldJp -ApiVersion $script:EpsApi.acajob -AllowNotFound -TimeoutRetry 1
         $oldQ = Invoke-EpsArm -Path $oldQp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1
         if ($proven) {
-            if ($oldJ) { [void](Invoke-EpsArm -Method DELETE -Path $oldJp -ApiVersion $script:EpsApi.acajob -AllowNotFound -TimeoutRetry 1); $lines.Add("support query: it proved itself - SUP-02's job $($n.LegacySupportReadJob) removed"); $made = $true }
-            if ($oldQ) { [void](Invoke-EpsArm -Method DELETE -Path $oldQp -ApiVersion $script:EpsApi.st -AllowNotFound -TimeoutRetry 1); $lines.Add("support query: SUP-02's queue $($n.LegacySupportReadJob -replace '^caj-', '') removed"); $made = $true }
+            # 2.1.160: each removal is read back - "removed" only when the read finds it gone; else it is said, and the next run tries again
+            $gone = { param($p, $api) try { -not (Invoke-EpsArm -Path $p -ApiVersion $api -AllowNotFound -TimeoutRetry 1) } catch { $false } }
+            foreach ($o in @(@($oldJ, $oldJp, $script:EpsApi.acajob, "SUP-02's job $($n.LegacySupportReadJob)"), @($oldQ, $oldQp, $script:EpsApi.st, "SUP-02's queue $($n.LegacySupportReadJob -replace '^caj-', '')"))) {
+                if (-not $o[0]) { continue }
+                $err = try { [void](Invoke-EpsArm -Method DELETE -Path $o[1] -ApiVersion $o[2] -AllowNotFound -TimeoutRetry 1); '' } catch { (("$($_.Exception.Message)") -split "`n")[0] }
+                if (& $gone $o[1] $o[2]) { $lines.Add("support query: it proved itself - $($o[3]) removed (read back: gone)"); $made = $true }
+                else { $lines.Add("WARNING support query: $($o[3]) is still there after its removal$(if ($err) { " ($err)" }) - the next run tries again") }
+            }
         } elseif ($sendWant -eq $false -and $oldJ -and -not $oldQ) { $lines.Add("support query: SUP-02's job $($n.LegacySupportReadJob) is kept until $($n.SupportReadJob) has completed a trusted run; its queue is gone at support level none, so it is never started") }
         elseif ($oldJ -or $oldQ) { $lines.Add("support query: SUP-02's read path is KEPT beside it until $($n.SupportReadJob) has completed a trusted run") }
         if (-not $made -and $sendWant -ne $false) { $lines.Add("support query: $($n.SupportReadJob), its identity, queue and rights are there - nothing to do") }

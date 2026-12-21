@@ -153,6 +153,7 @@ $script:EpsStrictCheckMark = ' What to check: '     # GUARD-STRICT v2 pt 2: eps.
 $script:EpsGuardTripPrefix = 'guard.trip.'          # eps.Setting rows (engine): one per guard id - the last trip, its count, plan hash, mail time
 $script:EpsUpdateWaveSetting = 'update.wave'        # eps.Setting row (update job): the wave the ring's signed manifest named
 $script:EpsAnomalyMailMark = 'anomaly.mail-day'     # eps.Setting row (engine): the day the Data quality alert mail went
+$script:EpsAnomalyMailRuns = 'anomaly.mail-runs'   # 2.1.160: the runs that mail has named (the newest 100) - a run is named once
 $script:EpsEngineHashFolders = @('engine', 'tools/eps-engine', 'pro/engine')
 $script:EpsStrictTagKeys = @('MaxChanges', 'MaxChangesPercent', 'MaxOverwrites', 'MaxOverwritesPercent')
 $script:EpsStrictTgtKeys = @('StopPercent', 'StopAbsolute', 'ExcludeAddPercent', 'ExcludeAddAbsolute', 'MassWipePercent')
@@ -698,7 +699,7 @@ function Get-EpsUplinkGuardRecords {
 
 # ---- BLOCKERS-VS-ANOMALIES: anomaly detection (never blocks) ---------------------------------------------------------------
 $script:EpsAnomalyJobs = @('UserTagging', 'DeviceTagging', 'IdentityReport', 'NamedLocations', 'TargetingMembership')
-# 2.1.114 (SUP-2026-00997, owner: "I dont see why these numbers are a warning ?????"): only the numbers that MEAN bad data are
+# 2.1.114 (owner: "I dont see why these numbers are a warning ?????"): only the numbers that MEAN bad data are
 # judged. Objects = what EPS read from the directory (a big drop or jump = an incomplete read or a changed scope); Failed = writes
 # that did not land (judged only when they RISE - fewer failures is good news). Planned / Applied are the work a run did: they
 # follow rule and tag changes (a usual 0, then 267 after a change is normal), are never bad data on their own, and a dangerous
@@ -729,7 +730,7 @@ function Get-EpsAnomalyWhy {
 function Get-EpsRunAnomalies {
     <# PURE. §12.21: per job, the NEWEST finished full run's key numbers against the median of the 3 runs before it. Off = the
        difference is over -Percent of the median AND over -Minimum (small numbers never alarm). A job with fewer than 4 runs
-       is not judged. 2.1.114 (SUP-2026-00997): only Objects (both ways) and Failed (a rise only) are judged - Planned / Applied
+       is not judged. 2.1.114: only Objects (both ways) and Failed (a rise only) are judged - Planned / Applied
        are a run's work, not bad data. -Rows: eps.Run rows (Job, RunId, StartedAtUtc, Objects, Planned, Applied, Failed),
        newest first per job. -> list of @{ Job; RunId; StartedAtUtc; Key; Value; Median; DeltaPercent; Low; High; Why; WhatToDo } #>
     param([object[]]$Rows = @(), [double]$Percent = 50, [double]$Minimum = 20)
@@ -811,25 +812,33 @@ function Send-EpsDataQualityMail {
         if ("$last" -eq $day) { return @{ Sent = $false; Lines = @() } }
         # GUARD-STRICT v2 pt 2: the strict-mode anomalies of the last day ride on this ONE daily mail - never a mail of their own
         $rep = Get-EpsAnomalyReport -ConnectionString $ConnectionString -StrictHours 24
-        $sa = @($rep.StrictAnomalies | Where-Object { $_ })
-        $gw = @($rep.GuardWarnings | Where-Object { $_ })   # 2.1.119: the tagging mass-change warnings of the last day ride on this mail too
+        # 2.1.160: a run is named ONCE - a job that stands still keeps its newest run, and the same numbers came every day
+        $told = @(try { "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsAnomalyMailRuns } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')" -split ',' | Where-Object { $_ } } catch { @() })
+        $rep.Anomalies = @($rep.Anomalies | Where-Object { $_ -and $told -notcontains "$($_.RunId)" })
+        $sa = @($rep.StrictAnomalies | Where-Object { $_ -and $told -notcontains "$($_.RunId)" })
+        $gw = @($rep.GuardWarnings | Where-Object { $_ -and $told -notcontains "$($_.RunId)" })   # 2.1.119: the tagging mass-change warnings of the last day ride on this mail too
         if (-not @($rep.Anomalies).Count -and -not $sa.Count -and -not $gw.Count) { return @{ Sent = $false; Lines = @() } }
         $cfg = Get-EpsMailConfig -ConnectionString $ConnectionString
         $rows = @(foreach ($a in $rep.Anomalies) { [pscustomobject]@{ Job = "$($a.Job)"; Number = "$($a.Key)"; Now = "$($a.Value)"; Expected = "$([math]::Round($a.Low)) - $([math]::Round($a.High))"; Change = $(if ($null -ne $a.DeltaPercent) { "$($a.DeltaPercent) %" } else { 'new' }); Why = "$($a.Why)"; 'What to do' = "$($a.WhatToDo)" } })   # 2.1.114: WHY each number is a warning + what to do
         $rows += @(foreach ($a in $sa) { [pscustomobject]@{ Job = "$($a.Job)"; Number = 'After a release (strict mode)'; Now = ''; Expected = ''; Change = ''; Why = "$($a.Line)"; 'What to do' = "Check $($a.Check)" } })
         $rows += @(foreach ($a in $gw) { [pscustomobject]@{ Job = "$($a.Job)"; Number = 'Mass change (the run went on)'; Now = ''; Expected = ''; Change = ''; Why = "$($a.Line)"; 'What to do' = "Check $($a.Check)" } })
-        $cause = @(foreach ($j in @($rep.Causes.Keys)) { foreach ($c in @($rep.Causes[$j])) { "$j`: $($c.Entity) $($c.EntityKey) ($($c.Action)) by $($c.Actor) at $(([datetime]$c.AtUtc).ToString('yyyy-MM-dd HH:mm'))Z" } }) | Select-Object -First 5
-        $sum = "$(if (@($rep.Anomalies).Count) { "$(@($rep.Anomalies).Count) number(s) of the newest runs are outside the range of the last 3 runs. " })$(if ($sa.Count) { "$($sa.Count) run(s) reached half of a limit after a release that changed engine code (strict mode: extra warnings only, limits unchanged). " })$(if ($gw.Count) { "$($gw.Count) run(s) changed much more than usual and went on. " })Nothing was held - this is a check, not a guard.$(if ($cause.Count) { ' Most significant changes before the run: ' + ($cause -join '; ') + '.' } elseif (@($rep.Anomalies).Count) { ' No setting or rule was changed between the runs.' })"
+        $cause = @(foreach ($j in @($rep.Causes.Keys | Where-Object { $_ -in @($rep.Anomalies | ForEach-Object { "$($_.Job)" }) })) { foreach ($c in @($rep.Causes[$j])) { "$j`: $($c.Entity) $($c.EntityKey) ($($c.Action)) by $($c.Actor) at $(([datetime]$c.AtUtc).ToString('yyyy-MM-dd HH:mm'))Z" } }) | Select-Object -First 5
+        # 2.1.160: "nothing was held" only when it is so: the runs of these jobs that a guard holds now are counted
+        $jn = @(@($rep.Anomalies) + $sa + $gw | ForEach-Object { "$($_.Job)" } | Where-Object { $_ -match '^[A-Za-z]+$' } | Select-Object -Unique)
+        $heldN = try { $hv = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT COUNT(*) FROM eps.Run WHERE Status = N'Held' AND StartedAtUtc > DATEADD(DAY, -1, SYSUTCDATETIME()) AND Job IN ($(@($jn | ForEach-Object { "N'$_'" }) -join ', '))"; if ($null -eq $hv -or $hv -is [DBNull]) { 0 } else { [int]$hv } } catch { -1 }
+        $heldT = if ($heldN -gt 0) { "This mail is a check and held nothing itself, but a safety limit holds $heldN run(s) of these jobs from the last day: see the Guards page." } elseif ($heldN -lt 0) { 'This mail is a check, not a guard: it held nothing itself.' } else { 'Nothing was held - this is a check, not a guard.' }
+        $sum = "$(if (@($rep.Anomalies).Count) { "$(@($rep.Anomalies).Count) number(s) of the newest runs are outside the range of the last 3 runs. " })$(if ($sa.Count) { "$($sa.Count) run(s) reached half of a limit after a release that changed engine code (strict mode: extra warnings only, limits unchanged). " })$(if ($gw.Count) { "$($gw.Count) run(s) changed much more than usual and went on. " })$heldT$(if ($cause.Count) { ' Most significant changes before the run: ' + ($cause -join '; ') + '.' } elseif (@($rep.Anomalies).Count) { ' No setting or rule was changed between the runs.' })"
         $html = New-EpsMailBody -Summary $sum -Rows $rows -Columns 'Job', 'Number', 'Now', 'Expected', 'Change', 'Why', 'What to do' -WhatToDo 'Each row says why the number points to bad data and what to do. Open the Guards view to see the run and the changes named.' -ButtonText 'Open Guards' -ButtonPage 'guards' `
             -Footer @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId }
         $m = Send-EpsMail -Config $cfg -Subject (New-EpsMailSubject -Environment $cfg.Environment -What 'Data quality alert' -Severity 'Warning') -Html $html -PrefType 'runs' -Severity 'warning'   # 2.1.142 MAIL-2
         $mailed = [bool]$m.Sent -and -not $m.Skipped   # 2.1.145: held by the alert level or switched off by everyone = not mailed, no mark of the day
         if ($mailed) {
-            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $script:EpsAnomalyMailMark; v = $day } -Query @'
+            $named = @(@(@($rep.Anomalies) + $sa + $gw | ForEach-Object { "$($_.RunId)" } | Where-Object { $_ }) + $told | Select-Object -Unique -First 100)
+            foreach ($mk in @(@{ n = $script:EpsAnomalyMailMark; v = $day }, @{ n = $script:EpsAnomalyMailRuns; v = ($named -join ',') })) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $mk -Query @'
 MERGE eps.Setting AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name
 WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME(), UpdatedBy = N'engine (data quality)'
 WHEN NOT MATCHED THEN INSERT (Name, Feature, Value, UpdatedBy) VALUES (@n, 'Guard', @v, N'engine (data quality)');
-'@ | Out-Null
+'@ | Out-Null }
         }
         $lines.Add("data quality alert: $(@($rep.Anomalies).Count) number(s) off, $($sa.Count) strict-mode warning(s), $($gw.Count) mass-change warning(s) - mail $(if ($mailed) { 'sent' } else { "not sent ($($m.Reason))" })")
         @{ Sent = $mailed; Lines = @($lines) }

@@ -370,9 +370,10 @@ function Get-EpsArPlan {
                 $r.notes += "takes off: $((@($sw | ForEach-Object { $_.synced }) | Select-Object -Unique) -join ', ')"
                 $lose = @($State.syncedOutside | Where-Object { $_ })
                 $r.people = @($lose | Select-Object -First 500 | ForEach-Object { "$($_.user)" })
-                $need = Get-EpsArConfirmText -Count $lose.Count
+                $nLose = if ($State.stored) { [int]$State.syncedOutsideCount } else { $lose.Count }   # SCALE-OUT-1: the list is a page, the number is everybody
+                $need = Get-EpsArConfirmText -Count $nLose
                 if (-not $State.syncedRead) { if ($Confirm -cne (Get-EpsArConfirmText -Count -1)) { $r.action = 'blocked'; $r.reason = "the people with a synced passkey could not all be read - type ""$(Get-EpsArConfirmText -Count -1)"" to go on anyway" } }
-                elseif ($lose.Count -and $Confirm -cne $need) { $r.action = 'blocked'; $r.reason = "$($lose.Count) person(s) with a synced passkey are not in a PasskeySynced group and can no longer sign in with it - add them to a PasskeySynced group, or type ""$need"" to go on" }
+                elseif ($nLose -and $Confirm -cne $need) { $r.action = 'blocked'; $r.reason = "$nLose person(s) with a synced passkey are not in a PasskeySynced group and can no longer sign in with it - add them to a PasskeySynced group, or type ""$need"" to go on" }
             }
             'switchUndo' {
                 if ($r.action -ne 'create') { break }
@@ -495,7 +496,7 @@ function Get-EpsArState {
     <# ENGINE (Graph READ, beta). The passkey (FIDO2) settings, the registration campaign, SMS / voice, the custom authentication strengths,
        the registration groups (by name) and - with -Members - their people, the members of the groups the checks need and each
        member's passkeys (users/{id}/authentication/fido2Methods, in $batch). Each part that fails = not read, said, never guessed. #>
-    param([Parameter(Mandatory)]$Baseline, [switch]$Members)
+    param([Parameter(Mandatory)]$Baseline, [switch]$Members, [string]$ConnectionString = '')   # -ConnectionString: SCALE-OUT-1, the people go to SQL
     $s = @{ fido2 = $null; campaign = $null; campaignRead = $false; strengths = $null; sms = $null; voice = $null; authenticator = $null; tap = $null; breakGlass = @(); groups = @(); names = @{}; targetMembers = @{}; people = @{}; tags = @{}; passkeys = @{}
         syncedOutside = @(); syncedRead = $false; unread = [System.Collections.Generic.List[string]]::new(); capped = [System.Collections.Generic.List[string]]::new() }
     $wave = "$(if ($Baseline.waveTagAttribute) { $Baseline.waveTagAttribute } else { 'extensionAttribute7' })"
@@ -525,6 +526,7 @@ function Get-EpsArState {
     $other = @(@($s.campaign.includeTargets) + @($s.campaign.excludeTargets) + @($s.fido2.includeTargets) + @($s.sms.includeTargets) + @($s.voice.includeTargets) | Where-Object { $_ -and (Test-EpsArGuid "$($_.id)") } | ForEach-Object { "$($_.id)" } | Select-Object -Unique)
     foreach ($id in @($other | Where-Object { -not $s.names.ContainsKey($_) })) { try { $s.names[$id] = "$((Invoke-EpsGraph -Path "groups/$($id)?`$select=id,displayName").displayName)" } catch { $s.names[$id] = $id } }
     if (-not $Members) { return $s }
+    if ($ConnectionString -and (Test-EpsScaleOut -ConnectionString $ConnectionString -Job 'Registration')) { return (Complete-EpsArStoredState -ConnectionString $ConnectionString -State $s -TagAttribute $wave) }
     $readMembers = { param($gid)
         $ids = [System.Collections.Generic.List[string]]::new()
         foreach ($u in @(Invoke-EpsGraph -Path "groups/$gid/transitiveMembers/microsoft.graph.user?`$select=id,displayName,userPrincipalName,onPremisesExtensionAttributes&`$top=999" -All -Eventual -MaxItems ($script:EpsArMaxMembers + 1))) {
@@ -594,7 +596,7 @@ function ConvertTo-EpsArStateFromCheck {
     $ht = { param($o) $h = @{}; if ($o) { foreach ($p in $o.PSObject.Properties) { $h[$p.Name] = $p.Value } }; $h }
     $str = $null; if ($null -ne $Check.strengths) { $str = @($Check.strengths) }   # an empty list = read, none there (never "not read")
     @{ fido2 = $Check.fido2; campaign = $Check.campaign; campaignRead = ($Check.campaignRead -eq $true); strengths = $str; sms = $Check.sms; voice = $Check.voice
-       authenticator = $Check.authenticator; tap = $Check.tap; breakGlass = @($Check.breakGlass | Where-Object { $_ }); syncedOutside = @($Check.syncedOutside | Where-Object { $_ }); syncedRead = ($Check.syncedRead -eq $true)
+       authenticator = $Check.authenticator; tap = $Check.tap; breakGlass = @($Check.breakGlass | Where-Object { $_ }); syncedOutside = @($Check.syncedOutside | Where-Object { $_ }); syncedRead = ($Check.syncedRead -eq $true); stored = ($Check.stored -eq $true); syncedOutsideCount = $Check.syncedOutsideCount
        groups = @($Check.groups | Where-Object { $_ } | ForEach-Object { [pscustomobject]@{ id = "$($_.id)"; name = "$($_.name)"; level = "$($_.level)"; members = @($_.members) } })
        names = (& $ht $Check.names); targetMembers = (& $ht $Check.targetMembers); people = (& $ht $Check.people); tags = (& $ht $Check.tags); passkeys = (& $ht $Check.passkeys); waveTargets = @($Check.waveTargets | Where-Object { $_ } | ForEach-Object { "$_".ToLowerInvariant() }) }
 }
@@ -605,13 +607,13 @@ function Invoke-EpsArCheck {
     param([Parameter(Mandatory)]$Ctx, $Confirmation)
     if (-not $Confirmation -or -not $Confirmation.Verified) { return @{ Result = 'refused'; Reason = 'the read runs only in the engine, from a signed request' } }
     $cs = $Ctx.Ctx.ConnectionString; $b = Get-EpsArBaseline
-    $s = Get-EpsArState -Baseline $b -Members
+    $s = Get-EpsArState -Baseline $b -Members -ConnectionString $cs
     if (Get-Command Get-EpsArwRunningTargets -ErrorAction SilentlyContinue) { $s.waveTargets = @(try { Get-EpsArwRunningTargets -ConnectionString $cs } catch { @() }) }   # 2.1.153 AUTHREG-WAVES-1
-    $checks = @(Get-EpsArChecks -State $s -Baseline $b)
+    $checks = @(Get-EpsArChecks -State $s -Baseline $b); if ($s.stored) { $checks = @($checks) + @(Get-EpsArStoredChecks -ConnectionString $cs -State $s) }
     $chk = [ordered]@{ atUtc = [DateTime]::UtcNow.ToString('o'); by = "$($Ctx.Caller.identity)"; baselineVersion = "$($b.version)"
         fido2 = $s.fido2; campaign = $s.campaign; campaignRead = $s.campaignRead; strengths = $s.strengths; sms = $s.sms; voice = $s.voice; authenticator = $s.authenticator; tap = $s.tap
         breakGlass = @($s.breakGlass); syncedOutside = @($s.syncedOutside | Select-Object -First 2000); syncedRead = $s.syncedRead
-        groups = @($s.groups | ForEach-Object { [ordered]@{ id = $_.id; name = $_.name; level = $_.level; members = @($_.members | Select-Object -First $script:EpsArMaxMembers) } })
+        groups = @($s.groups | ForEach-Object { [ordered]@{ id = $_.id; name = $_.name; level = $_.level; members = @($_.members | Select-Object -First $script:EpsArMaxMembers); memberCount = $(if ($s.stored) { $_.memberCount }) } }); stored = [bool]$s.stored; syncedOutsideCount = $(if ($s.stored) { $s.syncedOutsideCount })
         names = $s.names; targetMembers = $s.targetMembers; people = $s.people; tags = $s.tags; passkeys = $s.passkeys
         checks = $checks; unread = @($s.unread); capped = @($s.capped | Select-Object -Unique); waveTargets = @($s.waveTargets) }
     Save-EpsArCheck -ConnectionString $cs -Check $chk -Actor "$($Ctx.Caller.identity)"
@@ -704,6 +706,11 @@ function New-EpsArStrengthRequest {
     $mk = @($plan.items | Where-Object { $_.do -eq 'create' })
     if (-not $mk.Count) { return @{ Result = 'refused'; Reason = "nothing to do: $(@($plan.items | ForEach-Object { "$($_.name): $($_.do)$(if ($_.detail) { " - $($_.detail)" })" }) -join '; ')" } }
     $reason = "$($Ctx.Body.reason)".Trim(); if (-not $reason) { $reason = 'no reason given' }
+    # 2.1.161 STRENGTH-IN-PLACE-1 (owner 2026-12-20: "when an operator does it we should not go elsewhere to finialize it"; Invardia's option A, condition 4): a
+    # second "Create it" opens the change this person prepared for these strengths and that still waits for its grant - it never makes another one
+    $nj = ConvertTo-Json -InputObject @($keys) -Compress
+    $old = "$(Invoke-EpsSql -ConnectionString $cs -Scalar -Parameters @{ by = $who; n = $nj } -Query "SELECT TOP (1) SwitchId FROM eps.TgtSwitch WHERE Kind = N'AuthRegistration' AND TargetId = N'onboarding-strengths' AND Status = N'NeedsDelegation' AND RequestedBy = @by AND ISJSON(RequestJson) = 1 AND JSON_QUERY(RequestJson, '$.names') = @n ORDER BY SwitchId DESC")"
+    if ($old -match '^\d{1,18}$') { return @{ Result = 'needsdelegation'; SwitchId = $old; Again = $true; Right = $script:EpsArRight; Text = "Change $old is prepared already for $(@($keys) -join ', ') and waits for its write grant ($script:EpsArRight) - it is opened again; no new change is made."; After = @{ switchId = $old; again = $true } } }
     # review A4: the key models are FROZEN in the request (the device-bound strength's list as previewed); the deploy refuses when the
     # setting changed since, as Authentication registration's own deploy does
     $aa = @(Get-EpsArDeviceBoundAaGuids -Setting "$(Get-EpsSetting -ConnectionString $cs -Name 'CA.PasskeyDeviceBoundAaguids' -Default '')")
@@ -716,6 +723,19 @@ OUTPUT INSERTED.SwitchId
 VALUES (N'AuthRegistration', N'Entra', N'CA', N'onboarding-strengths', N'authRegistration', @tn, N'', @rj, @pv, N'[]', N'NeedsDelegation', N'waiting for the write grant of this change', @by, @r)
 '@
     @{ Result = 'needsdelegation'; SwitchId = "$id"; Right = $script:EpsArRight; Text = "Prepared as change $($id): $(@($mk | ForEach-Object { $_.name }) -join ', '). The strengths are created only under a write right granted for this one change ($script:EpsArRight) - it waits for it on Pending changes."; After = @{ switchId = "$id"; names = @($keys) } }
+}
+
+function Get-EpsArStrengthNotMadeText {
+    # PURE. 2.1.161: the strengths a run did not make, one plain line each: "Not created: Microsoft refused the name 'X' - longer than 30 characters." '' = all made
+    param([object[]]$Items = @())
+    $bad = @(@($Items) | Where-Object { $_ -and "$($_.result)" -notin 'done', 'skipped' })
+    if (-not $bad.Count) { return '' }
+    @(foreach ($i in $bad) {
+        $e = "$($i.error)"; $n = "$($i.name)"
+        $m = [regex]::Match($e, '(?i)DisplayName length cannot be longer than (\d+) characters')
+        if ($m.Success) { "Not created: Microsoft refused the name '$n' - longer than $($m.Groups[1].Value) characters." }
+        else { $w = ((($e -replace '(?i)Graph \w+ \S+ -> \d{3}:\s*', '') -replace '\s*\(.*$', '') -split "`n")[0].Trim().TrimEnd('.'); "Not created: '$n' - $(if ($w) { $w } else { 'Microsoft did not take it' })." }
+    }) -join "`n"
 }
 
 # ---- ENGINE: the deploy ---------------------------------------------------------------------------------------------------------
@@ -751,12 +771,15 @@ function Invoke-EpsArDeploy {
             if ((@($req.aaGuids | ForEach-Object { "$_".ToLowerInvariant() } | Sort-Object) -join ',') -ne (@($nowAa | Sort-Object) -join ',')) { $t = 'the allowed key models of device-bound passkeys changed since this change was prepared - prepare it again'; & $save 'Refused' $t $null; return @{ Result = 'refused'; Reason = $t } }
             & $Log 'Info' "Passkey strengths: change $sid - $(@($req.names) -join ', ')"
             $oc = Invoke-EpsOnboardChange -ConnectionString $ConnectionString -Action 'strengths' -Names @($req.names | ForEach-Object { "$_" }) -Actor $signer -Reason "$($Row.Reason)" -Log $Log
-            $rep = @(@($oc.Items) | ForEach-Object { [ordered]@{ key = "$($_.name)"; name = "$($_.name)"; result = $(if ("$($_.result)" -eq 'done' -and $_.unconfirmed) { 'accepted' } elseif ("$($_.result)" -eq 'done') { 'created' } else { "$($_.result)" }); reason = "$(if ($_.error) { $_.error } elseif ($_.unconfirmed) { $_.note } else { $_.detail })" } })
+            $rep = @(@($oc.Items) | ForEach-Object { [ordered]@{ key = "$($_.name)"; name = "$($_.name)"; id = "$(if ($_.after) { $_.after.id })"; result = $(if ("$($_.result)" -eq 'done' -and $_.unconfirmed) { 'accepted' } elseif ("$($_.result)" -eq 'done') { 'created' } else { "$($_.result)" }); reason = "$(if ($_.error) { $_.error } elseif ($_.unconfirmed) { $_.note } else { $_.detail })" } })
             $after = [ordered]@{ report = $rep; summary = [ordered]@{ result = "$($oc.Result)" } }
             $st = if ("$($oc.Result)" -in 'ok', 'partial') { 'Applied' } elseif ("$($oc.Result)" -eq 'refused') { 'Refused' } else { 'Failed' }
             $txt = "Passkey strengths: $(if ($oc.Text) { $oc.Text } else { $oc.Reason })"
             & $save $st $txt $after
             if ($st -eq 'Failed' -and @($oc.Items | Where-Object { $_.after }).Count) { return @{ Result = 'failed'; State = 'different'; Reason = "It was made, but it is not as it should be. $txt"; After = $after } }
+            # 2.1.161 (owner 2026-12-20, live at internal: "here is example where everything fails and customer cannot work"): what was not made is said in plain
+            # words, one line per strength - never the grant, the counts or Microsoft's codes
+            if ($st -ne 'Applied') { $plain = Get-EpsArStrengthNotMadeText -Items @($oc.Items); if ($plain) { return @{ Result = $(if ($st -eq 'Refused') { 'refused' } else { 'failed' }); Reason = $plain; Plain = $true; After = $after } } }
             return @{ Result = $(if ($st -eq 'Applied') { 'ok' } elseif ($st -eq 'Refused') { 'refused' } else { 'failed' }); Reason = $txt; After = $after }
         }
         $b = Get-EpsArBaseline
@@ -766,7 +789,7 @@ function Invoke-EpsArDeploy {
         $items = @($req.items | ForEach-Object { "$_" })
         $undo = if ($items -contains 'switch-undo') { Get-EpsArUndoSource -ConnectionString $ConnectionString -ChangeId "$($req.undoOf)" } else { $null }
         & $Log 'Info' "Authentication registration: change $sid - reading the tenant again"
-        $s = if ($items -contains 'switch-broad') { Get-EpsArState -Baseline $b -Members } else { Get-EpsArState -Baseline $b }
+        $s = if ($items -contains 'switch-broad') { Get-EpsArState -Baseline $b -Members -ConnectionString $cs } else { Get-EpsArState -Baseline $b }
         $report = [System.Collections.Generic.List[object]]::new()
         $add = { param($row, $res, $why, $id, $bf, $af) $report.Add([ordered]@{ key = $row.key; name = $row.name; result = $res; reason = $why; id = "$id"; before = $bf; after = $af }) }
         $err = { param($e) Get-EpsArGraphError $e }
@@ -892,7 +915,7 @@ function Invoke-EpsArDeploy {
         # nothing is as asked, but something was made or changed (its id or what was found is in the report): never "Not changed"
         $sentD = @($report | Where-Object { $_.result -eq 'failed' -and ("$($_.id)" -or $null -ne $_.after) })
         if ($st -eq 'Failed' -and $sentD.Count) { return @{ Result = 'failed'; State = 'different'; Reason = "Microsoft accepted the change, but shows something else. $(@($sentD | ForEach-Object { "$($_.name): $($_.reason)" }) -join '; '). $txt"; After = $after } }
-        @{ Result = $(if ($st -eq 'Applied') { 'ok' } else { 'failed' }); Reason = $txt; After = $after }
+        @{ Result = $(if ($st -eq 'Applied') { 'ok' } else { 'failed' }); Partial = ($st -eq 'Applied' -and $ok -gt 0 -and [int]$sum['failed'] -gt 0); NotShown = ($st -eq 'Applied' -and [int]$sum['accepted'] -gt 0); Reason = $txt; After = $after }
     } catch {
         $e = (("$($_.Exception.Message)") -split "`n")[0]
         try { & $save 'Failed' "the run stopped: $e" $null } catch { }
@@ -907,7 +930,7 @@ function Invoke-EpsArDeploy {
 function Get-EpsArWebView {
     <# WEB (GET /api/authreg). The target design and the tenant against it (matches / differs / missing), what the last read found, the
        checks, the rollout (by group or by wave = tag value), the preview of -Picked, the legacy profiles and the changes made here. Read only. #>
-    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$Picked = @(), [string[]]$AaGuids = @(), [string]$Confirm = '', [string]$Wave = '')
+    param([Parameter(Mandatory)][string]$ConnectionString, [string[]]$Picked = @(), [string[]]$AaGuids = @(), [string]$Confirm = '', [string]$Wave = '', [string]$Group = '', [string]$MissingPage = '1', [string]$PeoplePage = '1', [string]$SyncedPage = '1')
     $b = Get-EpsArBaseline; $proven = Get-EpsArProven; $chk = Get-EpsArLastCheck -ConnectionString $ConnectionString
     # 2.1.152 merge: the key models of the ONE device-bound passkey strength (setting CA.PasskeyDeviceBoundAaguids, else the shipped list)
     $aa = @(Get-EpsArDeviceBoundAaGuids -Setting "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CA.PasskeyDeviceBoundAaguids' -Default '')")
@@ -931,8 +954,15 @@ function Get-EpsArWebView {
     $waves = if ($st) { @($st.tags.Values | Where-Object { $_ } | Sort-Object -Unique) } else { @() }
     if ($st -and $Wave) { $grp = @($grp | ForEach-Object { $g = $_; [pscustomobject]@{ id = $g.id; name = $g.name; level = $g.level; members = @($g.members | Where-Object { "$($st.tags["$_"])" -eq $Wave }) } }) }
     $chg = @(try { Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (10) SwitchId, Status, ResultText, RequestedBy, RequestedAtUtc, AppliedAtUtc, AfterJson FROM eps.TgtSwitch WHERE Kind = N'AuthRegistration' ORDER BY SwitchId DESC" } catch { @() }) | ForEach-Object {
-        [ordered]@{ id = "$($_.SwitchId)"; status = "$($_.Status)"; text = "$($_.ResultText)"; by = "$($_.RequestedBy)"; atUtc = $_.RequestedAtUtc; report = $(if ($_.AfterJson -is [string] -and "$($_.AfterJson)".Trim()) { try { @((ConvertFrom-Json "$($_.AfterJson)" -Depth 30).report | ForEach-Object { [ordered]@{ key = "$($_.key)"; name = "$($_.name)"; result = "$($_.result)"; reason = "$($_.reason)" } }) } catch { @() } } else { @() }) } }
-    $ro = if ($st) { Get-EpsArRollout -Groups $grp -Passkeys $st.passkeys -People $st.people } else { $null }
+        [ordered]@{ id = "$($_.SwitchId)"; status = "$($_.Status)"; text = "$($_.ResultText)"; by = "$($_.RequestedBy)"; atUtc = $_.RequestedAtUtc; report = @(if ($_.AfterJson -is [string] -and "$($_.AfterJson)".Trim()) { try { @((ConvertFrom-Json "$($_.AfterJson)" -Depth 30).report | ForEach-Object { [ordered]@{ key = "$($_.key)"; name = "$($_.name)"; result = "$($_.result)"; reason = "$($_.reason)" } }) } catch { @() } } else { @() }) } }
+    # SCALE-OUT-1: a read that stored the people in SQL is shown from there, counted and in pages
+    $pg = $null; $syn = $null
+    if ($st -and $st.stored) {
+        $pg = Get-EpsPasskeyRollout -ConnectionString $ConnectionString -Groups @($st.groups) -GroupId $Group -Wave $Wave -MissingPage $MissingPage -PeoplePage $PeoplePage
+        $syn = Get-EpsPasskeySyncedOutside -ConnectionString $ConnectionString -InGroups @($st.groups | Where-Object { $_.level -eq 'PasskeySynced' } | ForEach-Object { $_.id }) -Page $SyncedPage
+        $waves = @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT DISTINCT TOP (500) TagValue FROM eps.AuthRegScope WHERE ScopeId LIKE N'scope:%' AND TagValue IS NOT NULL ORDER BY TagValue" | Where-Object { $_ } | ForEach-Object { "$($_.TagValue)" })
+    }
+    $ro = if ($pg) { @{ Groups = $pg.Groups; Missing = $pg.Missing } } elseif ($st) { Get-EpsArRollout -Groups $grp -Passkeys $st.passkeys -People $st.people } else { $null }
     [ordered]@{
         version = "$($b.version)"; right = $script:EpsArRight; aaGuids = @($aa); waveAttribute = "$($b.waveTagAttribute)"; waves = @($waves); wave = "$Wave"
         items = @($b.items | ForEach-Object { [ordered]@{ key = "$($_.key)"; step = [int]$_.step; kind = "$($_.kind)"; name = "$($_.name)"; level = "$($_.level)"; description = "$($_.description)"; proven = (-not ($_.verifyBeforeDeploy -eq $true) -or $proven -contains "$($_.key)") } })
@@ -943,9 +973,10 @@ function Get-EpsArWebView {
         tap = $(if ($chk -and $chk.tap) { [ordered]@{ state = "$($chk.tap.state)"; isUsableOnce = [bool]$chk.tap.isUsableOnce; defaultLifetimeInMinutes = $chk.tap.defaultLifetimeInMinutes; maximumLifetimeInMinutes = $chk.tap.maximumLifetimeInMinutes } } else { $null })
         profiles = @($profiles); campaign = $campaign
         strengths = @(if ($chk) { @($chk.strengths | Where-Object { $_ } | ForEach-Object { [ordered]@{ id = "$($_.id)"; name = "$($_.displayName)"; combinations = @($_.allowedCombinations); aaGuids = @($_.combinationConfigurations | Where-Object { "$($_.'@odata.type')" -match 'fido2' } | ForEach-Object { @($_.allowedAAGUIDs) } | Where-Object { $_ }); eps = "$($_.displayName)".StartsWith("$($b.prefix)", [StringComparison]::Ordinal) } }) })
-        groups = @($grp | ForEach-Object { [ordered]@{ id = $_.id; name = $_.name; level = $_.level; members = @($_.members).Count } })
-        passkeys = @(if ($st) { Get-EpsArPasskeyRows -Groups $grp -Passkeys $st.passkeys -People $st.people })
-        syncedOutside = @(if ($st) { @($st.syncedOutside | Select-Object -First 500) }); syncedRead = $(if ($st) { [bool]$st.syncedRead } else { $false })
+        groups = @($grp | ForEach-Object { [ordered]@{ id = $_.id; name = $_.name; level = $_.level; members = $(if ($pg) { $gid0 = "$($_.id)"; [int](@($pg.Groups | Where-Object { $_.id -eq $gid0 })[0].members) } else { @($_.members).Count }) } })
+        paging = $(if ($pg) { [ordered]@{ size = $script:EpsPkPageSize; group = $Group; missing = [ordered]@{ page = (Get-EpsPasskeyPage $MissingPage).Page; total = $pg.MissingTotal }; people = [ordered]@{ page = (Get-EpsPasskeyPage $PeoplePage).Page; total = $pg.PeopleTotal }; synced = [ordered]@{ page = (Get-EpsPasskeyPage $SyncedPage).Page; total = $syn.Total }; changeLog = (Get-EpsPasskeyMark -ConnectionString $ConnectionString).Text } } elseif ($nt = Get-EpsScaleOutNote -ConnectionString $ConnectionString -Job 'Registration') { [ordered]@{ changeLog = $nt } } else { $null })
+        passkeys = @(if ($pg) { $pg.People } elseif ($st) { Get-EpsArPasskeyRows -Groups $grp -Passkeys $st.passkeys -People $st.people })
+        syncedOutside = @(if ($syn) { $syn.People } elseif ($st) { @($st.syncedOutside | Select-Object -First 500) }); syncedRead = $(if ($syn) { [bool]$syn.Known } elseif ($st) { [bool]$st.syncedRead } else { $false })
         rollout = $(if ($ro) { [ordered]@{ groups = @($ro.Groups); missing = @($ro.Missing) } } else { $null })
         checks = @(if ($chk) { @($chk.checks) }); changes = @($chg)
     }

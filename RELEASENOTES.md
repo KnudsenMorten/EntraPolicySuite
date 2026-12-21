@@ -2,6 +2,142 @@
 
 v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 
+## 2.1.162 - Move to EPS-assigned groups under Conditional Access and Intune, Group pairs, and a sign-in watch every 5 minutes
+- In short: Conditional Access and Intune each get their own page that moves policies and Intune objects from Entra dynamic groups to their EPS-assigned groups, a few at a time and only when both groups hold exactly the same people; Groups > Group pairs shows every old group next to its EPS-assigned group at any size; the members of a group are one click away everywhere; and a new watch reads the sign-in logs every 5 minutes and tells you when people start to have problems after a change. Nothing in your tenant changes until you press a button.
+
+### Move to EPS-assigned groups (Conditional Access)
+- New: Conditional Access > Move to EPS-assigned groups lists every policy that still uses an Entra dynamic group, with the group it uses now and its EPS-assigned group after the move. A lamp per pair says whether both hold exactly the same people.
+- New: select 1 to 10 policies and move them. Each policy is compared again just before it moves, moved, read back and stored before the next one; any difference stops the run, and each row says how far it is.
+- New: Roll back per policy or for the last run, while the old group exists.
+- Changed: a policy moves only to the EPS-assigned group of the same definition, never to a wider or narrower group.
+- Changed: the Conditional Access manager moves policies; a SuperAdmin is no longer needed for this.
+
+### Move to EPS-assigned groups (Intune)
+- New: Intune > Move to EPS-assigned groups does the same for Intune objects: one change per object for all its groups, with its filters and intents kept, read back, and Roll back.
+- New: the Intune manager moves Intune objects. When Entra Policy Suite does not hold the Intune write right yet, the same window shows the command that gives it.
+- New: assigning or removing a group on more than 10 Intune objects runs as the same kind of run, one object at a time.
+- Changed: the switch window on the Groups page is gone for both areas. The Groups page links to the two move pages.
+
+### Group pairs and members
+- New: Groups > Group pairs shows each Entra dynamic group next to its EPS-assigned group: the members of each, who is only in one of them, who was added by hand, and which policies use them. It filters, sorts and exports to Excel, at any size.
+- New: people added by hand can be accepted until a date; after that date the pair shows the difference again.
+- New: after a move, the old group is still compared with its EPS-assigned group for 14 days (a setting) or until you end it. A difference turns the pair amber and sends one alert.
+- New: wherever a group is shown, one click shows its members, and two groups can be shown side by side with why each person is in them.
+- Changed: groups over 5,000 members are now read whole for the groups Entra Policy Suite manages or a policy uses.
+
+### Watch sign-ins
+- New: every 5 minutes Entra Policy Suite reads the new sign-ins and device compliance and tells you when the same person fails again and again, a service account fails, one policy suddenly blocks many people, or a device falls out of compliance.
+- New: who is told is set for Conditional Access and Intune, and can be set per persona.
+- New: Watch it on a policy you change: the 15 minutes after the change are compared with the hour before, and you are told within one run.
+- Changed: the daily Conditional Access analysis uses these sign-ins when it has the whole day, and shows how old the sign-ins are.
+
+### Intune baseline
+- Changed: the optional [INV] Intune baseline is updated to version 2 (32 policies: 19 core, 13 optional): stronger Defender, BitLocker and attack surface reduction settings, cloud Kerberos trust, and two new optional policies (Tamper Protection and Endpoint Analytics). Only policies you deploy change in your tenant.
+
+## 2.1.161 - Moves that tell the truth, one click for passkey strengths and accounts, tags in their groups at once
+- In short: the window that moves policies to the new groups says only what it read back, never moves the rest in one click and moves a policy only when both groups hold exactly the same people; Create it for a passkey strength works in one click; Disable account does what it says; a new tag puts a person or device in its groups within seconds; the Templates page sorts and filters what is pending.
+
+### Moving policies to the new groups
+- Fixed: after Microsoft answered a change with a server error, the window said "Not changed" although Microsoft had made it. The policy is now read back first, and the window says what is really there.
+- Fixed: a policy already on its new groups showed "Needs a look" and "cannot move yet". It now shows Moved.
+- Fixed: the count of moved policies counted some twice ("90 of 181"). It now counts the policies that were planned.
+- Changed: "Move the other ... now" is gone. After the first policy you move only the ones you select, at most 10 at a time.
+- Changed: a policy moves only when its old group and its new group hold exactly the same people. When the members are not known, it says so and does not move.
+- Changed: each policy is read back and stored before the next one moves, so every page shows the new state at once.
+
+### Passkey strengths
+- Fixed: three passkey strength names were longer than Microsoft allows (30 characters), so they could never be created. They are now Passkey device-bound & TAP, Break-glass TAP only and Break-glass Authenticator.
+- Changed: Create it finishes in the same window, in one click, and shows Created with the read-back.
+- Fixed: Run it now on such a change called the wrong function.
+- Fixed: the page under Conditional Access stopped with "forEach is not a function" after a change with one result.
+- Changed: the page is now called Authentication methods, and Move to passkeys is its first card, with its state. Home shows it while a move is open.
+
+### Exposure Clean-up
+- Changed: Disable account disables the selected accounts at once, with every check as before, and shows Disabled for each. Ask for sign-off and Keep stay; Approve alone is gone.
+- Fixed: Ask for sign-off on a kind of account that nobody signs off failed with "The app could not do this just now". It now says that nobody signs off these accounts and where to choose who.
+
+### Tags and groups
+- Changed: a new tag puts the person or device in its groups within seconds, and a saved tag rule starts at once. The run shows what started it and how long each step took.
+- Fixed: a Microsoft agent account (for example Security Copilot) cannot carry tags. Such an account is now left out with its own message, and the run no longer ends as partly failed.
+
+### Templates
+- New: a Status column (Update available, New - not in your tenant, Needs an input, Recommended to retire, In the tenant), sorted with what is pending first. Every column filters on the words it shows.
+- New: Deploy new policies and Review updates.
+
+## 2.1.160 - Help for a lost phone, passkey waves that cannot leave anyone without MFA, and a Groups page that opens at once
+- In short: Move to passkeys (Pro) plans the move of your users from MFA to passkeys, Exposure Clean-up shows which accounts are a risk and (Pro) has them signed off and disabled, one click takes a person who lost the phone back to MFA, the MFA policy stays on for everybody, the registration waves say when something stops them, the Groups page and the switch window open at once, every change says how it really ended, and the identity report says "not known" where it cannot know. You do not have to do anything. Nothing in your tenant changes until you press a button.
+
+### The Groups page and the switch window
+- Changed: the Groups page opens at once. It shows the groups as Entra Policy Suite last read them, with "As of <time>" above them, and the newest numbers take their place when they are read. After a change of your own, the page waits for numbers that include it.
+- Changed: the list in the window that moves the policies to the new groups also stands at once, with its time. Before a policy is moved, its plan is made again; if the policy is no longer as it was in the list, it is not moved and the page says so.
+- New: when a switch stopped half way, the Groups page says how many policies or Intune objects still use the other groups, with two buttons: go on with the switch, or go back. Nothing changes when you open either one; you see each one first.
+- Fixed: the engine's check could be stopped because it ran out of memory while it worked out the numbers of the groups for Get Started on Home. Get Started now takes them from the stored Groups page, so they are the numbers the Groups page shows. The 5-minute check never works them out: until a Groups page of the new version is stored (at the end of the update, or after the next hourly run that reads the groups), Get Started says only how many groups there are.
+
+### How a change ended
+- Changed: the Changes box and the request lists under Operations end every change in one of three ways: Done, Partly done, or Accepted, not shown yet (when Microsoft took the change but does not show it yet). A change that did not happen says Failed. The ending comes from how the change ended, not from the words of its result, so a long result can no longer turn it into another ending.
+- The window that moves policies counts its results the same way: moved, accepted but not shown yet, not certain, accepted but different, prepared, and not moved.
+
+### The identity report
+- Fixed: an account the registration report of Microsoft Entra does not know was counted as an account without a sign-in method. It is now in no such list. Each view that lists people without a method says how many accounts are not known, with a way to see them.
+- New: admins whose sign-in methods are not known have a list of their own, and Home names them on a line of its own. Home never says "All healthy" while that list has anybody in it.
+- Fixed: "No sign-in for 90 days" and "no sign-in for a year" now hold every kind of account, also admins, service accounts and shared device accounts. "No sign-in" means that nobody even tried. Guests, mailbox accounts and break-glass accounts are left out, and the page says so.
+- Changed: the sign-in dates are named for what they are. Microsoft Entra keeps the last attempt to sign in, also a failed one, and the last successful sign-in since December 2023. The report shows both, and the last sign-in in AD.
+- Fixed: the licence rules judge developers as the users they are, and non-managed users by every form of their tag. A shared mailbox shows why it counts as one. A passkey counts for a level only when it is the kind that level asks for.
+- Fixed: service accounts and break-glass accounts are recognised by their Classification tag only, never by a word in a name. An account without the tag is listed and says so. The same goes for the stale accounts list (Pro).
+- Changed: in the lists of service accounts and shared device users by location, a sign-in counts as trusted when any of its named locations is trusted.
+- Fixed: when a rule of a list changes, the list can get longer or shorter without anything new in your tenant. The page then shows no change number for that list, and a mail "when its rows change" starts again from the new list without sending a mail.
+
+### The database
+- The update adds four steps. Step 63: one new column that keeps how a request ended, and one new table for the stored Groups page and switch list. Step 64: new columns that may be empty and new tables for very large tenants; they stay empty while that is switched off. Step 65: one new table for the plan of Move to passkeys. Step 66: new tables for Exposure Clean-up: who signs off, each account sent for a decision, the answers, the comments, and the facts of the newest identity report run. Nothing is changed or removed. A step back to 2.1.159 works with all four.
+- Ready for very large tenants, switched off: Entra Policy Suite can keep the passkey state of each person and the people of the registration groups in the database instead of in memory, and split a very large change into parts. It stays off in this version; nothing changes for you.
+
+### Move to passkeys (Pro)
+- New: on Conditional Access > Registration > Move to passkeys, an Admin makes a plan in five steps for one group: how many calls a day your helpdesk can take, the days off, the order and how long. Entra Policy Suite works out the waves and their dates, and shows the progress.
+- People who have only text message or voice codes for sign-in are asked first, because Microsoft ends those codes.
+- Each wave is a registration wave that a SuperAdmin starts and ends. A person is moved as soon as the new passkey works. Nothing in your tenant changes without a click.
+- Move to passkeys comes with the Pro license. The registration waves, Back to MFA and the Temporary Access Passes stay in Community.
+
+### Exposure Clean-up
+- New: Exposure Clean-up in the top menu shows, per persona (people, guests, admins, service accounts, shared device accounts and shared mailboxes), the facts of each account in plain words, such as "Has not signed in for 214 days", with a recommendation and how sure it is. Export CSV, Export Excel and Mail this. The facts are in Community.
+- After the update, the page shows "The facts are worked out at the end of the next identity report run" until that run has finished.
+- Break-glass accounts and accounts created less than 30 days ago are never proposed. An account with no sign-in data is "not enough data", never unused.
+- Pro: the sign-off. An Admin sets per persona who signs off: an Admin alone, in a row, or side by side. A signer answers Yes, close it, No, keep it, or Ask me later; a comment is welcome, never required. One "keep" keeps the account.
+- Pro: Disable, by a SuperAdmin after a preview. Each account is checked again in Microsoft Entra, disabled, read back and recorded. An account that signed in after the sign-off is not disabled. An account synced from AD is closed in AD. Enable again opens it.
+- Pro: Delete has its own button and can be used only 30 days after the disable (service accounts: 90 days). A deleted account can be restored in Microsoft Entra (Deleted users) for 30 days; Entra Policy Suite never removes it from there.
+- Pro: a report per persona and period, who signed what with the facts they saw, and the change log, each as CSV, Excel or by mail.
+- Disable, enable and delete need the setting "Allow the clean-up to disable approved accounts" (Settings > Pro: stale identities). It is off until you turn it on.
+
+### Mails that say what is true
+- Fixed: an update that waited and then stopped could be mailed as "Resolved". It now stays the same problem and is never marked "Resolved"; a new mail goes out only when it becomes critical. A problem that is no longer reported, but was not seen solved, says "No longer reported", never "Resolved".
+- Changed: when Microsoft slows Entra Policy Suite down or does not answer, the run ends with a warning that says it tries again by itself. It is not a failed job.
+- Changed: a run that was stopped from outside, most often because memory ran out, is named as that in the mail and on the run, once per job and step.
+- Fixed: the tamper mail goes out after the automatic restore and says how it ended: put back, accepted, or still being put back.
+- Fixed: a mail says that Invardia support knows about a problem only when that is so. When the support link is switched off, Invardia is told once, with the time it was switched off.
+- Fixed: the setup steps are reported to Invardia in the form Invardia reads, so none is dropped.
+- Note: a value put back in Active Directory is written by the hybrid worker. Until it is read back, the mail says that it waits for the directory sync.
+- Note: an installation with an install key reports each stage of an update to Invardia. A stage that gets no answer is tried again, a lost stage never stops the update, and the end of an update is sent at the next start when it could not be sent before.
+
+### Somebody lost the phone or the passkey
+- New: on Conditional Access > Registration, a SuperAdmin picks the person (or types the sign-in name) and presses Back to MFA. The person leaves the registration-based groups at once, so the passkey policy no longer covers them, and they sign in with MFA again. Microsoft can need some minutes.
+- The person comes back under the passkey policy only after registering a NEW passkey. The old passkey of the lost phone is still listed in Microsoft Entra, but it no longer counts.
+- If the person cannot sign in with MFA either, the next step is a Temporary Access Pass, usable once, for 1 hour. It is prepared in the same box. A pass does not work while the passkey policy still covers the person, so the box asks for Back to MFA first. Before, Entra Policy Suite refused a pass to anybody with a passkey listed, also the old one of a lost phone.
+- If the person cannot be taken out of every group, the page says which, and that no pass should be made yet.
+
+### The MFA policy stays on for everybody
+- Changed: the MFA templates for users (CA200, CA250, CA300, CA350 and CA800) no longer leave the people with a passkey out. A passkey meets an MFA policy too, so they see no difference, and nobody is left without MFA if the passkey policy is turned off. New template versions: CA200, CA300 and CA350 v1.3, CA250 and CA800 v1.2.
+- If your MFA policy was made from the version before, it still leaves those people out. It now shows "differs" from its template. Make it like the template ... shows in its preview that the registration-based group leaves the exclusions, so the people are under MFA again. Nothing changes until you save it.
+- The Registration page names an MFA policy that still leaves the people out, and says what to press.
+
+### Registration waves
+- Fixed: a registration-based group with more than 5,000 people in its scope was not filled at all, so a person whose passkey was gone stayed under the passkey policy. Now nobody new is put in, the page says so, and whoever no longer uses a passkey is still taken out.
+- New: when a wave runs but the registration campaign is off in Microsoft Entra, nobody is asked to register. The page now says so, names who else the campaign would ask, and has one button that prepares the change that turns it on. It waits for your write grant on Pending changes.
+- Fixed: a wave's campaign change that Microsoft accepted but did not show yet was taken as not written, and the wave went back to a draft. It now counts as written.
+- Fixed: a wave cut at 5,000 people did not say so. It now says that only the first 5,000 are in it, and to make another wave for the rest.
+- A registration-based group that itself has more than 5,000 members (for example people added by hand) is not filled by the check; the page says so, and that the group must be made smaller in Microsoft Entra.
+- Changed: when a wave starts, its campaign change also puts the break-glass groups into the campaign's exclusions, so break-glass accounts in a group you use are never asked to register. You see it in the change's preview.
+- Fixed: the people of an ended wave left the nudge group only if the check ran within 30 minutes after the end. They now leave it at the next check, however late.
+- Entra Policy Suite still takes people out of these groups by itself when their passkey is gone or their wave has ended; everything that adds or changes a policy waits for your click.
+
 ## 2.1.159 - Calmer pages, faster numbers, and groups renamed without a false stop
 - In short: most pages stay on the screen while they are read again, loading and faults are said in plain words, and the check that runs every few minutes always does its most important work first. You do not have to do anything.
 
@@ -174,7 +310,7 @@ v1 (the scripts) stays on the `v1` branch with its releases v1.0.1 and v1.0.2.
 - New: registration groups per level (device-bound, synced, MFA), filled from the tag values; the password reset group stays recognised.
 - New: the deploy dialog's Allowed passkeys (device-bound only, or device-bound and synced); another choice is created as a new policy next to yours.
 - New: setting Device-bound passkeys: allowed key models - the key models the device-bound passkey strength allows (empty = the shipped list).
-- New: Get started lists the passkey strengths and can create the four of them: Passkey (device-bound only) & TAP, Passkey & TAP (registration), Break-glass registration - TAP only, and Break-glass - passkey in Microsoft Authenticator only. The create is one prepared change that waits on Pending changes for a write grant for that one change (Policy.ReadWrite.AuthenticationMethod), as on Registration. Microsoft's built-in Phishing-resistant MFA is used as it is.
+- New: Get started lists the passkey strengths and can create the four of them: Passkey device-bound & TAP, Passkey & TAP (registration), Break-glass TAP only, and Break-glass Authenticator. The create is one prepared change that waits on Pending changes for a write grant for that one change (Policy.ReadWrite.AuthenticationMethod), as on Registration. Microsoft's built-in Phishing-resistant MFA is used as it is.
 
 ### Registration (authentication registration)
 - Owner 2026-12-18: "i popose we add a menu item for Authentication Registration, where we can add our settings" / "include a best practice side by side design so we can baseline it for customers via eps".

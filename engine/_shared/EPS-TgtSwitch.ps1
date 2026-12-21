@@ -18,12 +18,14 @@
 #   back, Assigned -> Dynamic - through the same request, preview, rules and stage-move write; nothing here assumes a side.
 #
 #   Web side (no Graph, no write outside EPS's SQL): Get-EpsTgtSwitchPreview -FromSnapshot, New-EpsTgtSwitchRequest,
-#   New-EpsTgtIntuneAssignRequest, Approve-EpsTgtSwitchRequest. Engine side: Invoke-EpsTgtSwitch, Invoke-EpsTgtRollback,
-#   Invoke-EpsTgtIntuneAssign (all through Invoke-EpsTgtSwitchJob).
+#   New-EpsTgtIntuneAssignRequest, Approve-EpsTgtSwitchRequest. Engine side: Invoke-EpsTgtSwitch (switch, roll back and
+#   Intune assign alike, through Invoke-EpsTgtSwitchJob).
 
 Set-StrictMode -Off
+# 2.1.162 GROUP-PAIRS-1 (DESIGN 24.8 step 4): the live check compares the two groups in SQL (Get-EpsGroupPairCompare), never in memory
+if (-not (Get-Command Get-EpsGroupPairCompare -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'EPS-GroupPairs.ps1') }
 
-$script:EpsTgtParity = @{ GreenPercent = 2; GreenAbsolute = 2; YellowPercent = 5 }   # spec "Parity check" defaults
+# 2.1.162 CA-MOVE-1 (DESIGN 24.4, owner 2026-12-20 "equal means equal"): the 2 % / 2 member tolerance is gone - only an exact match is green
 # Intune collections EPS can assign: the path, the assign body's key, the right a write needs
 $script:EpsTgtIntuneCollections = @{
     configurationPolicies     = @{ Path = 'deviceManagement/configurationPolicies'; Key = 'assignments'; Right = 'DeviceManagementConfiguration.ReadWrite.All' }
@@ -79,40 +81,24 @@ function Get-EpsTgtFeatureOff {
 function Get-EpsTgtParity {
     <#
       PURE. Member-level parity of a Dynamic group and its Assigned twin: missing (in the Dynamic, not in the Assigned) and
-      extra (the other way), by id with names; the colour by the spec's defaults (green within 2 % or 2 members, yellow up
-      to 5 %, red above); expected 0 handled; a paused / errored Dynamic group is never green. -From / -To: @(@{ Id; Name; Type }).
+      extra (the other way), by id with names. 2.1.162 CA-MOVE-1 (DESIGN 24.4 "equal means equal"): green = exactly the same members,
+      any difference is red; expected 0 handled; a paused / errored Dynamic group is never green (yellow). -From / -To: @(@{ Id; Name; Type }).
     #>
-    param([object[]]$From = @(), [object[]]$To = @(), [string]$ProcessingState = 'On', $Thresholds = $script:EpsTgtParity)
+    param([object[]]$From = @(), [object[]]$To = @(), [string]$ProcessingState = 'On')
     $f = @{}; foreach ($m in $From) { if ($m) { $f["$($m.Id)".ToLowerInvariant()] = $m } }
     $t = @{}; foreach ($m in $To) { if ($m) { $t["$($m.Id)".ToLowerInvariant()] = $m } }
     $missing = @(foreach ($k in $f.Keys) { if (-not $t.ContainsKey($k)) { $f[$k] } })
     $extra = @(foreach ($k in $t.Keys) { if (-not $f.ContainsKey($k)) { $t[$k] } })
     $diff = $missing.Count + $extra.Count; $base = [math]::Max($f.Count, $t.Count)
     $pct = if ($base) { 100.0 * $diff / $base } else { 0 }
-    $colour = if ($diff -le $Thresholds.GreenAbsolute -or $pct -le $Thresholds.GreenPercent) { 'green' } elseif ($pct -le $Thresholds.YellowPercent) { 'yellow' } else { 'red' }
+    $colour = if ($diff -eq 0) { 'green' } else { 'red' }
     if ("$ProcessingState" -and "$ProcessingState" -notin 'On', 'Evaluated', '') { $colour = $(if ($colour -eq 'green') { 'yellow' } else { $colour }) }
     $types = @(@($From + $To) | Where-Object { $_ } | ForEach-Object { "$($_.Type)" } | Where-Object { $_ -in 'user', 'device' } | Select-Object -Unique)
     @{ Colour = $colour; Missing = $missing; Extra = $extra; Percent = [math]::Round($pct, 2); FromCount = $f.Count; ToCount = $t.Count; Mixed = ($types.Count -gt 1) }
 }
 
-function Test-EpsTgtModeSwitch {
-    # PURE. Is a switch of a whole package being planned or made (the Groups page)? Then Test-EpsTgtModeRules decides, not the rules of a single group swap
-    # 2.1.150 review A1: a per-policy migrate or back also sets the mode it goes to, but keeps the strict checks of 2.1.149 (exclude slot: people added by hand refused)
-    [bool]($script:EpsTgtPackageSwitch -eq $true -and $script:EpsTgtModeTo -is [hashtable] -and $script:EpsTgtModeTo.Count)
-}
-
-function Test-EpsTgtModeRules {
-    <# PURE. 2.1.148 (owner 2026-12-17): a switch of who fills the groups stops for three things only - a group that is not there (the caller), somebody who
-       would lose an exclusion, and a new group that is empty while the old one has people. Every other difference is shown with its names and the person goes
-       on. The same both ways. -> @{ Ok; Reasons } #>
-    param([object[]]$From = @(), [object[]]$To = @(), [ValidateSet('include', 'exclude')][string]$Slot)
-    $r = [System.Collections.Generic.List[string]]::new(); $f = @($From | Where-Object { $_ }); $t = @($To | Where-Object { $_ })
-    $have = @{}; foreach ($m in $t) { $have["$($m.Id)".ToLowerInvariant()] = 1 }
-    $nm = { param($l) $x = @($l | ForEach-Object { if ("$($_.Name)") { "$($_.Name)" } else { "$($_.Id)" } } | Sort-Object); "$(@($x | Select-Object -First 10) -join ', ')$(if ($x.Count -gt 10) { " and $($x.Count - 10) more" })" }
-    if ($Slot -eq 'exclude') { $lost = @($f | Where-Object { -not $have["$($_.Id)".ToLowerInvariant()] }); if ($lost.Count) { $r.Add("would lose their exclusion: $(& $nm $lost)") } }
-    elseif ($f.Count -and -not $t.Count) { $r.Add("the new group is empty, the one in use has $($f.Count) $(if ($f.Count -eq 1) { 'person' } else { 'people' })") }
-    @{ Ok = -not $r.Count; Reasons = @($r) }
-}
+# 2.1.162 CA-MOVE-1 (DESIGN 24.7): the package-mode rules of 2.1.148 (Test-EpsTgtModeSwitch / Test-EpsTgtModeRules: the switch of a whole package stopped
+# for three things only and let every other difference through) are gone - every switch, of one policy or of a package, takes the strict rules below
 
 function Test-EpsTgtSwitchRules {
     <#
@@ -122,9 +108,22 @@ function Test-EpsTgtSwitchRules {
     param([Parameter(Mandatory)]$Parity, [ValidateSet('include', 'exclude')][string]$Slot, [ValidateSet('CA', 'Intune')][string]$Kind)
     # TGT-SWITCH-MENU-1 (2.1.99): the same rules both ways - Dynamic -> Assigned and back (Assigned -> Dynamic); -Parity is
     # always "the group in the slot now" (From) against "the group that replaces it" (To)
+    # 2.1.162 CA-MOVE-1 (DESIGN 24.4 "equal means equal"; owner: plain words): ANY difference stops it, said with the names - the words the package switch
+    # gave before (2.1.148 / 2.1.161 EXACT-1), now for every switch: a lost exclusion, an empty new group, the people only in one of the two groups
     $r = [System.Collections.Generic.List[string]]::new()
-    if ($Slot -eq 'exclude' -and @($Parity.Missing).Count) { $r.Add("$(@($Parity.Missing).Count) member(s) of the group in the slot now are not in the group that replaces it - an exclude slot needs zero missing: $(@($Parity.Missing | Select-Object -First 10 | ForEach-Object { if ($_.Name) { "$($_.Name)" } else { "$($_.Id)" } }) -join ', ')") }
-    if ($Slot -eq 'include' -and $Parity.Colour -ne 'green') { $r.Add("the difference is $($Parity.Colour) ($($Parity.Percent) % different) - an include slot switches only on green") }
+    # 2.1.162 GROUP-PAIRS-1: a parity made in SQL (Get-EpsGroupPairCompare) carries the EXACT counts (MissingCount / ExtraCount) beside the first names only;
+    # one made in memory, the whole lists - the counts and "and N more" come from the counts, the names from the lists
+    $miss = @($Parity.Missing | Where-Object { $_ }); $extra = @($Parity.Extra | Where-Object { $_ })
+    $nMiss = if ($null -ne $Parity.MissingCount) { [long]$Parity.MissingCount } else { $miss.Count }
+    $nExtra = if ($null -ne $Parity.ExtraCount) { [long]$Parity.ExtraCount } else { $extra.Count }
+    $nm = { param($l, [long]$n) $x = @(@($l) | Where-Object { $_ } | ForEach-Object { if ("$($_.Name)") { "$($_.Name)" } else { "$($_.Id)" } } | Sort-Object); $all = [math]::Max([long]$n, [long]$x.Count); "$(@($x | Select-Object -First 10) -join ', ')$(if ($all -gt [math]::Min(10, $x.Count)) { " and $($all - [math]::Min(10, $x.Count)) more" })" }
+    if ($Slot -eq 'exclude') {
+        if ($nMiss) { $r.Add("would lose their exclusion: $(& $nm $miss $nMiss)") }
+        if ($nExtra) { $r.Add("would be left out of it as well: $(& $nm $extra $nExtra). A left-out group moves when both groups hold exactly the same members") }
+    } elseif ($nMiss -or $nExtra) {
+        if ($nMiss -and -not [long]"0$($Parity.ToCount)") { $r.Add("the new group is empty, the one in use has $nMiss $(if ($nMiss -eq 1) { 'person' } else { 'people' })") }
+        else { $r.Add("not the same members$(if ($nMiss) { " - only in the group in use: $(& $nm $miss $nMiss)" })$(if ($nExtra) { " - only in the new group: $(& $nm $extra $nExtra)" }). It moves when both groups hold exactly the same members") }
+    } elseif ($Parity.Colour -ne 'green') { $r.Add("the rule of the Entra dynamic group is not on, so Microsoft Entra does not keep its members") }
     if ($Kind -eq 'CA' -and $Parity.Mixed) { $r.Add('the group holds users AND devices - it cannot be linked to Conditional Access') }
     @{ Ok = -not $r.Count; Reasons = @($r) }
 }
@@ -172,21 +171,26 @@ function Merge-EpsTgtAssignments {
     # 2.1.111 INTUNE-STAGES-1: -Remove @(group ids) = those groups' include / exclude assignments left out (a stage move, an unassign); a
     # group to remove that is not assigned any more refuses the merge; -Add is checked against the list AFTER the removals
     # 2.1.111 review A M4: a change with -Remove that leaves no include (nor all users / all devices) is refused unless -AllowNone (the person ticked "remove all assignments")
-    param([object[]]$Live = @(), [hashtable]$Swap, [object[]]$Add = @(), [string[]]$Remove = @(), [switch]$AllowNone)
+    # 2.1.162 INTUNE-MOVE-1 (DESIGN 24.8 step 5): -Swaps @(@{ Slot; From; To }) = several groups of ONE object swapped in the same write (an object can use an Entra
+    # dynamic group in its include AND its exclude slot); each keeps its filter, intent and settings; -Swap is one of them
+    param([object[]]$Live = @(), [hashtable]$Swap, [object[]]$Add = @(), [string[]]$Remove = @(), [switch]$AllowNone, [object[]]$Swaps = @())
+    $sws = @(@(if ($Swap) { $Swap }) + @($Swaps | Where-Object { $_ }))
     $rm = @($Remove | Where-Object { "$_" } | ForEach-Object { "$_".ToLowerInvariant() } | Select-Object -Unique)
     foreach ($g in $rm) { if (-not @($Live | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ } | Where-Object { $_.Role -in 'include', 'exclude' -and $_.GroupId -eq $g }).Count) { return @{ Ok = $false; Reason = "the group $g is not assigned to this object any more - read the object again" } } }
     if ($rm.Count) { $Live = @($Live | Where-Object { $tp0 = ConvertTo-EpsTgtAssignmentTuple $_; -not ($tp0.Role -in 'include', 'exclude' -and $rm -contains $tp0.GroupId) }) }
-    $list = [System.Collections.Generic.List[object]]::new(); $hit = 0
+    $list = [System.Collections.Generic.List[object]]::new(); $hit = 0; $hits = @{}
     foreach ($a in $Live) {
         $b = ConvertTo-EpsTgtAssignBody $a
-        if ($Swap) {
+        if ($sws.Count) {
             $tp = ConvertTo-EpsTgtAssignmentTuple $a
-            if ($tp.Role -eq $Swap.Slot -and $tp.GroupId -eq "$($Swap.From)".ToLowerInvariant()) { $b.target.groupId = "$($Swap.To)"; $hit++ }
+            foreach ($w in $sws) { if ($tp.Role -eq "$($w.Slot)" -and $tp.GroupId -eq "$($w.From)".ToLowerInvariant()) { $b.target.groupId = "$($w.To)"; $hit++; $hits["$($w.Slot)|$("$($w.From)".ToLowerInvariant())"] = $true; break } }
         }
         $list.Add($b)
     }
-    if ($Swap -and -not $hit) { return @{ Ok = $false; Reason = "the $($Swap.Slot) slot no longer holds the group being replaced - read the object again" } }
-    if ($Swap -and @($Live | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ } | Where-Object { $_.Role -eq $Swap.Slot -and $_.GroupId -eq "$($Swap.To)".ToLowerInvariant() }).Count) { return @{ Ok = $false; Reason = 'the new group is already assigned in that slot' } }
+    foreach ($w in $sws) {
+        if (-not $hits["$($w.Slot)|$("$($w.From)".ToLowerInvariant())"]) { return @{ Ok = $false; Reason = "the $($w.Slot) slot no longer holds the group being replaced - read the object again" } }
+        if (@($Live | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ } | Where-Object { $_.Role -eq "$($w.Slot)" -and $_.GroupId -eq "$($w.To)".ToLowerInvariant() }).Count) { return @{ Ok = $false; Reason = 'the new group is already assigned in that slot' } }
+    }
     foreach ($n in $Add) {
         $have = @($Live | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ } | Where-Object { $_.GroupId -eq "$($n.GroupId)".ToLowerInvariant() })
         if ($have.Count) { return @{ Ok = $false; Reason = "the group $($n.GroupId) is already assigned to this object ($($have[0].Role)) - change that assignment instead" } }
@@ -266,8 +270,7 @@ function Get-EpsTgtIntuneReady {
         if (-not $rd.Ok) { $why.Add("$(if ($rd.Reason) { $rd.Reason } else { 'the prefix, the group type and the groups are not all in place' })") }
         foreach ($o in $odd) { $why.Add("$($o.Name): $($o.Reason)") }
     } catch { $why.Add("the names, the group type and the groups could not be checked ($((("$($_.Exception.Message)") -split '->')[-1].Trim())) - nothing is assigned on a doubt") }
-    # the switch of a package: a group that is not there stops it, nothing else (Test-EpsTgtModeRules)
-    if ((Test-EpsTgtModeSwitch) -and $why.Count -and @($out.Groups).Count) { $gone = @($out.Groups | Where-Object { "$($_.State)" -notin 'ready', 'wrong' }); $why.Clear(); foreach ($x in $gone) { $why.Add("$($x.Name) $(if ("$($x.State)" -eq 'missing') { 'is not created yet' } else { "could not be checked: $($x.Reason)" })") } }
+
     $out.Reason = @($why | Select-Object -Unique) -join '; '
     $out.Ok = -not $why.Count
     $out
@@ -319,11 +322,42 @@ function Test-EpsTgtIntuneWriteGrant {
     @{ Ok = $true; Reason = 'granted for this change'; GrantId = "$($g.GrantId)" }
 }
 
+function Test-EpsTgtTokenRight {
+    # ENGINE. 2.1.162 INTUNE-MOVE-1 (Invardia's decision on -OwnMove): does the engine's Graph token carry -Right now? $true | $false; $null = the token or its
+    # rights could not be read (the caller fails closed on anything but $true)
+    param([Parameter(Mandatory)][string]$Right)
+    try {
+        $parts = "$(Get-EpsToken -Resource 'https://graph.microsoft.com')".Split('.')
+        if ($parts.Count -ne 3) { return $null }
+        $p = $parts[1].Replace('-', '+').Replace('_', '/'); switch ($p.Length % 4) { 2 { $p += '==' } 3 { $p += '=' } }
+        $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) | ConvertFrom-Json
+        @($claims.roles) -ccontains $Right
+    } catch { $null }
+}
+
 function Add-EpsTgtWriteGrant {
     # ENGINE, from a SuperAdmin's signed request (after the Intune right was granted to the engine for this change, through
     # the support / install script): records the grant for ONE operation, at most -Minutes long. Journaled.
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$OperationId, [Parameter(Mandatory)][string]$Right, [Parameter(Mandatory)][string]$Actor, [string]$ActorObjectId, [ValidateRange(5, 240)][int]$Minutes = 60, [string]$Reason)
-    if ((Get-EpsWebRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId) -ne 'SuperAdmin') { return @{ Result = 'refused'; Reason = 'only a SuperAdmin records a write grant' } }
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$OperationId, [Parameter(Mandatory)][string]$Right, [Parameter(Mandatory)][string]$Actor, [string]$ActorObjectId, [ValidateRange(5, 240)][int]$Minutes = 60, [string]$Reason,
+          # 2.1.162 INTUNE-MOVE-1 (DESIGN 24.3 / 24.6, owner 2026-12-20: "intune person act under intune"; Invardia's ruling A: the grant inside the same dialog): the
+          # Intune move job records the grant of ITS OWN change for the person who clicked - the Intune package Manager, no SuperAdmin. Only a change of the move
+          # grid (RequestJson.move), asked by that same person, waiting for its grant, for the right of its own kind; the right is still only usable when the
+          # engine's token carries it (Test-EpsTgtIntuneWriteGrant -CheckToken) - nothing is gained without the command that gives it
+          [switch]$OwnMove)
+    if ($OwnMove) {
+        if ("$OperationId" -notmatch '^\d{1,18}$') { return @{ Result = 'refused'; Reason = 'no such request' } }
+        $om = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ o = [long]$OperationId } -Query 'SELECT Kind, TargetKind, TargetType, Status, RequestedBy, RequestJson FROM eps.TgtSwitch WHERE SwitchId = @o')[0]
+        $omReq = if ($om) { try { ConvertFrom-Json "$($om.RequestJson)" } catch { $null } }
+        $omCol = if ($om) { $script:EpsTgtIntuneCollections["$($om.TargetType)"] }
+        if (-not $om -or "$($om.Kind)" -ne 'IntuneAssign' -or "$($om.TargetKind)" -ne 'Intune' -or "$($om.Status)" -ne 'NeedsDelegation' -or -not $omReq -or $omReq.move -ne $true -or "$($om.RequestedBy)" -ine $Actor -or -not $omCol -or "$($omCol.Right)" -cne $Right) { return @{ Result = 'refused'; Reason = 'only the Intune move job records the grant of its own change' } }
+        $omChk = Test-EpsTgtPackageRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId -Action 'intune.switch' -PackageIds @('Intune')
+        if (-not $omChk.Allowed) { return @{ Result = 'refused'; Reason = $omChk.Reason } }
+        # Invardia's security decision on -OwnMove (2026-12-20, A with conditions): the engine's token must carry the right NOW - else no grant is recorded at all
+        # (nothing added); a token that cannot be read is no proof either (fail closed)
+        $omTok = Test-EpsTgtTokenRight -Right $Right
+        if ($omTok -ne $true) { return @{ Result = 'refused'; NoRight = $true; Reason = "needs delegation: the engine's token does not carry $Right$(if ($null -eq $omTok) { ' (its rights could not be read)' }) - nothing was granted" } }
+    }
+    elseif ((Get-EpsWebRole -ConnectionString $ConnectionString -Identity $Actor -ObjectId $ActorObjectId) -ne 'SuperAdmin') { return @{ Result = 'refused'; Reason = 'only a SuperAdmin records a write grant' } }
     # 2.1.152 AUTHREG-1: + the authentication methods write right, granted per change the same way (Authentication registration)
     # 2.1.156 AUTHREG-TAP-1: + UserAuthMethod-TAP.ReadWrite.All (a Temporary Access Pass), granted per change the same way
     if ($Right -notin @(@($script:EpsTgtIntuneCollections.Values | ForEach-Object { $_.Right }) + @('Policy.ReadWrite.AuthenticationMethod', 'UserAuthMethod-TAP.ReadWrite.All') | Select-Object -Unique)) { return @{ Result = 'refused'; Reason = "$Right is not a write right EPS grants per change" } }
@@ -338,7 +372,10 @@ function Add-EpsTgtWriteGrant {
         if ($k -cne $needKind) { return @{ Result = 'refused'; Reason = "$Right is granted only for $(if ($needKind -eq 'AuthRegTap') { 'a Temporary Access Pass change' } else { 'an Authentication registration change' }) - change $OperationId is not one" } }
     }
     $id = [guid]::NewGuid()
-    $p = @{ i = $id; o = [long]$OperationId; r = $Right; b = $Actor; m = $Minutes } + (New-EpsJournalParameters -Actor $Actor -Entity 'TgtWriteGrant' -Key "$OperationId" -Action 'Create' -Before $null -After ([ordered]@{ right = $Right; minutes = $Minutes; reason = $Reason } | ConvertTo-Json -Compress))
+    # the audit record is the SuperAdmin grant's; an own-move grant is marked as one (ownMove, grantedAs) so the two are told apart (Invardia's condition 2)
+    $aft = [ordered]@{ right = $Right; minutes = $Minutes; reason = $Reason }
+    if ($OwnMove) { $aft.ownMove = $true; $aft.grantedAs = 'Intune package Manager (the move job, its own change)' }
+    $p = @{ i = $id; o = [long]$OperationId; r = $Right; b = $Actor; m = $Minutes } + (New-EpsJournalParameters -Actor $Actor -Entity 'TgtWriteGrant' -Key "$OperationId" -Action 'Create' -Before $null -After ($aft | ConvertTo-Json -Compress))
     [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query @"
 SET XACT_ABORT ON; BEGIN TRAN;
 INSERT INTO eps.TgtWriteGrant (GrantId, OperationId, RightName, GrantedBy, ExpiresAtUtc) VALUES (@i, @o, @r, @b, DATEADD(minute, @m, SYSUTCDATETIME()));
@@ -373,6 +410,16 @@ function Get-EpsTgtLiveMembers {
     param([Parameter(Mandatory)][string]$GroupObjectId, [switch]$Transitive)
     $rel = if ($Transitive) { 'transitiveMembers' } else { 'members' }
     @(Invoke-EpsGraph -Path "groups/$GroupObjectId/$rel`?`$select=id,displayName,userPrincipalName&`$top=999" -All | ForEach-Object { @{ Id = "$($_.id)"; Name = $(if ($_.userPrincipalName) { "$($_.userPrincipalName)" } else { "$($_.displayName)" }); Type = (ConvertTo-EpsTgtMemberType "$($_.'@odata.type')") } } | Where-Object { -not $Transitive -or $_.Type -ne 'group' })
+}
+
+function Get-EpsTgtGroupKind {
+    <# ENGINE (Graph). 2.1.162 (owner 2026-12-19 "design for 1,000,000"; never a group in memory): does the group hold users, devices or both - its
+       DIRECT members, as the Intune write always judged them. ONE user and ONE device are asked for (type cast, $top=1, stop at the first one found),
+       never the whole member list. -> 'user' | 'device' | 'mixed' | $null (neither). A read that fails throws (the write is not made). #>
+    param([Parameter(Mandatory)][string]$GroupObjectId)
+    $has = { param($t) [bool]@(Invoke-EpsGraph -Path "groups/$GroupObjectId/members/microsoft.graph.$t`?`$select=id&`$top=1" -All -MaxItems 1).Count }
+    $u = & $has 'user'; $d = & $has 'device'
+    if ($u -and $d) { 'mixed' } elseif ($u) { 'user' } elseif ($d) { 'device' } else { $null }
 }
 
 function Get-EpsTgtPairProcessingState {
@@ -453,28 +500,36 @@ function Test-EpsTgtSwitchLiveRules {
           # 2.1.138 EMPTY-PAIR-1: the plan found both groups empty - the two must hold EXACTLY the same members live (the usual rules allow
           # an include slot 2 members of difference, so one person who came into the dynamic group since would have passed)
           [switch]$SameMembers)
+    # 2.1.162 CA-MOVE-1: the Conditional Access move job (Invoke-EpsCaMoveBatch, EPS-CaMove.ps1) compared THIS pair exactly a moment ago, read live and page by
+    # page in SQL (never a group in memory) - that check is the one that counts, and it is not read a second time within the same policy's write
+    if ((Get-Command Test-EpsCaMoveChecked -ErrorAction SilentlyContinue) -and (Test-EpsCaMoveChecked -Slot $Slot -FromGroupId $FromGroupId -ToGroupId $ToGroupId)) { return @{ Ok = $true; Reasons = @(); Parity = $null; CheckedByMove = $true } }
+    # 2.1.162 GROUP-PAIRS-1 (DESIGN 24.8 step 4; reviewer B's HIGH 2 of 2.1.161): both groups are read live page by page INTO SQL (eps.GroupPairLive) and
+    # compared there (Get-EpsGroupPairCompare: EXCEPT both ways, the counts exact, the first names) - never a group in memory, at any size
+    $run = [guid]::NewGuid().ToString(); $cmp = $null
     try {
-        $from = Get-EpsTgtLiveMembers -GroupObjectId $FromGroupId -Transitive
-        $to = Get-EpsTgtLiveMembers -GroupObjectId $ToGroupId -Transitive
-    } catch { return @{ Ok = $false; Reasons = @("the members of the two groups could not be read live just now ($((("$($_.Exception.Message)") -split '->')[-1].Trim())) - nothing is changed on a doubt"); Parity = $null } }
-    if (Test-EpsTgtModeSwitch) { $mr = Test-EpsTgtModeRules -From $from -To $to -Slot $Slot; return @{ Ok = $mr.Ok; Reasons = @($mr.Reasons | ForEach-Object { "checked just now: $_" }); Parity = (Get-EpsTgtParity -From $from -To $to) } }
-    # 2.1.138 PILOT-MEMBERS-1: the people added by hand AND accepted by a person are left out of the compare - they are picks NOW (read
-    # again here); one that is not accepted refuses, and every other difference is judged by the rules as before
-    $pd = $null; $pdWhy = ''
-    try { $pd = Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $ToGroupId -From $from -To $to } catch { $pdWhy = (("$($_.Exception.Message)") -split "`n")[0] }
-    if (-not $pd) { return @{ Ok = $false; Reasons = @("the people added by hand could not be read ($pdWhy) - nothing is changed on a doubt"); Parity = $null } }
-    $lose = $null; try { $lose = Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $FromGroupId -From $to -To $from } catch { $pdWhy = (("$($_.Exception.Message)") -split "`n")[0] }
-    if (-not $lose) { return @{ Ok = $false; Reasons = @("the people added by hand could not be read ($pdWhy) - nothing is changed on a doubt"); Parity = $null } }
-    $to = @($pd.Rest); $from = @($lose.Rest)
+        try {
+            [void](Read-EpsGroupPairLiveSide -ConnectionString $ConnectionString -RunId $run -Side 'o' -GroupId $FromGroupId)
+            [void](Read-EpsGroupPairLiveSide -ConnectionString $ConnectionString -RunId $run -Side 'n' -GroupId $ToGroupId)
+        } catch { return @{ Ok = $false; Reasons = @("the members of the two groups could not be read live just now ($((("$($_.Exception.Message)") -split '->')[-1].Trim())) - nothing is changed on a doubt"); Parity = $null } }
+        # 2.1.138 PILOT-MEMBERS-1: the people added by hand AND accepted by a person are left out of the compare - they are picks NOW (read
+        # again here); one that is not accepted refuses, and every other difference is judged by the rules as before
+        try {
+            $pk = Get-EpsTgtPicks -ConnectionString $ConnectionString -GroupObjectIds @($ToGroupId, $FromGroupId)
+            $acc = Get-EpsGroupPairAccepted -ConnectionString $ConnectionString -GroupIds @($ToGroupId)
+            $cmp = Get-EpsGroupPairCompare -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId -RunId $run -PicksTo @(if ($pk["$ToGroupId".ToLowerInvariant()]) { $pk["$ToGroupId".ToLowerInvariant()].Keys }) -PicksFrom @(if ($pk["$FromGroupId".ToLowerInvariant()]) { $pk["$FromGroupId".ToLowerInvariant()].Keys })
+        } catch { return @{ Ok = $false; Reasons = @("the people added by hand could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - nothing is changed on a doubt"); Parity = $null } }
+    } finally { Clear-EpsGroupPairLive -ConnectionString $ConnectionString -RunId $run }
+    $pd = Split-EpsGroupPairPicks -GroupId $ToGroupId -List @($cmp.PdList) -Accepted @($acc["$ToGroupId".ToLowerInvariant()]) -Total $cmp.PdN
+    $lose = Split-EpsGroupPairPicks -GroupId $FromGroupId -List @($cmp.LoseList) -Total $cmp.LoseN
     $proc = try { Get-EpsTgtPairProcessingState -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId } catch { '' }
-    $par = Get-EpsTgtParity -From $from -To $to -ProcessingState $proc
+    $par = ConvertTo-EpsGroupPairParity -Compare $cmp -ProcessingState $proc
     $r = Test-EpsTgtSwitchRules -Parity $par -Slot $Slot -Kind $Kind
     $why = [System.Collections.Generic.List[string]]::new(); foreach ($x in @($r.Reasons)) { $why.Add("checked live just now: $x") }
     # an exclude slot: nobody added by hand is ever accepted (also when the same group's people were accepted for an include slot)
     if ($Slot -eq 'exclude' -and @($pd.Ids).Count) { $why.Add("checked live just now: $(Get-EpsTgtPicksExcludeText -Names @($pd.Names))") }
     elseif (@($pd.Open).Count) { $why.Add("checked live just now: added by hand to the EPS-assigned group and not accepted for this switch: $(Get-EpsTgtNameList -Names @($pd.Names)). The switch on the Groups page shows them by name") }
     if (@($lose.Ids).Count) { $why.Add("checked live just now: $(Get-EpsTgtPicksLoseText -Names @($lose.Names) -Slot $Slot)") }
-    $nd = @($par.Missing).Count + @($par.Extra).Count
+    $nd = [long]$par.MissingCount + [long]$par.ExtraCount
     if ($SameMembers -and $nd) { $why.Add("checked live just now: the groups were both empty in the plan, and now $nd member(s) are in only one of them - read the members again on both groups, then open the switch again") }
     @{ Ok = -not $why.Count; Reasons = @($why); Parity = $par }
 }
@@ -493,32 +548,48 @@ function Get-EpsTgtSwitchPreview {
           # stage-move checks (the target is known and unchanged, the slot still holds what the switch wrote)
           [switch]$Rollback,
           # 2.1.138 PILOT-MEMBERS-1: the caller (Get-EpsTgtMovePlan) names the people added by hand itself and asks for their accept
-          [switch]$PicksApart)
-    $from = if ($FromSnapshot) { Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $FromGroupId } else { Get-EpsTgtLiveMembers -GroupObjectId $FromGroupId -Transitive }
-    $to = if ($FromSnapshot) { Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $ToGroupId } else { Get-EpsTgtLiveMembers -GroupObjectId $ToGroupId -Transitive }
-    $pkg = (Test-EpsTgtModeSwitch) -and -not $Rollback   # the switch of a package: three stops, every other difference is shown
-    $pd = if ($Rollback -or $pkg) { $null } else { Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $ToGroupId -From $from -To $to }
+          [switch]$PicksApart,
+          # 2.1.162 CA-MOVE-1: the members are not looked at here - the engine reads both groups LIVE right after (Test-EpsTgtSwitchLiveRules, or the move
+          # job's exact compare) and that read decides; a stored copy that is a few minutes behind never stops or lets through a move. The target checks stay
+          [switch]$NoMembers)
+    # 2.1.162 GROUP-PAIRS-1 (DESIGN 24.8 step 4): the stored lists are no longer capped at 5,000 for the groups EPS manages or a policy uses - a pair with a
+    # group over that size is compared IN SQL (Get-EpsGroupPairCompare), never read into memory; a smaller pair as before. A size that cannot be read = as before
+    $big = $false
+    if ($FromSnapshot -and -not $NoMembers) { $big = try { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ f = "$FromGroupId"; t = "$ToGroupId" } -Query 'SELECT COUNT(*) FROM eps.TgtGroupSnap WHERE ObjectId IN (TRY_CONVERT(UNIQUEIDENTIFIER, @f), TRY_CONVERT(UNIQUEIDENTIFIER, @t)) AND MemberCount > 5000') -gt 0 } catch { $false } }
+    if ($big) {
+        $from = @(); $to = @()
+        $pk = Get-EpsTgtPicks -ConnectionString $ConnectionString -GroupObjectIds @($ToGroupId, $FromGroupId)
+        $cmp = Get-EpsGroupPairCompare -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId -PicksTo @(if ($pk["$ToGroupId".ToLowerInvariant()]) { $pk["$ToGroupId".ToLowerInvariant()].Keys }) -PicksFrom @(if ($pk["$FromGroupId".ToLowerInvariant()]) { $pk["$FromGroupId".ToLowerInvariant()].Keys })
+        $pd = if ($Rollback) { $null } else { Split-EpsGroupPairPicks -GroupId $ToGroupId -List @($cmp.PdList) -Accepted @((Get-EpsGroupPairAccepted -ConnectionString $ConnectionString -GroupIds @($ToGroupId))["$ToGroupId".ToLowerInvariant()]) -Total $cmp.PdN }
+        $lose = if ($Rollback) { $null } else { Split-EpsGroupPairPicks -GroupId $FromGroupId -List @($cmp.LoseList) -Total $cmp.LoseN }
+        $proc = Get-EpsTgtPairProcessingState -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId
+        $par = ConvertTo-EpsGroupPairParity -Compare $cmp -ProcessingState $proc
+    } else {
+    $from = if ($NoMembers) { @() } elseif ($FromSnapshot) { Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $FromGroupId } else { Get-EpsTgtLiveMembers -GroupObjectId $FromGroupId -Transitive }
+    $to = if ($NoMembers) { @() } elseif ($FromSnapshot) { Get-EpsTgtSnapMembers -ConnectionString $ConnectionString -GroupObjectId $ToGroupId } else { Get-EpsTgtLiveMembers -GroupObjectId $ToGroupId -Transitive }
+    $pd = if ($Rollback -or $NoMembers) { $null } else { Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $ToGroupId -From $from -To $to }
     # the way back (coordinator 2026-12-15: losing people silently is worse than one extra step): who would lose the policy, by name
-    $lose = if ($Rollback -or $pkg) { $null } else { Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $FromGroupId -From $to -To $from }
+    $lose = if ($Rollback -or $NoMembers) { $null } else { Get-EpsTgtPickDiff -ConnectionString $ConnectionString -ToGroupId $FromGroupId -From $to -To $from }
     if ($pd) { $to = @($pd.Rest) }; if ($lose) { $from = @($lose.Rest) }
     $proc = Get-EpsTgtPairProcessingState -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId
     $par = Get-EpsTgtParity -From $from -To $to -ProcessingState $proc
+    }
     $rules = Test-EpsTgtSwitchRules -Parity $par -Slot $Slot -Kind $Kind
     $reasons = [System.Collections.Generic.List[string]]::new(); $emptyPair = $false
-    if ($pkg) {
-        # from the stored lists: a list that is not stored whole says nothing here - the members are read live right before the write
-        $whole = { param($g, $m) $n = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ g = $g } -Query 'SELECT MemberCount FROM eps.TgtGroupSnap WHERE ObjectId = TRY_CONVERT(UNIQUEIDENTIFIER, @g)'; $null -ne $n -and $n -isnot [DBNull] -and [int]$n -eq @($m | Where-Object { $_ }).Count }
-        if (-not $FromSnapshot -or ((& $whole $FromGroupId $from) -and (& $whole $ToGroupId $to))) { foreach ($x in @((Test-EpsTgtModeRules -From $from -To $to -Slot $Slot).Reasons)) { $reasons.Add($x) } }
-    } elseif (-not $Rollback) {
+    if (-not $Rollback -and -not $NoMembers) {
         foreach ($x in $rules.Reasons) { $reasons.Add($x) }
         # a paused or failing rule is never green - said in words, not only as a colour
         if ($Slot -eq 'include' -and "$proc" -and "$proc" -notin 'On', 'Evaluated' -and $reasons.Count) { $reasons.Add("the rule of the Entra dynamic group is $("$proc".ToLowerInvariant()), so Entra does not keep its members") }
-        if ($FromSnapshot -and (-not $from.Count -and -not $to.Count)) { $ew = Get-EpsTgtEmptyPairWhy -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId -ToPicks @($pd.Ids).Count; if ($ew) { $reasons.Add($ew) } else { $emptyPair = $true } }
+        if ($FromSnapshot -and -not $big -and (-not $from.Count -and -not $to.Count)) { $ew = Get-EpsTgtEmptyPairWhy -ConnectionString $ConnectionString -FromGroupId $FromGroupId -ToGroupId $ToGroupId -ToPicks @($pd.Ids).Count; if ($ew) { $reasons.Add($ew) } else { $emptyPair = $true } }
         if (@($lose.Ids).Count -and -not $PicksApart) { $reasons.Add((Get-EpsTgtPicksLoseText -Names @($lose.Names) -Slot $Slot)) }
         if ($Slot -eq 'exclude') { if (@($pd.Ids).Count -and -not $PicksApart) { $reasons.Add((Get-EpsTgtPicksExcludeText -Names @($pd.Names))) } }
         elseif (@($pd.Open).Count -and -not $PicksApart) { $reasons.Add("added by hand to the EPS-assigned group, so they get it too: $(Get-EpsTgtNameList -Names @($pd.Names)). The switch on the Groups page shows them by name") }
     }
     $expected = $null; $name = $null
+    # 2.1.161 SWITCH-TRUTH-1 (owner 2026-12-20, live at internal: 91 moved policies listed as "needs a look"): a slot that no longer holds the group being
+    # replaced but DOES hold the group that replaces it is MOVED already (Done) - never a reason to look. Ok stays false (nothing to write); the reason
+    # says it plainly, and the plan counts it as moved. A slot that holds neither is the plain reason as before (also the way back)
+    $done = $false
     if ($Kind -eq 'CA') {
         $body = if ($FromSnapshot) { $b = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ p = [guid]$TargetId } -Query 'SELECT BodyJson FROM eps.CaPolicy WHERE PolicyId = @p'; if ($b) { $b | ConvertFrom-Json -AsHashtable -Depth 30 } }
                 else { (Invoke-EpsGraph -Path "identity/conditionalAccess/policies/$TargetId") | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable -Depth 30 }
@@ -526,7 +597,10 @@ function Get-EpsTgtSwitchPreview {
         else {
             $expected = Get-EpsCaBodyHash $body; $name = "$($body.displayName)"
             $lst = @($body.conditions.users["$($Slot)Groups"] | ForEach-Object { "$_".ToLowerInvariant() })
-            if ($lst -notcontains $FromGroupId.ToLowerInvariant()) { $reasons.Add("the policy's $Slot groups do not hold the group being replaced") }
+            if ($lst -notcontains $FromGroupId.ToLowerInvariant()) {
+                $done = $lst -contains $ToGroupId.ToLowerInvariant()
+                $reasons.Add("the policy's $Slot groups do not hold the group being replaced$(if ($done) { ' - they hold the group that replaces it: moved already' })")
+            }
         }
     } else {
         $col = $script:EpsTgtIntuneCollections[$TargetType]
@@ -535,10 +609,15 @@ function Get-EpsTgtSwitchPreview {
             $tuples = if ($FromSnapshot) { @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = $TargetId } -Query "SELECT ObjectId, Role, FilterId, FilterMode, Intent, TargetName FROM eps.TgtLinkSnap WHERE TargetKind = N'Intune' AND TargetId = @t" | ForEach-Object { $name = "$($_.TargetName)"; @{ Role = "$($_.Role)".ToLowerInvariant(); GroupId = "$($_.ObjectId)"; FilterId = $(if ($_.FilterId -is [string]) { "$($_.FilterId)" }); FilterType = $(if ($_.FilterMode -is [string] -and "$($_.FilterMode)" -ne 'none') { "$($_.FilterMode)" }); Intent = $(if ($_.Intent -is [string]) { "$($_.Intent)" }) } }) }
                       else { @(Invoke-EpsGraph -Path "$($col.Path)/$TargetId/assignments" -All | ForEach-Object { ConvertTo-EpsTgtAssignmentTuple $_ }) }
             $expected = Get-EpsTgtIntuneHash -Tuples $tuples
-            if (-not @($tuples | Where-Object { $_.Role -eq $Slot -and "$($_.GroupId)" -ieq $FromGroupId }).Count) { $reasons.Add("the object's $Slot assignments do not hold the group being replaced") }
+            if (-not @($tuples | Where-Object { $_.Role -eq $Slot -and "$($_.GroupId)" -ieq $FromGroupId }).Count) {
+                $done = [bool]@($tuples | Where-Object { $_.Role -eq $Slot -and "$($_.GroupId)" -ieq $ToGroupId }).Count
+                $reasons.Add("the object's $Slot assignments do not hold the group being replaced$(if ($done) { ' - they hold the group that replaces it: moved already' })")
+            }
         }
     }
-    @{ Ok = -not $reasons.Count; Reasons = @($reasons); Expected = $expected; Parity = $par; EmptyPair = $emptyPair; TargetName = $name; ParityNotes = @($rules.Reasons)
+    # moved already: only that is said (the members of the two groups say nothing about a slot that is moved)
+    if ($done) { $keep = @($reasons | Where-Object { "$_" -match 'moved already$' }); $reasons.Clear(); foreach ($x in $keep) { $reasons.Add($x) } }
+    @{ Ok = -not $reasons.Count; Done = $done; Reasons = @($reasons); Expected = $expected; Parity = $par; EmptyPair = $emptyPair; TargetName = $name; ParityNotes = @($rules.Reasons)
        Affected = @{ Missing = @($par.Missing | ForEach-Object { if ($_.Name) { "$($_.Name)" } else { "$($_.Id)" } }); Extra = @(@($par.Extra | ForEach-Object { if ($_.Name) { "$($_.Name)" } else { "$($_.Id)" } }) + @(if ($pd) { $pd.Names })) } }
 }
 
@@ -546,7 +625,7 @@ function Get-EpsTgtSwitchPreview {
 function New-EpsTgtSwitchRequest {
     <#
       WEB: the operator asks for a switch (or a rollback, -RollbackOf). Checks the package roles (both groups, strictest;
-      CA needs SuperAdmin), a reason, the preview's verdict (from the snapshot) and that -Expected is what the preview shows
+      2.1.162: a CA switch needs the CA package Manager, no longer the SuperAdmin), a reason, the preview's verdict (from the snapshot) and that -Expected is what the preview shows
       now. Stores the prepared request (eps.TgtSwitch) and, unless a second approver is needed in that package, queues the
       signed request (Job TargetingSwitch, Apply) the engine runs. -Ctx: the route context (Ctx.ConnectionString, Caller,
       Correlation, Body.reason). Returns @{ Result = queued | awaitingapproval | refused; SwitchId; RequestId; Reason; Preview }.
@@ -568,7 +647,8 @@ function New-EpsTgtSwitchRequest {
         if (-not $chk.Allowed) { return @{ Result = 'refused'; Reason = $chk.Reason } }
     }
     # the target's hash (-Expected) is compared with the last sync the operator's preview showed; the MEMBERS are read live
-    $pv = if ($RollbackOf) { $null } else { Get-EpsTgtSwitchPreview -ConnectionString $cs -Kind $Kind -TargetId $TargetId -TargetType $TargetType -Slot $Slot -FromGroupId $FromGroupId -ToGroupId $ToGroupId -FromSnapshot }
+    # 2.1.162 CA-MOVE-1: -RunsAtOnce = the engine reads both groups live right after (and that read decides) - the stored members are not judged here
+    $pv = if ($RollbackOf) { $null } else { Get-EpsTgtSwitchPreview -ConnectionString $cs -Kind $Kind -TargetId $TargetId -TargetType $TargetType -Slot $Slot -FromGroupId $FromGroupId -ToGroupId $ToGroupId -FromSnapshot -NoMembers:$RunsAtOnce }
     if ($pv -and -not $pv.Ok) { return @{ Result = 'refused'; Reason = ($pv.Reasons -join '; '); Preview = $pv } }
     if ($pv -and (-not $Expected -or $Expected -ne $pv.Expected)) { return @{ Result = 'refused'; Reason = 'the target changed since your preview - look at the preview again'; Preview = $pv } }
     # review M item 5: the switch rules on the members as they are NOW (transitive, from Graph) - the switch and its rollback
@@ -838,7 +918,9 @@ function Invoke-EpsTgtIntuneWrite {
           # 2.1.111 review A M5: -Replace = the whole list put back exactly (the roll back of a stage move / unassign: its backup)
           [object[]]$Replace, [scriptblock]$Log = { param($l, $m) },
           # 2.1.146: the roll back of a switch - never held by the names / type / groups check below
-          [switch]$WayBack)
+          [switch]$WayBack,
+          # 2.1.162 INTUNE-MOVE-1: several groups of the object swapped in ONE write (Merge-EpsTgtAssignments -Swaps)
+          [object[]]$Swaps = @())
     $col = $script:EpsTgtIntuneCollections[$ObjectType]
     if (-not $col) { return @{ Result = 'refused'; Reason = "$ObjectType is not an Intune object type EPS can assign" } }
     if (Test-EpsTgtIntuneDefault $ObjectId) { return @{ Result = 'refused'; Reason = $script:EpsTgtIntuneDefaultWhy } }   # 2.1.146
@@ -849,14 +931,14 @@ function Invoke-EpsTgtIntuneWrite {
     $base = Get-EpsTgtIntuneBase -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectId $ObjectId -Live $live
     $older = @($base.Older); $live = @($base.List); $hash = & $hashOf $live; $onTop = $(if ($base.OnTop) { $script:EpsIntuneOnTopText })
     if (-not $Expected -or ($Expected -ne $hash -and -not @($older | Where-Object { (& $hashOf @($_.L)) -eq $Expected }).Count)) { return @{ Result = 'changed'; Reason = 'the object''s assignments are not the ones you looked at (they changed since) - look at the preview again' } }
-    $m = if ($null -ne $Replace) { @{ Ok = $true; List = @($Replace | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Changed = 1 } } else { Merge-EpsTgtAssignments -Live $live -Swap $Swap -Add $Add -Remove $Remove -AllowNone:$AllowNone }
+    $m = if ($null -ne $Replace) { @{ Ok = $true; List = @($Replace | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Changed = 1 } } else { Merge-EpsTgtAssignments -Live $live -Swap $Swap -Add $Add -Remove $Remove -AllowNone:$AllowNone -Swaps @($Swaps) }
     if (-not $m.Ok) { return @{ Result = 'refused'; Reason = $m.Reason } }
     # 2.1.146 DEPLOY-READY-1: the prefix, the group type and every group that comes IN, read live right before the write (a removal, a
     # restored backup and a roll back bring nothing new in)
-    $in = @(if ($null -eq $Replace -and -not $WayBack) { if ($Swap) { @{ GroupId = "$($Swap.To)"; Role = "$($Swap.Slot)" } }; foreach ($a in @($Add | Where-Object { $_ })) { @{ GroupId = "$($a.GroupId)"; Role = "$($a.Role)" } } })
+    $in = @(if ($null -eq $Replace -and -not $WayBack) { if ($Swap) { @{ GroupId = "$($Swap.To)"; Role = "$($Swap.Slot)" } }; foreach ($w in @($Swaps | Where-Object { $_ })) { @{ GroupId = "$($w.To)"; Role = "$($w.Slot)" } }; foreach ($a in @($Add | Where-Object { $_ })) { @{ GroupId = "$($a.GroupId)"; Role = "$($a.Role)" } } })
     if ($in.Count) { $rdy = Get-EpsTgtIntuneReady -ConnectionString $ConnectionString -Groups $in -Live; if (-not $rdy.Ok) { return @{ Result = 'refused'; Reason = $rdy.Reason } } }
     $kinds = @{}
-    foreach ($a in $m.List) { $g = "$($a.target.groupId)"; if ($g -and -not $kinds.ContainsKey($g.ToLowerInvariant())) { $mt = @(Get-EpsTgtLiveMembers -GroupObjectId $g | ForEach-Object { $_.Type } | Where-Object { $_ -in 'user', 'device' } | Select-Object -Unique); $kinds[$g.ToLowerInvariant()] = $(if ($mt.Count -gt 1) { 'mixed' } elseif ($mt.Count) { $mt[0] }) } }
+    foreach ($a in $m.List) { $g = "$($a.target.groupId)"; if ($g -and -not $kinds.ContainsKey($g.ToLowerInvariant())) { $kinds[$g.ToLowerInvariant()] = Get-EpsTgtGroupKind -GroupObjectId $g } }
     $v = Test-EpsTgtIntuneAssignment -List $m.List -GroupKinds $kinds -IsApp:($ObjectType -eq 'mobileApps')
     if (-not $v.Ok) { return @{ Result = 'refused'; Reason = ($v.Reasons -join '; ') } }
     $before = @($live | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ })
@@ -895,7 +977,7 @@ function Invoke-EpsTgtIntuneWrite {
         $now = $ws.Value; $nowHash = if ($null -ne $now) { & $hashOf $now }
         if ($nowHash -eq $want) { return @{ Result = 'ok'; Before = $before; After = @($now | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Compensated = $false; Reason = $onTop } }
         $late = "$(if ($unclear.Count) { $script:EpsIntuneUnclearText } else { $script:EpsIntuneNotShownText })$(if ($onTop) { " $onTop" })"
-        if (-not $ws.Shown) { & $Log 'Warning' "  Intune assign: $ObjectType $ObjectId - $late"; return @{ Result = 'ok'; Before = $before; After = @($m.List | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Compensated = $false; NotShown = $true; Reason = $late } }
+        if (-not $ws.Shown) { & $Log 'Warning' "  Intune assign: $ObjectType $ObjectId - $late"; return @{ Result = 'ok'; Before = $before; After = @($m.List | ForEach-Object { ConvertTo-EpsTgtAssignBody $_ }); Compensated = $false; NotShown = $true; Unclear = [bool]$unclear.Count; Reason = $late } }
         # somebody else changed the object at the same time (a person in Intune, or a second request), and the list may still be on its way: nothing is put back - that would
         # take away what the other one did
         $why = & $diff $now; & $Log 'Warning' "  Intune assign: $ObjectType $ObjectId - $why"
@@ -973,7 +1055,7 @@ function Confirm-EpsTgtSwitchSigner {
     $act = switch ("$($Row.Kind)") { 'CA' { if ("$($Row.Action)" -eq 'rollback') { 'ca.rollback' } else { 'ca.switch' } } 'Intune' { if ("$($Row.Action)" -eq 'rollback') { 'intune.rollback' } else { 'intune.switch' } } default { 'intune.link' } }
     # 2.1.111: an Intune assign request's removed groups are checked like its added ones
     # 2.1.111 review A re-check: a restore also REMOVES the groups on the object now - they are checked like the web side's
-    $groups = if ("$($Row.Kind)" -eq 'IntuneAssign') { @(@($req.add | Where-Object { $_ } | ForEach-Object { "$($_.GroupId)" }) + @($req.remove | Where-Object { $_ } | ForEach-Object { "$_" }) + @($req.restore | Where-Object { $_ -and $_.target.groupId } | ForEach-Object { "$($_.target.groupId)" }) + @(if ($null -ne $req.restore) { Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = "$($Row.TargetId)" } -Query "SELECT CONVERT(NVARCHAR(36), ObjectId) AS G FROM eps.TgtLinkSnap WHERE TargetKind = N'Intune' AND TargetId = @t" | ForEach-Object { "$($_.G)" } })) } else { @("$($Row.FromGroupId)", "$($Row.ToGroupId)") }
+    $groups = if ("$($Row.Kind)" -eq 'IntuneAssign') { @(@($req.add | Where-Object { $_ } | ForEach-Object { "$($_.GroupId)" }) + @($req.remove | Where-Object { $_ } | ForEach-Object { "$_" }) + @($req.restore | Where-Object { $_ -and $_.target.groupId } | ForEach-Object { "$($_.target.groupId)" }) + @($req.swaps | Where-Object { $_ } | ForEach-Object { "$($_.from)"; "$($_.to)" }) + @(if ($null -ne $req.restore) { Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ t = "$($Row.TargetId)" } -Query "SELECT CONVERT(NVARCHAR(36), ObjectId) AS G FROM eps.TgtLinkSnap WHERE TargetKind = N'Intune' AND TargetId = @t" | ForEach-Object { "$($_.G)" } })) } else { @("$($Row.FromGroupId)", "$($Row.ToGroupId)") }
     $pkg = "$($req.package)"
     $on = Get-EpsTgtSecondApproverOn -ConnectionString $ConnectionString -PackageId $pkg
     $approvedBy = $null
@@ -1324,7 +1406,9 @@ function Invoke-EpsTgtSwitch {
         $col = $script:EpsTgtIntuneCollections["$($row.TargetType)"]
         $gr = if ($col) { Test-EpsTgtIntuneWriteGrant -ConnectionString $ConnectionString -OperationId $SwitchId -Right $col.Right -CheckToken } else { @{ Ok = $false; Reason = "$($row.TargetType) is not an Intune object type EPS can assign" } }
         if (-not $gr.Ok) { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId $SwitchId -Status 'NeedsDelegation' -Text $gr.Reason -Row $row; return @{ Result = 'needsdelegation'; Reason = $gr.Reason; Right = $(if ($col) { $col.Right }) } }
-        $res = if ("$($row.Kind)" -eq 'IntuneAssign' -and $null -ne $req.restore) { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Replace @($req.restore) -Log $Log }
+        # 2.1.162 INTUNE-MOVE-1: a move of the Intune move grid (req.swaps) - every pair of the object in ONE write
+        $res = if ("$($row.Kind)" -eq 'IntuneAssign' -and $null -ne $req.swaps) { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Swaps @($req.swaps | Where-Object { $_ } | ForEach-Object { @{ Slot = "$($_.slot)"; From = "$($_.from)"; To = "$($_.to)" } }) -Log $Log }
+               elseif ("$($row.Kind)" -eq 'IntuneAssign' -and $null -ne $req.restore) { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Replace @($req.restore) -Log $Log }
                elseif ("$($row.Kind)" -eq 'IntuneAssign') { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Add @($req.add | Where-Object { $_ } | ForEach-Object { @{ GroupId = "$($_.GroupId)"; Role = "$($_.Role)"; FilterId = "$($_.FilterId)"; FilterType = "$($_.FilterType)"; Intent = "$($_.Intent)" } }) -Remove @($req.remove | Where-Object { $_ } | ForEach-Object { "$_" }) -AllowNone:([bool]$req.allowNone) -Log $Log }
                else { Invoke-EpsTgtIntuneWrite -ConnectionString $ConnectionString -SwitchId $SwitchId -ObjectType "$($row.TargetType)" -ObjectId "$($row.TargetId)" -Expected "$($row.ExpectedHash)" -Swap @{ Slot = $slot; From = $from; To = $to } -Log $Log -WayBack:("$($row.Action)" -eq 'rollback') }
         # review M delta: the grant is for ONE run of this change - used (void) whatever the run ended in (ok, failed, changed, refused)
@@ -1340,7 +1424,7 @@ function Invoke-EpsTgtSwitch {
     if ($res.Result -eq 'ok' -and -not $res.NotShown -and "$($row.Action)" -eq 'rollback') { foreach ($rw in @($mine)) { Save-EpsTgtSwitchResult -ConnectionString $ConnectionString -SwitchId "$($rw.RollbackOf)" -Status 'RolledBack' -Text "rolled back by request $($rw.SwitchId)" -Row $rw } }
     # a policy that was sent and could not be confirmed is not certain either
     $state = if ($res.State) { "$($res.State)" } elseif ($res.Unconfirmed) { 'unsure' } else { '' }
-    @{ Result = $res.Result; State = $state; Reason = $(if ($res.Unconfirmed -and -not $res.State) { "$($script:EpsTgtStateLead.unsure). $($res.Reason)" } else { $res.Reason }); NotShown = [bool]$res.NotShown }
+    @{ Result = $res.Result; State = $state; Reason = $(if ($res.Unconfirmed -and -not $res.State) { "$($script:EpsTgtStateLead.unsure). $($res.Reason)" } else { $res.Reason }); NotShown = [bool]$res.NotShown; Unclear = [bool]$res.Unclear }
     } catch {
         # 2.1.96 A-M5: a claimed row never stays Applying - an error ends it Failed (a backup, if one was taken, is in its BeforeJson)
         $e = (("$($_.Exception.Message)") -split "`n")[0]
@@ -1349,21 +1433,8 @@ function Invoke-EpsTgtSwitch {
     }
 }
 
-function Invoke-EpsTgtRollback {
-    # ENGINE: a rollback is a request of its own (Action rollback, RollbackOf = the applied switch) run like a switch
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)]$Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
-    if ("$SwitchId" -notmatch '^\d{1,18}$') { return @{ Result = 'refused'; Reason = 'not a rollback request' } }
-    $a = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ i = [long]$SwitchId } -Query 'SELECT Kind FROM eps.TgtSwitch WHERE SwitchId = @i')"
-    if ($a -ne 'Rollback') { return @{ Result = 'refused'; Reason = 'not a rollback request' } }
-    Invoke-EpsTgtSwitch -ConnectionString $ConnectionString -SwitchId $SwitchId -Confirmation $Confirmation -Log $Log
-}
-
-function Invoke-EpsTgtIntuneAssign {
-    # ENGINE: a wizard link request (Kind IntuneAssign) run like a switch (grant, live read, merge, backup, assign, read back)
-    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$SwitchId, [Parameter(Mandatory)]$Confirmation, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" })
-    Invoke-EpsTgtSwitch -ConnectionString $ConnectionString -SwitchId $SwitchId -Confirmation $Confirmation -Log $Log
-}
-
+# 2.1.162: Invoke-EpsTgtRollback and Invoke-EpsTgtIntuneAssign (two wrappers of Invoke-EpsTgtSwitch) are gone - nothing called them; every switch, roll back and
+# Intune assign request runs through Invoke-EpsTgtSwitchJob -> Invoke-EpsTgtSwitch, which reads the request's Kind itself
 function Invoke-EpsTgtSwitchJob {
     <#
       ENGINE entry for Job TargetingSwitch: the request's signature is checked (Confirm-EpsJobRequest, needs Admin; the CA

@@ -118,7 +118,7 @@ function Read-EpsV1Data {
         v1's Entra-ID-User-Tagging.ps1, for the attribute per tag type. Default: <root>\Entra-Policy-Suite\.
     #>
     # -V1Order (V1-ORDER-1): InputOrder = the CSV order, top to bottom, first match wins (the default - owner 2026-12-06,
-    # SUP-2026-00940: "v1 took the csv file from top to bottom, first hit wins"); Pwsh7Sorted = PowerShell 7's sorted groups (opt-in)
+    #: "v1 took the csv file from top to bottom, first hit wins"); Pwsh7Sorted = PowerShell 7's sorted groups (opt-in)
     param([Parameter(Mandatory)][string]$Path, [string]$UserTaggingScript, [string]$DefaultVariablesPath, [hashtable]$Catalog, [ValidateSet('Pwsh7Sorted', 'InputOrder')][string]$V1Order = 'InputOrder', [string]$V1Culture = '')
     $data = if (Test-Path -LiteralPath (Join-Path $Path 'DATA') -PathType Container) { Join-Path $Path 'DATA' } else { $Path }
     if (-not (Test-Path -LiteralPath $data -PathType Container)) { throw "folder of the older scripts not found: $Path" }

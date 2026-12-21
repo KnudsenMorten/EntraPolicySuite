@@ -1,5 +1,57 @@
 # What's new in Entra Policy Suite
 
+## 2.1.162 · 2026-12-21 · Feature update
+
+Conditional Access and Intune each get a page that moves to EPS-assigned groups a few at a time and only when both groups hold the same people, Group pairs shows every old group next to its new one, and a sign-in watch tells you within minutes when people have problems after a change.
+
+### New features
+
+- **Move to EPS-assigned groups** - Under Conditional Access and under Intune: select 1 to 10, each is compared, moved, read back and stored before the next, with Roll back. The switch window on the Groups page is gone.
+- **Group pairs** - Each Entra dynamic group next to its EPS-assigned group: members, differences, people added by hand until a date, and a 14-day watch after a move.
+- **Members one click away** - Every group shows its members, also two groups side by side.
+- **Watch sign-ins** - Every 5 minutes: repeated failures, service accounts, policies that suddenly block many people and devices out of compliance; Watch it on a policy you change.
+- **Intune baseline version 2** - Stronger settings and two new optional policies.
+
+### Fixes
+
+None in this version.
+
+## 2.1.161 · 2026-12-20 · Feature update
+
+The window that moves policies to the new groups says only what it read back and never moves everything at once, Create it and Disable account each work in one click, and a new tag puts people in their groups within seconds.
+
+### New features
+
+- **Templates you can sort** - A Status column shows what is pending first, every column filters, and Deploy new policies and Review updates are one click away.
+- **Authentication methods** - The page under Conditional Access is now called Authentication methods, with Move to passkeys as its first card.
+- **Disable account** - On Exposure Clean-up, Disable account disables the selected accounts at once and shows the result for each.
+
+### Fixes
+
+- **Moves that tell the truth** - A policy is read back before the window says anything; moved policies show Moved; the count is right; you move at most 10 at a time, and only when both groups hold the same people.
+- **Passkey strengths** - Three names were too long for Microsoft and could never be created; they are shorter now, and Create it finishes in one click.
+- **Tags in their groups at once** - A new tag fills its groups within seconds; agent accounts that cannot carry tags are left out.
+
+## 2.1.160 · 2026-12-19 · Feature update
+
+Move to passkeys plans your move from MFA to passkeys, Exposure Clean-up shows which accounts are a risk, one click takes a person who lost the phone back to MFA, and the MFA policy stays on for everybody.
+
+### New features
+
+- **Move to passkeys** - Pro: on Conditional Access > Registration > Move to passkeys, a wizard plans the move of one group from MFA to passkeys at the pace your helpdesk can take. Each wave starts only when you start it.
+- **Exposure Clean-up** - Exposure Clean-up shows the facts of each account in plain words, per persona. Pro adds the sign-off by the right people, then Disable with one click. Delete only after 30 days; Microsoft Entra keeps it restorable.
+- **Back to MFA after a lost phone** - On Conditional Access > Registration, Back to MFA takes one person out of the registration-based groups at once; a Temporary Access Pass can follow. A wave with the campaign off offers one change that turns it on.
+- **Groups open at once** - The Groups page and the window that moves policies to the new groups show what was last read, with As of and its time. The newest numbers follow.
+- **How a change ended** - Every change ends as Done, Partly done, or Accepted, not shown yet, in the Changes box and under Operations. A change that did not happen says Failed.
+
+### Fixes
+
+- **Nobody without MFA** - The MFA templates for users no longer leave people with a passkey out. A policy made from the version before shows differs; its preview puts them back under MFA when you save it.
+- **Large waves** - Over 5,000 people, nobody new is put in, but whoever no longer uses a passkey is still taken out. A wave cut at 5,000 says so.
+- **Waves that end and start** - A campaign change that Microsoft did not show yet counts as written. People of an ended wave leave the nudge group however late the check runs. Break-glass groups are left out of the campaign.
+- **The identity report says not known** - An account Microsoft has no registration data for is no longer counted as without a method. Admins whose methods are not known have their own list and a line on Home. No sign-in now covers every account.
+- **A switch that stopped half way** - The Groups page says how many policies still use the other groups, and offers to go on with the switch or to go back. You see each one before it moves.
+
 ## 2.1.159 · 2026-12-19 · Feature update
 
 Most pages stay on the screen while they are read again, renaming groups no longer stops by mistake, and the regular check always does its most important work first. You do not have to do anything.

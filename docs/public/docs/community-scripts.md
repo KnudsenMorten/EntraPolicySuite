@@ -86,7 +86,9 @@ These are in the Pro editions only:
 
 - **Support from Invardia:** the support service, the Support app and time-limited database admin access - each optional. In Community, help is on GitHub (see [Support](support)), and the Support app is optional there too.
 - **Passkey rollout tracker** per persona.
+- **Move to passkeys:** your users moved from MFA to passkeys step by step, with waves you start yourself.
 - **Stale identity clean-up:** reviewed, approved, then disabled.
+- **Exposure Clean-up:** the sign-off by the right people, then disable with one click. The facts of each account are in Community.
 - **License optimization**, priced with your own price table.
 - **Conditional Access policy as code:** zip, GitHub or Azure DevOps.
 - **A 60-day trial.**

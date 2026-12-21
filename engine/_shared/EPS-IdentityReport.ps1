@@ -117,7 +117,7 @@ function Read-EpsIdentitySources {
     & $Log 'Info' "$($devices.Count) managed device(s); reading the Exchange recipients"
     # 2.1.93: one log line per Exchange page; a failed read names its catalogue code (eps-src-0104) and still fails the run
     # (an incomplete recipient list never decides anything - the last complete report stays)
-    # 2.1.105 (P1 SUP-2026-00958, 401 at two installs whose engine never got its Exchange right): a 401/403 is handled like
+    # 2.1.105 (P1: 401 at two installs whose engine never got its Exchange right): a 401/403 is handled like
     # the Intune read above - the run does not fail; it names eps-src-0104, the reason and the grant, and TRUST-1 decides
     # partial (Get-EpsExchangeReadVerdict). ANY OTHER status still fails the run as before.
     $recipients = $null; $noExchange = $null
@@ -153,6 +153,46 @@ function Read-EpsIdentitySources {
 
 # the approved rights list, located when this file is dot-sourced (never from a parameter default)
 $script:EpsIdentityRightsPath = if ($PSScriptRoot) { Join-Path (Split-Path -Parent $PSScriptRoot) 'rights\eps-rights.json' } else { '' }
+
+# 2.1.160: the personas and their Classification tag values are defined in ONE place - the Conditional Access package in
+# engine/targeting/packages.json (dimension Persona). No list in this file writes such a value by hand.
+$script:EpsPersonaPath = if ($PSScriptRoot) { Join-Path (Split-Path -Parent $PSScriptRoot) 'targeting\packages.json' } else { '' }
+$script:EpsPersonaTags = $null
+function Get-EpsPersonaTagValues {
+    <# The Classification tag values of the personas -Persona (ids of packages.json, e.g. ServiceAccounts). An id that is not there
+       throws: a list never asks for a persona that does not exist. -WithSource adds the older form of the value with where the account
+       comes from (Service_Account_AD_Synced, Service_Account_Cloud). #>
+    param([Parameter(Mandatory)][string[]]$Persona, [switch]$WithSource, [string]$Path = $script:EpsPersonaPath)
+    if ($null -eq $script:EpsPersonaTags) {
+        $ca = @((Get-Content -LiteralPath $Path -Raw -ErrorAction Stop | ConvertFrom-Json -Depth 30).packages | Where-Object { $_.id -eq 'CA' })[0]
+        $map = @{}; foreach ($p in @(@($ca.dimensions | Where-Object { $_.id -eq 'Persona' })[0].values)) { $map["$($p.id)"] = @($p.matchValues | ForEach-Object { "$_" }) }
+        $script:EpsPersonaTags = $map
+    }
+    foreach ($id in $Persona) {
+        if (-not $script:EpsPersonaTags.ContainsKey($id) -or -not @($script:EpsPersonaTags[$id]).Count) { throw "the persona '$id' has no tag value in engine/targeting/packages.json" }
+        foreach ($v in $script:EpsPersonaTags[$id]) { $v; if ($WithSource) { "${v}_AD_Synced"; "${v}_Cloud" } }
+    }
+}
+
+# 2.1.160: the number of the rules the views were worked out with, kept with each snapshot (ConfigJson.Rules; none = 1). When a rule
+# changes a list gets longer or shorter without anything new in the tenant: the page shows no red "+N" for the views named here against a
+# report made with the older rules, and a mail "when its rows change" takes the new list as its start (Test-EpsReportMailRuleStart)
+$script:EpsIdentityRuleSet = 2
+$script:EpsIdentityRuleChanges = @{
+    2 = @('ActiveLastSign90DaysOrNoSignIn', 'ActiveLastSignXDaysOrNoSignIn', 'NeverSignedIn', 'ActiveOnlyADSignIn', 'GuestsNoSignInLast90Days', 'OnlyFailedSignIns', 'SharedUsers_AD_Validated', 'SharedUsers_AD_NoValidation',
+          'SharedMailbox_AD_Validated', 'SharedMailbox_AD_NoValidation', 'SharedMailboxSignInEnabled', 'Admins_NoMfa', 'Admins_NotPhishingResistant', 'Active_NoMFA', 'CompliantMFAAuth', 'IncompliantMFAAuth', 'CompliantPasskeysAuth', 'IncompliantPasskeysAuth', 'OverProvisionedUsers', 'IncompliantUsers_LicenseMissing')
+}
+function Get-EpsIdentityRuleNumber {
+    # PURE. The rule number of a stored report's settings (ConfigJson); none or not readable = 1 (a report from before 2.1.160)
+    param([AllowNull()]$ConfigJson)
+    $n = try { [int](("$ConfigJson" | ConvertFrom-Json -ErrorAction Stop).Rules) } catch { 0 }
+    [math]::Max(1, $n)
+}
+function Get-EpsIdentityRuleChangedViews {
+    # PURE. The views whose rule changed between two reports (-From the older one's number, -To the newer one's)
+    param([int]$From, [int]$To)
+    @(foreach ($k in @($script:EpsIdentityRuleChanges.Keys | Sort-Object)) { if ($k -gt $From -and $k -le $To) { $script:EpsIdentityRuleChanges[$k] } }) | Select-Object -Unique
+}
 
 function Get-EpsTenantServicePlanNames {
     <# PURE. 2.1.127 (TRUST-1 v2 point 9; build (3) review A: a DENY-list that defaults to licensed): the service plan names the
@@ -204,7 +244,7 @@ function Get-EpsIntuneReadVerdict {
 }
 
 function Get-EpsExchangeReadVerdict {
-    # PURE (2.1.105, P1 SUP-2026-00958). A 401/403 on the Exchange recipients, the same TRUST-1 rule as the Intune read:
+    # PURE (2.1.105). A 401/403 on the Exchange recipients, the same TRUST-1 rule as the Intune read:
     # -Approved (Exchange.ManageAsApp is on the approved list for the feature that runs) = a MISSING RIGHT, the run partial
     # (the mailbox views would otherwise say "none" where the truth is unknown); not approved = not applicable.
     param([bool]$Approved)
@@ -455,6 +495,9 @@ function ConvertTo-EpsIdentityRows {
         $row.HireDateValid = $(if ($hireText) { [bool]$hire })
         $row.Cloud_LastSignInDateTime = ConvertFrom-EpsGraphDate $u.signInActivity.lastSignInDateTime
         $row.Cloud_LastNonInteractiveSignInDateTime = ConvertFrom-EpsGraphDate $u.signInActivity.lastNonInteractiveSignInDateTime
+        # 2.1.160: the two dates above are the last ATTEMPT, also a failed one; this one is the last sign-in that succeeded (Microsoft keeps
+        # it since December 2023). The same property (signInActivity), the same right (AuditLog.Read.All)
+        $row.Cloud_LastSuccessfulSignInDateTime = ConvertFrom-EpsGraphDate $u.signInActivity.lastSuccessfulSignInDateTime
         $row.AD_LastSignInDateTime = $(if ($ad) { ConvertFrom-EpsGraphDate $ad.LastLogon })
         $row.AD_Enabled = $(if ($ad) { $ad.Enabled }); $row.AD_LockedOut = $(if ($ad) { $ad.LockedOut })
         $row.AD_CannotChangePassword = $(if ($ad) { $ad.CannotChangePassword })
@@ -476,16 +519,38 @@ function ConvertTo-EpsIdentityRows {
         foreach ($p in $script:EpsIdPlatforms) { foreach ($o in 'Corp', 'Personal') { $row["DeviceCount_${p}_$o"] = [int]$dc["DeviceCount_${p}_$o"] } }
         $row.Device_SmartPhoneActive = ($row.DeviceCount_iPhone_Corp + $row.DeviceCount_iPhone_Personal + $row.DeviceCount_Android_Corp + $row.DeviceCount_Android_Personal) -gt 0
         $row.Device_SmartPhoneActive_CorpOnly = ($row.DeviceCount_iPhone_Corp + $row.DeviceCount_Android_Corp) -gt 0
-        # new in v2 (the gap views and the pivots): how strong the registered methods are, how recent the last sign-in is
+        # new in v2 (the gap views and the pivots): how strong the registered methods are, how recent the last sign-in attempt is
         $row.CreatedDateTime = ConvertFrom-EpsGraphDate $u.createdDateTime
         $row.MfaStrength = Get-EpsMfaStrength $row.MethodsRegistered $(if ($a) { $true } else { $false })
-        $last = @($row.Cloud_LastSignInDateTime, $row.Cloud_LastNonInteractiveSignInDateTime, $row.AD_LastSignInDateTime | Where-Object { $_ } | Sort-Object -Descending)[0]
+        $last = @($row.Cloud_LastSignInDateTime, $row.Cloud_LastNonInteractiveSignInDateTime, $row.Cloud_LastSuccessfulSignInDateTime, $row.AD_LastSignInDateTime | Where-Object { $_ } | Sort-Object -Descending)[0]
         $row.LastSignInAny = $last
         $row.SignInRecency = Get-EpsSignInRecency $last $NowUtc
         $rows.Add([pscustomobject]$row)
     }
+    Set-EpsIdentitySharedMailboxReason -Rows $rows
+    if (-not (Test-EpsIdentitySuccessRead -Rows $rows) -and @($rows | Where-Object { $_.Cloud_LastSignInDateTime } | Select-Object -First 1).Count) { $notes.Add('Microsoft gave no date of a last successful sign-in for any account: the list "Only failed attempts in 90 days" is empty because this is not known') }
     if ($badHire) { $notes.Add("$badHire user(s) have a hire date in $($Config.HireDateAttribute) that is not a date - counted as 'no hire date' (shown in Active_NoMFA)") }
     @{ Users = @($rows | Sort-Object DisplayName, UserPrincipalName); Devices = @($deviceRows | Sort-Object UserPrincipalName, DeviceName); Notes = $notes.ToArray() }   # B9
+}
+
+function Set-EpsIdentitySharedMailboxReason {
+    # 2.1.160: why an account counts as a shared mailbox, in words, on its own row (column SharedMailboxReason; empty = it does not). Run
+    # again after a held mailbox type was put back on the rows (Set-EpsIdentityCarriedParts)
+    param([object[]]$Rows = @())
+    $tags = @(Get-EpsPersonaTagValues 'Shared-Mail-Users' -WithSource)
+    foreach ($r in $Rows) {
+        $c0 = "$($r.UserClassification)"
+        $why = @($(if ($r.MailType -eq 'SharedMailbox') { 'Exchange says it is a shared mailbox' }), $(if ($c0 -like '*SharedMailbox*' -or $c0 -in $tags) { "its Classification tag is $c0" }) | Where-Object { $_ }) -join '; '
+        $r | Add-Member -NotePropertyName SharedMailboxReason -NotePropertyValue $(if ($why) { $why }) -Force
+    }
+}
+
+function Test-EpsIdentitySuccessRead {
+    # PURE. Did Microsoft give the last successful sign-in at all? No date on any account = the field was not given, and then an empty
+    # date says nothing about one account
+    param([object[]]$Rows = @())
+    foreach ($r in $Rows) { if ($r.Cloud_LastSuccessfulSignInDateTime) { return $true } }
+    $false
 }
 
 function ConvertTo-EpsCellText($v) {
@@ -498,15 +563,42 @@ function ConvertTo-EpsCellText($v) {
 function Get-EpsIdentityViewHelpers {
     # the helpers the views' tests share - passed IN ($C.H): a test runs long after the catalog function returned, so it
     # cannot see that function's variables
-    $act = 'NonManaged_User_AD_Synced', 'NonManaged_User_Cloud', 'Internal_User', 'External_User', 'Internal_Developer', 'External_Developer'
-    $adSynced = 'NonManaged_User_AD_Synced', 'Internal_User_AD_Synced*', 'External_User_AD_Synced*', 'Internal_Developer_AD_Synced*', 'External_Developer_AD_Synced*', 'NonManaged_User_AD_Synced*'
+    $adSynced = 'Internal_User_AD_Synced*', 'External_User_AD_Synced*', 'Internal_Developer_AD_Synced*', 'External_Developer_AD_Synced*', 'NonManaged_User_AD_Synced*'
     $isGuest = { param($r) "$($r.UserClassification)" -like '*Guest*' -or $r.UserType -eq 'Guest' }
     $isMailboxOnly = { param($r) $r.MailType -in 'SharedMailbox', 'RoomMailbox', 'EquipmentMailbox' -or "$($r.UserClassification)" -like '*SharedMailbox*' }
-    $quiet = { param($r, $days, $C) $d = $C.Now.AddDays(-$days); foreach ($x in $r.AD_LastSignInDateTime, $r.Cloud_LastSignInDateTime, $r.Cloud_LastNonInteractiveSignInDateTime) { if ($x -and $x -ge $d) { return $false } }; $true }   # IDREPORT-VALIDATE: non-interactive sign-ins count too (tom@ was listed with one 2026-10-09)
+    $quiet = { param($r, $days, $C) $d = $C.Now.AddDays(-$days); foreach ($x in $r.AD_LastSignInDateTime, $r.Cloud_LastSignInDateTime, $r.Cloud_LastNonInteractiveSignInDateTime, $r.Cloud_LastSuccessfulSignInDateTime) { if ($x -and $x -ge $d) { return $false } }; $true }   # IDREPORT-VALIDATE: non-interactive sign-ins count too (tom@ was listed with one 2026-10-09)
+    $oldEnough = { param($r, $days, $C) -not $r.CreatedDateTime -or $r.CreatedDateTime -lt $C.Now.AddDays(-$days) }
+    # 2.1.160: the two "no sign-in" lists hold EVERY persona (admins, service accounts, shared device accounts and accounts without a
+    # tag were missing, and nothing said so). Left out, and said on the page: guests (own list), mailbox accounts, break-glass accounts
+    $unused = { param($r, $days, $minAge, $C)
+        $c0 = "$($r.UserClassification)"
+        if (-not $r.AccountEnabled -or (& $C.H.isGuest $r) -or $c0 -match '(Shared|Room|Equipment)Mailbox' -or $c0 -in $C.H.breakGlass -or -not (& $C.H.oldEnough $r $minAge $C)) { return $false }
+        & $C.H.quiet $r $days $C }
+    # only failed attempts: somebody tried by hand in the window and no sign-in is known to have succeeded in it. A recent sign-in by an
+    # app may have succeeded (Microsoft's pages disagree on whether the successful date covers it) = not listed
+    $onlyFailed = { param($r, $days, $C) $d = $C.Now.AddDays(-$days)
+        if (-not $C.SuccessRead -or -not $r.Cloud_LastSignInDateTime -or $r.Cloud_LastSignInDateTime -lt $d) { return $false }
+        foreach ($x in $r.Cloud_LastSuccessfulSignInDateTime, $r.Cloud_LastNonInteractiveSignInDateTime, $r.AD_LastSignInDateTime) { if ($x -and $x -ge $d) { return $false } }
+        $true }
     $mfaUser = { param($r) "$($r.UserAuthMethodType)" -like '*MFA' -and "$($r.UserAuthMethodType)" -notlike '*Guest*' }
     $strong = { param($r) $r.MethodsRegistered -match 'microsoftAuthenticatorPush' -or $r.MethodsRegistered -match 'windowsHello' }
-    $noMfaCandidate = { param($r) $x = "$($r.UserAuthMethodType)"; $r.AccountEnabled -and $x -notlike '*Guest*' -and $x -notlike '*_FIDO' -and $x -notlike '*_Pwd' -and $x -notlike '*_WHfB' -and $r.IsMfaRegistered -eq $false }   # IDREPORT-VALIDATE: was DefaultMfaMethod -like '*none*', a field Graph v1.0 never returned - the view could never fire. A user with NO registration row is unknown, never 'no MFA' (as SI)
-    @{ act = $act; adSynced = $adSynced; isGuest = $isGuest; isMailboxOnly = $isMailboxOnly; quiet = $quiet; mfaUser = $mfaUser; strong = $strong; noMfaCandidate = $noMfaCandidate }
+    # 2.1.160: which passkey counts for which level is the registration waves' own rule (Test-EpsArwKindMatch): device-bound = a
+    # device-bound passkey only; synced allowed = any passkey. The registration report gives names, the rule wants a passkey type
+    if (-not (Get-Command Test-EpsArwKindMatch -CommandType Function -ErrorAction SilentlyContinue)) { . (Join-Path $PSScriptRoot 'EPS-AuthRegWaves.ps1') }
+    $kindMatch = (Get-Command Test-EpsArwKindMatch -CommandType Function).ScriptBlock
+    $hasPasskey = { param($r, $kind, $C)
+        foreach ($n in "$($r.MethodsRegistered)" -split ',') {
+            $t = if ($n -match '^(fido2|passKeyDeviceBound)') { 'deviceBound' } elseif ($n -match '^passKey.*synced') { 'synced' } elseif ($n -match '^passKey') { '' } else { $null }
+            if ($null -ne $t -and (& $C.H.kindMatch @{ passkeyType = $t } $kind)) { return $true }
+        }
+        $false }
+    # the level an Authentication tag asks for ('' = no passkey). FIDO is the older name; its policy names security keys, so device-bound
+    $passkeyLevel = { param($r) $x = "$($r.UserAuthMethodType)"; if ($x -like '*FIDO' -or $x -like '*PasskeyDeviceBound') { 'PasskeyDeviceBound' } elseif ($x -like '*PasskeySynced') { 'PasskeySynced' } else { '' } }
+    # an MFA user is in order with a passkey alone; without one: registered for MFA and SSPR, with Authenticator push or Windows Hello
+    $mfaOk = { param($r, $C) (& $C.H.hasPasskey $r 'PasskeySynced' $C) -or ($r.IsMfaRegistered -eq $true -and $r.IsSsprRegistered -eq $true -and (& $C.H.strong $r)) }
+    $sharedMailboxTag = { param($r) "$($r.SharedMailboxReason)" -like '*Classification tag*' }
+    $noMfaCandidate = { param($r, [switch]$NotKnown) $x = "$($r.UserAuthMethodType)"; $r.AccountEnabled -and $x -notlike '*Guest*' -and $x -notlike '*_FIDO' -and $x -notlike '*_Passkey*' -and $x -notlike '*_Pwd' -and $x -notlike '*_WHfB' -and ($NotKnown -or $r.IsMfaRegistered -eq $false) }   # IDREPORT-VALIDATE: was DefaultMfaMethod -like '*none*', a field Graph v1.0 never returned - the view could never fire. A user with NO registration row is unknown, never 'no MFA' (as SI)
+    @{ breakGlass = @(Get-EpsPersonaTagValues 'BreakGlassAccounts' -WithSource); oldEnough = $oldEnough; kindMatch = $kindMatch; hasPasskey = $hasPasskey; passkeyLevel = $passkeyLevel; mfaOk = $mfaOk; sharedMailboxTag = $sharedMailboxTag; unused = $unused; onlyFailed = $onlyFailed; adSynced = $adSynced; isGuest = $isGuest; isMailboxOnly = $isMailboxOnly; quiet = $quiet; mfaUser = $mfaUser; strong = $strong; noMfaCandidate = $noMfaCandidate }
 }
 function Get-EpsIdentityViewCatalog {
     <#
@@ -515,13 +607,18 @@ function Get-EpsIdentityViewCatalog {
         Name (stable id; v1's sheet names kept), Group (the page's sections), Kind (User | Device), Severity (High | Medium |
         Low | Info for a gap; '' for a plain list), Title, What (what it means), Fix (how to close it), Columns (the grid's
         default columns; every column can be added), V1 (one of v1's sheets), Test (the filter: param($r, $C)).
-        $C = @{ Now; Config; H } - the run's "now", settings and the shared helpers (Get-EpsIdentityViewHelpers).
+        $C = @{ Now; Config; H; SuccessRead } - the run's "now", settings, the shared helpers (Get-EpsIdentityViewHelpers)
+        and whether Microsoft gave the last successful sign-in (Test-EpsIdentitySuccessRead).
     #>
     $u0 = 'DisplayName', 'UserPrincipalName', 'UserClassification', 'UserAuthMethodType', 'AccountEnabled'
+    $s0 = 'Cloud_LastSignInDateTime', 'Cloud_LastNonInteractiveSignInDateTime', 'Cloud_LastSuccessfulSignInDateTime', 'AD_LastSignInDateTime'
     $d0 = 'DeviceName', 'UserPrincipalName', 'PlatformNormalized', 'OwnershipNormalized', 'ComplianceState', 'LastSyncDateTime'
     $V = {
-        param($Name, $Group, $Kind, $Severity, $Title, $What, $Fix, $Columns, $Test, [switch]$V1)
-        [pscustomobject]@{ Name = $Name; Group = $Group; Kind = $Kind; Severity = $Severity; Title = $Title; What = $What; Fix = $Fix; Columns = @($Columns); V1 = [bool]$V1; Test = $Test }
+        param($Name, $Group, $Kind, $Severity, $Title, $What, $Fix, $Columns, $Test, [switch]$V1, $Known, $NotKnown)
+        # $Known (2.1.160): the rows whose answer does not need the held part (a tag says it) - they stay in the view when that source was not read
+        # $NotKnown (2.1.160): who this check is about, for a view that says somebody has no method. An account the registration report has no row for
+        # is in no such list; the view says how many of them are not known (Get-EpsIdentityViewNotKnown)
+        [pscustomobject]@{ Name = $Name; Group = $Group; Kind = $Kind; Severity = $Severity; Title = $Title; What = $What; Fix = $Fix; Columns = @($Columns); V1 = [bool]$V1; Test = $Test; Known = $Known; NotKnown = $NotKnown }
     }
     @(
         # ---- the lists ----
@@ -529,31 +626,33 @@ function Get-EpsIdentityViewCatalog {
         & $V 'Devices' 'Lists' 'Device' '' 'All devices (Intune)' 'Every Intune managed device. The per-user device counts only count devices synced in the device window.' '' $d0 { param($r, $C) $true } -V1
 
         # ---- MFA and authentication ----
-        & $V 'Admins_NoMfa' 'MFA and authentication' 'User' 'High' 'Admins without MFA' 'Users with an admin role who are not registered for MFA.' 'Register MFA for each admin now (Temporary Access Pass + a passkey); until then they are one password away from a tenant takeover.' ($u0 + 'IsAdmin', 'IsMfaRegistered', 'MethodsRegistered') { param($r, $C) $r.IsAdmin -eq $true -and $r.AccountEnabled -and $r.IsMfaRegistered -ne $true }
-        & $V 'Admins_NotPhishingResistant' 'MFA and authentication' 'User' 'High' 'Admins without phishing-resistant MFA' 'Enabled admins without a passkey, FIDO2 key or Windows Hello for Business.' 'Give every admin a passkey (or FIDO2 key) and require phishing-resistant MFA for admin roles in Conditional Access.' ($u0 + 'IsAdmin', 'MfaStrength', 'MethodsRegistered') { param($r, $C) $r.IsAdmin -eq $true -and $r.AccountEnabled -and $r.MfaStrength -ne 'Phishing-resistant' }
-        & $V 'Active_NoMFA' 'MFA and authentication' 'User' 'High' 'Active without MFA' 'Enabled users (not guests, not FIDO / password-only / WHfB tagged) who are not registered for MFA - except new hires starting after the grace period.' 'Have them register MFA; if they cannot, check their Authentication tag.' ($u0 + 'DefaultMfaMethod', 'HireDate', 'HireDateValid', 'SignInRecency') {
+        & $V 'Admins_NoMfa' 'MFA and authentication' 'User' 'High' 'Admins without MFA' 'Users with an admin role who are not registered for MFA.' 'Register MFA for each admin now (Temporary Access Pass + a passkey); until then they are one password away from a tenant takeover.' ($u0 + 'IsAdmin', 'IsMfaRegistered', 'MethodsRegistered') { param($r, $C) $r.IsAdmin -eq $true -and $r.AccountEnabled -and $r.IsMfaRegistered -ne $true -and $r.MfaStrength -ne 'Unknown' } -NotKnown { param($r, $C) $r.IsAdmin -eq $true -and $r.AccountEnabled }
+        & $V 'Admins_NotPhishingResistant' 'MFA and authentication' 'User' 'High' 'Admins without phishing-resistant MFA' 'Enabled admins without a passkey, FIDO2 key or Windows Hello for Business.' 'Give every admin a passkey (or FIDO2 key) and require phishing-resistant MFA for admin roles in Conditional Access.' ($u0 + 'IsAdmin', 'MfaStrength', 'MethodsRegistered') { param($r, $C) $r.IsAdmin -eq $true -and $r.AccountEnabled -and $r.MfaStrength -notin 'Phishing-resistant', 'Unknown' } -NotKnown { param($r, $C) $r.IsAdmin -eq $true -and $r.AccountEnabled }
+        & $V 'Admins_MethodsNotKnown' 'MFA and authentication' 'User' 'Medium' 'Admins: sign-in methods not known' 'Enabled admins that Microsoft''s report on registered sign-in methods has no line for. They can be fine or have no MFA at all: nobody knows until somebody looks. They are not in the two lists of admins above.' 'Open each account in Microsoft Entra and look at Authentication methods. The report can be late: an admin who was just made is often there after the next run.' ($u0 + 'IsAdmin', 'MfaStrength', 'CreatedDateTime') { param($r, $C) $r.IsAdmin -eq $true -and $r.AccountEnabled -and $r.MfaStrength -eq 'Unknown' }
+        & $V 'Active_NoMFA' 'MFA and authentication' 'User' 'High' 'Active without MFA' 'Enabled users (not guests, not passkey / FIDO / password-only / WHfB tagged) who are not registered for MFA - except new hires starting after the grace period.' 'Have them register MFA; if they cannot, check their Authentication tag.' ($u0 + 'DefaultMfaMethod', 'HireDate', 'HireDateValid', 'SignInRecency') {
             param($r, $C) if (-not (& $C.H.noMfaCandidate $r)) { return $false }
-            $h = if ($r.HireDateValid) { ConvertFrom-EpsGraphDate $r.HireDate }; -not $h -or $h -lt $C.Now.Date.AddDays($C.Config.NewHireGraceDays) } -V1
-        & $V 'ActiveNoMFACorpSmartDevice' 'MFA and authentication' 'User' 'High' 'No MFA, but a company smartphone' 'Enabled users (no mailbox, or a user mailbox / mail user) who are not registered for MFA, with a company iPhone or Android synced in the device window - they can register Authenticator today.' 'Ask them to register the Authenticator app on their company phone.' ($u0 + 'DefaultMfaMethod', 'DeviceCount_iPhone_Corp', 'DeviceCount_Android_Corp') { param($r, $C) $r.AccountEnabled -and (-not $r.MailType -or $r.MailType -in 'MailUser', 'UserMailbox') -and "$($r.DefaultMfaMethod)" -like '*none*' -and $r.Device_SmartPhoneActive_CorpOnly } -V1
+            $h = if ($r.HireDateValid) { ConvertFrom-EpsGraphDate $r.HireDate }; -not $h -or $h -lt $C.Now.Date.AddDays($C.Config.NewHireGraceDays) } -V1 -NotKnown { param($r, $C) & $C.H.noMfaCandidate $r -NotKnown }
+        & $V 'ActiveNoMFACorpSmartDevice' 'MFA and authentication' 'User' 'High' 'No MFA, but a company smartphone' 'Enabled users (no mailbox, or a user mailbox / mail user) who are not registered for MFA, with a company iPhone or Android synced in the device window - they can register Authenticator today.' 'Ask them to register the Authenticator app on their company phone.' ($u0 + 'DefaultMfaMethod', 'DeviceCount_iPhone_Corp', 'DeviceCount_Android_Corp') { param($r, $C) $r.AccountEnabled -and (-not $r.MailType -or $r.MailType -in 'MailUser', 'UserMailbox') -and "$($r.DefaultMfaMethod)" -like '*none*' -and $r.Device_SmartPhoneActive_CorpOnly } -V1 -NotKnown { param($r, $C) $r.AccountEnabled -and (-not $r.MailType -or $r.MailType -in 'MailUser', 'UserMailbox') -and $r.Device_SmartPhoneActive_CorpOnly }
         & $V 'Mfa_WeakMethodsOnly' 'MFA and authentication' 'User' 'Medium' 'MFA by phone or mail only' 'Enabled users whose only registered methods are SMS, voice or e-mail - the methods SIM swap and phishing defeat.' 'Move them to the Authenticator app or a passkey, then disable SMS / voice in the authentication methods policy.' ($u0 + 'MfaStrength', 'MethodsRegistered') { param($r, $C) $r.AccountEnabled -and $r.MfaStrength -eq 'Phone or mail only' }
-        & $V 'Mfa_NotCapable' 'MFA and authentication' 'User' 'Medium' 'Cannot do MFA' 'Enabled user accounts (not guests, not shared / room mailboxes) with no method that can satisfy MFA.' 'Register a method, or tag the account for what it is (service account, shared mailbox) so the right policy applies.' ($u0 + 'IsMfaCapable', 'MethodsRegistered', 'MailType') { param($r, $C) $r.AccountEnabled -and $r.IsMfaCapable -eq $false -and -not (& $C.H.isGuest $r) -and -not (& $C.H.isMailboxOnly $r) }
-        & $V 'CompliantMFAAuth' 'MFA and authentication' 'User' 'Info' 'MFA users - compliant' 'MFA-tagged users (not guests) registered for MFA and SSPR, with Authenticator push or Windows Hello.' '' ($u0 + 'IsMfaRegistered', 'IsSsprRegistered', 'MethodsRegistered') { param($r, $C) (& $C.H.mfaUser $r) -and $r.IsMfaRegistered -eq $true -and $r.IsSsprRegistered -eq $true -and (& $C.H.strong $r) } -V1
-        & $V 'IncompliantMFAAuth' 'MFA and authentication' 'User' 'Medium' 'MFA users - not compliant' 'MFA-tagged users (not guests) not registered for MFA, not for SSPR, or with neither Authenticator push nor Windows Hello.' 'Have them complete the combined registration (Authenticator + SSPR).' ($u0 + 'IsMfaRegistered', 'IsSsprRegistered', 'MethodsRegistered') { param($r, $C) $r.AccountEnabled -and (& $C.H.mfaUser $r) -and ($r.IsMfaRegistered -ne $true -or $r.IsSsprRegistered -ne $true -or -not (& $C.H.strong $r)) } -V1   # B7
-        & $V 'CompliantPasskeysAuth' 'MFA and authentication' 'User' 'Info' 'Passkey users - compliant' 'FIDO-tagged users with a device-bound passkey.' '' ($u0 + 'MethodsRegistered') { param($r, $C) "$($r.UserAuthMethodType)" -like '*FIDO' -and $r.MethodsRegistered -match 'passKeyDeviceBound' } -V1
-        & $V 'IncompliantPasskeysAuth' 'MFA and authentication' 'User' 'High' 'Passkey users without a passkey' 'FIDO-tagged users without a device-bound passkey - the policy for them expects one.' 'Issue a Temporary Access Pass and have them register a passkey.' ($u0 + 'MethodsRegistered') { param($r, $C) "$($r.UserAuthMethodType)" -like '*FIDO' -and $r.MethodsRegistered -notmatch 'passKeyDeviceBound' } -V1
+        & $V 'Mfa_NotCapable' 'MFA and authentication' 'User' 'Medium' 'Cannot do MFA' 'Enabled user accounts (not guests, not shared / room mailboxes) with no method that can satisfy MFA.' 'Register a method, or tag the account for what it is (service account, shared mailbox) so the right policy applies.' ($u0 + 'IsMfaCapable', 'MethodsRegistered', 'MailType') { param($r, $C) $r.AccountEnabled -and $r.IsMfaCapable -eq $false -and -not (& $C.H.isGuest $r) -and -not (& $C.H.isMailboxOnly $r) } -NotKnown { param($r, $C) $r.AccountEnabled -and -not (& $C.H.isGuest $r) -and -not (& $C.H.isMailboxOnly $r) }
+        & $V 'CompliantMFAAuth' 'MFA and authentication' 'User' 'Info' 'MFA users - compliant' 'MFA-tagged users (not guests) with a passkey, or registered for MFA and SSPR with Authenticator push or Windows Hello.' '' ($u0 + 'IsMfaRegistered', 'IsSsprRegistered', 'MethodsRegistered') { param($r, $C) (& $C.H.mfaUser $r) -and (& $C.H.mfaOk $r $C) } -V1
+        & $V 'IncompliantMFAAuth' 'MFA and authentication' 'User' 'Medium' 'MFA users - not compliant' 'MFA-tagged users (not guests) without a passkey who are not registered for MFA, not for SSPR, or have neither Authenticator push nor Windows Hello.' 'Have them register a passkey, or complete the combined registration (Authenticator + SSPR).' ($u0 + 'IsMfaRegistered', 'IsSsprRegistered', 'MethodsRegistered') { param($r, $C) $r.AccountEnabled -and (& $C.H.mfaUser $r) -and $r.MfaStrength -ne 'Unknown' -and -not (& $C.H.mfaOk $r $C) } -V1 -NotKnown { param($r, $C) $r.AccountEnabled -and (& $C.H.mfaUser $r) }   # B7
+        & $V 'CompliantPasskeysAuth' 'MFA and authentication' 'User' 'Info' 'Passkey users - compliant' 'Users whose Authentication tag asks for a passkey and who have one of that kind. PasskeyDeviceBound and FIDO: a passkey that stays on one device or a security key. PasskeySynced: any passkey.' '' ($u0 + 'MethodsRegistered') { param($r, $C) $k = & $C.H.passkeyLevel $r; $k -and (& $C.H.hasPasskey $r $k $C) } -V1
+        & $V 'IncompliantPasskeysAuth' 'MFA and authentication' 'User' 'High' 'Passkey users without a passkey' 'Enabled users whose Authentication tag asks for a passkey and who have none of that kind - the policy for them expects one. PasskeyDeviceBound and FIDO: a passkey that stays on one device or a security key. PasskeySynced: any passkey.' 'Issue a Temporary Access Pass and have them register a passkey.' ($u0 + 'MethodsRegistered') { param($r, $C) $k = & $C.H.passkeyLevel $r; $k -and $r.AccountEnabled -and $r.MfaStrength -ne 'Unknown' -and -not (& $C.H.hasPasskey $r $k $C) } -V1 -NotKnown { param($r, $C) $r.AccountEnabled -and (& $C.H.passkeyLevel $r) }
         & $V 'Sspr_NotRegistered' 'MFA and authentication' 'User' 'Low' 'SSPR on, not registered' 'Enabled users who may reset their own password but have not registered for it - they call the help desk instead.' 'Use the registration campaign (or combined registration) to collect it.' ($u0 + 'IsSsprEnabled', 'IsSsprRegistered') { param($r, $C) $r.AccountEnabled -and -not (& $C.H.isGuest $r) -and $r.IsSsprEnabled -eq $true -and $r.IsSsprRegistered -ne $true }
         & $V 'SystemPreferredMfa_Off' 'MFA and authentication' 'User' 'Low' 'System-preferred MFA off' 'MFA-registered users for whom Entra does not pick the strongest method at sign-in.' 'Enable system-preferred MFA in the authentication methods policy.' ($u0 + 'IsSystemPreferredAuthenticationMethodEnabled', 'DefaultMfaMethod') { param($r, $C) $r.IsMfaRegistered -eq $true -and $r.IsSystemPreferredAuthenticationMethodEnabled -eq $false }
 
         # ---- sign-in and lifecycle ----
-        & $V 'ActiveLastSign90DaysOrNoSignIn' 'Sign-in and lifecycle' 'User' 'Medium' 'No sign-in for 90 days' 'Enabled users of the active classifications with no sign-in (cloud nor AD) in the inactivity window.' 'Confirm with the manager, then disable; delete after your retention period.' ($u0 + 'Cloud_LastSignInDateTime', 'AD_LastSignInDateTime', 'SignInRecency') { param($r, $C) (& $C.H.quiet $r $C.Config.InactiveDays $C) -and "$($r.UserClassification)" -in $C.H.act -and $r.AccountEnabled } -V1
-        & $V 'ActiveLastSignXDaysOrNoSignIn' 'Sign-in and lifecycle' 'User' 'High' 'No sign-in for a year' 'Enabled users of the active classifications with no sign-in (cloud nor AD) in the long inactivity window - almost certainly orphaned.' 'Disable now; delete after your retention period.' ($u0 + 'Cloud_LastSignInDateTime', 'AD_LastSignInDateTime', 'SignInRecency') { param($r, $C) (& $C.H.quiet $r $C.Config.LongInactiveDays $C) -and "$($r.UserClassification)" -in $C.H.act -and $r.AccountEnabled } -V1
-        & $V 'NeverSignedIn' 'Sign-in and lifecycle' 'User' 'Medium' 'Never signed in' 'Enabled users created more than the inactivity window ago who have never signed in (cloud, non-interactive nor AD).' 'Find out why it exists; disable it if nobody claims it.' ($u0 + 'CreatedDateTime', 'UserLicenseList') { param($r, $C) $r.AccountEnabled -and $r.SignInRecency -eq 'Never' -and $r.CreatedDateTime -and $r.CreatedDateTime -lt $C.Now.AddDays(-$C.Config.InactiveDays) -and -not (& $C.H.isMailboxOnly $r) }
-        & $V 'ActiveOnlyADSignIn' 'Sign-in and lifecycle' 'User' 'Low' 'Signs in to AD only' 'Enabled users with an AD sign-in but never a cloud sign-in - candidates to stop syncing to the cloud.' 'Scope them out of the Entra Connect sync (fewer cloud identities to protect).' ($u0 + 'AD_LastSignInDateTime', 'Cloud_LastSignInDateTime') { param($r, $C) $r.AD_LastSignInDateTime -and -not $r.Cloud_LastSignInDateTime -and $r.AccountEnabled } -V1
+        & $V 'ActiveLastSign90DaysOrNoSignIn' 'Sign-in and lifecycle' 'User' 'Medium' 'No sign-in for 90 days' 'Enabled accounts where nobody has even tried to sign in, in the cloud or in AD, in the inactive period (Settings, 90 days). People, admins, service accounts and shared device accounts are all here: the Classification column shows which. Left out: guests (they have their own list), shared, room and equipment mailboxes, break-glass accounts, and accounts made in the last 30 days. An account with only failed attempts is in the list "Only failed attempts in 90 days".' 'Ask the person''s manager or the owner of the account, then disable it. An admin: remove the role first. A service account or a shared device: find out what uses it first - a job that runs twice a year is not seen in 90 days. Delete after your retention period.' ($u0 + 'IsAdmin' + $s0 + 'SignInRecency' + 'CreatedDateTime') { param($r, $C) & $C.H.unused $r $C.Config.InactiveDays ([math]::Min(30, $C.Config.InactiveDays)) $C } -V1
+        & $V 'ActiveLastSignXDaysOrNoSignIn' 'Sign-in and lifecycle' 'User' 'High' 'No sign-in for a year' 'Enabled accounts where nobody has even tried to sign in, in the cloud or in AD, in the long inactive period (365 days). People, admins, service accounts and shared device accounts are all here: the Classification column shows which. Left out: guests, shared, room and equipment mailboxes, break-glass accounts, and accounts that are not that old yet.' 'Ask the manager or the owner, then disable it; an admin loses the role first. Delete after your retention period.' ($u0 + 'IsAdmin' + $s0 + 'SignInRecency' + 'CreatedDateTime') { param($r, $C) & $C.H.unused $r $C.Config.LongInactiveDays $C.Config.LongInactiveDays $C } -V1
+        & $V 'OnlyFailedSignIns' 'Sign-in and lifecycle' 'User' 'Medium' 'Only failed attempts in 90 days' 'Enabled accounts, guests included, where somebody tried to sign in to the cloud in the inactive period (Settings, 90 days) and no sign-in succeeded. It can be an attack, or a device or program with an old password. Not listed: an account that an app tried to sign in for, or that was used in AD, in the same period.' 'Open the sign-in log of the account in Entra and see where the attempts come from. If nobody needs the account, disable it. If a device or program has an old password, correct it there.' ($u0 + 'IsAdmin' + $s0) { param($r, $C) $r.AccountEnabled -and (& $C.H.onlyFailed $r $C.Config.InactiveDays $C) }
+        & $V 'NeverSignedIn' 'Sign-in and lifecycle' 'User' 'Medium' 'Never signed in' 'Enabled users created more than the inactivity window ago with no sign-in and no attempt on record, in the cloud or in AD. Microsoft keeps the cloud dates since 2020.' 'Find out why it exists; disable it if nobody claims it.' ($u0 + 'CreatedDateTime', 'UserLicenseList') { param($r, $C) $r.AccountEnabled -and $r.SignInRecency -eq 'Never' -and $r.CreatedDateTime -and $r.CreatedDateTime -lt $C.Now.AddDays(-$C.Config.InactiveDays) -and -not (& $C.H.isMailboxOnly $r) }
+        & $V 'ActiveOnlyADSignIn' 'Sign-in and lifecycle' 'User' 'Low' 'Signs in to AD only' 'Enabled accounts that sign in to AD and have no sign-in and no attempt in the cloud on record: not by a person, not by an app. They may not need a cloud account. Accounts made in the last 30 days are left out.' 'Check first that nobody needs the cloud account: a mailbox, a licence, an admin role, a group or a shared file. Then take the account out of the Entra Connect sync. Careful: this deletes the cloud account, with its mailbox and licences. Syncing it again within 30 days brings it back.' ($u0 + $s0 + 'IsAdmin' + 'MailType' + 'UserLicenseList') { param($r, $C) $r.AccountEnabled -and $r.AD_LastSignInDateTime -and -not ($r.Cloud_LastSignInDateTime -or $r.Cloud_LastNonInteractiveSignInDateTime -or $r.Cloud_LastSuccessfulSignInDateTime) -and (& $C.H.oldEnough $r 30 $C) } -V1
         & $V 'Disabled_StillLicensed' 'Licences' 'User' 'Medium' 'Disabled but licensed' 'Disabled users who still hold licences.' 'Remove the licences (or convert the mailbox to shared) - it is money spent on nobody.' ($u0 + 'UserLicenseList') { param($r, $C) -not $r.AccountEnabled -and $r.UserLicenseList }
         & $V 'PasswordNeverExpires' 'Sign-in and lifecycle' 'User' 'Low' 'Password never expires' 'Enabled users whose password never expires, in Entra or in AD.' 'Fine with passwordless / strong MFA; otherwise make sure the password is long and unique, or move the account to a managed identity.' ($u0 + 'Cloud_PasswordPolicies', 'AD_PasswordNeverExpires') { param($r, $C) $r.AccountEnabled -and ("$($r.Cloud_PasswordPolicies)" -match 'DisablePasswordExpiration' -or $r.AD_PasswordNeverExpires -eq $true) }
 
         # ---- guests ----
-        & $V 'GuestsNoSignInLast90Days' 'Guests' 'User' 'Medium' 'Guests without a recent sign-in' 'Enabled guests with no cloud sign-in in the guest inactivity window.' 'Remove them, or run an access review on guests.' ($u0 + 'Cloud_LastSignInDateTime', 'SignInRecency') { param($r, $C) $d = $C.Now.AddDays(-$C.Config.GuestInactiveDays); $r.AccountEnabled -and (& $C.H.isGuest $r) -and -not @($r.Cloud_LastSignInDateTime, $r.Cloud_LastNonInteractiveSignInDateTime | Where-Object { $_ -and $_ -ge $d }).Count } -V1
+        & $V 'GuestsNoSignInLast90Days' 'Guests' 'User' 'Medium' 'Guests without a recent sign-in' 'Enabled guests with no sign-in and no attempt in the guest inactivity window. A guest can open a shared file by a link without signing in; that does not show here.' 'Remove them, or run an access review on guests.' ($u0 + $s0[0..2] + 'SignInRecency') { param($r, $C) $d = $C.Now.AddDays(-$C.Config.GuestInactiveDays); $r.AccountEnabled -and (& $C.H.isGuest $r) -and -not @($r.Cloud_LastSignInDateTime, $r.Cloud_LastNonInteractiveSignInDateTime, $r.Cloud_LastSuccessfulSignInDateTime | Where-Object { $_ -and $_ -ge $d }).Count } -V1
         & $V 'Guests_Admin' 'Guests' 'User' 'High' 'Guests with an admin role' 'Guest accounts that hold an admin role - an outside identity you do not manage.' 'Remove the role, or replace the guest with a managed account (or PIM-eligible with approval).' ($u0 + 'IsAdmin', 'MfaStrength') { param($r, $C) (& $C.H.isGuest $r) -and $r.IsAdmin -eq $true }
         & $V 'Guests_Licensed' 'Guests' 'User' 'Low' 'Guests with a licence' 'Guest accounts with an assigned licence.' 'Check it is needed; most guests need none.' ($u0 + 'UserLicenseList') { param($r, $C) (& $C.H.isGuest $r) -and $r.UserLicenseList }
 
@@ -572,11 +671,13 @@ function Get-EpsIdentityViewCatalog {
         & $V 'Ad_LockedOut' 'AD hygiene' 'User' 'Info' 'Locked out in AD' 'AD accounts that are locked out right now - a password spray shows up here first.' 'Look for a pattern (many at once = an attack).' ($u0 + 'AD_LockedOut', 'ADDN') { param($r, $C) $r.AD_LockedOut -eq $true }
         & $V 'Users_AD_Validated' 'AD hygiene' 'User' 'Info' 'AD users in the right OU' 'AD-synced users (by Authentication tag) whose AD location matches the user OU pattern.' '' ($u0 + 'ADDN') { param($r, $C) (Test-EpsLikeAny "$($r.UserAuthMethodType)" $C.H.adSynced) -and $C.Config.AdOuUser -and $r.UserIsADValidated } -V1
         & $V 'Users_AD_NoValidation' 'AD hygiene' 'User' 'Low' 'AD users in the wrong OU' 'AD-synced users (by Authentication tag) whose AD location does not match the user OU pattern - GPOs and delegation meant for users miss them.' 'Move them to the user OU (or fix the pattern in Settings).' ($u0 + 'ADDN') { param($r, $C) (Test-EpsLikeAny "$($r.UserAuthMethodType)" $C.H.adSynced) -and $C.Config.AdOuUser -and -not $r.UserIsADValidated } -V1
-        & $V 'SharedUsers_AD_Validated' 'AD hygiene' 'User' 'Info' 'Shared device users in the right OU' 'AD-synced shared device users whose AD location matches the user OU pattern.' '' ($u0 + 'ADDN') { param($r, $C) "$($r.UserAuthMethodType)" -like 'Shared_Device_User_AD_Synced*' -and $C.Config.AdOuUser -and $r.UserIsADValidated } -V1
-        & $V 'SharedUsers_AD_NoValidation' 'AD hygiene' 'User' 'Low' 'Shared device users in the wrong OU' 'AD-synced shared device users whose AD location does not match the user OU pattern.' 'Move them to the right OU.' ($u0 + 'ADDN') { param($r, $C) "$($r.UserAuthMethodType)" -like 'Shared_Device_User_AD_Synced*' -and $C.Config.AdOuUser -and -not $r.UserIsADValidated } -V1
+        & $V 'SharedUsers_AD_Validated' 'AD hygiene' 'User' 'Info' 'Shared device users in the right OU' 'AD-synced shared device users whose AD location matches the shared user OU pattern (Settings). Without that setting the list is empty.' '' ($u0 + 'ADDN') { param($r, $C) "$($r.UserAuthMethodType)" -like 'Shared_Device_User_AD_Synced*' -and $C.Config.AdOuSharedUser -and $r.SharedUserIsADValidated } -V1
+        & $V 'SharedUsers_AD_NoValidation' 'AD hygiene' 'User' 'Low' 'Shared device users in the wrong OU' 'AD-synced shared device users whose AD location does not match the shared user OU pattern (Settings). Without that setting the list is empty.' 'Move them to the shared user OU (or fix the pattern in Settings).' ($u0 + 'ADDN') { param($r, $C) "$($r.UserAuthMethodType)" -like 'Shared_Device_User_AD_Synced*' -and $C.Config.AdOuSharedUser -and -not $r.SharedUserIsADValidated } -V1
         & $V 'ServiceAccount_AD_Validated' 'AD hygiene' 'User' 'Info' 'Service accounts in the right OU' 'AD-synced service accounts whose AD location matches the service account OU pattern.' '' ($u0 + 'ADDN') { param($r, $C) "$($r.UserAuthMethodType)" -like 'Service_Account_AD_Synced*' -and $C.Config.AdOuServiceAccount -and $r.ServiceAccountIsADValidated } -V1
         & $V 'ServiceAccount_AD_NoValidation' 'AD hygiene' 'User' 'Medium' 'Service accounts in the wrong OU' 'AD-synced service accounts outside the service account OU - their hardening GPOs do not apply.' 'Move them to the service account OU.' ($u0 + 'ADDN') { param($r, $C) "$($r.UserAuthMethodType)" -like 'Service_Account_AD_Synced*' -and $C.Config.AdOuServiceAccount -and -not $r.ServiceAccountIsADValidated } -V1
-        & $V 'SharedMailboxSignInEnabled' 'AD hygiene' 'User' 'Medium' 'Shared mailboxes that can sign in' 'Shared mailbox accounts that are enabled - nobody should sign in to a shared mailbox.' 'Block sign-in on the account (the mailbox keeps working).' ($u0 + 'MailType') { param($r, $C) $r.AccountEnabled -and "$($r.UserClassification)" -like '*SharedMailbox*' } -V1
+        & $V 'SharedMailbox_AD_Validated' 'AD hygiene' 'User' 'Info' 'Shared mailbox users in the right OU' 'AD-synced shared mailbox users (by Authentication tag) whose AD location matches the shared mailbox OU pattern (Settings). Without that setting the list is empty.' '' ($u0 + 'ADDN') { param($r, $C) "$($r.UserAuthMethodType)" -like 'Shared_Mail_User_AD_Synced*' -and $C.Config.AdOuSharedMailbox -and $r.SharedMailboxIsADValidated }
+        & $V 'SharedMailbox_AD_NoValidation' 'AD hygiene' 'User' 'Low' 'Shared mailbox users in the wrong OU' 'AD-synced shared mailbox users (by Authentication tag) whose AD location does not match the shared mailbox OU pattern (Settings). Without that setting the list is empty.' 'Move them to the shared mailbox OU (or fix the pattern in Settings).' ($u0 + 'ADDN') { param($r, $C) "$($r.UserAuthMethodType)" -like 'Shared_Mail_User_AD_Synced*' -and $C.Config.AdOuSharedMailbox -and -not $r.SharedMailboxIsADValidated }
+        & $V 'SharedMailboxSignInEnabled' 'AD hygiene' 'User' 'Medium' 'Shared mailboxes that can sign in' 'Enabled accounts that are a shared mailbox: Exchange says so, or the Classification tag does. The column Why a shared mailbox says which. Nobody needs to sign in to a shared mailbox; people open it with their own account. An account known by its tag is listed also when Exchange was not read.' 'Block sign-in on the account (the mailbox keeps working). If a person or a program does sign in with it, find out who first.' ($u0 + 'SharedMailboxReason', 'MailType', 'SignInRecency') { param($r, $C) $r.AccountEnabled -and ($r.MailType -eq 'SharedMailbox' -or (& $C.H.sharedMailboxTag $r)) } -V1 -Known { param($r, $C) & $C.H.sharedMailboxTag $r }
 
         # ---- devices ----
         & $V 'Byod_Only' 'Devices' 'User' 'Info' 'Personal smartphone only' 'Enabled users whose only active smartphones are personal (BYOD).' 'Check app protection policies cover them.' ($u0 + 'DeviceCount_iPhone_Personal', 'DeviceCount_Android_Personal') { param($r, $C) $r.AccountEnabled -and $r.Device_SmartPhoneActive -and -not $r.Device_SmartPhoneActive_CorpOnly }
@@ -594,10 +695,11 @@ function Get-EpsIdentityViewCatalog {
 # from the filter); each source has ONE sentence, checked against the code that fills it.
 $script:EpsIdentityAssumptions = @(
     @{ Key = 'admin'; Match = '\bIsAdmin\b'; Text = 'Admin = an active or eligible Entra role: directly, through a role-assignable group, or through PIM for Groups (that part only where the engine may read PIM for Groups).' }
-    @{ Key = 'mfa'; Match = '\b(IsMfaRegistered|IsMfaCapable|MfaStrength|MethodsRegistered|IsSsprRegistered|IsSsprEnabled|IsSystemPreferredAuthenticationMethodEnabled|DefaultMfaMethod)\b|\bH\.(strong|noMfaCandidate)\b'; Text = 'MFA facts come from Entra''s authentication methods registration report, which Microsoft updates with a delay. A user the report does not list is unknown - never counted as "no MFA".' }
-    @{ Key = 'signin'; Match = '\b(SignInRecency|LastSignInAny|AD_LastSignInDateTime|Cloud_LastSignInDateTime|Cloud_LastNonInteractiveSignInDateTime)\b|\bH\.quiet\b'; Text = 'Last sign-in = the newest of Entra''s interactive and non-interactive sign-ins and AD''s lastLogonTimestamp (AD updates that value only every 9-14 days).' }
-    @{ Key = 'tags'; Match = '\b(UserClassification|UserAuthMethodType|UserAccountInfo|UserPilotInfo)\b|\bH\.(mfaUser|noMfaCandidate|act|adSynced)\b'; Text = 'Classification and Authentication are the tags on the user when the report ran (written by user tagging); an untagged user does not match a tag test.' }
-    @{ Key = 'guest'; Match = '\bH\.isGuest\b'; Text = 'Guest = a Guest classification tag or user type Guest.' }
+    @{ Key = 'mfa'; Match = '\b(IsMfaRegistered|IsMfaCapable|MfaStrength|MethodsRegistered|IsSsprRegistered|IsSsprEnabled|IsSystemPreferredAuthenticationMethodEnabled|DefaultMfaMethod)\b|\bH\.(strong|noMfaCandidate|hasPasskey|mfaOk)\b'; Text = 'MFA facts come from Entra''s authentication methods registration report, which Microsoft updates with a delay. A user the report does not list is not known - never counted as "no MFA"; a list of people without a method says how many are not known.' }
+    @{ Key = 'signin'; Match = '\b(SignInRecency|LastSignInAny|AD_LastSignInDateTime|Cloud_LastSignInDateTime|Cloud_LastNonInteractiveSignInDateTime|Cloud_LastSuccessfulSignInDateTime)\b|\bH\.(quiet|unused|onlyFailed)\b'; Text = 'Last sign-in = the newest attempt, also a failed one: Entra''s date for a person and its date for an app that signs in for the user (since 2020, up to 24 hours late), and AD''s lastLogonTimestamp (AD updates that value only every 9-14 days). Entra''s last successful sign-in is kept since December 2023 and has its own column.' }
+    @{ Key = 'leftout'; Match = '\bH\.unused\b'; Text = 'Left out: guests, accounts with the Classification tag of a shared, room or equipment mailbox or of a break-glass account, and accounts that are too new (made in the last 30 days; in the list for a year, made in the last year). An account without a tag is listed.' }
+    @{ Key = 'tags'; Match = '\b(UserClassification|UserAuthMethodType|UserAccountInfo|UserPilotInfo)\b|\bH\.(mfaUser|noMfaCandidate|unused|adSynced|passkeyLevel|sharedMailboxTag)\b'; Text = 'Classification and Authentication are the tags on the user when the report ran (written by user tagging); an untagged user does not match a tag test.' }
+    @{ Key = 'guest'; Match = '\bH\.(isGuest|unused)\b'; Text = 'Guest = a Guest classification tag or user type Guest.' }
     @{ Key = 'mailbox'; Match = '\bH\.isMailboxOnly\b'; Text = 'Shared, room and equipment mailboxes are left out.' }
     @{ Key = 'ad'; Match = '\bAD_(?!LastSignInDateTime)\w+'; Text = 'AD values come from the hybrid worker''s last read of AD; a cloud-only user has none, so an AD test does not match them.' }
     @{ Key = 'device'; Match = '\b(Device_\w+|DeviceCount_\w+|ComplianceState|LastSyncDateTime|WindowsActiveMalwareCount|JailBroken|IsEncrypted)\b|\bDeviceCountWindowDays\b'; Text = 'Devices come from Intune (managed devices only); a user''s device counts only count devices synced within the device window (Settings).' }
@@ -758,6 +860,25 @@ function Get-EpsIdentityExportUnknownRow {
     $row
 }
 
+function Get-EpsIdentityViewNotKnown {
+    <# PURE. 2.1.160: view name -> how many accounts the view's check is about and the registration report has no row for (MfaStrength
+       Unknown). Only views that say somebody has no method, only numbers above 0. Stored with the snapshot (ConfigJson.NotKnown). #>
+    param([object[]]$Users = @(), [Parameter(Mandatory)]$Config, [datetime]$NowUtc = [datetime]::UtcNow)
+    $C = @{ Now = $NowUtc; Config = $Config; H = (Get-EpsIdentityViewHelpers); SuccessRead = $false }
+    $out = [ordered]@{}; $vw = @(Get-EpsIdentityViewCatalog | Where-Object { $_.NotKnown })
+    foreach ($r in $Users) {
+        if ("$($r.MfaStrength)" -ne 'Unknown') { continue }
+        foreach ($v in $vw) { $t = $v.NotKnown; if (& $t $r $C) { $out[$v.Name] = 1 + [int]$out[$v.Name] } }
+    }
+    $out
+}
+function Get-EpsIdentityNotKnownText {
+    # PURE. The line on such a view: how many, why, what to do ('' = none)
+    param([int]$Count)
+    if ($Count -le 0) { return '' }
+    "$Count account(s) of this check are not known and not in this list: Microsoft's report on registered sign-in methods has no line for them. That report can be late, so look again after the next run. If they are still missing then, open the account in Microsoft Entra and look at Authentication methods."
+}
+
 function Get-EpsIdentityViews {
     <#
     .SYNOPSIS
@@ -765,13 +886,14 @@ function Get-EpsIdentityViews {
         held part is unknown is left out of the gap views that read that part (Get-EpsIdentityViewParts).
     #>
     param([Parameter(Mandatory)][hashtable]$Report, [Parameter(Mandatory)]$Config, [datetime]$NowUtc = [datetime]::UtcNow)
-    $C = @{ Now = $NowUtc; Config = $Config; H = (Get-EpsIdentityViewHelpers) }
+    $C = @{ Now = $NowUtc; Config = $Config; H = (Get-EpsIdentityViewHelpers); SuccessRead = (Test-EpsIdentitySuccessRead -Rows $Report.Users) }
     $v = [ordered]@{}
     foreach ($d in Get-EpsIdentityViewCatalog) {
         $src = if ($d.Kind -eq 'Device') { @($Report.Devices) } else { @($Report.Users) }
         $t = $d.Test
         $parts = @(Get-EpsIdentityViewParts -View $d)
-        if ($parts.Count) { $src = @($src | Where-Object { $r0 = $_; -not @($parts | Where-Object { Test-EpsIdentityPartUnknown -Row $r0 -Part $_ }).Count }) }
+        $known = $d.Known
+        if ($parts.Count) { $src = @($src | Where-Object { $r0 = $_; ($known -and (& $known $r0 $C)) -or -not @($parts | Where-Object { Test-EpsIdentityPartUnknown -Row $r0 -Part $_ }).Count }) }
         $v[$d.Name] = @($src | Where-Object { & $t $_ $C })   # full rows (the snapshot keeps the ids); the workbook cuts v1's five-column sheet
     }
     $v
@@ -781,7 +903,7 @@ function Get-EpsIdentityPivotCatalog {
     # the ready-made pivots (owner 2026-10-31: "similar to excel pivots"): rows x columns over a view's rows
     @(
         [pscustomobject]@{ Name = 'MfaByClassification';      Title = 'MFA strength by classification';      View = 'Users_ALL'; Kind = 'User';   Rows = 'UserClassification'; Columns = 'MfaStrength';         Filter = { param($r) $r.AccountEnabled } }
-        [pscustomobject]@{ Name = 'SignInByClassification';   Title = 'Last sign-in by classification';      View = 'Users_ALL'; Kind = 'User';   Rows = 'UserClassification'; Columns = 'SignInRecency';       Filter = { param($r) $r.AccountEnabled } }
+        [pscustomobject]@{ Name = 'SignInByClassification';   Title = 'Last sign-in attempt by classification'; View = 'Users_ALL'; Kind = 'User';   Rows = 'UserClassification'; Columns = 'SignInRecency';       Filter = { param($r) $r.AccountEnabled } }
         [pscustomobject]@{ Name = 'LicenceByClassification';  Title = 'Licence fit by classification';       View = 'Users_ALL'; Kind = 'User';   Rows = 'UserClassification'; Columns = 'LicenceFit';          Filter = { param($r) $true } }
         [pscustomobject]@{ Name = 'AuthTagByMfaStrength';     Title = 'Authentication tag vs MFA strength';  View = 'Users_ALL'; Kind = 'User';   Rows = 'UserAuthMethodType'; Columns = 'MfaStrength';         Filter = { param($r) $r.AccountEnabled } }
         [pscustomobject]@{ Name = 'DevicesByPlatform';        Title = 'Devices by platform and ownership';   View = 'Devices';   Kind = 'Device'; Rows = 'PlatformNormalized'; Columns = 'OwnershipNormalized'; Filter = { param($r) $true } }
@@ -1060,7 +1182,8 @@ function Write-EpsIdentitySnapshot {
     # kept) stores NULL - unknown, never 0 - so the next complete run never shows a red "+N since the previous snapshot"
     $ps = Get-EpsIdentityPartState -NotesJson (ConvertTo-Json -InputObject @($Report.Notes) -Compress)
     if ($ps.Count) { foreach ($v in @(Get-EpsIdentityViewCatalog)) { if ($counts.Contains("$($v.Name)") -and (Test-EpsIdentityViewUnread -View $v -State $ps)) { $counts["$($v.Name)"] = $null } } }
-    $cfgJson = if ($Config) { $Config | Select-Object * -ExcludeProperty LicenseRules, Tags | ConvertTo-Json -Compress -Depth 4 }
+    $notKnown = if ($Config) { Get-EpsIdentityViewNotKnown -Users @($Report.Users) -Config $Config }
+    $cfgJson = if ($Config) { $Config | Select-Object *, @{ n = 'Rules'; e = { $script:EpsIdentityRuleSet } }, @{ n = 'NotKnown'; e = { $notKnown } } -ExcludeProperty LicenseRules, Tags | ConvertTo-Json -Compress -Depth 4 }
     Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $RunId; u = @($Report.Users).Count; d = @($Report.Devices).Count
         v = ($counts | ConvertTo-Json -Compress); p = (ConvertTo-Json -InputObject @($Pivots) -Depth 6 -Compress); n = (ConvertTo-Json -InputObject @($Report.Notes) -Compress); c = $cfgJson } `
         -Query 'INSERT INTO eps.IdentitySnapshot (RunId, Users, Devices, ViewCountsJson, PivotsJson, NotesJson, ConfigJson) VALUES (@r, @u, @d, @v, @p, @n, @c)' | Out-Null
@@ -1523,6 +1646,7 @@ function Invoke-EpsIdentityReportJob {
             if (Register-EpsIdentityStalePart -ConnectionString $ConnectionString -Part $p -SinceUtc $since -Log $Log) { $staleParts.Add($script:EpsIdentityParts[$p].Source) }
         }
     }
+    if ($carried) { Set-EpsIdentitySharedMailboxReason -Rows @($rep.Users) }   # a held mailbox type was put back on the rows
     foreach ($n in $rep.Notes) { if (-not $hasWorker -and "$n" -like 'no AD snapshot (no hybrid worker*') { continue }; & $Log 'Warn' $n }
     Add-EpsIdentitySignInMethods -ConnectionString $ConnectionString -Report $rep -Registration @($src.Registration) -Log $Log
     $views = Get-EpsIdentityViews -Report $rep -Config $cfg -NowUtc $NowUtc
@@ -1837,17 +1961,25 @@ function Split-EpsLaBatches {
 function Get-EpsExposureQueryCatalog {
     <#
       PURE. v1's exposure queries (Kusto-Queries.ps1; ExposureSigninReports-ServiceAccounts.ps1 / -SharedDeviceUsers.ps1),
-      one per sheet, v1's sheet names. The classification values are v1's ("Service_Account", "Shared_Device_Users").
+      one per sheet, v1's sheet names, plus one list per set that v1 did not have (location not known).
       Changed from v1, each on purpose:
         - v1 compared the LOWER-cased sign-in UPN with the account list as stored (mixed case) - an account with a capital
           letter in its UPN was never found; both sides are lower-cased here (the NoSignins queries already did that);
         - the "Show" queries return the sign-in columns a person reads (v1 returned every column of the log tables);
-        - every query returns at most 5,000 rows (the page and the workbook say when a list was cut).
+        - every query returns at most 5,000 rows (the page and the workbook say when a list was cut);
+        - 2.1.160: the persona values come from Get-EpsPersonaTagValues (the shared device lists asked for a value no account has);
+        - 2.1.160: ONE row per sign-in. v1 split the list of named locations with mv-expand: a sign-in from a place in no named
+          location (an empty list) gave no row at all and was missing from the non-trusted lists, and a sign-in in a trusted AND
+          another location stood in both lists. Now the list is read as text, whatever form the workspace has (JSON text, a dynamic
+          column, two columns when the two tables differ, or no column):
+            IsTrusted  1 = at least one of its locations is trusted;  0 = the log has the list and none in it is trusted (an empty
+            list too);  -1 = the log has no list (empty text, no column): "location not known", its own list, never guessed.
     #>
-    $mk = { param($cls) @"
+    $kqlList = { param($vals) (@($vals | ForEach-Object { '"' + $_ + '"' }) -join ', ') }
+    $mk = { param($vals) @"
 let Accounts = EntraUsersMetadata_CL
 | summarize CollectionTime = arg_max(CollectionTime, *) by UserPrincipalName
-| where tostring(UserClassification) =~ "$cls"
+| where tostring(UserClassification) in~ ($(& $kqlList $vals))
 | project UPN = tolower(UserPrincipalName);
 union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
 | where TimeGenerated >= ago(90d)
@@ -1855,18 +1987,15 @@ union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
 | where UPN in (Accounts)
 | extend Result = iff(tolong(ResultType) == 0, "Success", "Failure")
 | extend IP = IPAddress
-| extend NetworkLocationDetails = todynamic(NetworkLocationDetails)
-| mv-expand NetworkLocationDetails
-| extend TrustedLocation = tostring(NetworkLocationDetails.networkType)
-| extend NamesArray = todynamic(pack_array(NetworkLocationDetails.networkNames))
-| mv-expand NamesArray
-| extend TrustedName = tostring(NamesArray)
-| extend IsTrusted = iif(TrustedLocation == "trustedNamedLocation", 1, 0)
+| extend LocationText = strcat(tostring(column_ifexists("NetworkLocationDetails", "")), tostring(column_ifexists("NetworkLocationDetails_string", "")), tostring(column_ifexists("NetworkLocationDetails_dynamic", "")))
+| extend IsTrusted = case(LocationText matches regex @'(?i)"networkType"\s*:\s*"(trusted|trustedNamedLocation)"', 1, gettype(parse_json(LocationText)) == "array", 0, -1)
+| extend TrustedLocation = case(IsTrusted == 1, "yes", IsTrusted == 0, "no", "not known")
+| extend NamedLocations = replace_string(strcat_array(extract_all(@'"networkNames"\s*:\s*\[([^\]]*)\]', LocationText), "; "), '"', "")
 "@ }
-    $none = { param($cls) @"
+    $none = { param($vals) @"
 let Accounts = EntraUsersMetadata_CL
 | summarize arg_max(CollectionTime, *) by UserPrincipalName
-| where tostring(UserClassification) =~ "$cls"
+| where tostring(UserClassification) in~ ($(& $kqlList $vals))
 | project UPN = tolower(UserPrincipalName);
 let Signins = union isfuzzy=true SigninLogs, AADNonInteractiveUserSignInLogs
 | where TimeGenerated >= ago(90d)
@@ -1876,14 +2005,16 @@ Accounts
 | order by UPN
 | take 5000
 "@ }
-    $show = '| project TimeGenerated, UserDisplayName, UserPrincipalName, AppDisplayName, ResourceDisplayName, IP, Location, ClientAppUsed, ConditionalAccessStatus, TrustedLocation, TrustedName, Category' + "`n| order by TimeGenerated desc`n| take 5000"
+    $show = '| project TimeGenerated, UserDisplayName, UserPrincipalName, AppDisplayName, ResourceDisplayName, IP, Location, ClientAppUsed, ConditionalAccessStatus, TrustedLocation, NamedLocations, Category' + "`n| order by TimeGenerated desc`n| take 5000"
     $list = "| distinct UserDisplayName, UserPrincipalName`n| take 5000"
-    foreach ($s in @(@{ Set = 'service'; Prefix = 'Svc'; Class = 'Service_Account'; Who = 'Service accounts' }, @{ Set = 'shared'; Prefix = 'Shared'; Class = 'Shared_Device_Users'; Who = 'Shared device users' })) {
-        $base = & $mk $s.Class
-        [pscustomobject]@{ Name = "$($s.Prefix)_Trusted"; Set = $s.Set; Who = $s.Who; Title = "$($s.Who) signing in from a trusted location (90 days)"; Kql = "$base| where IsTrusted == 1`n| where Result == `"Success`"`n$list" }
-        [pscustomobject]@{ Name = "$($s.Prefix)_NonTrusted"; Set = $s.Set; Who = $s.Who; Title = "$($s.Who) signing in from a NON-trusted location (90 days)"; Kql = "$base| where IsTrusted == 0`n| where Result == `"Success`"`n$list" }
-        [pscustomobject]@{ Name = "$($s.Prefix)_NonTrusted_Show"; Set = $s.Set; Who = $s.Who; Title = "$($s.Who): their sign-ins from a NON-trusted location (90 days)"; Kql = "$base| where IsTrusted == 0`n| where Result == `"Success`"`n$show" }
-        [pscustomobject]@{ Name = "$($s.Prefix)_NoSignins"; Set = $s.Set; Who = $s.Who; Title = "$($s.Who) with NO sign-in in 90 days"; Kql = (& $none $s.Class) }
+    foreach ($s in @(@{ Set = 'service'; Prefix = 'Svc'; Persona = 'ServiceAccounts'; Who = 'Service accounts' }, @{ Set = 'shared'; Prefix = 'Shared'; Persona = 'Shared-Device-Users'; Who = 'Shared device users' })) {
+        $vals = @(Get-EpsPersonaTagValues $s.Persona -WithSource)
+        $base = & $mk $vals
+        [pscustomobject]@{ Name = "$($s.Prefix)_Trusted"; Set = $s.Set; Who = $s.Who; Tags = $vals; Title = "$($s.Who) signing in from a trusted location (90 days)"; Kql = "$base`n| where IsTrusted == 1`n| where Result == `"Success`"`n$list" }
+        [pscustomobject]@{ Name = "$($s.Prefix)_NonTrusted"; Set = $s.Set; Who = $s.Who; Tags = $vals; Title = "$($s.Who) signing in from a NON-trusted location (90 days)"; Kql = "$base`n| where IsTrusted == 0`n| where Result == `"Success`"`n$list" }
+        [pscustomobject]@{ Name = "$($s.Prefix)_NonTrusted_Show"; Set = $s.Set; Who = $s.Who; Tags = $vals; Title = "$($s.Who): their sign-ins from a NON-trusted location (90 days)"; Kql = "$base`n| where IsTrusted == 0`n| where Result == `"Success`"`n$show" }
+        [pscustomobject]@{ Name = "$($s.Prefix)_LocationNotKnown"; Set = $s.Set; Who = $s.Who; Tags = $vals; Title = "$($s.Who) with sign-ins where the log gives no location: trusted or not is not known (90 days)"; Kql = "$base`n| where IsTrusted == -1`n| where Result == `"Success`"`n$list" }
+        [pscustomobject]@{ Name = "$($s.Prefix)_NoSignins"; Set = $s.Set; Who = $s.Who; Tags = $vals; Title = "$($s.Who) with NO sign-in attempt in 90 days"; Kql = (& $none $vals) }
     }
 }
 

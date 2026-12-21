@@ -3180,3 +3180,729 @@ GO
 IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 62)
 INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (62, '2.1.157');
 GO
+-- ==== v63 (2.1.160) how a request ended, as data: {"state":"partial | notShown | unsure | different", ...} - the page reads this, never the words of
+-- StatusText (those are cut at 1,000 characters). NULL = plainly done, refused or failed. ADD ONLY: one NULL column.
+IF COL_LENGTH('eps.JobRequest', 'EndJson') IS NULL
+ALTER TABLE eps.JobRequest ADD EndJson NVARCHAR(MAX) NULL;
+GO
+-- GROUPS-FAST-1: the whole answer of a page, worked out by the ENGINE at the end of the runs that read or fill the groups, so the page shows at once, with its
+-- time. Not in eps.HomeCache: an older version counts and reads ALL rows of that table (a put-back would work Home's numbers out at every check). Used only
+-- by the same app version and the same content (ContentStamp); never in a backup or an export (those read named tables only). ADD ONLY: one new table
+IF OBJECT_ID('eps.PageCache') IS NULL
+CREATE TABLE eps.PageCache (
+    Page           NVARCHAR(60)   NOT NULL CONSTRAINT PK_PageCache PRIMARY KEY,   -- groups|<package>|<who fills the groups>; switch|<package>|<who is to fill them>
+    ValueJson      NVARCHAR(MAX)  NOT NULL,
+    ContentStamp   NVARCHAR(400)  NOT NULL,
+    ReadAtUtc      DATETIME2(3)   NOT NULL,                                       -- when the numbers were BEGUN to be read: a later change is not in them
+    ProductVersion NVARCHAR(30)   NOT NULL
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 63)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (63, '2.1.160');
+GO
+-- ==== v64 (2.1.160) SCALE-OUT-1 / PASSKEY-SCALE-1 (owner 2026-12-19: "you cannot have 1000000 users in memory" / "use audit data, chg log,"): ONE
+-- stored passkey state per person, IN the sign-in methods store (eps.UserSignInMethods; Invardia: "not a second one"), the staging table of its
+-- first read, the mark of each change log, and the people of the groups the registration page and the waves look at. ADD ONLY: new columns that
+-- may be empty and new tables; nothing that is there changes. Empty until the new road is switched on (Test-EpsScaleOut).
+IF COL_LENGTH('eps.UserSignInMethods', 'PkSource') IS NULL
+ALTER TABLE eps.UserSignInMethods ADD PkSource NVARCHAR(10) NULL,   -- report | read (the person's own passkeys were read); NULL = not read, never "no passkey"
+    DisplayName     NVARCHAR(256)  NULL,
+    Kinds           NVARCHAR(2000) NULL,                  -- the sign-in methods the registration report names for the person
+    KindsStampUtc   DATETIME2      NULL,                  -- the report's own time for the person
+    PkAny           BIT            NULL,                  -- has a passkey
+    PkBound         BIT            NULL,                  -- ... a device-bound one (NULL = not known yet)
+    PkSynced        BIT            NULL,                  -- ... a synced one (NULL = not known yet)
+    PkAnyAtUtc      DATETIME2      NULL,                  -- the newest use or registration of any passkey
+    PkBoundAtUtc    DATETIME2      NULL,                  -- ... of a device-bound one
+    PkLastUsedUtc   DATETIME2      NULL,
+    PkReadAtUtc     DATETIME2      NULL,                  -- when the person's own passkeys were read
+    PkDue           TINYINT        NULL,                  -- to be read: 1 the change log names the person, 2 never read and needed, 3 the daily check
+    PkTryAtUtc      DATETIME2      NULL,
+    PkChangedAtUtc  DATETIME2      NULL,                  -- the newest change Microsoft's log names (Microsoft's own time)
+    PkLogSeenAtUtc  DATETIME2      NULL,                  -- when that change was first seen in the log
+    PkDetail        NVARCHAR(MAX)  NULL;                  -- JSON: each passkey (type, attestation, model, registered, last used)
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_UserSignInMethods_PkDue' AND object_id = OBJECT_ID('eps.UserSignInMethods'))
+CREATE INDEX IX_UserSignInMethods_PkDue ON eps.UserSignInMethods (PkDue, PkTryAtUtc) WHERE PkDue IS NOT NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_UserSignInMethods_PkSynced' AND object_id = OBJECT_ID('eps.UserSignInMethods'))
+CREATE INDEX IX_UserSignInMethods_PkSynced ON eps.UserSignInMethods (PkSynced, UserId) INCLUDE (PkAny, DisplayName, Upn) WHERE PkAny = 1;
+GO
+IF OBJECT_ID('eps.PasskeyReportStage') IS NULL
+CREATE TABLE eps.PasskeyReportStage (
+    RunId       NVARCHAR(64)   NOT NULL,
+    PartNo      INT            NOT NULL,
+    RowNo       BIGINT         NOT NULL,
+    UserId      NVARCHAR(64)   NULL,
+    Upn         NVARCHAR(320)  NULL,
+    DisplayName NVARCHAR(400)  NULL,
+    Kinds       NVARCHAR(2000) NULL,
+    StampUtc    DATETIME2      NULL
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'CX_PasskeyReportStage' AND object_id = OBJECT_ID('eps.PasskeyReportStage'))
+CREATE CLUSTERED INDEX CX_PasskeyReportStage ON eps.PasskeyReportStage (RunId, PartNo);
+GO
+IF OBJECT_ID('eps.ChangeLogMark') IS NULL
+CREATE TABLE eps.ChangeLogMark (
+    LogName          NVARCHAR(60)   NOT NULL CONSTRAINT PK_ChangeLogMark PRIMARY KEY,
+    State            NVARCHAR(20)   NOT NULL,             -- reading (the first read runs) | live | repair (the mark is too old: read all again)
+    MarkUtc          DATETIME2      NULL,                 -- everything the log showed up to here is stored
+    ReadRunId        NVARCHAR(64)   NULL,
+    ReadStartedAtUtc DATETIME2      NULL,
+    ReadEndedAtUtc   DATETIME2      NULL,
+    ReportAtUtc      DATETIME2      NULL,                 -- the newest time in the report that was read
+    LastOkAtUtc      DATETIME2      NULL,
+    LastErrorAtUtc   DATETIME2      NULL,                 -- newer than LastOkAtUtc = the log cannot be read now; the mark stays
+    LastError        NVARCHAR(1000) NULL,
+    LastText         NVARCHAR(1000) NULL,
+    SeenDeletedAtUtc DATETIME2      NULL                  -- the first "deleted" event really seen: from then on the log finds removed methods
+);
+GO
+IF OBJECT_ID('eps.AuthRegScope') IS NULL
+CREATE TABLE eps.AuthRegScope (
+    ScopeId     NVARCHAR(60)   NOT NULL,                  -- scope:<group id> = a group's people; members:<group id> = the members of a group EPS fills
+    UserId      NVARCHAR(64)   NOT NULL,                  -- the Entra object id, lower case
+    DisplayName NVARCHAR(256)  NULL,
+    TagValue    NVARCHAR(256)  NULL,
+    CONSTRAINT PK_AuthRegScope PRIMARY KEY (ScopeId, UserId)
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_AuthRegScope_Name' AND object_id = OBJECT_ID('eps.AuthRegScope'))
+CREATE INDEX IX_AuthRegScope_Name ON eps.AuthRegScope (ScopeId, DisplayName, UserId) INCLUDE (TagValue);
+GO
+IF OBJECT_ID('eps.AuthRegScopeStage') IS NULL
+CREATE TABLE eps.AuthRegScopeStage (
+    RunId       NVARCHAR(64)   NOT NULL,
+    RowNo       BIGINT         NOT NULL,
+    UserId      NVARCHAR(64)   NOT NULL,
+    DisplayName NVARCHAR(400)  NULL,
+    TagValue    NVARCHAR(400)  NULL,
+    AddedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_AuthRegScopeStage_At DEFAULT SYSUTCDATETIME()
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'CX_AuthRegScopeStage' AND object_id = OBJECT_ID('eps.AuthRegScopeStage'))
+CREATE CLUSTERED INDEX CX_AuthRegScopeStage ON eps.AuthRegScopeStage (RunId, UserId);
+GO
+IF OBJECT_ID('eps.AuthRegScopeRead') IS NULL
+CREATE TABLE eps.AuthRegScopeRead (
+    ScopeId     NVARCHAR(60)   NOT NULL CONSTRAINT PK_AuthRegScopeRead PRIMARY KEY,
+    ReadAtUtc   DATETIME2      NULL,                      -- the last COMPLETE read; a read that stopped half way changes nothing but Error
+    People      INT            NULL,
+    Error       NVARCHAR(1000) NULL
+);
+GO
+-- MEMBER-SCALE-1 (DESIGN 20.9; owner 2026-12-19: "perf to detect as fast as possible is crucial for security and intune chg and depl. eps assigned
+-- member"): who must be in which EPS-assigned group is worked out in SQL from one short fingerprint per person and device; nothing here holds a
+-- name or more attributes than the rules read. ADD ONLY, empty until the new road is switched on.
+IF OBJECT_ID('eps.TgtJudge') IS NULL
+CREATE TABLE eps.TgtJudge (
+    ObjectId    UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_TgtJudge PRIMARY KEY,
+    ObjectType  NVARCHAR(10)   NOT NULL,                  -- user | device
+    Sig         BINARY(16)     NOT NULL,                  -- the fingerprint of the values the rules read
+    Upn         NVARCHAR(320)  NULL                       -- finds the break-glass accounts by their sign-in name
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtJudge_Sig' AND object_id = OBJECT_ID('eps.TgtJudge'))
+CREATE INDEX IX_TgtJudge_Sig ON eps.TgtJudge (Sig) INCLUDE (ObjectType);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtJudge_Upn' AND object_id = OBJECT_ID('eps.TgtJudge'))
+CREATE INDEX IX_TgtJudge_Upn ON eps.TgtJudge (Upn) WHERE Upn IS NOT NULL;
+GO
+IF OBJECT_ID('eps.TgtSig') IS NULL
+CREATE TABLE eps.TgtSig (
+    Sig         BINARY(16)     NOT NULL CONSTRAINT PK_TgtSig PRIMARY KEY,
+    ObjectType  NVARCHAR(10)   NOT NULL,
+    SampleJson  NVARCHAR(MAX)  NULL,                      -- the values behind it, only those the rules read; NULL = the object came without attributes
+    JudgedBy    BINARY(16)     NULL                       -- the rules AND the evaluator the answers were made with; another one now = judged again
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtSig_JudgedBy' AND object_id = OBJECT_ID('eps.TgtSig'))
+CREATE INDEX IX_TgtSig_JudgedBy ON eps.TgtSig (JudgedBy, Sig);
+GO
+IF OBJECT_ID('eps.TgtVerdict') IS NULL
+CREATE TABLE eps.TgtVerdict (
+    FilterId    BINARY(16)     NOT NULL,                  -- one rule, as it is judged
+    Sig         BINARY(16)     NOT NULL,
+    Verdict     TINYINT        NOT NULL,                  -- 1 = yes, 2 = cannot be judged (a value is missing); no row = no
+    CONSTRAINT PK_TgtVerdict PRIMARY KEY (FilterId, Sig)
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtVerdict_Sig' AND object_id = OBJECT_ID('eps.TgtVerdict'))
+CREATE INDEX IX_TgtVerdict_Sig ON eps.TgtVerdict (Sig) INCLUDE (Verdict);
+GO
+IF OBJECT_ID('eps.TgtWant') IS NULL
+CREATE TABLE eps.TgtWant (
+    GroupObjectId UNIQUEIDENTIFIER NOT NULL,
+    Kind        CHAR(1)        NOT NULL,                  -- M = the members EPS writes (its lower rings' rules included) | E = the number shown as expected
+    FilterId    BINARY(16)     NOT NULL,
+    CONSTRAINT PK_TgtWant PRIMARY KEY (Kind, GroupObjectId, FilterId)
+);
+GO
+IF OBJECT_ID('eps.TgtMemberList') IS NULL
+CREATE TABLE eps.TgtMemberList (
+    GroupObjectId UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_TgtMemberList PRIMARY KEY,
+    ReadAtUtc     DATETIME2    NULL,                      -- the stored list was last read whole from Entra; NULL = not whole: nothing is decided from it
+    Error         NVARCHAR(1000) NULL,
+    DecidedAtUtc  DATETIME2    NULL,                      -- the last full comparison of the group ...
+    DecidedMembers INT         NULL                       -- ... and its members then: later small changes are added up from here
+);
+GO
+IF OBJECT_ID('eps.TgtMemberStage') IS NULL
+CREATE TABLE eps.TgtMemberStage (
+    RunId         UNIQUEIDENTIFIER NOT NULL,
+    RowNo         BIGINT       NOT NULL,
+    GroupObjectId UNIQUEIDENTIFIER NOT NULL,
+    MemberId      UNIQUEIDENTIFIER NOT NULL,
+    MemberType    NVARCHAR(10) NOT NULL,
+    Gone          BIT          NOT NULL,
+    AddedAtUtc    DATETIME2    NOT NULL CONSTRAINT DF_TgtMemberStage_At DEFAULT SYSUTCDATETIME()
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'CX_TgtMemberStage' AND object_id = OBJECT_ID('eps.TgtMemberStage'))
+CREATE CLUSTERED INDEX CX_TgtMemberStage ON eps.TgtMemberStage (RunId, GroupObjectId, MemberId, RowNo);
+GO
+IF OBJECT_ID('eps.TgtMemberWork') IS NULL
+CREATE TABLE eps.TgtMemberWork (
+    GroupObjectId UNIQUEIDENTIFIER NOT NULL,
+    Action        CHAR(1)      NOT NULL,                  -- A = in, R = out
+    MemberId      UNIQUEIDENTIFIER NOT NULL,
+    MemberType    NVARCHAR(10) NOT NULL,
+    RunId         UNIQUEIDENTIFIER NOT NULL,
+    State         TINYINT      NOT NULL,                  -- 0 = to do | 1 = sent, the answer is not stored yet | 2 = refused by Entra in this run
+    Excl          BIT          NOT NULL,                  -- the group takes people out of a policy
+    Own           BIT          NOT NULL,                  -- R: EPS put the member in (never a hand-picked one)
+    SeenAtUtc     DATETIME2    NULL,                      -- when the check saw the change behind it
+    CONSTRAINT PK_TgtMemberWork PRIMARY KEY (GroupObjectId, Action, MemberId)
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_TgtMemberWork_Member' AND object_id = OBJECT_ID('eps.TgtMemberWork'))
+CREATE INDEX IX_TgtMemberWork_Member ON eps.TgtMemberWork (MemberId, Action) INCLUDE (Excl, State, RunId);
+GO
+IF OBJECT_ID('eps.TgtFillTaken') IS NULL
+CREATE TABLE eps.TgtFillTaken (
+    ObjectId      UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_TgtFillTaken PRIMARY KEY,
+    ObjectType    NVARCHAR(10) NOT NULL,
+    QueuedAtUtc   DATETIME2    NOT NULL,
+    RunId         UNIQUEIDENTIFIER NOT NULL,
+    Ready         BIT          NOT NULL CONSTRAINT DF_TgtFillTaken_Ready DEFAULT 0   -- read whole: may be judged
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 64)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (64, '2.1.160');
+GO
+-- ==== v65 (2.1.160) PASSKEY-MOVE-1 "Move to passkeys" (Pro, owner 2026-12-19, decision 846a8ab0; step 64 is the scale-out's): the plan an Admin
+-- keeps in the wizard. eps.ProPasskeyMove = who, how fast, how long (InputJson) and the plan's settings and counts per wave (PlanJson - no people
+-- in it); eps.ProPasskeyMovePerson = the plan's people, one row each (their wave, or none: has a passkey, Windows Hello only, or asked by an
+-- earlier plan's running wave), written SET-BASED by the ENGINE from the identity report's rows (SCALE: never a tenant in memory). Both written
+-- only by the engine from the signed request (pro.passkeymove.save), read by the web app; a new plan sets the one before it to Replaced (kept)
+-- and removes the people rows of the replaced plans. Nothing in the tenant: each wave is a registration wave an operator starts.
+-- ADD ONLY and re-runnable: two new tables and their index, nothing else changes.
+IF OBJECT_ID('eps.ProPasskeyMove') IS NULL
+CREATE TABLE eps.ProPasskeyMove (
+    MoveId        INT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ProPasskeyMove PRIMARY KEY,
+    InputJson     NVARCHAR(MAX)  NOT NULL,                -- the wizard's answers (target, calls a day, the two "of 100", days off, order, weeks, reminders, the end)
+    PlanJson      NVARCHAR(MAX)  NOT NULL,                -- the plan: people a day, the waves (ask date, asked until, people, only SMS / voice), the totals, the end date
+    Status        NVARCHAR(12)   NOT NULL CONSTRAINT DF_ProPasskeyMove_Status DEFAULT 'Active',   -- Active | Replaced
+    CreatedBy     NVARCHAR(320)  NOT NULL,
+    CreatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_ProPasskeyMove_At DEFAULT SYSUTCDATETIME(),
+    UpdatedBy     NVARCHAR(320)  NOT NULL,
+    UpdatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_ProPasskeyMove_Up DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT CK_ProPasskeyMove_Status CHECK (Status IN ('Active', 'Replaced'))
+);
+GO
+IF OBJECT_ID('eps.ProPasskeyMovePerson') IS NULL
+CREATE TABLE eps.ProPasskeyMovePerson (
+    MoveId        INT              NOT NULL,
+    UserId        UNIQUEIDENTIFIER NOT NULL,
+    WaveNo        INT              NULL,                  -- the plan's wave; NULL = not asked by this plan
+    Kind          NVARCHAR(10)     NOT NULL,              -- what the person had when the plan was made: passkey | hello | weak | mfa | none
+    Name          NVARCHAR(256)    NULL,
+    Upn           NVARCHAR(320)    NULL,
+    Persona       NVARCHAR(200)    NULL,
+    CONSTRAINT PK_ProPasskeyMovePerson PRIMARY KEY (MoveId, UserId)
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ProPasskeyMovePerson_Wave' AND object_id = OBJECT_ID('eps.ProPasskeyMovePerson'))
+CREATE INDEX IX_ProPasskeyMovePerson_Wave ON eps.ProPasskeyMovePerson (MoveId, WaveNo, Name) INCLUDE (Kind, Upn, Persona);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 65)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (65, '2.1.160');
+GO
+-- ==== v66 (2.1.160) EXPOSURE-CLEANUP-1 (owner decision 411ad035): Exposure Clean-up's sign-off. ADD ONLY: four new tables.
+-- (64 = SCALE-OUT-1, 65 kept free for PASSKEY-MOVE-1; MAX(Version) decides, a gap is allowed.)
+-- ExposureRule: who signs per persona (people | guests | admins | service | shared | mailbox): Mode serial | parallel, the steps as JSON
+-- ([["role:Admin"], ["helpdesk@contoso.com"]] - an EPS role, or a person named in eps.WebAccess), Enough one | all. No row or Mode alone = the Admin decides alone.
+IF OBJECT_ID('eps.ExposureRule') IS NULL
+CREATE TABLE eps.ExposureRule (
+    Persona       NVARCHAR(20)   NOT NULL CONSTRAINT PK_ExposureRule PRIMARY KEY,
+    Mode          NVARCHAR(10)   NOT NULL CONSTRAINT CK_ExposureRule_Mode CHECK (Mode IN ('serial', 'parallel', 'alone')),   -- alone = nobody signs (never a DELETE)
+    StepsJson     NVARCHAR(4000) NOT NULL,
+    Enough        NVARCHAR(10)   NOT NULL CONSTRAINT CK_ExposureRule_Enough CHECK (Enough IN ('one', 'all')),
+    AnswerDays    INT            NOT NULL CONSTRAINT DF_ExposureRule_Days DEFAULT 14,
+    UpdatedBy     NVARCHAR(320)  NOT NULL,
+    UpdatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_ExposureRule_At DEFAULT SYSUTCDATETIME()
+);
+-- ExposureCase: one account sent for a decision, with the facts AS THEY WERE SHOWN (FactsJson, never changed afterwards) and where it stands
+IF OBJECT_ID('eps.ExposureCase') IS NULL
+CREATE TABLE eps.ExposureCase (
+    CaseId          BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ExposureCase PRIMARY KEY,
+    ObjectId        NVARCHAR(64)   NOT NULL,
+    Upn             NVARCHAR(320)  NULL,
+    DisplayName     NVARCHAR(400)  NULL,
+    Persona         NVARCHAR(20)   NOT NULL,
+    Recommendation  NVARCHAR(40)   NOT NULL,
+    FactsJson       NVARCHAR(MAX)  NOT NULL,
+    FactsAtUtc      DATETIME2      NULL,                 -- the identity report run the facts came from
+    LastSignInUtc   DATETIME2      NULL,                 -- the newest sign-in in those facts: a newer one before the disable = used again
+    Mode            NVARCHAR(10)   NOT NULL,             -- serial | parallel | alone
+    Step            INT            NOT NULL CONSTRAINT DF_ExposureCase_Step DEFAULT 1,
+    State           NVARCHAR(20)   NOT NULL,
+    CreatedBy       NVARCHAR(320)  NOT NULL,
+    CreatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_ExposureCase_At DEFAULT SYSUTCDATETIME(),
+    DueUtc          DATETIME2      NULL,
+    DecidedAtUtc    DATETIME2      NULL,
+    DisabledBy      NVARCHAR(320)  NULL,
+    DisabledAtUtc   DATETIME2      NULL,
+    DeletedBy       NVARCHAR(320)  NULL,
+    DeletedAtUtc    DATETIME2      NULL,
+    ResultText      NVARCHAR(1000) NULL,
+    RuleStepsJson   NVARCHAR(4000) NULL,                 -- the sign-off steps AS SENT (a later change of the rule never changes this case)
+    RuleEnough      NVARCHAR(10)   NULL,
+    UpdatedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_ExposureCase_Upd DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT CK_ExposureCase_State CHECK (State IN ('signoff', 'approved', 'kept', 'usedagain', 'disabled', 'deleted', 'reenabled', 'failed', 'closed'))
+);
+IF COL_LENGTH('eps.ExposureCase', 'RuleStepsJson') IS NULL
+ALTER TABLE eps.ExposureCase ADD RuleStepsJson NVARCHAR(4000) NULL, RuleEnough NVARCHAR(10) NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ExposureCase_Object' AND object_id = OBJECT_ID('eps.ExposureCase'))
+CREATE INDEX IX_ExposureCase_Object ON eps.ExposureCase (ObjectId, CaseId DESC);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ExposureCase_State' AND object_id = OBJECT_ID('eps.ExposureCase'))
+CREATE INDEX IX_ExposureCase_State ON eps.ExposureCase (State, Persona) INCLUDE (CreatedAtUtc, DisabledAtUtc);
+-- ExposureSignoff: one signer's place in one step of a case, and the answer (yes | keep | later) with the sentences that person saw
+IF OBJECT_ID('eps.ExposureSignoff') IS NULL
+CREATE TABLE eps.ExposureSignoff (
+    SignoffId     BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ExposureSignoff PRIMARY KEY,
+    CaseId        BIGINT         NOT NULL,
+    Step          INT            NOT NULL,
+    Signer        NVARCHAR(320)  NOT NULL,               -- role:Admin | a person's sign-in name
+    Answer        NVARCHAR(10)   NULL CONSTRAINT CK_ExposureSignoff_Answer CHECK (Answer IS NULL OR Answer IN ('yes', 'keep', 'later')),
+    AnsweredBy    NVARCHAR(320)  NULL,
+    ForSigner     BIT            NOT NULL CONSTRAINT DF_ExposureSignoff_For DEFAULT 0,   -- an Admin answered for the signer
+    Comment       NVARCHAR(2000) NULL,
+    FactsShown    NVARCHAR(MAX)  NULL,
+    LaterUtc      DATETIME2      NULL,
+    AnsweredAtUtc DATETIME2      NULL
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ExposureSignoff_Case' AND object_id = OBJECT_ID('eps.ExposureSignoff'))
+CREATE INDEX IX_ExposureSignoff_Case ON eps.ExposureSignoff (CaseId, Step);
+-- ExposureComment: a comment on a case (always voluntary, NO-REASON-1); never changed or deleted
+IF OBJECT_ID('eps.ExposureComment') IS NULL
+CREATE TABLE eps.ExposureComment (
+    CommentId     BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_ExposureComment PRIMARY KEY,
+    CaseId        BIGINT         NOT NULL,
+    Author        NVARCHAR(320)  NOT NULL,
+    Text          NVARCHAR(2000) NOT NULL,
+    AtUtc         DATETIME2      NOT NULL CONSTRAINT DF_ExposureComment_At DEFAULT SYSUTCDATETIME()
+);
+-- The facts per identity report run, STORED by the engine at the run's end (owner "Scale without limits": never a tenant in memory):
+-- one row per user (ExposureFact) and one per recommendation (ExposureFactRec); ExposureFactRun marks a run whose facts are complete.
+-- The pages read them with SQL paging and GROUP BY counts. Only the newest complete run is kept.
+IF OBJECT_ID('eps.ExposureFactRun') IS NULL
+CREATE TABLE eps.ExposureFactRun (
+    RunId          UNIQUEIDENTIFIER NOT NULL CONSTRAINT PK_ExposureFactRun PRIMARY KEY,
+    BuiltAtUtc     DATETIME2      NOT NULL,
+    Accounts       INT            NOT NULL,
+    LocationsKnown BIT            NOT NULL,
+    InactiveDays   INT            NOT NULL,
+    NeverDays      INT            NOT NULL
+);
+IF OBJECT_ID('eps.ExposureFact') IS NULL
+CREATE TABLE eps.ExposureFact (
+    RunId          UNIQUEIDENTIFIER NOT NULL,
+    ObjectId       NVARCHAR(64)   NOT NULL,
+    Upn            NVARCHAR(320)  NULL,
+    Name           NVARCHAR(400)  NULL,
+    Persona        NVARCHAR(20)   NOT NULL,
+    Rec            NVARCHAR(40)   NULL,                  -- the first recommendation (NULL = nothing to do)
+    Sure           NVARCHAR(10)   NULL,
+    Why            NVARCHAR(1000) NULL,
+    Offered        BIT            NOT NULL,              -- the Pro Disable button may act on it
+    Synced         BIT            NOT NULL,
+    Enabled        BIT            NOT NULL,
+    Excluded       NVARCHAR(200)  NULL,                  -- never proposed, and why (break-glass, too new)
+    NotEnoughData  BIT            NOT NULL,
+    DaysSince      INT            NULL,
+    LastSignInUtc  DATETIME2      NULL,
+    Licences       NVARCHAR(1000) NULL,
+    Department     NVARCHAR(200)  NULL,
+    FactsJson      NVARCHAR(MAX)  NULL,                  -- the sentences
+    RecsJson       NVARCHAR(MAX)  NULL,                  -- every recommendation with how sure and why
+    DetailJson     NVARCHAR(MAX)  NULL,                  -- addresses and programs (service / shared accounts): shown to Admins only
+    CONSTRAINT PK_ExposureFact PRIMARY KEY (RunId, ObjectId)
+);
+IF COL_LENGTH('eps.ExposureFact', 'DetailJson') IS NULL
+ALTER TABLE eps.ExposureFact ADD DetailJson NVARCHAR(MAX) NULL;
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ExposureFact_List' AND object_id = OBJECT_ID('eps.ExposureFact'))
+CREATE INDEX IX_ExposureFact_List ON eps.ExposureFact (RunId, Persona, Rec) INCLUDE (DaysSince, Offered, Excluded);
+-- the list's sorts (review M4): days since the last sign-in (the default), name, sign-in name - each with the object id the page order ends on
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ExposureFact_Days' AND object_id = OBJECT_ID('eps.ExposureFact'))
+CREATE INDEX IX_ExposureFact_Days ON eps.ExposureFact (RunId, Rec, Excluded, DaysSince, ObjectId) INCLUDE (Persona, Offered);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ExposureFact_Name' AND object_id = OBJECT_ID('eps.ExposureFact'))
+CREATE INDEX IX_ExposureFact_Name ON eps.ExposureFact (RunId, Name, ObjectId) INCLUDE (Persona, Rec, Excluded);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ExposureFact_Upn' AND object_id = OBJECT_ID('eps.ExposureFact'))
+CREATE INDEX IX_ExposureFact_Upn ON eps.ExposureFact (RunId, Upn, ObjectId) INCLUDE (Persona, Rec, Excluded);
+IF OBJECT_ID('eps.ExposureFactRec') IS NULL
+CREATE TABLE eps.ExposureFactRec (
+    RunId          UNIQUEIDENTIFIER NOT NULL,
+    ObjectId       NVARCHAR(64)   NOT NULL,
+    Persona        NVARCHAR(20)   NOT NULL,
+    Code           NVARCHAR(40)   NOT NULL,
+    Sure           NVARCHAR(10)   NULL,
+    Why            NVARCHAR(1000) NULL,
+    CONSTRAINT PK_ExposureFactRec PRIMARY KEY (RunId, ObjectId, Code)
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_ExposureFactRec_Code' AND object_id = OBJECT_ID('eps.ExposureFactRec'))
+CREATE INDEX IX_ExposureFactRec_Code ON eps.ExposureFactRec (RunId, Code, Persona);
+GO
+DENY UPDATE, DELETE ON eps.ExposureComment TO public;
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 66)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (66, '2.1.160');
+GO
+-- ==== v68 (2.1.162) CA-MOVE-1 (DESIGN 24.4 / 24.8 step 3, owner 2026-12-20 "approved, start building the redesign"): the Conditional Access move grid's server
+-- job. (67 = the paused object store of eps-2.1.162-store; MAX(Version) decides, a gap is allowed.) ADD ONLY: four new tables, nothing that is there changes.
+-- CaMoveBatch: one click of "Move selected" or "Roll back" (1-10 policies), run by the ENGINE from the person's signed request - closing the page does not stop it.
+-- CaMoveItem: one policy of a batch, in its order, with where it is (Waiting -> Moving -> Moved | NotChanged | Unconfirmed; NotStarted = the batch stopped before
+-- it; RolledBack = a later roll back took it back), the pairs it moves (PairsJson) and the switch requests that wrote it (SwitchIds, the way back).
+-- CaMovePair: per moved policy, each old -> new group and the move time - the hook the shadow comparison after a move reads (DESIGN 24.4, step 4).
+-- CaMoveMember: the members of the two groups of one pair, read LIVE right before the write, page by page (never a tenant in memory); compared in SQL and
+-- deleted again at once.
+IF OBJECT_ID('eps.CaMoveBatch') IS NULL
+CREATE TABLE eps.CaMoveBatch (
+    BatchId       BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CaMoveBatch PRIMARY KEY,
+    Kind          NVARCHAR(10)   NOT NULL CONSTRAINT CK_CaMoveBatch_Kind CHECK (Kind IN ('move', 'rollback')),
+    RequestId     UNIQUEIDENTIFIER NULL,                  -- the person's signed request (eps.JobRequest)
+    RequestedBy   NVARCHAR(320)  NOT NULL,
+    Status        NVARCHAR(10)   NOT NULL CONSTRAINT CK_CaMoveBatch_Status CHECK (Status IN ('Running', 'Done', 'Stopped', 'Failed')),
+    Total         INT            NOT NULL,
+    Moved         INT            NOT NULL CONSTRAINT DF_CaMoveBatch_Moved DEFAULT 0,
+    ResultText    NVARCHAR(1000) NULL,
+    StartedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_CaMoveBatch_At DEFAULT SYSUTCDATETIME(),
+    EndedAtUtc    DATETIME2      NULL
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CaMoveBatch_At' AND object_id = OBJECT_ID('eps.CaMoveBatch'))
+CREATE INDEX IX_CaMoveBatch_At ON eps.CaMoveBatch (StartedAtUtc DESC) INCLUDE (Kind, Status);
+IF OBJECT_ID('eps.CaMoveItem') IS NULL
+CREATE TABLE eps.CaMoveItem (
+    ItemId        BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CaMoveItem PRIMARY KEY,
+    BatchId       BIGINT         NOT NULL,
+    Seq           INT            NOT NULL,
+    PolicyId      UNIQUEIDENTIFIER NOT NULL,
+    PolicyName    NVARCHAR(256)  NOT NULL,
+    ExpectedHash  CHAR(64)       NULL,                    -- the policy as the grid showed it (Get-EpsCaBodyHash)
+    Status        NVARCHAR(12)   NOT NULL CONSTRAINT CK_CaMoveItem_Status CHECK (Status IN ('Waiting', 'Moving', 'Moved', 'NotChanged', 'Unconfirmed', 'NotStarted', 'RolledBack')),
+    StatusText    NVARCHAR(1000) NULL,
+    PairsJson     NVARCHAR(MAX)  NULL,                    -- [{ slot, from, to, fromName, toName }]
+    SwitchIds     NVARCHAR(400)  NULL,                    -- eps.TgtSwitch rows that wrote it, comma separated
+    RollbackOfItemId BIGINT      NULL,                    -- a roll back: the item it takes back
+    ReadBackAtUtc DATETIME2      NULL,
+    UpdatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_CaMoveItem_At DEFAULT SYSUTCDATETIME()
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CaMoveItem_Batch' AND object_id = OBJECT_ID('eps.CaMoveItem'))
+CREATE INDEX IX_CaMoveItem_Batch ON eps.CaMoveItem (BatchId, Seq);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CaMoveItem_Policy' AND object_id = OBJECT_ID('eps.CaMoveItem'))
+CREATE INDEX IX_CaMoveItem_Policy ON eps.CaMoveItem (PolicyId, ItemId) INCLUDE (Status);
+IF OBJECT_ID('eps.CaMovePair') IS NULL
+CREATE TABLE eps.CaMovePair (
+    PairId          BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_CaMovePair PRIMARY KEY,
+    PolicyId        UNIQUEIDENTIFIER NOT NULL,
+    Slot            NVARCHAR(10)   NOT NULL CONSTRAINT CK_CaMovePair_Slot CHECK (Slot IN ('include', 'exclude')),
+    OldGroupId      UNIQUEIDENTIFIER NOT NULL,            -- the Entra dynamic group the policy left (kept as the shadow)
+    NewGroupId      UNIQUEIDENTIFIER NOT NULL,            -- its EPS-assigned twin the policy uses now
+    MovedAtUtc      DATETIME2      NOT NULL,              -- the read-back that showed the move
+    ItemId          BIGINT         NOT NULL,
+    RolledBackAtUtc DATETIME2      NULL                   -- the read-back that showed the way back
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CaMovePair_Old' AND object_id = OBJECT_ID('eps.CaMovePair'))
+CREATE INDEX IX_CaMovePair_Old ON eps.CaMovePair (OldGroupId, NewGroupId) INCLUDE (PolicyId, MovedAtUtc, RolledBackAtUtc);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_CaMovePair_Policy' AND object_id = OBJECT_ID('eps.CaMovePair'))
+CREATE INDEX IX_CaMovePair_Policy ON eps.CaMovePair (PolicyId, ItemId);
+IF OBJECT_ID('eps.CaMoveMember') IS NULL
+CREATE TABLE eps.CaMoveMember (
+    ItemId        BIGINT         NOT NULL,
+    Pair          INT            NOT NULL,
+    Side          CHAR(1)        NOT NULL CONSTRAINT CK_CaMoveMember_Side CHECK (Side IN ('o', 'n')),   -- o = the group in the policy now, n = the one it goes to
+    MemberId      UNIQUEIDENTIFIER NOT NULL,
+    DisplayName   NVARCHAR(400)  NULL,
+    CONSTRAINT PK_CaMoveMember PRIMARY KEY (ItemId, Pair, Side, MemberId) WITH (IGNORE_DUP_KEY = ON)
+);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 68)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (68, '2.1.162');
+GO
+-- ==== v69 (2.1.162) GROUP-PAIRS-1 (DESIGN 24.2 / 24.4 / 24.8 step 4, owner 2026-12-20 "approved, start building the redesign"): Groups > Group pairs and the
+-- shadow after a move. ADD ONLY: two new tables and four nullable columns on eps.CaMovePair (v68); nothing that is there changes.
+-- GroupPairState: one row per old (Entra dynamic) group and its EPS-assigned twin - the engine's last compare of the two STORED member lists, done in SQL
+-- (EXCEPT both ways) at any size: the counts, the first names each way, the people added by hand (accepted or not), the lamp and when it was read.
+-- GroupPairLive: member rows read from Graph page by page (never a group in memory) - the switch's live check (o / n = the group now / the one after) and the
+-- paged read of a large group's members before they replace its stored list; deleted again at once (and after a day at the latest).
+-- CaMovePair.Shadow*/Diverged*: the old group is compared with its twin each cycle for Targeting.Shadow.Days (14) after the move, or until a person ends it;
+-- a divergence is kept here (amber + an alert) until the two hold the same people again.
+IF OBJECT_ID('eps.GroupPairState') IS NULL
+CREATE TABLE eps.GroupPairState (
+    OldGroupId    UNIQUEIDENTIFIER NOT NULL,
+    NewGroupId    UNIQUEIDENTIFIER NOT NULL,
+    Known         BIT            NOT NULL,                -- both stored lists are whole (their stored count = their rows)
+    OldMembers    INT            NULL,
+    NewMembers    INT            NULL,
+    Missing       INT            NULL,                    -- in the old group, not in the EPS-assigned group
+    Extra         INT            NULL,                    -- in the EPS-assigned group, not in the old one (people added by hand counted apart)
+    HandOpen      INT            NOT NULL CONSTRAINT DF_GroupPairState_HandOpen DEFAULT 0,   -- added by hand, not accepted
+    Accepted      INT            NOT NULL CONSTRAINT DF_GroupPairState_Accepted DEFAULT 0,   -- added by hand and accepted (until their end date)
+    Queued        INT            NOT NULL CONSTRAINT DF_GroupPairState_Queued DEFAULT 0,     -- of the difference: waiting in the fill queue
+    Lamp          NVARCHAR(5)    NOT NULL CONSTRAINT CK_GroupPairState_Lamp CHECK (Lamp IN ('green', 'amber', 'red', 'grey')),
+    Why           NVARCHAR(400)  NULL,
+    MissingNames  NVARCHAR(1000) NULL,
+    ExtraNames    NVARCHAR(1000) NULL,
+    HandNames     NVARCHAR(1000) NULL,
+    HandHash      NVARCHAR(64)   NULL,                    -- the people added by hand as the accept takes them (Set-EpsTgtMovePicksAccept -Expected)
+    ReadAtUtc     DATETIME2      NULL,                    -- the older of the two stored reads
+    ComparedAtUtc DATETIME2      NOT NULL CONSTRAINT DF_GroupPairState_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_GroupPairState PRIMARY KEY (OldGroupId, NewGroupId)
+);
+IF OBJECT_ID('eps.GroupPairLive') IS NULL
+CREATE TABLE eps.GroupPairLive (
+    RunId         UNIQUEIDENTIFIER NOT NULL,
+    Side          CHAR(1)        NOT NULL CONSTRAINT CK_GroupPairLive_Side CHECK (Side IN ('o', 'n')),
+    MemberId      UNIQUEIDENTIFIER NOT NULL,
+    DisplayName   NVARCHAR(400)  NULL,
+    MemberType    NVARCHAR(10)   NOT NULL,
+    AddedAtUtc    DATETIME2      NOT NULL CONSTRAINT DF_GroupPairLive_At DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT PK_GroupPairLive PRIMARY KEY (RunId, Side, MemberId) WITH (IGNORE_DUP_KEY = ON)
+);
+IF COL_LENGTH('eps.CaMovePair', 'ShadowEndedAtUtc') IS NULL
+ALTER TABLE eps.CaMovePair ADD ShadowEndedAtUtc DATETIME2 NULL, ShadowEndedBy NVARCHAR(320) NULL, DivergedAtUtc DATETIME2 NULL, DivergedText NVARCHAR(1000) NULL;
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 69)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (69, '2.1.162');
+GO
+-- ==== v70 (2.1.162) SIGNIN-WATCH-1 (DESIGN 24.9, owner 2026-12-20 "can we also include a way to monitor the sign-in logs every 5 min ..."):
+-- the sign-in issue monitor's store. ADD ONLY: seven new tables. (67 = the paused store branch, 68 = the CA move grid, 69 = kept for the
+-- group pairs; MAX(Version) decides, a gap is allowed.) Written by the engine's "Watch sign-ins" cycle (every 5 minutes, light), read by
+-- the pages. Never a tenant in memory: every Graph page is written here as it comes, and every check is a SQL query.
+-- SignInCursor: where each read stands - the time it read up to (the next read starts there, with a short overlap for Microsoft's own
+-- delay), the first time it read (what the store covers), and "as of" for the pages.
+IF OBJECT_ID('eps.SignInCursor') IS NULL
+CREATE TABLE eps.SignInCursor (
+    Name          NVARCHAR(40)   NOT NULL CONSTRAINT PK_SignInCursor PRIMARY KEY,   -- user-interactive | spn | devices
+    CursorUtc     DATETIME2      NULL,
+    FirstUtc      DATETIME2      NULL,
+    AsOfUtc       DATETIME2      NULL,
+    ReadRows      INT            NOT NULL CONSTRAINT DF_SignInCursor_Rows DEFAULT 0,
+    Pages         INT            NOT NULL CONSTRAINT DF_SignInCursor_Pages DEFAULT 0,
+    LastError     NVARCHAR(1000) NULL,
+    UpdatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_SignInCursor_At DEFAULT SYSUTCDATETIME()
+);
+-- SignInEvent: one failed sign-in per policy that failed it (PolicyKey '' = no Conditional Access policy decided it), or one device that
+-- fell out of compliance (Kind device). A read that overlaps the last one never adds a row twice (UX_SignInEvent_Key).
+IF OBJECT_ID('eps.SignInEvent') IS NULL
+CREATE TABLE eps.SignInEvent (
+    EventId       BIGINT IDENTITY(1,1) NOT NULL,
+    SignInId      NVARCHAR(100)  NOT NULL,
+    PolicyKey     NVARCHAR(64)   NOT NULL CONSTRAINT DF_SignInEvent_Policy DEFAULT N'',
+    AtUtc         DATETIME2      NOT NULL,
+    Kind          NVARCHAR(10)   NOT NULL,               -- user | spn | device
+    SubjectId     NVARCHAR(64)   NOT NULL,
+    SubjectName   NVARCHAR(320)  NULL,
+    DisplayName   NVARCHAR(400)  NULL,
+    AppName       NVARCHAR(256)  NULL,
+    PolicyResult  NVARCHAR(30)   NULL,                   -- failure | reportOnlyFailure | reportOnlyInterrupted | (none)
+    Reason        NVARCHAR(30)   NOT NULL,               -- blocked | device-not-compliant | device-not-managed | mfa | strength | other | device-noncompliant
+    ErrorCode     INT            NULL,
+    FailureText   NVARCHAR(400)  NULL,
+    Ip            NVARCHAR(64)   NULL,
+    Country       NVARCHAR(8)    NULL,
+    DeviceOs      NVARCHAR(100)  NULL,
+    CONSTRAINT PK_SignInEvent PRIMARY KEY CLUSTERED (AtUtc, EventId),
+    CONSTRAINT CK_SignInEvent_Kind CHECK (Kind IN ('user', 'spn', 'device'))
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'UX_SignInEvent_Key' AND object_id = OBJECT_ID('eps.SignInEvent'))
+CREATE UNIQUE INDEX UX_SignInEvent_Key ON eps.SignInEvent (SignInId, PolicyKey);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_SignInEvent_Policy' AND object_id = OBJECT_ID('eps.SignInEvent'))
+CREATE INDEX IX_SignInEvent_Policy ON eps.SignInEvent (PolicyKey, AtUtc) INCLUDE (SubjectId, Reason, PolicyResult, Kind);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_SignInEvent_Subject' AND object_id = OBJECT_ID('eps.SignInEvent'))
+CREATE INDEX IX_SignInEvent_Subject ON eps.SignInEvent (SubjectId, Reason, AtUtc) INCLUDE (Kind, PolicyKey);
+-- SignInPolicyOk: per person and policy the newest sign-in the policy let through (report-only or enforced) - the CA Policy Analyzer reads
+-- it with the failures above instead of its own read of a day of sign-ins
+IF OBJECT_ID('eps.SignInPolicyOk') IS NULL
+CREATE TABLE eps.SignInPolicyOk (
+    PolicyId      NVARCHAR(64)   NOT NULL,
+    SubjectId     NVARCHAR(64)   NOT NULL,
+    ReportOnly    BIT            NOT NULL,
+    LastOkUtc     DATETIME2      NOT NULL,
+    SubjectName   NVARCHAR(320)  NULL,
+    DisplayName   NVARCHAR(400)  NULL,
+    AppName       NVARCHAR(256)  NULL,
+    CONSTRAINT PK_SignInPolicyOk PRIMARY KEY (PolicyId, SubjectId, ReportOnly)
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_SignInPolicyOk_At' AND object_id = OBJECT_ID('eps.SignInPolicyOk'))
+CREATE INDEX IX_SignInPolicyOk_At ON eps.SignInPolicyOk (LastOkUtc);
+-- SignInDevice: each Intune device's compliance as last read (only devices that synced since the cursor are read again)
+IF OBJECT_ID('eps.SignInDevice') IS NULL
+CREATE TABLE eps.SignInDevice (
+    DeviceId      NVARCHAR(64)   NOT NULL CONSTRAINT PK_SignInDevice PRIMARY KEY,
+    DeviceName    NVARCHAR(256)  NULL,
+    UserId        NVARCHAR(64)   NULL,
+    Upn           NVARCHAR(320)  NULL,
+    Os            NVARCHAR(100)  NULL,
+    Compliance    NVARCHAR(30)   NULL,
+    LastSyncUtc   DATETIME2      NULL,
+    ChangedAtUtc  DATETIME2      NULL
+);
+-- SignInIssue: ONE row per person (or device, policy, watch) and reason - never one per sign-in. Open -> acked -> resolved, or closed by
+-- itself when the failures stopped (CloseText says when). Notified / escalated once.
+IF OBJECT_ID('eps.SignInIssue') IS NULL
+CREATE TABLE eps.SignInIssue (
+    IssueId        BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_SignInIssue PRIMARY KEY,
+    Kind           NVARCHAR(10)   NOT NULL,              -- repeat | workload | spike | device | watch
+    Area           NVARCHAR(10)   NOT NULL,              -- CA | Intune
+    SubjectId      NVARCHAR(64)   NOT NULL,              -- the person / workload / device; the policy (spike); the watch (watch)
+    SubjectName    NVARCHAR(320)  NULL,
+    DisplayName    NVARCHAR(400)  NULL,
+    PolicyKey      NVARCHAR(64)   NOT NULL CONSTRAINT DF_SignInIssue_Policy DEFAULT N'',
+    PolicyName     NVARCHAR(256)  NULL,
+    Reason         NVARCHAR(30)   NOT NULL,
+    Persona        NVARCHAR(100)  NULL,
+    WatchId        BIGINT         NULL,
+    FirstUtc       DATETIME2      NOT NULL,
+    LastUtc        DATETIME2      NOT NULL,
+    Hits           INT            NOT NULL CONSTRAINT DF_SignInIssue_Hits DEFAULT 0,
+    State          NVARCHAR(10)   NOT NULL CONSTRAINT DF_SignInIssue_State DEFAULT N'open',
+    Detail         NVARCHAR(1000) NULL,
+    RecentChange   NVARCHAR(400)  NULL,
+    NotifiedAtUtc  DATETIME2      NULL,
+    NotifiedTo     NVARCHAR(1000) NULL,
+    EscalatedAtUtc DATETIME2      NULL,
+    AckBy          NVARCHAR(320)  NULL,
+    AckAtUtc       DATETIME2      NULL,
+    ResolvedBy     NVARCHAR(320)  NULL,
+    ResolvedAtUtc  DATETIME2      NULL,
+    CloseText      NVARCHAR(400)  NULL,
+    CreatedAtUtc   DATETIME2      NOT NULL CONSTRAINT DF_SignInIssue_At DEFAULT SYSUTCDATETIME(),
+    UpdatedAtUtc   DATETIME2      NOT NULL CONSTRAINT DF_SignInIssue_Upd DEFAULT SYSUTCDATETIME(),
+    CONSTRAINT CK_SignInIssue_Kind CHECK (Kind IN ('repeat', 'workload', 'spike', 'device', 'watch')),
+    CONSTRAINT CK_SignInIssue_State CHECK (State IN ('open', 'acked', 'resolved', 'closed'))
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_SignInIssue_Key' AND object_id = OBJECT_ID('eps.SignInIssue'))
+CREATE INDEX IX_SignInIssue_Key ON eps.SignInIssue (Kind, SubjectId, Reason, PolicyKey, State);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_SignInIssue_State' AND object_id = OBJECT_ID('eps.SignInIssue'))
+CREATE INDEX IX_SignInIssue_State ON eps.SignInIssue (State, LastUtc DESC) INCLUDE (Kind, Area, NotifiedAtUtc);
+-- SignInRule: who is told. Persona '_CA' and '_Intune' = the defaults; any other row = the override of that persona (Tagging personas,
+-- engine/targeting/packages.json). A NULL column = the default's value. Written by the engine from an Admin's signed request.
+IF OBJECT_ID('eps.SignInRule') IS NULL
+CREATE TABLE eps.SignInRule (
+    Persona        NVARCHAR(100)  NOT NULL CONSTRAINT PK_SignInRule PRIMARY KEY,
+    Threshold      INT            NULL,                  -- failures in the window that make an issue (1 = any failure)
+    WindowMinutes  INT            NULL,
+    TargetJson     NVARCHAR(2000) NULL,                  -- JSON array of mail addresses (none = the alert recipients)
+    EscalateMinutes INT           NULL,                  -- not acknowledged after this many minutes = escalated (0 / NULL = never)
+    EscalateJson   NVARCHAR(2000) NULL,                  -- JSON array of mail addresses for the escalation
+    UpdatedBy      NVARCHAR(320)  NOT NULL,
+    UpdatedAtUtc   DATETIME2      NOT NULL CONSTRAINT DF_SignInRule_At DEFAULT SYSUTCDATETIME()
+);
+-- SignInWatch: "Watch it" after a policy change - one policy, a short rolling window against the hour before the change, ended by itself
+IF OBJECT_ID('eps.SignInWatch') IS NULL
+CREATE TABLE eps.SignInWatch (
+    WatchId        BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_SignInWatch PRIMARY KEY,
+    PolicyId       NVARCHAR(64)   NOT NULL,
+    PolicyName     NVARCHAR(256)  NULL,
+    Change         NVARCHAR(30)   NOT NULL,              -- stage | edit | deploy | move
+    ChangeText     NVARCHAR(400)  NULL,
+    ChangedBy      NVARCHAR(320)  NOT NULL,
+    ChangedAtUtc   DATETIME2      NOT NULL,
+    WindowMinutes  INT            NOT NULL CONSTRAINT DF_SignInWatch_Window DEFAULT 15,
+    EndsAtUtc      DATETIME2      NOT NULL,
+    State          NVARCHAR(10)   NOT NULL CONSTRAINT DF_SignInWatch_State DEFAULT N'active',
+    UndoMoveId     BIGINT         NULL,                  -- the policy's history row the Roll back undoes (eps.CaStageMove)
+    RollbackJson   NVARCHAR(2000) NULL,                  -- a move to EPS-assigned groups: the groups to move back
+    LastCheckUtc   DATETIME2      NULL,
+    LastPeople     INT            NOT NULL CONSTRAINT DF_SignInWatch_People DEFAULT 0,
+    NotifiedPeople INT            NOT NULL CONSTRAINT DF_SignInWatch_Told DEFAULT 0,
+    EndedBy        NVARCHAR(320)  NULL,
+    EndedAtUtc     DATETIME2      NULL,
+    CONSTRAINT CK_SignInWatch_State CHECK (State IN ('active', 'ended'))
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_SignInWatch_State' AND object_id = OBJECT_ID('eps.SignInWatch'))
+CREATE INDEX IX_SignInWatch_State ON eps.SignInWatch (State, EndsAtUtc) INCLUDE (PolicyId);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 70)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (70, '2.1.162');
+-- ==== v71 (2.1.162) INTUNE-MOVE-1 (DESIGN 24.4 / 24.8 step 5, owner 2026-12-20 "approved, start building the redesign"; "intune person act under intune"): the
+-- Intune move grid's server job - the same model as the Conditional Access move (v68). (70 = the sign-in issue monitor of eps-2.1.162-signinmon; MAX(Version)
+-- decides, a gap is allowed.) ADD ONLY: three new tables, nothing that is there changes. Intune objects are known by their Intune id (text: not every id is a
+-- GUID), so they have tables of their own beside eps.CaMove*.
+-- IntuneMoveBatch: one click of "Move selected", "Roll back" or a bulk assign / unassign of more than 10 objects, run by the ENGINE from the person's signed
+-- request, one object at a time - closing the page does not stop it.
+-- IntuneMoveItem: one Intune object of a batch, in its order, with where it is (Waiting -> Moving -> Moved | NotChanged | Unconfirmed; NotStarted = the batch
+-- stopped before it; RolledBack = a later roll back took it back), what it changes (PairsJson: the pairs, or the groups assigned / unassigned) and the
+-- eps.TgtSwitch row that wrote it (SwitchId: its backup of the whole assignment list, the way back).
+-- IntuneMovePair: per moved object, each old -> new group and the move time - the shadow comparison after a move reads it with eps.CaMovePair (DESIGN 24.4).
+IF OBJECT_ID('eps.IntuneMoveBatch') IS NULL
+CREATE TABLE eps.IntuneMoveBatch (
+    BatchId       BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_IntuneMoveBatch PRIMARY KEY,
+    Kind          NVARCHAR(10)   NOT NULL CONSTRAINT CK_IntuneMoveBatch_Kind CHECK (Kind IN ('move', 'rollback', 'assign')),
+    RequestId     UNIQUEIDENTIFIER NULL,                  -- the person's signed request (eps.JobRequest)
+    RequestedBy   NVARCHAR(320)  NOT NULL,
+    Status        NVARCHAR(10)   NOT NULL CONSTRAINT CK_IntuneMoveBatch_Status CHECK (Status IN ('Running', 'Done', 'Stopped', 'Failed')),
+    Total         INT            NOT NULL,
+    Moved         INT            NOT NULL CONSTRAINT DF_IntuneMoveBatch_Moved DEFAULT 0,
+    ResultText    NVARCHAR(1000) NULL,
+    StartedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_IntuneMoveBatch_At DEFAULT SYSUTCDATETIME(),
+    EndedAtUtc    DATETIME2      NULL
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_IntuneMoveBatch_At' AND object_id = OBJECT_ID('eps.IntuneMoveBatch'))
+CREATE INDEX IX_IntuneMoveBatch_At ON eps.IntuneMoveBatch (StartedAtUtc DESC) INCLUDE (Kind, Status);
+IF OBJECT_ID('eps.IntuneMoveItem') IS NULL
+CREATE TABLE eps.IntuneMoveItem (
+    ItemId        BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_IntuneMoveItem PRIMARY KEY,
+    BatchId       BIGINT         NOT NULL,
+    Seq           INT            NOT NULL,
+    ObjectId      NVARCHAR(100)  NOT NULL,                -- the Intune object (eps.TgtIntuneSnap.ObjectId)
+    ObjectType    NVARCHAR(100)  NULL,                    -- its collection (configurationPolicies, mobileApps ...)
+    ObjectName    NVARCHAR(400)  NOT NULL,
+    ExpectedHash  CHAR(64)       NULL,                    -- its assignments as the grid showed them (Get-EpsTgtIntuneHash)
+    Status        NVARCHAR(12)   NOT NULL CONSTRAINT CK_IntuneMoveItem_Status CHECK (Status IN ('Waiting', 'Moving', 'Moved', 'NotChanged', 'Unconfirmed', 'NotStarted', 'RolledBack')),
+    StatusText    NVARCHAR(1000) NULL,
+    PairsJson     NVARCHAR(MAX)  NULL,                    -- a move: [{ slot, from, to, fromName, toName }]; an assign: { add, remove }
+    SwitchId      BIGINT         NULL,                    -- the eps.TgtSwitch row that wrote it (its BeforeJson = the backup)
+    RollbackOfItemId BIGINT      NULL,                    -- a roll back: the item it takes back
+    ReadBackAtUtc DATETIME2      NULL,
+    UpdatedAtUtc  DATETIME2      NOT NULL CONSTRAINT DF_IntuneMoveItem_At DEFAULT SYSUTCDATETIME()
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_IntuneMoveItem_Batch' AND object_id = OBJECT_ID('eps.IntuneMoveItem'))
+CREATE INDEX IX_IntuneMoveItem_Batch ON eps.IntuneMoveItem (BatchId, Seq);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_IntuneMoveItem_Object' AND object_id = OBJECT_ID('eps.IntuneMoveItem'))
+CREATE INDEX IX_IntuneMoveItem_Object ON eps.IntuneMoveItem (ObjectId, ItemId) INCLUDE (Status);
+IF OBJECT_ID('eps.IntuneMovePair') IS NULL
+CREATE TABLE eps.IntuneMovePair (
+    PairId          BIGINT IDENTITY(1,1) NOT NULL CONSTRAINT PK_IntuneMovePair PRIMARY KEY,
+    ObjectId        NVARCHAR(100)  NOT NULL,
+    Slot            NVARCHAR(10)   NOT NULL CONSTRAINT CK_IntuneMovePair_Slot CHECK (Slot IN ('include', 'exclude')),
+    OldGroupId      UNIQUEIDENTIFIER NOT NULL,            -- the Entra dynamic group the object left (kept as the shadow)
+    NewGroupId      UNIQUEIDENTIFIER NOT NULL,            -- its EPS-assigned twin the object uses now
+    MovedAtUtc      DATETIME2      NOT NULL,              -- the read-back that showed the move
+    ItemId          BIGINT         NOT NULL,
+    RolledBackAtUtc DATETIME2      NULL,                  -- the read-back that showed the way back
+    ShadowEndedAtUtc DATETIME2     NULL,
+    ShadowEndedBy   NVARCHAR(320)  NULL,
+    DivergedAtUtc   DATETIME2      NULL,
+    DivergedText    NVARCHAR(1000) NULL
+);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_IntuneMovePair_Old' AND object_id = OBJECT_ID('eps.IntuneMovePair'))
+CREATE INDEX IX_IntuneMovePair_Old ON eps.IntuneMovePair (OldGroupId, NewGroupId) INCLUDE (ObjectId, MovedAtUtc, RolledBackAtUtc);
+IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = 'IX_IntuneMovePair_Object' AND object_id = OBJECT_ID('eps.IntuneMovePair'))
+CREATE INDEX IX_IntuneMovePair_Object ON eps.IntuneMovePair (ObjectId, ItemId);
+GO
+IF NOT EXISTS (SELECT 1 FROM eps.SchemaVersion WHERE Version = 71)
+INSERT INTO eps.SchemaVersion (Version, ProductVersion) VALUES (71, '2.1.162');
+GO

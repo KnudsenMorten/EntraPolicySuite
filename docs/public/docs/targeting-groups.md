@@ -47,11 +47,13 @@ Do this if your installation is from before 2.1.133:
 Choose the other way and press **Save**. Nothing changes before a check:
 
 1. The groups of the other kind exist. If not, create them from the same window. You can do this long before you switch.
-2. Every policy (or Intune object) that uses the groups can move. The list shows its groups now and then, and how many people it reaches now and then. One that cannot move yet says why. The break-glass accounts stay excluded.
+2. Every policy (or Intune object) that uses the groups can move. The list shows its groups now and then, and how many people it reaches now and then. One that cannot move yet says why. The break-glass accounts stay excluded from every Conditional Access policy that moves.
 
-You can close the window at any time while it prepares the list. Then you move one policy that you pick, look at it, and move the others. Each is backed up, moved and read back, one at a time, and the first one that fails stops the rest. If you close the window while policies are moved, the one being moved ends and no other starts. The page then says how many are moved. Click **Go on** in that message to continue, or choose the other way again and press **Save**.
+You can close the window at any time while it prepares the list. Then you move one policy that you pick, look at it, and move the others. Each is backed up, moved and read back, one at a time, and the first one that fails stops the rest. If you close the window while policies are moved, the one being moved ends and no other starts. The page then says how many are moved. Click **Go on** in that message to continue. Later, the Groups page says that the switch is not finished, with **Go on with the switch** and the way back beside it.
 
 The groups you leave are kept and stay filled, so you switch back the same way.
+
+A change can end in four ways: **Done**, **Partly done** (it says what is not), **Accepted, not shown yet** (Microsoft has it; Entra Policy Suite looks again by itself) and **Failed**. When it is not certain whether a change was made, the list says so at that policy or Intune object before you move it again.
 
 For Intune you confirm the list once. Your confirmation records the write grant for one change of each object in the list, for at most an hour. An object that changed since you opened the list is left out.
 

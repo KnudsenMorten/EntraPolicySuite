@@ -175,7 +175,7 @@ function Get-EpsTgtReportData {
         $twin = Select-EpsTgtOfType -Type 'Assigned' -Prefix $pfx[$pkT] -Groups @($d.Groups | Where-Object { "$($_.DefinitionId)" -eq "$($grp.DefinitionId)" })
         if ($twin -and $grp.MemberCount -is [int] -and $twin.MemberCount -is [int]) {
             $diff = [math]::Abs([int]$grp.MemberCount - [int]$twin.MemberCount); $base = [math]::Max([int]$grp.MemberCount, [int]$twin.MemberCount)
-            $tp["$($grp.ObjectId)".ToLowerInvariant()] = $(if ($diff -le $script:EpsTgtParity.GreenAbsolute -or ($base -and 100.0 * $diff / $base -le $script:EpsTgtParity.GreenPercent)) { 'green' } else { 'other' })
+            $tp["$($grp.ObjectId)".ToLowerInvariant()] = $(if ($diff -eq 0) { 'green' } else { 'other' })   # 2.1.162 CA-MOVE-1: no tolerance (DESIGN 24.4 "equal means equal")
         }
     }
     $d.TwinParity = $tp

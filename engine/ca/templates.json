@@ -34,10 +34,10 @@
     "FIDO": "FIDO Security Key & TAP",
     "WHfB": "WHfB + TAP",
     "PasskeySynced": "Phishing-resistant MFA",
-    "PasskeyDeviceBound": "Passkey (device-bound only) & TAP",
+    "PasskeyDeviceBound": "Passkey device-bound & TAP",
     "PasskeyRegister": "Passkey & TAP (registration)",
-    "BreakGlassTap": "Break-glass registration - TAP only",
-    "BreakGlassPhone": "Break-glass - passkey in Microsoft Authenticator only"
+    "BreakGlassTap": "Break-glass TAP only",
+    "BreakGlassPhone": "Break-glass Authenticator"
   },
   "namedLocationDefaults": {
     "DeniedCountries": "Denied Countries sign-ins"
@@ -51,7 +51,6 @@
     "{breakGlassGroup}": "the break-glass group (target group BreakGlassAccounts_All)",
     "{breakGlassAccounts}": "every break-glass account (eps.BreakGlassAccount); :FIDO / :MFA = those with that authentication method",
     "{group:<VariableName>}": "a v1 target group (eps.TargetGroup, Dynamic or Assigned by the group-targeting method)",
-    "{groupIfExists:<Persona>_<Kind>_Registered}": "a registration-based group (Conditional Access > Registration), excluded only when it exists - not made yet = the exclusion is left out",
     "{registeredGroup:<Persona>_<Kind>_Registered}": "a registration-based group (Conditional Access > Registration) the policy targets - it must be made first",
     "{namedLocation:DeniedCountries}": "the named location of setting CA.DeniedCountriesLocationName",
     "{authStrength:FIDO}": "the authentication strength of setting CA.AuthStrengthFidoName",
@@ -2406,7 +2405,7 @@
     },
     {
       "id": "CA200",
-      "version": "v1.2",
+      "version": "v1.3",
       "name": "CA200-Users-Internal-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "Users-Internal",
       "breakGlassPolicy": false,
@@ -2438,7 +2437,6 @@
             ],
             "excludeGroups": [
               "{breakGlassGroup}",
-              "{groupIfExists:Users_Internal_PasskeySynced_Registered}",
               "{policyExcludeGroup}"
             ],
             "excludeUsers": [
@@ -3498,7 +3496,7 @@
     },
     {
       "id": "CA250",
-      "version": "v1.1",
+      "version": "v1.2",
       "name": "CA250-Users-Internal-Developers-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "Users-Internal-Developers",
       "breakGlassPolicy": false,
@@ -3530,7 +3528,6 @@
             ],
             "excludeGroups": [
               "{breakGlassGroup}",
-              "{groupIfExists:Users_Internal_Developers_PasskeySynced_Registered}",
               "{policyExcludeGroup}"
             ],
             "excludeUsers": [
@@ -4496,7 +4493,7 @@
     },
     {
       "id": "CA300",
-      "version": "v1.2",
+      "version": "v1.3",
       "name": "CA300-Users-External-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "Users-External",
       "breakGlassPolicy": false,
@@ -4528,7 +4525,6 @@
             ],
             "excludeGroups": [
               "{breakGlassGroup}",
-              "{groupIfExists:Users_External_PasskeySynced_Registered}",
               "{policyExcludeGroup}"
             ],
             "excludeUsers": [
@@ -4957,7 +4953,7 @@
     },
     {
       "id": "CA350",
-      "version": "v1.2",
+      "version": "v1.3",
       "name": "CA350-Users-External-Developers-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "Users-External-Developers",
       "breakGlassPolicy": false,
@@ -4989,7 +4985,6 @@
             ],
             "excludeGroups": [
               "{breakGlassGroup}",
-              "{groupIfExists:Users_External_Developers_PasskeySynced_Registered}",
               "{policyExcludeGroup}"
             ],
             "excludeUsers": [
@@ -9489,7 +9484,7 @@
     },
     {
       "id": "CA800",
-      "version": "v1.1",
+      "version": "v1.2",
       "name": "CA800-Users-NonManaged-AllApps-AnyPlatform-MFA-Enforce",
       "persona": "Users-NonManaged",
       "breakGlassPolicy": false,
@@ -9521,7 +9516,6 @@
             ],
             "excludeGroups": [
               "{breakGlassGroup}",
-              "{groupIfExists:Users_NonManaged_PasskeySynced_Registered}",
               "{policyExcludeGroup}"
             ],
             "excludeUsers": [

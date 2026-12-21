@@ -382,9 +382,27 @@ function Restore-EpsTamperEvent {
     $alive = if ($queued -and (Get-Command Get-EpsWorkerStatus -ErrorAction SilentlyContinue)) { try { [bool](Get-EpsWorkerStatus -ConnectionString $ConnectionString).Alive } catch { $true } } else { $true }
     $note = if ($queued) { "queued for the hybrid worker - it writes '$value' to AD (AD-synced user); the event closes when the value is read back$(if (-not $alive) { ' - NO worker heartbeat in 30 min: it waits until a worker runs' })" } else { $c.Error }
     Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; s = $(if ($ok -or $queued) { 'Succeeded' } else { 'Failed' }); e = $(if ($ok -or $queued) { $note } else { Get-EpsFailedRunReason -Message $c.Error }); n = [int]$ok } -Query 'UPDATE eps.Run SET EndedAtUtc = SYSUTCDATETIME(), Status = @s, Applied = @n, HeldReason = @e WHERE RunId = @id' | Out-Null
-    if ($ok) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $EventId; b = $By } -Query "UPDATE eps.TamperEvent SET Status = 'Restored', ResolvedBy = @b, ResolvedAtUtc = SYSUTCDATETIME() WHERE EventId = @id" | Out-Null }
+    if ($ok) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $EventId; b = $By } -Query "UPDATE eps.TamperEvent SET Status = 'Restored', ResolvedBy = @b, ResolvedAtUtc = SYSUTCDATETIME(), AlertedAtUtc = NULL WHERE EventId = @id" | Out-Null }   # 2.1.160: AlertedAtUtc cleared = the next tamper mail says how it ended
     elseif ($queued) { Set-EpsRestoreMarker -ConnectionString $ConnectionString -EventId $EventId -Detail $e.Detail -Marker "restore queued for the hybrid worker since $([datetime]::UtcNow.ToString('yyyy-MM-dd HH:mm'))Z by $By" }
     [pscustomobject]@{ EventId = $EventId; Restored = $ok; Queued = $queued; Pending = $queued; Value = $value; Error = $c.Error }
+}
+
+function Invoke-EpsTamperAutoRestore {
+    <#
+      2.1.160: the automatic restore of the changes ONE monitor run found (-RunId), BEFORE the mail about them (it was after it, so the mail
+      asked a person to act on values that were put back seconds later). A change that could not be put back keeps why on its event
+      ("restore not applied: ..."), so the mail and the Tamper page say it. One that fails never stops the next, never throws. Returns the
+      lines for the run's log.
+    #>
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$RunId, [datetime]$NowUtc = [datetime]::UtcNow)
+    $rows = @(try { Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $RunId } -Query "SELECT EventId, Detail, Attribute FROM eps.TamperEvent WHERE RunId = @r AND Status = 'Open'" } catch { "auto-restore: the open changes could not be read ($((("$($_.Exception.Message)") -split "`n")[0]))"; return })
+    foreach ($e in $rows) {
+        $x = try { Restore-EpsTamperEvent -ConnectionString $ConnectionString -EventId ([long]$e.EventId) -By 'automatic restore (Entra Policy Suite)' } catch { [pscustomobject]@{ Restored = $false; Queued = $false; Pending = $false; Value = $null; Error = (("$($_.Exception.Message)") -split "`n")[0] } }
+        if (-not $x.Restored -and -not $x.Queued -and -not $x.Pending -and "$($e.Attribute)" -notin $script:EpsBreakGlassReuseAttribute, $script:EpsBreakGlassGoneAttribute) {
+            try { Set-EpsRestoreMarker -ConnectionString $ConnectionString -EventId ([long]$e.EventId) -Detail "$($e.Detail)" -Marker "restore not applied: $((("$($x.Error)") -split "`n")[0]) ($($NowUtc.ToString('yyyy-MM-dd HH:mm'))Z)" } catch { }
+        }
+        "auto-restore of event $($e.EventId): $(if ($x.Queued) { "queued for the hybrid worker - it writes '$($x.Value)' to AD; the event closes when the value is read back" } elseif ($x.Pending) { "not queued again: $($x.Error)" } elseif ($x.Restored) { "restored '$($x.Value)'" } else { "FAILED: $($x.Error)" })"
+    }
 }
 
 function Approve-EpsTamperEvent {
@@ -406,7 +424,7 @@ function Approve-EpsTamperEvent {
         if ((Get-EpsRestoreMarker -Detail $e.Detail).Kind -in 'queued', 'syncWait') { return @{ EventId = $EventId; Accepted = $false; Error = 'a restore of this event is waiting for the hybrid worker - accept it after the restore is read back or marked not applied' } }
         # the marker is checked again IN the update (review of 2.1.33): a restore queued between the read and the write wins
         $n = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $EventId; b = $By } -Query @"
-UPDATE eps.TamperEvent SET Status = 'Accepted', ResolvedBy = @b, ResolvedAtUtc = SYSUTCDATETIME()
+UPDATE eps.TamperEvent SET Status = 'Accepted', ResolvedBy = @b, ResolvedAtUtc = SYSUTCDATETIME(), AlertedAtUtc = NULL
 WHERE EventId = @id AND Status = 'Open'
   AND ISNULL(Detail, N'') NOT LIKE N'%[[]restore queued for the hybrid worker%' AND ISNULL(Detail, N'') NOT LIKE N'%[[]restore applied in AD%'
 "@)
@@ -428,13 +446,14 @@ function Get-EpsRestoreMarker {
 function Set-EpsRestoreMarker {
     # the event's Detail with its restore marker replaced (the column is 2000 characters: the marker is kept, the text is cut)
     param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][long]$EventId, [AllowNull()][AllowEmptyString()][string]$Detail, [Parameter(Mandatory)][string]$Marker,
-          [string]$Status, [string]$ResolvedBy)
+          [string]$Status, [string]$ResolvedBy, [switch]$TellAgain)   # -TellAgain (2.1.160): settled - the next tamper mail says how it ended
     $tail = " [$(($Marker -replace '[\[\]]', '').Substring(0, [Math]::Min(600, ($Marker -replace '[\[\]]', '').Length)))]"
     $base = (Get-EpsRestoreMarker -Detail $Detail).Base
     if ($base.Length + $tail.Length -gt 2000) { $base = $base.Substring(0, 2000 - $tail.Length) }
     $p = @{ id = $EventId; d = "$base$tail" }
     $set = 'Detail = @d'
     if ($Status) { $p.s = $Status; $p.b = $ResolvedBy; $set += ', Status = @s, ResolvedBy = @b, ResolvedAtUtc = SYSUTCDATETIME()' }
+    if ($TellAgain) { $set += ', AlertedAtUtc = NULL' }
     Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters $p -Query "UPDATE eps.TamperEvent SET $set WHERE EventId = @id" | Out-Null
 }
 
@@ -466,7 +485,7 @@ WHERE e.Status = 'Open' AND (e.Detail LIKE '%[[]restore queued for the hybrid wo
         if ($kind -notin 'queued', 'syncWait') { continue }
         $at = $NowUtc.ToString('yyyy-MM-dd HH:mm')
         if ("$($r.ChangeStatus)" -in 'Failed', 'Skipped') {   # Skipped = superseded by a newer value for the same user (the worker)
-            Set-EpsRestoreMarker -ConnectionString $ConnectionString -EventId $r.EventId -Detail $r.Detail -Marker "restore not applied: $((("$($r.ChangeError)") -split "`n")[0]) ($at`Z)"
+            Set-EpsRestoreMarker -ConnectionString $ConnectionString -EventId $r.EventId -Detail $r.Detail -Marker "restore not applied: $((("$($r.ChangeError)") -split "`n")[0]) ($at`Z)" -TellAgain
             $out.Add("event $($r.EventId) ($($r.ObjectName) $($r.Attribute)): $(if ("$($r.ChangeStatus)" -eq 'Skipped') { 'the restore was superseded by a newer tag value' } else { 'the hybrid worker could not write the restore' }) - the event stays open (restore not applied)")
             continue
         }
@@ -475,7 +494,7 @@ WHERE e.Status = 'Open' AND (e.Detail LIKE '%[[]restore queued for the hybrid wo
         if (-not $u) { $out.Add("event $($r.EventId): the restore was written in AD; its value could not be read back from Entra this run - tried again next run"); continue }
         $cur = [string]$u.onPremisesExtensionAttributes.([string]$r.Attribute)
         if ([string]::Equals($cur, [string]$r.NewValue, [StringComparison]::OrdinalIgnoreCase)) {
-            Set-EpsRestoreMarker -ConnectionString $ConnectionString -EventId $r.EventId -Detail $r.Detail -Marker "restore read back $at`Z" -Status 'Restored' -ResolvedBy "$($r.ApprovedBy)"
+            Set-EpsRestoreMarker -ConnectionString $ConnectionString -EventId $r.EventId -Detail $r.Detail -Marker "restore read back $at`Z" -Status 'Restored' -ResolvedBy "$($r.ApprovedBy)" -TellAgain
             $script:EpsRestoreReadBack["$($r.ObjectId)|$($r.Attribute)".ToLowerInvariant()] = $cur
             $out.Add("event $($r.EventId) ($($r.ObjectName) $($r.Attribute)): the restore was read back ('$cur') - Restored")
             continue
@@ -483,7 +502,7 @@ WHERE e.Status = 'Open' AND (e.Detail LIKE '%[[]restore queued for the hybrid wo
         $adAt = if ($r.ChangeAtUtc) { [datetime]$r.ChangeAtUtc } else { $NowUtc }
         $adText = $adAt.ToString('yyyy-MM-dd HH:mm')
         if (($NowUtc - $adAt).TotalMinutes -ge $SyncWaitMinutes) {
-            Set-EpsRestoreMarker -ConnectionString $ConnectionString -EventId $r.EventId -Detail $r.Detail -Marker "restore not applied: written in AD at $adText`Z, but Entra still shows '$cur' after $SyncWaitMinutes min ($at`Z)"
+            Set-EpsRestoreMarker -ConnectionString $ConnectionString -EventId $r.EventId -Detail $r.Detail -Marker "restore not applied: written in AD at $adText`Z, but Entra still shows '$cur' after $SyncWaitMinutes min ($at`Z)" -TellAgain
             $out.Add("event $($r.EventId) ($($r.ObjectName) $($r.Attribute)): the restore was written in AD but Entra still shows '$cur' after $SyncWaitMinutes min - the event stays open (restore not applied)")
         } elseif ($kind -eq 'queued') {
             Set-EpsRestoreMarker -ConnectionString $ConnectionString -EventId $r.EventId -Detail $r.Detail -Marker "restore applied in AD at $adText`Z, waiting for the directory sync"

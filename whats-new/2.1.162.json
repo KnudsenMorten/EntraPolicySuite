@@ -1,0 +1,29 @@
+{
+  "version": "2.1.162",
+  "date": "2026-12-21",
+  "type": "feature",
+  "summary": "Conditional Access and Intune each get a page that moves to EPS-assigned groups a few at a time and only when both groups hold the same people, Group pairs shows every old group next to its new one, and a sign-in watch tells you within minutes when people have problems after a change.",
+  "new": [
+    {
+      "title": "Move to EPS-assigned groups",
+      "text": "Under Conditional Access and under Intune: select 1 to 10, each is compared, moved, read back and stored before the next, with Roll back. The switch window on the Groups page is gone."
+    },
+    {
+      "title": "Group pairs",
+      "text": "Each Entra dynamic group next to its EPS-assigned group: members, differences, people added by hand until a date, and a 14-day watch after a move."
+    },
+    {
+      "title": "Members one click away",
+      "text": "Every group shows its members, also two groups side by side."
+    },
+    {
+      "title": "Watch sign-ins",
+      "text": "Every 5 minutes: repeated failures, service accounts, policies that suddenly block many people and devices out of compliance; Watch it on a policy you change."
+    },
+    {
+      "title": "Intune baseline version 2",
+      "text": "Stronger settings and two new optional policies."
+    }
+  ],
+  "fixes": []
+}

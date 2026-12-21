@@ -1,0 +1,34 @@
+{
+  "version": "2.1.161",
+  "date": "2026-12-20",
+  "type": "feature",
+  "summary": "The window that moves policies to the new groups says only what it read back and never moves everything at once, Create it and Disable account each work in one click, and a new tag puts people in their groups within seconds.",
+  "new": [
+    {
+      "title": "Templates you can sort",
+      "text": "A Status column shows what is pending first, every column filters, and Deploy new policies and Review updates are one click away."
+    },
+    {
+      "title": "Authentication methods",
+      "text": "The page under Conditional Access is now called Authentication methods, with Move to passkeys as its first card."
+    },
+    {
+      "title": "Disable account",
+      "text": "On Exposure Clean-up, Disable account disables the selected accounts at once and shows the result for each."
+    }
+  ],
+  "fixes": [
+    {
+      "title": "Moves that tell the truth",
+      "text": "A policy is read back before the window says anything; moved policies show Moved; the count is right; you move at most 10 at a time, and only when both groups hold the same people."
+    },
+    {
+      "title": "Passkey strengths",
+      "text": "Three names were too long for Microsoft and could never be created; they are shorter now, and Create it finishes in one click."
+    },
+    {
+      "title": "Tags in their groups at once",
+      "text": "A new tag fills its groups within seconds; agent accounts that cannot carry tags are left out."
+    }
+  ]
+}

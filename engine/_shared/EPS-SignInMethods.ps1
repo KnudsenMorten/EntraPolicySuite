@@ -173,7 +173,7 @@ SET NOCOUNT ON;
 UPDATE w SET ReadStamp = x.s, ReadHash = x.h, Detail = x.d, DevicesRead = x.dr, ReadAtUtc = SYSUTCDATETIME(), Error = NULL
 FROM eps.UserSignInMethods w JOIN OPENJSON(@rows) WITH (u NVARCHAR(64), s NVARCHAR(64), h NVARCHAR(64), d NVARCHAR(MAX), dr BIT) x ON w.UserId = LOWER(x.u);
 DECLARE @n INT = @@ROWCOUNT;
-DELETE TOP (500) FROM eps.UserSignInMethods WHERE SeenAtUtc < DATEADD(day, -$($script:EpsSignInMethodsFill.KeepUnlistedDays), SYSUTCDATETIME());
+DELETE TOP (500) FROM eps.UserSignInMethods WHERE SeenAtUtc < DATEADD(day, -$($script:EpsSignInMethodsFill.KeepUnlistedDays), SYSUTCDATETIME())$(if (Test-EpsScaleOut -ConnectionString $ConnectionString -Job 'Registration') { ' AND PkSource IS NULL AND PkDue IS NULL' });
 SELECT @n;
 "@)
 }

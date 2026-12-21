@@ -4,7 +4,7 @@ The Conditional Access page shows your policies next to the Entra Policy Suite t
 
 ## The template library
 
-The release ships 111 Conditional Access templates, CA000 to CA800, by persona (global, admins, internal users, external users, guests, service accounts, shared devices, shared mailboxes, Teams Rooms, break-glass accounts and more). A template names groups and accounts by their role (the break-glass group, the pilot group of the policy, the internal users group); the actual names come from your settings, never from the template.
+The release ships 137 Conditional Access templates, CA000 to CA802, by persona (global, admins, internal users, external users, guests, service accounts, shared devices, shared mailboxes, Teams Rooms, break-glass accounts and more). A template names groups and accounts by their role (the break-glass group, the pilot group of the policy, the internal users group); the actual names come from your settings, never from the template.
 
 ![The template library](images/docs-ca-templates.png)
 
@@ -82,7 +82,7 @@ One user at a time: never all users, a group or a list. The break-glass accounts
 
 ## Registration
 
-**Conditional Access > Registration** is where you ask people to register a passkey, and see who has one. You do it wave by wave: pick the people of a wave, start it, and follow how many are registered and how many are missing. A deadline only lists who is missing. It never blocks anyone.
+**Conditional Access > Authentication methods** is where you ask people to register a passkey, and see who has one. You do it wave by wave: pick the people of a wave, start it, and follow how many are registered and how many are missing. A deadline only lists who is missing. It never blocks anyone.
 
 - A change to the sign-in method settings, also the start and the end of a wave, waits on **Operations > Jobs > Pending changes** until a right is given for it. See [A right for one change](rights-for-one-change).
 - For people who cannot register by themselves, a SuperAdmin makes one-time passes under **Temporary Access Pass for the missing**. See [Temporary Access Passes](temporary-access-pass).

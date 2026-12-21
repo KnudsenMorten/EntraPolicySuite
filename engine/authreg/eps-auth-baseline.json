@@ -34,7 +34,7 @@
       "key": "strength-devicebound",
       "step": 1,
       "kind": "authenticationStrength",
-      "name": "Passkey (device-bound only) & TAP",
+      "name": "Passkey device-bound & TAP",
       "shared": "PasskeyDeviceBound",
       "level": "PasskeyDeviceBound",
       "description": "Step 1. The device-bound passkey strength Conditional Access uses (the same one Get started creates): passkeys (FIDO2) of the allowed key models + a one-time Temporary Access Pass. Microsoft has no device-bound choice in a strength; the key-model list makes it device-bound. Its name, combinations and key models come from the shared definition.",

@@ -416,7 +416,11 @@ $script:EpsJobWorkSteps = [ordered]@{
     TargetingMembership = @('working out the group members')
     TargetingSwitch     = @('switching the groups')
     TargetingReports    = @('making the reports')
+    SignInWatch         = @('reading the sign-ins and finding the issues')   # SIGNIN-WATCH-1: its runs (an execution of the analyzer job)
     NamedLocations      = @('updating the named locations')
+    # 2.1.160: the engine's check, by the timer or woken by a click - what it does after it started the jobs
+    Tick                = @('cleaning up and the hourly mails', 'the numbers for Home')
+    Wake                = @('applying the saved changes', 'the numbers for Home')
 }
 function Get-EpsJobSteps {
     # PURE. The job's steps in order: 'starting', its work step(s), 'finishing'.
@@ -634,6 +638,17 @@ function Test-EpsWakeAfterJob {
     # behind the update starts at the next timer check)
     if ("$Job" -in 'Tick', 'Wake', 'Web', 'DbInit', 'SupportAccess', 'SupportRead', 'MailProbe', 'Update', 'Uplink', 'Backup' -or -not "$Job".Trim()) { return $false }
     $PendingRequests -gt 0
+}
+
+function Test-EpsWakeAfterConfigApply {
+    <#
+      PURE. 2.1.161 TAG-FILL-1 (owner 2026-12-20: "it must work instantly so when an oeprator defines it it must start"): the WAKE job applies the saved
+      changes AFTER its own engine check (Invoke-EpsConfigQueue), so a run a commit asked for (a tag rule saved -> the tagging run, whose writes fill the
+      groups at once) would wait for the next timer check. It sends ONE more wake when the apply created a work request (-NewRequests: Pending requests
+      written since the apply began). No loop: the next check dispatches them and creates none itself; the peek in Send-EpsEngineWake keeps it one doorbell.
+    #>
+    param([int]$NewRequests = 0, [bool]$CheckFailed = $false)
+    (-not $CheckFailed) -and $NewRequests -gt 0
 }
 
 function Send-EpsEngineWake {
@@ -911,6 +926,8 @@ function Read-EpsJobMessage {
         EPS_CA_MONITOR  = '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,99}$'
         EPS_TAG_TRIGGER = '^directory$'
         EPS_CA_DAILY    = '^1$'   # 2.1.138 CA-DAILY-ANALYSIS-1
+        EPS_SIGNIN_WATCH = '^1$'  # SIGNIN-WATCH-1: "Watch sign-ins", every 5 minutes
+        EPS_TGT_TRIGGER = '^(changes|fill)$'   # SCALE-OUT-1: the check for changes | a large change a check handed over (a normal full run)
     }
     # (the update job's own parameters - its image-only and forced modes - are checked as WHOLE actions by
     # Test-EpsUpdateMessageAction, 2.1.120; never this per-name list)
@@ -1414,7 +1431,7 @@ function Invoke-EpsTick {
             if ("$job" -cin 'UserTagging', 'DeviceTagging') { return "$mode" -ceq 'Preview' }
             $false }
         $blocked = {
-            param($job, [bool]$NoFeatureCheck = $false)
+            param($job, [bool]$NoFeatureCheck = $false, [bool]$NoAreaCheck = $false)
             $r = $byJob[$job]
             if (-not $r) { return 'no schedule row' }
             if (-not $impl[$job]) { return 'not in this release' }
@@ -1431,7 +1448,7 @@ function Invoke-EpsTick {
             $running = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = @j AND Status = 'Running'"
             $dispatched = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job } -Query "SELECT COUNT(RequestId) FROM eps.JobRequest WHERE Job = @j AND Status IN ('Dispatched', 'Running')"
             if ($running -or $dispatched) { return 'the previous run is still running (overlap guard)' }
-            if ($areaOf[$job]) { $ab = Get-EpsJobAreaBusy -ConnectionString $ConnectionString -Job $job -AreaJobs @($areaJobs[$areaOf[$job]]) -After @($afterOf[$job]) -StartedNow @($startedNow.Keys); if ($ab) { return "$ab - starts once the $($areaOf[$job]) area is free (overlap guard)" } }
+            if ($areaOf[$job] -and -not $NoAreaCheck) { $ab = Get-EpsJobAreaBusy -ConnectionString $ConnectionString -Job $job -AreaJobs @($areaJobs[$areaOf[$job]]) -After @($afterOf[$job]) -StartedNow @($startedNow.Keys); if ($ab) { return "$ab - starts once the $($areaOf[$job]) area is free (overlap guard)" } }
             $null
         }
         $startedNow = @{}
@@ -1882,6 +1899,18 @@ COMMIT;
             $res = & $Starter $byJob[$job].AcaJobName @{ EPS_TAG_TRIGGER = 'directory' }
             $decisions.Add(@{ Job = $label; Action = $(if ($res.Ok) { 'Started' } else { 'StartFailed' }); Reason = $(if ($res.Ok) { 'directory changes (RunOnDirectoryChange)' } else { $res.Reason }); Execution = $res.Execution })
         }
+        # 2c. SCALE-OUT-1 (DESIGN 20.10, off in the product): the check for changes runs inside the directory checks above. Neither was started (tagging off, held,
+        # its full run going): the membership job is started for it - it may run beside the sync and the full runs (a lease, one check at a time)
+        if (-not $dirRecent -and -not @($decisions | Where-Object { $_.Job -like '*:directory' -and $_.Action -eq 'Started' }).Count -and $byJob['TargetingMembership'] -and
+            ((Test-EpsScaleOut -ConnectionString $ConnectionString -Job 'Membership') -or (Test-EpsScaleOut -ConnectionString $ConnectionString -Job 'Registration'))) {
+            $why = if (@($decisions | Where-Object { $_.Job -eq 'TargetingMembership' -and $_.Action -eq 'Started' }).Count) { 'its full run was started in this check' } else { & $blocked 'TargetingMembership' $false $true }
+            if (-not $why -and [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query "SELECT APPLOCK_TEST('public', 'eps:tgt-change-check', 'Exclusive', 'Session')") -ne 1) { $why = 'the check before is still at work' }
+            if ($why) { $decisions.Add(@{ Job = 'TargetingMembership:changes'; Action = 'Skipped'; Reason = $why }) }
+            else {
+                $res = & $Starter $byJob['TargetingMembership'].AcaJobName @{ EPS_TGT_TRIGGER = 'changes' }
+                $decisions.Add(@{ Job = 'TargetingMembership:changes'; Action = $(if ($res.Ok) { 'Started' } else { 'StartFailed' }); Reason = $(if ($res.Ok) { 'the check for changes: no tagging check could carry it' } else { $res.Reason }); Execution = $res.Execution })
+            }
+        }
         # 3. the CA Policy Analyzer's monitors: each its own schedule and its own execution (owner 2026-10-30: several, in
         # parallel, each with its own parameters); a monitor whose previous run is still running waits (guard per monitor)
         foreach ($mon in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query 'SELECT Name, Schedule, Enabled, LastStartedUtc FROM eps.CaMonitor WHERE Enabled = 1 ORDER BY Name')) {
@@ -1913,6 +1942,19 @@ COMMIT;
                 $why = & $blocked 'CAPolicyAnalyzer'
                 if ($why) { $decisions.Add(@{ Job = $label; Action = 'Skipped'; Reason = $why }) }
                 else { $d = & $start 'CAPolicyAnalyzer' "the daily analysis: $($due.Reason)" $false @{ EPS_CA_DAILY = '1' }; $d.Job = $label; $decisions.Add($d) }
+            }
+        }
+        # 3c. SIGNIN-WATCH-1 (DESIGN 24.9): "Watch sign-ins" every 5 minutes - an execution of the analyzer job (its switch decides),
+        # read only what is new. Its runs' own rows say when it last started; a failed read = the next check decides.
+        if (Get-Command Get-EpsSignInWatchDue -ErrorAction SilentlyContinue) {
+            $label = 'CAPolicyAnalyzer:watch'
+            $due = try { Get-EpsSignInWatchDue -NowUtc $NowUtc -Rows @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ s = $script:EpsSiw.Scope; f = $NowUtc.AddHours(-2) } -Query "SELECT TOP (5) Status, StartedAtUtc FROM eps.Run WHERE Job = N'SignInWatch' AND StartedAtUtc > @f ORDER BY StartedAtUtc DESC") }
+                   catch { @{ Due = $false; Reason = "its runs could not be read: $($_.Exception.Message)" } }
+            if (-not $due.Due) { $decisions.Add(@{ Job = $label; Action = 'NotDue'; Reason = $due.Reason }) }
+            else {
+                $why = & $blocked 'CAPolicyAnalyzer'
+                if ($why) { $decisions.Add(@{ Job = $label; Action = 'Skipped'; Reason = $why }) }
+                else { $d = & $start 'CAPolicyAnalyzer' "Watch sign-ins: $($due.Reason)" $false @{ EPS_SIGNIN_WATCH = '1' }; $d.Job = $label; $decisions.Add($d) }
             }
         }
         # 4. UPD-03 (2.0.97, framework §8.18 "update now"): every 15 minutes Invardia is asked whether this install should
@@ -2039,7 +2081,7 @@ COMMIT;
                 }
             } catch { $decisions.Add(@{ Job = 'SecurityImages'; Action = 'Skipped'; Reason = "the security image check failed: $($_.Exception.Message)" }) }
         }
-        # 2.1.108 TICK-QUEUE-RETRY-1 (SUP-2026-00968): a queue post that timed out or got a 5xx is retried by the next tick -
+        # 2.1.108 TICK-QUEUE-RETRY-1: a queue post that timed out or got a 5xx is retried by the next tick -
         # a warning ('queue retry:' in the run's text, platform-timeout at Invardia), the tick Succeeded; only the SAME queue
         # post failing on 3 ticks in a row is a failed start (PartlyFailed, the queue named)
         $retry = @()
@@ -2053,7 +2095,7 @@ COMMIT;
         }
         $failed = @($decisions | Where-Object { $_.Action -eq 'StartFailed' }).Count
         $status = if ($failed) { 'PartlyFailed' } else { 'Succeeded' }
-        # SUP-2026-00438 (Invardia 2026-11-07): the failed starts in words ("<job>: <reason>; ...") - the run record's
+        # (Invardia 2026-11-07): the failed starts in words ("<job>: <reason>; ...") - the run record's
         # ErrorText, and its class (only queue-start timeouts = queue-start-timeout, a transient the next tick heals)
         $why = @($decisions | Where-Object { $_.Action -eq 'StartFailed' } | ForEach-Object { "$($_.Job): $($_.Reason)" }) -join '; '
         if (-not $why -and $retry.Count) { $why = 'queue retry: ' + (@($retry | ForEach-Object { "$($_.Job): $($_.Reason)" }) -join '; ') }

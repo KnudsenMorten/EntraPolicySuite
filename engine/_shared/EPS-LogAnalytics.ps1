@@ -108,10 +108,12 @@ function Invoke-EpsLaExposure {
     <#
       v1's exposure lists against the workspace: first which tables have data in 90 days (EntraUsersMetadata_CL,
       SigninLogs, AADNonInteractiveUserSignInLogs - union isfuzzy leaves a missing table out instead of failing), then the
-      eight queries (Get-EpsExposureQueryCatalog). Without the sign-in logs in this workspace the lists cannot be built:
+      queries (Get-EpsExposureQueryCatalog). Without the sign-in logs in this workspace the lists cannot be built:
       the note says so. Never throws. Returns @{ Tables; Note; Results }.
+      -CurrentUpns: the accounts of these personas in this report run. The table keeps an account after it is deleted, so without
+      them a deleted account stays in "no sign-in attempt" ($null = no such comparison is made).
     #>
-    param([Parameter(Mandatory)][string]$WorkspaceId, [scriptblock]$Log = { param($l, $m) })
+    param([Parameter(Mandatory)][string]$WorkspaceId, [AllowNull()][System.Collections.Generic.HashSet[string]]$CurrentUpns, [scriptblock]$Log = { param($l, $m) })
     $probe = Invoke-EpsLaQuery -WorkspaceId $WorkspaceId -Query 'union isfuzzy=true (EntraUsersMetadata_CL | take 1 | project T = "EntraUsersMetadata_CL"), (SigninLogs | take 1 | project T = "SigninLogs"), (AADNonInteractiveUserSignInLogs | take 1 | project T = "AADNonInteractiveUserSignInLogs") | distinct T'
     if (-not $probe.Ok) { & $Log 'Warn' "Log Analytics: the workspace could not be read ($($probe.Error))"; return @{ Tables = @(); Note = "The workspace could not be read: $($probe.Error)"; Results = @() } }
     $have = @($probe.Rows | ForEach-Object { "$($_.T)" })
@@ -123,7 +125,9 @@ function Invoke-EpsLaExposure {
         if ($notes.Count -and $have -notcontains 'SigninLogs' -and $have -notcontains 'AADNonInteractiveUserSignInLogs') { [ordered]@{ name = $q.Name; set = $q.Set; count = 0; truncated = $false; columns = @(); rows = @(); error = 'no sign-in logs in this workspace' }; continue }
         $x = Invoke-EpsLaQuery -WorkspaceId $WorkspaceId -Query $q.Kql
         if (-not $x.Ok) { & $Log 'Warn' "Log Analytics: $($q.Name) failed ($($x.Error))" }
-        [ordered]@{ name = $q.Name; set = $q.Set; count = @($x.Rows).Count; truncated = (@($x.Rows).Count -ge 5000); columns = @($x.Columns); rows = @($x.Rows); error = $x.Error }
+        $xr = @($x.Rows); $cut = $xr.Count -ge 5000
+        if ($null -ne $CurrentUpns -and $q.Name -like '*_NoSignins' -and $xr.Count) { $un = if (@($x.Columns) -contains 'UPN') { 'UPN' } else { 'UserPrincipalName' }; $xr = @($xr | Where-Object { $CurrentUpns.Contains("$($_.$un)") }) }
+        [ordered]@{ name = $q.Name; set = $q.Set; count = $xr.Count; truncated = $cut; columns = @($x.Columns); rows = $xr; error = $x.Error }
     })
     @{ Tables = $have; Note = ($notes -join ' '); Results = $res }
 }
@@ -150,7 +154,10 @@ function Invoke-EpsIdentityLogAnalytics {
             $row.Sent = $s.Sent; $row.Ok = $s.Ok
             $row.Text = "$($s.Sent) of $($s.Total) user(s) sent in $($s.Batches) call(s)$(if ($s.Reason) { " - $($s.Reason)" })$(if ($missing.Count) { "; $($missing.Count) column(s) the table does not have yet ($($missing -join ', ')) - run Initialize-EpsLogAnalytics.ps1 again to add them" })"
             & $Log $(if ($s.Ok) { 'Info' } else { 'Warn' }) "Log Analytics: $($row.Text)"
-            $e = Invoke-EpsLaExposure -WorkspaceId "$($t.Target.workspaceId)" -Log $Log
+            $tags = @(Get-EpsExposureQueryCatalog | ForEach-Object { $_.Tags } | Select-Object -Unique)
+            $cur = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            foreach ($u in @($Users)) { if ("$($u.UserClassification)" -in $tags) { [void]$cur.Add("$($u.UserPrincipalName)") } }
+            $e = Invoke-EpsLaExposure -WorkspaceId "$($t.Target.workspaceId)" -CurrentUpns $cur -Log $Log
             $row.Tables = @($e.Tables); $row.Exposure = @($e.Results); $row.Note = $e.Note
             & $Log 'Info' "Log Analytics: exposure lists $(@($e.Results | ForEach-Object { "$($_.name) $($_.count)" }) -join ', ')"
         }

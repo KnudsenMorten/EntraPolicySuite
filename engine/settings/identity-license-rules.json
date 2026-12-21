@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "note": "Identity report (DESIGN §5.4): which licence each Classification needs and which licences are more than it needs. v1's IdentityReporter.ps1 values, 1:1 (D4: no longer in the script). A rule matches when the user's Classification tag matches one of 'classifications' (wildcards allowed). 'minimum' is met when the user has ANY of its skuPartNumbers or servicePlanIds; an empty 'minimum' means the account needs no licence (then only over-provisioning is checked). 'overProvisioned' lists skuPartNumbers. The first matching rule wins.",
+  "note": "Identity report (DESIGN §5.4): which licence each Classification needs and which licences are more than it needs. v1's IdentityReporter.ps1 values, 1:1 (D4: no longer in the script), except 2.1.160: developers are judged as the users they are (v1 had Internal_User_Developer, a value no tag has) and NonManaged_User as its older forms with _AD_Synced / _Cloud. A rule matches when the user's Classification tag matches one of 'classifications' (wildcards allowed). 'minimum' is met when the user has ANY of its skuPartNumbers or servicePlanIds; an empty 'minimum' means the account needs no licence (then only over-provisioning is checked). 'overProvisioned' lists skuPartNumbers. The first matching rule wins.",
   "rules": [
     {
       "name": "Shared mailbox",
@@ -10,7 +10,7 @@
     },
     {
       "name": "Service and non-managed accounts",
-      "classifications": ["Service_Account", "Break_Glass_Account", "NonManaged_User_AD_Synced", "NonManaged_User_Cloud", "Shared_Mail_User", "AppSystem_Test_User"],
+      "classifications": ["Service_Account", "Break_Glass_Account", "NonManaged_User", "NonManaged_User_AD_Synced", "NonManaged_User_Cloud", "Shared_Mail_User", "AppSystem_Test_User"],
       "minimum": { "label": "Entra ID P1", "skuPartNumbers": [], "servicePlanIds": ["41781fb2-bc02-4b7c-bd55-b576c07bb09d"] },
       "overProvisioned": ["SPE_E3", "SPE_E5", "O365_w/o Teams Bundle_M3", "O365_w/o_Teams_Bundle_M3", "O365_w/o_Teams_Bundle_M5", "O365_BUSINESS_PREMIUM", "Microsoft_365_Business_Standard_EEA_(no_Teams)", "SPB"]
     },
@@ -28,7 +28,7 @@
     },
     {
       "name": "Users",
-      "classifications": ["Internal_User", "Internal_User_Developer", "External_User"],
+      "classifications": ["Internal_User", "External_User", "Internal_Developer", "External_Developer"],
       "minimum": { "label": "M365 E3, O365 E3, M365 E5 (also the EEA bundles without Teams), BizPrem, BizStd", "skuPartNumbers": ["SPE_E3", "SPE_E5", "O365_w/o Teams Bundle_M3", "O365_w/o_Teams_Bundle_M3", "O365_w/o_Teams_Bundle_M5", "O365_BUSINESS_PREMIUM", "Microsoft_365_Business_Standard_EEA_(no_Teams)", "SPB"], "servicePlanIds": [] },
       "overProvisioned": []
     }

@@ -18,6 +18,10 @@ $script:EpsStallMinMinutes = 30         # the twice-its-usual rule never stops a
 $script:EpsStallSlowQuietMinutes = 15   # ... nor one whose progress moved in the last 15 min (slow, not stalled)
 $script:EpsStallRestartAfterMinutes = 2 # the marked execution ends within a minute (its watchdog reads the mark)
 $script:EpsStallNeverStop = @('Update') # an update is never stopped half-way: reported only
+# 2.1.160: the time of the last line a run's own watchdog wrote (one a minute while the process lives). Set by job-entry.ps1, whose identity may read the
+# run log; '' = not known, and a run without progress is then only "stalled", never "stopped from outside"
+$script:EpsStallLastLookSql = ''
+$script:EpsStallGoneMinutes = 10
 $script:EpsLocalNeverStop = @('DbInit', 'Config')   # review I (7): reported after 60 min quiet, stopped only as a hang ($script:EpsLocalHangHours below)
 $script:EpsLocalHangHours = 6   # review Q SF3 (JOB-RUN-LIMIT: a hang is detected and stopped): DbInit / Config are REPORTED after 60 min quiet and STOPPED only after 6 h with no progress at all (every SQL statement has a 120-600 s timeout - 6 h without one finishing is a hang)
 $script:EpsNoRunRowWatchdogJobs = @('TamperRestore', 'Config', 'DbInit', 'SupportAccess', 'SupportRead', 'Wake', 'MailProbe') # review J S2: their runs carry no progress row - never closed by the tick's stall rule
@@ -72,6 +76,15 @@ public static class EpsRunWatchdog {
     // that keeps making progress runs as long as it needs (up to the platform's 7 days).
     static bool _local;
     static int _quietMinutes;
+    // 2.1.160: what a job without a run row leaves behind when ITS OWN limit ends it - the statement and the row come from the job (job-entry.ps1), so the next
+    // check can say "its own time limit" and not "stopped from outside". Best effort: the end never waits for it longer than its timeout
+    static string _endSql = ""; static Guid _endRun = Guid.Empty;
+    public static void OnHang(Type connType, string connectionString, string sql, Guid runId) { _connType = connType; _cs = connectionString; _endSql = sql ?? ""; _endRun = runId; }
+    public static string MarkEnd() {
+        if (_endSql == "" || _endRun == Guid.Empty) return "no row";
+        try { using (var c = Open()) { var u = c.CreateCommand(); u.CommandTimeout = 15; u.CommandText = _endSql; Add(u, "@r", _endRun); u.ExecuteNonQuery(); } return "marked"; }
+        catch (Exception e) { return "not marked: " + e.Message; }
+    }
     static long _lastSeen = -1;
     static DateTime _movedUtc;
     public static void StartLocal(string job, int quietMinutes, int intervalSeconds) { StartLocal(job, quietMinutes, intervalSeconds, true); }
@@ -149,6 +162,7 @@ public static class EpsRunWatchdog {
             long p = Progress;
             if (QuietTooLong(p, DateTime.UtcNow)) {
                 Say("NO progress for " + (int)(DateTime.UtcNow - _movedUtc).TotalMinutes + " min (progress " + p + ") - this " + _job + " execution is hung and ends now (STALE-RUN-1; the job's next start runs again)");
+                Say("its row: " + MarkEnd());
                 Environment.Exit(3);
             }
             if (LastError != "") Say("the run row could not be updated: " + LastError + " (progress " + p + ")");
@@ -191,7 +205,7 @@ public static class EpsRunWatchdog {
             Add(s, "@r", RunId);
             string status = "", held = "";
             using (var rd = s.ExecuteReader()) { if (rd.Read()) { status = rd.IsDBNull(0) ? "" : rd.GetString(0); held = rd.IsDBNull(1) ? "" : rd.GetString(1); } }
-            if (status == "Failed" && held.StartsWith("stalled") && _mayStop) {
+            if (status == "Failed" && (held.StartsWith("stalled") || held.StartsWith("stopped from outside")) && _mayStop) {
                 Console.Out.WriteLine("[" + DateTime.UtcNow.ToString("u") + "] [eps watchdog] the engine marked this run stalled - this execution ends so it can be started again: " + held);
                 Console.Out.Flush();
                 Environment.Exit(3);
@@ -230,10 +244,35 @@ function Start-EpsLocalWatchdog {
     } catch { "watchdog not started: $($_.Exception.Message)" }
 }
 
+function Set-EpsWatchEndMark {
+    # 2.1.160: a job without a running run row names its own service run row and the statement that marks it when this watchdog ends the job. Never throws
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][guid]$RunId, [Parameter(Mandatory)][string]$Sql)
+    if ($script:EpsWatchOn) { try { [EpsRunWatchdog]::OnHang((Resolve-EpsSqlClientType), $ConnectionString, $Sql, $RunId) } catch { } }
+}
+
 function Set-EpsWatchRun {
     # a job that runs side by side with itself (the CA Policy Analyzer) names its own run row
     param([Parameter(Mandatory)][guid]$RunId)
     if ($script:EpsWatchOn) { [EpsRunWatchdog]::Pin($RunId) }
+}
+
+function Get-EpsStoppedOutsideText {
+    <# PURE. 2.1.160: the words of a run whose process ended in the middle - no end and no error was written (the platform stopped it, or it was killed). The step
+       it was in and its last sign of life are facts; the cause is not known here: most often it is memory, and it says "most often". #>
+    param([Parameter(Mandatory)][datetime]$StartedUtc, $LastUtc, [string]$Step = '', $Done, $Total, [string]$More = '', [int]$LimitMinutes = 0)   # -LimitMinutes: its OWN watchdog ended it after that long without progress (known, so it is said)
+    $f = { param($d) "$(([datetime]$d).ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture)) UTC" }
+    $cnt = if ($null -ne $Done -and $Done -isnot [DBNull] -and $null -ne $Total -and $Total -isnot [DBNull] -and [int]$Total -gt 0) { " ($([int]$Done) of $([int]$Total))" }
+    "$(if ($LimitMinutes) { "ended by its own time limit (no progress for $LimitMinutes minutes)" } else { 'stopped from outside' }) before it was finished$(if ("$Step".Trim()) { ", while it was at: $("$Step".Trim())$cnt" }). It began at $(& $f $StartedUtc)$(if ($LastUtc -and $LastUtc -isnot [DBNull]) { " and gave its last sign at $(& $f $LastUtc)" }). $(if ($LimitMinutes) { 'It waited on one step that did not answer.' } else { 'It left no error, so the cause is not known; most often the memory ran out.' })$(if ($More) { " $More" })"
+}
+
+function Get-EpsRunGoneSince {
+    # SQL READ. The last sign of a running run whose PROCESS is gone: its watchdog writes a line every minute, so a line older than -Minutes = gone.
+    # $null = it still writes, or nothing is known (no log, no right): then nobody says that it was stopped from outside
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)]$RunId, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Minutes = $script:EpsStallGoneMinutes)
+    if (-not $script:EpsStallLastLookSql) { return $null }
+    $l = try { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ r = $RunId } -Query $script:EpsStallLastLookSql } catch { $null }
+    if (-not $l -or $l -is [DBNull]) { return $null }
+    if (([datetime]::SpecifyKind($NowUtc, 'Utc') - [datetime]::SpecifyKind([datetime]$l, 'Utc')).TotalMinutes -ge $Minutes) { [datetime]::SpecifyKind([datetime]$l, 'Utc') }
 }
 
 function Get-EpsStallVerdict {
@@ -282,7 +321,7 @@ function Invoke-EpsStallWatch {
     param([Parameter(Mandatory)][string]$ConnectionString, [datetime]$NowUtc = [datetime]::UtcNow, [Parameter(Mandatory)][scriptblock]$Start, [Parameter(Mandatory)][scriptblock]$Blocked)
     $out = [System.Collections.Generic.List[object]]::new()
     $never = "'" + ($script:EpsStallNeverStop -join "','") + "'"
-    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT RunId, Job, Mode, StartedAtUtc, ProgressAtUtc FROM eps.Run WHERE Status = 'Running' AND Job <> 'Tick' AND Job NOT IN ($never)")) {
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT RunId, Job, Mode, StartedAtUtc, ProgressAtUtc, Phase, PhaseDone, PhaseTotal FROM eps.Run WHERE Status = 'Running' AND Job <> 'Tick' AND Job NOT IN ($never)")) {
         # review J S2 (§8.18): a run of a job WITHOUT a run-row watchdog (an undo and a tamper restore run in the configuration job;
         # the jobs with only the local no-progress watchdog) writes no progress row - it is never judged stalled here (its own
         # local watchdog decides), so a long undo is never closed nor its original job started again beside it
@@ -302,27 +341,42 @@ function Invoke-EpsStallWatch {
         if ("$($r.Job)" -in $script:EpsNoRunRowWatchdogJobs) { continue }
         $v = Get-EpsStallVerdict -StartedUtc $r.StartedAtUtc -ProgressAtUtc $r.ProgressAtUtc -Durations (Get-EpsJobDurations -ConnectionString $ConnectionString -Job $r.Job) -NowUtc $NowUtc
         if (-not $v.Stalled) { continue }
-        $n = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $r.RunId; h = "stalled (stopping): $($v.Reason)"; t = $NowUtc } `
+        # 2.1.160: its process is gone = it did not hang, it was stopped from outside - said as it is, with the step it was in
+        $gone = Get-EpsRunGoneSince -ConnectionString $ConnectionString -RunId $r.RunId -NowUtc $NowUtc
+        $mark = if ($gone) { "stopped from outside (closing): $(Get-EpsStoppedOutsideText -StartedUtc $r.StartedAtUtc -LastUtc $gone -Step "$($r.Phase)" -Done $r.PhaseDone -Total $r.PhaseTotal -More 'What it changed before that stays; the next run checks everything again.')" } else { "stalled (stopping): $($v.Reason)" }
+        $n = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $r.RunId; h = $mark; t = $NowUtc } `
             -Query "UPDATE eps.Run SET Status = 'Failed', EndedAtUtc = @t, HeldReason = @h WHERE RunId = @r AND Status = 'Running'"
-        if ($n -eq 1) { $out.Add(@{ Job = [string]$r.Job; Action = 'Stalled'; Reason = "$($v.Reason) - marked, its execution ends; started once more in $script:EpsStallRestartAfterMinutes min" }) }
+        if ($n -eq 1) { $out.Add(@{ Job = [string]$r.Job; Action = 'Stalled'; Reason = "$(if ($gone) { 'stopped from outside, its process is gone' } else { $v.Reason }) - marked, its execution ends; started once more in $script:EpsStallRestartAfterMinutes min" }) }
     }
-    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ c = $NowUtc.AddMinutes(-$script:EpsStallRestartAfterMinutes) } -Query "SELECT RunId, Job, Scope, HeldReason FROM eps.Run WHERE Status = 'Failed' AND HeldReason LIKE 'stalled (stopping):%' AND EndedAtUtc <= @c")) {
+    # 2.1.160: an UPDATE run is never stopped or started again here - but one whose process has been gone for an hour is not running: its row is closed as what it
+    # is (before, it stood as running for up to 7 days and was told as a silent run the whole time). The next update run checks every part and goes on
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT RunId, Job, StartedAtUtc, ProgressAtUtc, Phase, PhaseDone, PhaseTotal FROM eps.Run WHERE Status = 'Running' AND Job IN ($never)")) {
+        $gone = Get-EpsRunGoneSince -ConnectionString $ConnectionString -RunId $r.RunId -NowUtc $NowUtc -Minutes $script:EpsStallQuietMinutes
+        if (-not $gone) { continue }
+        $n = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $r.RunId; t = $NowUtc; h = (Get-EpsStoppedOutsideText -StartedUtc $r.StartedAtUtc -LastUtc $gone -Step "$($r.Phase)" -Done $r.PhaseDone -Total $r.PhaseTotal -More 'The next update run checks every part and goes on from there.') } `
+            -Query "UPDATE eps.Run SET Status = 'Failed', EndedAtUtc = @t, HeldReason = @h WHERE RunId = @r AND Status = 'Running'"
+        if ($n -eq 1) { $out.Add(@{ Job = [string]$r.Job; Action = 'Closed'; Reason = "the $($r.Job) run was stopped from outside: its process is gone" }) }
+    }
+    foreach ($r in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ c = $NowUtc.AddMinutes(-$script:EpsStallRestartAfterMinutes) } -Query "SELECT RunId, Job, Scope, HeldReason FROM eps.Run WHERE Status = 'Failed' AND (HeldReason LIKE 'stalled (stopping):%' OR HeldReason LIKE 'stopped from outside (closing):%') AND EndedAtUtc <= @c")) {
         $job = [string]$r.Job
-        $why = ("$($r.HeldReason)" -replace '^stalled \(stopping\):\s*', '')
+        $outside = "$($r.HeldReason)" -like 'stopped from outside (closing):*'
+        $why = ("$($r.HeldReason)" -replace '^(stalled \(stopping\)|stopped from outside \(closing\)):\s*', '')
         # the same job AND the same scope (one CA analyzer monitor is not another's earlier stall)
-        $before = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job; r = $r.RunId; t = $NowUtc.AddHours(-24); sc = "$($r.Scope)" } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = @j AND RunId <> @r AND HeldReason LIKE 'stalled%' AND EndedAtUtc > @t AND ISNULL(Scope, N'') = @sc")
+        $before = [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ j = $job; r = $r.RunId; t = $NowUtc.AddHours(-24); sc = "$($r.Scope)" } -Query "SELECT COUNT(*) FROM eps.Run WHERE Job = @j AND RunId <> @r AND (HeldReason LIKE 'stalled%' OR HeldReason LIKE 'stopped from outside%') AND EndedAtUtc > @t AND ISNULL(Scope, N'') = @sc")
         $sc = if ($r.Scope) { try { $r.Scope | ConvertFrom-Json } catch { $null } }
-        $not = if ($before) { 'it stalled before within 24 h - look at its log' }
+        $not = if ($before) { 'it stopped in the middle before within 24 h - look at its log' }
                elseif ($sc -and $sc.request) { "it was a person's request - ask for it again" }
+               elseif ($job -eq 'SignInWatch') { 'the next engine check starts it (every 5 minutes)' }
                else { & $Blocked $job }
         $d = $null
         if (-not $not) {
-            $d = & $Start $job "started once more after a stalled run ($why)" $false $(if ($sc -and $sc.monitor) { @{ EPS_CA_MONITOR = [string]$sc.monitor } } elseif ($sc -and $sc.daily -eq $true) { @{ EPS_CA_DAILY = '1' } })
+            $d = & $Start $job "started once more after a run that $(if ($outside) { 'was stopped from outside' } else { "stalled ($why)" })" $false $(if ($sc -and $sc.monitor) { @{ EPS_CA_MONITOR = [string]$sc.monitor } } elseif ($sc -and $sc.daily -eq $true) { @{ EPS_CA_DAILY = '1' } })
             if ($d.Action -ne 'Started') { $not = "the start failed: $($d.Reason)" }
         }
-        $text = if ($not) { "stalled: $why. Stopped; not started again: $not" } else { "stalled: $why. Stopped and started once more." }
+        $text = if ($outside) { "$why $(if ($not) { "Not started again: $not." } else { 'It was started once more.' })" }
+                elseif ($not) { "stalled: $why. Stopped; not started again: $not" } else { "stalled: $why. Stopped and started once more." }
         if ($text.Length -gt 1000) { $text = $text.Substring(0, 997) + '...' }
-        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $r.RunId; h = $text } -Query "UPDATE eps.Run SET HeldReason = @h WHERE RunId = @r AND HeldReason LIKE 'stalled (stopping):%'")
+        [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $r.RunId; h = $text } -Query "UPDATE eps.Run SET HeldReason = @h WHERE RunId = @r AND (HeldReason LIKE 'stalled (stopping):%' OR HeldReason LIKE 'stopped from outside (closing):%')")
         $out.Add(@{ Job = $job; Action = $(if ($not) { 'Stopped' } else { 'Restarted' }); Reason = $text; Execution = $(if ($d) { $d.Execution }) })
     }
     # the run report goes NOW (Invardia's run monitor opens its ticket from it), not at the next 4-hourly cycle: one uplink

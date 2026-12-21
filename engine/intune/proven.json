@@ -1,5 +1,5 @@
 {
   "about": "The [INV] baseline policies whose settings were proven by a live deploy in a test tenant. Only these policies with verifyBeforeDeploy = true may be deployed; every other such policy shows as blocked. Changed only by a release, after the live proof (never by a setting or a click).",
-  "conceptVersion": "1",
+  "conceptVersion": "2",
   "proven": []
 }

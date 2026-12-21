@@ -13,7 +13,7 @@ Without both, the change waits and nothing is written.
 
 | Change | Right |
 |---|---|
-| Sign-in method settings: **Conditional Access > Registration**, registration waves and the passkey strengths | `Policy.ReadWrite.AuthenticationMethod` |
+| Sign-in method settings: **Conditional Access > Authentication methods**, registration waves and the passkey strengths | `Policy.ReadWrite.AuthenticationMethod` |
 | [Temporary Access Passes](temporary-access-pass) | `UserAuthMethod-TAP.ReadWrite.All` |
 | Intune: settings catalog policies, configuration profiles, compliance and endpoint security policies, Windows update profiles and platform scripts | `DeviceManagementConfiguration.ReadWrite.All` |
 | Intune: remediation scripts, shell scripts and custom attribute scripts | `DeviceManagementScripts.ReadWrite.All` |

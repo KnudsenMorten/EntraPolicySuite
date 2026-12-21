@@ -143,7 +143,7 @@ function Get-EpsWantedUnits {
         @{ Kind = $k; Name = $n; Description = "Entra Policy Suite: $($word[$k])"; ObjectId = $id[$k]; State = $st; Reason = $(if ($st -eq 'check') { 'Check it: a unit with this name exists' } else { '' }) } })
 }
 
-$script:EpsTgtPackageSwitch = $false   # 2.1.150 review A1: set ONLY while the Groups page's switch of a whole package plans or moves (Test-EpsTgtModeSwitch)
+# (2.1.162 CA-MOVE-1: $script:EpsTgtPackageSwitch and the package-mode rules it switched on are gone - DESIGN 24.7)
 $script:EpsTgtModeTo = @{}   # 2.1.148: while a switch of a package runs: package -> the mode its policies go to (set and put back by the switch's own functions)
 
 function Get-EpsPackageGroupType {

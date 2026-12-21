@@ -109,6 +109,8 @@ The full documentation, page by page with screenshots, is in [docs/public/docs](
 - [EPS-assigned groups](docs/public/docs/targeting-groups.md)
 - [A right for one change](docs/public/docs/rights-for-one-change.md)
 - [Identity report](docs/public/docs/identity-report.md)
+- [Exposure Clean-up](docs/public/docs/exposure-cleanup.md)
+- [Move to passkeys](docs/public/docs/move-to-passkeys.md)
 - [Tamper monitor](docs/public/docs/tamper-monitor.md)
 - [Waiting for approval](docs/public/docs/commit-queue.md)
 - [Jobs and runs](docs/public/docs/jobs-and-runs.md)

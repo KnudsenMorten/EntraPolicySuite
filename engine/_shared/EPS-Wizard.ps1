@@ -318,7 +318,10 @@ function Get-EpsWizardState {
     # -StepsOnly (2.1.159): the steps and what is open, for the daily mail and the list of mails. EVERY step's state comes from the facts
     # (Get-EpsWizardSteps is pure and reads nothing else), so this is the state of now, for every step the mail can name; the numbers of the groups,
     # the units and the notice, which belong to no step, are not worked out
-    param([Parameter(Mandatory)][string]$ConnectionString, [switch]$StepsOnly)
+    # -Version (2.1.160): this version - the groups' numbers are then the Groups page's STORED ones when they are there (Get-EpsStoredReadyCount)
+    # -StoredOnly (2.1.160, the 5-minute check with 512 MiB): the groups' numbers ONLY from the stored Groups page - never worked out here (that is for the
+    # larger jobs and the Groups page); without a stored page the count of the groups alone is said, never a ready number
+    param([Parameter(Mandatory)][string]$ConnectionString, [switch]$StepsOnly, [string]$Version = '', [switch]$StoredOnly)
     $f = Get-EpsWizardFacts -ConnectionString $ConnectionString
     $all = @(Get-EpsWizardSteps -Facts $f)
     $steps = @($all | Where-Object { -not $_.module })
@@ -344,8 +347,14 @@ SELECT (SELECT COUNT(*) FROM eps.TgtGroupSnap WHERE LEFT(DisplayName, LEN(@c)) =
     foreach ($pk in @(@('ca', 'CA', [int]$c.CaGroups), @('intune', 'Intune', [int]$c.IntuneGroups))) {
         if (-not $mods[$pk[0]]) { continue }
         # the Groups page's own numbers (in the tenant = all but the missing ones); not there or not readable = the count alone
-        if (Get-Command Clear-EpsUnusedMemory -ErrorAction SilentlyContinue) { Clear-EpsUnusedMemory }   # the engine's small job: each package starts clean
-        $rc = if (Get-Command Get-EpsTgtReadyCount -ErrorAction SilentlyContinue) { try { Get-EpsTgtReadyCount -ConnectionString $ConnectionString -Package $pk[1] } catch { $null } }
+        # 2.1.160: first the numbers of the Groups page the engine STORED (the same the page shows; read in SQL, nothing loaded) - working them out
+        # again took 14-27 s and up to 110 MiB in the engine's check (stopped at 512 MiB); worked out only while no page is stored yet
+        $rc = $null
+        if ($Version -and (Get-Command Get-EpsStoredReadyCount -ErrorAction SilentlyContinue)) { $rc = try { Get-EpsStoredReadyCount -ConnectionString $ConnectionString -Package $pk[1] -Version $Version } catch { $null } }
+        if (-not $rc -and -not $StoredOnly) {
+            if (Get-Command Clear-EpsUnusedMemory -ErrorAction SilentlyContinue) { Clear-EpsUnusedMemory }   # the engine's small job: each package starts clean
+            $rc = if (Get-Command Get-EpsTgtReadyCount -ErrorAction SilentlyContinue) { try { Get-EpsTgtReadyCount -ConnectionString $ConnectionString -Package $pk[1] } catch { $null } }
+        }
         if ($rc -and $pk[1] -eq 'CA') { $uReady = [int]$rc.unitsReady }
         if ($rc) { $have += [int]$rc.total - [int]$rc.missing; if ($known -ge 0) { $known += [int]$rc.total } } else { $have += $pk[2]; $known = -1 }
     }

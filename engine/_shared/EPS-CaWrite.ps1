@@ -298,6 +298,7 @@ function Invoke-EpsCaPolicyEdit {
           [Parameter(Mandatory)][string]$Actor, [string]$Reason, [scriptblock]$Log = { param($l, $m) Write-Host "[$l] $m" },
           # 2.1.138: the policy as the caller read it LIVE just now (the slot swap) - not read a second time a moment later
           $LiveNow)
+    $script:EpsCaEditReadBack = $null   # (set again only by a write that was read back - never an older edit's body)
     $ad = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ p = $PolicyId } -Query 'SELECT Status FROM eps.CaAdoption WHERE PolicyId = @p')[0]
     if (-not $ad -or "$($ad.Status)" -ne 'Adopted') { return @{ Result = 'notadopted'; Reason = 'only an adopted policy is edited from here - adopt it first' } }
     $e = ConvertTo-EpsCaEditBody $Policy
@@ -324,10 +325,26 @@ function Invoke-EpsCaPolicyEdit {
     if (-not $bk.Ok) { return @{ Result = 'refused'; Reason = $bk.Reason; Plan = $plan } }
     & $Log 'Info' "CA edit: $($plan.displayNameBefore) ($(@($plan.patch.Keys) -join ', ')), requested by $Actor"
     # THE write: ONE PATCH of this policy with the parts that change
+    $now = $null; $msNote = ''
+    $asPlanned = { param($p) -not @(Get-EpsCaEditReadBack -Now $p -Plan $plan -Parts @($plan.patch.Keys)).Count }
     try { [void](Invoke-EpsGraph -Method 'PATCH' -Path "identity/conditionalAccess/policies/$PolicyId" -Body ($plan.patch | ConvertTo-Json -Depth 30 -Compress)) }
-    catch { return @{ Result = 'failed'; Reason = "the tenant refused the change: $($_.Exception.Message)$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"; Plan = $plan } }
+    catch {
+        $em = "$($_.Exception.Message)"
+        if (-not (Test-EpsCaWriteUnsure $em)) { return @{ Result = 'failed'; Reason = "the tenant refused the change: $em$(if ("$_" -match '(?i)403|Authorization|privilege') { ' (the engine needs Policy.ReadWrite.ConditionalAccess - run the install again to grant it)' })"; Plan = $plan } }
+        # 2.1.161 SWITCH-TRUTH-1 (owner 2026-12-20, live at internal: Microsoft Entra answered "internal server error" and HAD made the change): a server error or a
+        # time-out says nothing about the write - the policy is READ BACK before anything is said, never a guess
+        $short = (($em -split "`n")[0]).Trim()
+        $rb = Get-EpsCaWriteReadBack -Read { Wait-EpsCaLivePolicy -PolicyId $PolicyId -Want there -Until $asPlanned } -AsPlanned $asPlanned -BeforeHash $hash
+        & $Log 'Warning' "CA edit: Microsoft answered with an error ($short) - read back: $($rb.State)"
+        if ($rb.State -eq 'there') { $now = $rb.Now; $msNote = 'Microsoft answered with an error, but the read-back shows the change is there' }
+        elseif ($rb.State -eq 'old') { return @{ Result = 'failed'; ReadBack = 'old'; Reason = "not changed (Microsoft error, read back): $short"; Plan = $plan } }
+        else {
+            $rec = Save-EpsCaSentUnconfirmed -ConnectionString $ConnectionString -PolicyId $PolicyId -DisplayName "$($plan.displayNameBefore)" -From "$($x.Review.stage)" -To 'Edited' -Live $live -BackupId $bk.BackupId -Actor $Actor -Reason $Reason -Why "Microsoft answered with an error and the read-back $(if ($rb.State -eq 'unknown') { 'failed' } else { 'is neither as before nor as planned' })" -Log $Log
+            return @{ Result = 'failed'; Unconfirmed = $true; State = 'unsure'; ReadBack = $rb.State; BackupId = $bk.BackupId; Reason = "not known - read the policies again (Microsoft answered with an error, and $(if ($rb.State -eq 'unknown') { "the policy could not be read back: $($rb.Why)" } else { 'the policy reads neither as before nor as planned' }); backup $($bk.BackupId)$(if ($rec) { ', recorded' }))"; Plan = $plan }
+        }
+    }
     # 2.1.70: a lagging read still shows the policy as it was - read again (up to a minute) until it reads as planned
-    $now = Wait-EpsCaLivePolicy -PolicyId $PolicyId -Want there -Until { param($p) -not @(Get-EpsCaEditReadBack -Now $p -Plan $plan -Parts @($plan.patch.Keys)).Count }
+    if (-not $now) { $now = Wait-EpsCaLivePolicy -PolicyId $PolicyId -Want there -Until { param($p) -not @(Get-EpsCaEditReadBack -Now $p -Plan $plan -Parts @($plan.patch.Keys)).Count } }
     if (-not $now) {
         # 2.1.96 review A-M1: the PATCH may have landed - "sent, not confirmed" with the backup id (a rollback can start from it)
         $rec = Save-EpsCaSentUnconfirmed -ConnectionString $ConnectionString -PolicyId $PolicyId -DisplayName "$($plan.displayNameBefore)" -From "$($x.Review.stage)" -To 'Edited' -Live $live -BackupId $bk.BackupId -Actor $Actor -Reason $Reason -Why 'the policy could not be read back within a minute' -Log $Log
@@ -343,7 +360,7 @@ function Invoke-EpsCaPolicyEdit {
             b = ($now | ConvertTo-Json -Compress -Depth 30); r = ($nowReview | ConvertTo-Json -Compress -Depth 20)
             cb = ((ConvertTo-EpsCaCanonical $now) | ConvertTo-Json -Compress -Depth 30); ch = $nowHash
             f = "$($x.Review.stage)"; t = 'Edited'; bj = ($live | ConvertTo-Json -Compress -Depth 30); res = $(if ($off.Count) { 'applied, differs' } else { 'applied' })
-            rt = $(if ($off.Count) { $off -join '; ' } else { "changed: $(@($plan.patch.Keys) -join ', ')" }); by = $Actor; rs = $Reason
+            rt = "$(if ($msNote) { "$msNote. " })$(if ($off.Count) { $off -join '; ' } else { "changed: $(@($plan.patch.Keys) -join ', ')" })"; by = $Actor; rs = $Reason
             nj = $(if ($nameRows.Count) { ConvertTo-Json -InputObject @($nameRows) -Compress -Depth 4 } else { '[]' }) } +
          (New-EpsJournalParameters -Actor $Actor -Entity 'CaPolicy' -Key "$PolicyId" -Action 'Update' -Before ($before | ConvertTo-Json -Compress) -After ($afterRec | ConvertTo-Json -Compress -Depth 6))
     try {
@@ -365,7 +382,28 @@ COMMIT;
         return @{ Result = 'failed'; Unconfirmed = $true; BackupId = $bk.BackupId; Reason = "$why - SENT, NOT CONFIRMED (backup $($bk.BackupId)$(if ($rec) { ', recorded' }))"; Plan = $plan; Before = $before; After = $afterRec }
     }
     if ($off.Count) { & $Log 'Warning' "  applied, but the policy as read back differs from the plan: $($off -join '; ')" }
-    @{ Result = 'ok'; Plan = $plan; Before = $before; After = $afterRec; Verified = (-not $off.Count); Differs = @($off) }
+    # 2.1.161 review (SWITCH-TRUTH-1): the body this edit read back and checked - the move stores and compares THIS one (Sync-EpsTgtMovedTarget), never a second read
+    $script:EpsCaEditReadBack = @{ PolicyId = "$PolicyId".ToLowerInvariant(); Policy = $now; Verified = (-not $off.Count) }
+    @{ Result = 'ok'; Plan = $plan; Before = $before; After = $afterRec; Verified = (-not $off.Count); Differs = @($off); Note = $msNote; Reason = $msNote }
+}
+
+# 2.1.161 SWITCH-TRUTH-1: a write whose answer does not say whether it was made
+function Test-EpsCaWriteUnsure {
+    # PURE. A server error (5xx), a time-out or a lost connection: the write may have been made - read back before saying anything
+    param([string]$Message)
+    ("$Message" -match '->\s*5\d\d\b') -or ("$Message" -match '(?i)\b(timed? ?out|timeout|time-out|the operation was canceled|task was canceled|connection (was )?(closed|reset|aborted)|internal server error|service unavailable|bad gateway|gateway time)')
+}
+
+function Get-EpsCaWriteReadBack {
+    # After a write answered with a server error or a time-out: the policy read back (-Read: until it reads as planned, at most a minute) ->
+    # @{ State = there (as planned) | old (as before, -BeforeHash) | different (neither) | unknown (the read failed); Now; Why }. Never a guess
+    param([Parameter(Mandatory)][scriptblock]$Read, [Parameter(Mandatory)][scriptblock]$AsPlanned, [string]$BeforeHash)
+    $now = $null
+    try { $now = & $Read } catch { return @{ State = 'unknown'; Why = ((("$($_.Exception.Message)") -split "`n")[0]).Trim() } }
+    if (-not $now) { return @{ State = 'unknown'; Why = 'the policy was not found' } }
+    if (& $AsPlanned $now) { return @{ State = 'there'; Now = $now } }
+    if ($BeforeHash -and "$(Get-EpsCaBodyHash $now)" -eq $BeforeHash) { return @{ State = 'old'; Now = $now } }
+    @{ State = 'different'; Now = $now }
 }
 
 function Invoke-EpsCaPolicyClone {

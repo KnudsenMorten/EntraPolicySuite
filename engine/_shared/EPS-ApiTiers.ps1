@@ -108,6 +108,7 @@ $script:EpsApiPersonOnly = [ordered]@{
     'action:authreg.wave.save'            = 'Registration waves (2.1.153): a wave is saved by a person in the GUI - the API for it comes later'
     'action:authreg.wave.start'           = 'Principle 0: starting a registration wave changes the registration campaign - an operator action'
     'action:authreg.wave.end'             = 'Principle 0: ending a registration wave changes the registration campaign - an operator action'
+    'action:authreg.help'                 = 'Principle 0: taking a person back to MFA changes who a policy covers - an operator action'
     'action:authreg.reggroup.create'      = 'Principle 0: creating registration-based groups in a tenant is an operator action'
     'action:authreg.tap.prepare'          = 'Temporary Access Pass (2.1.156): a sign-in pass is a person''s call, never an application''s'
     'action:authreg.tap.issue'            = 'Temporary Access Pass (2.1.156): a sign-in pass is made only for a person''s browser key - never an application'
@@ -133,6 +134,7 @@ $script:EpsApiPersonOnly = [ordered]@{
     'action:targeting.group.rename'       = 'Principle 0: renaming groups to the target prefix is a SuperAdmin''s action'
     'action:targeting.move.verify'        = 'the move off Entra dynamic groups: each step is a person''s click'
     'action:targeting.move.accept'        = 'the move off Entra dynamic groups: accepting member differences is a person''s call'
+    'action:targeting.pairs.shadow'       = 'the watch after a move: ending it (the old group is no longer compared) is a person''s call'
     'action:targeting.move.twins'         = 'Principle 0: the move''s groups are created by an operator, after the plan'
     'action:targeting.move.migrate'       = 'Principle 0: a Conditional Access / Intune change is a SuperAdmin''s click'
     'action:targeting.move.back'          = 'Principle 0: a Conditional Access / Intune change is a SuperAdmin''s click (2.1.111, per policy)'
@@ -144,9 +146,11 @@ $script:EpsApiPersonOnly = [ordered]@{
     # 2.1.99 REPORT-MAIL-1 / PASSKEY-SCOPE-1: who gets mail with people's data, and who is counted in a rollout, is a person's call
     'action:report.mail.change'           = 'who receives a report (personal data by mail) is a person''s call'
     'action:report.mail.delete'           = 'who receives a report (personal data by mail) is a person''s call'
+    'action:signin.rule.change'           = 'who is told about sign-in issues and who gets the escalation is a person''s call'
     'action:mail.pref.change'             = 'which mails a person receives and where their button leads (2.1.119 MAIL-2) is a person''s call'
     'action:pro.passkey.scope'            = 'who the passkey rollout counts is a person''s call (with a reason)'
     'action:pro.passkey.person'           = 'who the passkey rollout counts is a person''s call (with a reason)'
+    'action:pro.passkeymove.save'         = 'OPERATOR-CONTROLLED (2.1.160): the plan of Move to passkeys - who is asked and how fast - is a person''s call'
 }
 
 # every route action that writes or requests, with its tier (GET routes without an action are 'read')
@@ -156,6 +160,8 @@ $script:EpsApiActionTier = @{
     'ca.monitor.change' = 'setting'; 'ca.monitor.delete' = 'setting'; 'identity.run.request' = 'setting'; 'mail.test.request' = 'setting'
     'worker.test.request' = 'setting'; 'worker.retry' = 'setting'; 'queue.discard' = 'setting'; 'pending.cancel' = 'setting'; 'pending.retry' = 'setting'; 'pending.refuse' = 'setting'; 'setting.change' = 'setting'
     'tamper.event.restore.request' = 'setting'
+    # SIGNIN-WATCH-1: a sign-in issue acknowledged / resolved, a watch ended or its window changed - the product's own records, no tenant write
+    'signin.issue.ack' = 'setting'; 'signin.watch.change' = 'setting'
     # checks: write nothing (the plan a person sees first)
     'rule.batch.check' = 'read'; 'rule.import.plan' = 'read'; 'v1import.plan' = 'read'; 'ca.policy.edit.check' = 'read'
     'ca.policy.remove.check' = 'read'; 'ca.policy.restore.check' = 'read'; 'ca.object.restore.check' = 'read'

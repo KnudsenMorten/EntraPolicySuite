@@ -24,7 +24,7 @@ Entra Policy Suite sends the mails itself, from the sender in **Settings > Alert
 
 | Kind | What it covers |
 |---|---|
-| Runs needing attention | A job, an update or the connection to Invardia that fails or is held |
+| Runs needing attention | A job, an update or the connection to Invardia that fails or is held, a job that was stopped from outside before it was finished, and a license that ends in 30, 7 or 1 day(s) or was refused |
 | Tamper Detection of Attribute Changes | A change to a watched tag that Entra Policy Suite did not make |
 | Hybrid worker not reporting | A hybrid worker that has gone silent |
 | Conditional Access findings | What the Conditional Access monitor finds |
@@ -33,7 +33,7 @@ Entra Policy Suite sends the mails itself, from the sender in **Settings > Alert
 
 Every alert and report mail has a link, **Open in the web app**, that opens the result: the run, the analysis, the finding or the page.
 
-The **level** is **Critical only**, **Standard** (critical and warnings) or **Everything**. An alert mail goes out once per problem, with at most one reminder a day while it lasts and one mail when it is resolved. A failing job mails after 3 runs in a row and a silent worker after 60 minutes; a critical alert mails at once, at every level.
+The **level** is **Critical only**, **Standard** (critical and warnings) or **Everything**. An alert mail goes out once per problem, with at most one reminder a day while it lasts and one mail when it is over: "Resolved" when Entra Policy Suite saw that it works again, for example a run that completed; otherwise the mail says that it was not seen solved. A license that ends is mailed once at each of its three steps, without reminders. A failing job mails after 3 runs in a row and a silent worker after 60 minutes; a critical alert mails at once, at every level.
 
 **One alert level for the install (from 2.1.142).** **Settings > Alert mail > Alert level** sets the level for the whole install: **Critical only**, **Standard** (critical and warnings, the default) or **Everything**. Once it is saved, every alert mail on this page uses it, and the level in the alert mail's own window shows it instead of a choice of its own. Until it is saved, each alert mail keeps the level it was saved with. A lower level only mails less: every alert stays on its page and in the audit trail, and a change of the level is in the audit trail too.
 

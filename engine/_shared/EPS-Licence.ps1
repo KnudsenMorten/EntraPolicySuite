@@ -16,7 +16,7 @@
 #   pro-business       sku Pro-Business / signed limits   (plan EPS-BUS; the cap: limits.users = users in scope)
 #   pro-enterprise     an MSP sku                          (Pro Enterprise with MSP)
 #   trial              a trial sku (the 60-day trial)
-# Feature names: api, mcp, passkey-tracker, licence-optimisation, stale-identities, policy-as-code, msp.
+# Feature names: api, mcp, passkey-tracker, licence-optimisation, stale-identities, policy-as-code, msp, passkey-move (2.1.160 PASSKEY-MOVE-1).
 #   msp = Enterprise only (pro-single-tenant, pro-enterprise); every other = any valid Pro or trial.
 # The Business cap is a WARNING, never a stop (as PIM's): collection and tagging never stop at the cap.
 
@@ -34,14 +34,16 @@ $script:EpsLicenceCacheSeconds = 60
 # 2.1.96 (review C M2): Invardia confirmed every live EPS licence carries product "EntraPolicySuite" in its signed payload -
 # the transition ends: a payload with no product (or another one) is refused (owner/reviewers 2026-12-06: this switch only).
 $script:EpsLicenceRequireSignedProduct = $true
-$script:EpsProFeatures = @('api', 'mcp', 'passkey-tracker', 'licence-optimisation', 'stale-identities', 'policy-as-code', 'msp')
+$script:EpsProFeatures = @('api', 'mcp', 'passkey-tracker', 'licence-optimisation', 'stale-identities', 'policy-as-code', 'msp', 'passkey-move')
 # what the License page calls them, and whether this release ships them (a licensed feature not shipped yet says so)
 $script:EpsProFeatureLabels = @{
     # closed in this release (owner 2026-11-16, §12.35: $script:EpsMcpOpen) - the License page says "comes in a later release"
     'api' = @{ Label = 'API access (scripts)'; InRelease = $false }; 'mcp' = @{ Label = 'MCP server (AI assistants)'; InRelease = $false }
     'passkey-tracker' = @{ Label = 'Passkey rollout'; InRelease = $true }; 'licence-optimisation' = @{ Label = 'License optimization (disabled users or no sign-in)'; InRelease = $true }
     'stale-identities' = @{ Label = 'Stale identities'; InRelease = $true }; 'policy-as-code' = @{ Label = 'Policy as code'; InRelease = $true }
-    'msp' = @{ Label = 'Several tenants (MSP)'; InRelease = $false } }
+    'msp' = @{ Label = 'Several tenants (MSP)'; InRelease = $false }
+    # 2.1.160 PASSKEY-MOVE-1 (owner decision 846a8ab0): the wizard, the plan and the progress page of Move to passkeys; the waves stay Community
+    'passkey-move' = @{ Label = 'Move to passkeys'; InRelease = $true } }
 
 # PUBLIC halves only - byte-identical to the copies the framework verifier (sync/_AitLicense.ps1), PIM and SI embed.
 $script:EpsLicenceAitCertB64 = 'MIIFFzCCAv+gAwIBAgIQNY8l3/KZOoxF7K1nXIXwazANBgkqhkiG9w0BAQsFADAnMSUwIwYDVQQDDBxBdXRvbWF0ZUlULUxpY2Vuc2luZy1TZXJ2aWNlMB4XDTI2MDgxMTEzMDY0NloXDTQ2MDgxMTEzMTE0NlowJzElMCMGA1UEAwwcQXV0b21hdGVJVC1MaWNlbnNpbmctU2VydmljZTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBALuth8WywLfudbaoZ6eR570apvs5LXzOeGfl5Z14z6Nl6DQgvwMLXG/8lZEHOCKsHWVtEnjZOZigsh4c16owJVhuW67OgY0Iy6OjmfeXzu+kcTICSdZ+Qj3ecsGp1Cz6Xo1AjYbgIORdqUBncy4BAuA1bxH0E+V+1zT+ltEk840xpLdWde+m7W8q7BrG9klh+xQl8xJTjeliyV0JN2mvBjI0JwB9t9vL2/luMWWtHp752/ZG4Icd9u6HyqSR/xEmlZIjkZwI7LEPLTICXV1iA3c3nFUEHkLhLlpDW6EQn3cip0Sijr7SVWEBH1fCA8vCo+PxIEgJc3RXaeRhqD4UOwPJIziHtrpy8+9L15zrhXnhIGZv2mUAHKiamUIOmKl9vj31vFp/vJx1chE0XA358T09HGu0jKgSbbC4afKQPKf3v+BHPU42T/xIOPMxDJWuFqKvr4anL7P5PEkTjycBRCkXnIPC5PlrXR/ZZz4oit4WKhbdzONYwb8CKnsF2Z9IVL9yviVJxAIr7kiGqRme9+H0t5A+hzAydxdFMQnop+R8Q02a0sei9WrdtCbwLempVVrXIS6N4hh5kvLqMouDi62b0h645UNk2cWahDIZWTKd/MYdlcdrtRt5muy2LOasHByVxUrZKwH7IetCmv+Kkm1BfMF6Fvi1Jh2Qgz4bo5XJAgMBAAGjPzA9MA4GA1UdDwEB/wQEAwIHgDAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBT+IiWP1iqSIwaRLiV1somJAQ+ELjANBgkqhkiG9w0BAQsFAAOCAgEAFiDfl7nhDNIywkCZgu9iw0RtJUyJqiq8y+fXomucqowAQZKPhkpuHftZZjtDe09WM35TqjRgL7hqmJiEgqPlRrAv78FjE41RwMcANN2PVCrdcMcuDVdRbS40rObpp0B6+uVUiWY4+8MW6G8Wv+7CIBUEP8ypo3BhxQJZLpyJDKLNiPqnTVKOmYXe7BivfVz63F2Pg2dNXic1poQ7S6JTi/8FM4AV2Ge/zVQF+LaiIuBDJX3JjHnKXxNf1Zhk8PF6DeWaVSNyXtjESlaUfsz0U2Ue87UUZ8ELIuqjHTpG66HPInblBZme6VvR13n5QxmnvjPXdtmXAJzDzCf+76labSGQu9fMFxUoKwjAwT9vHrdFw8JEStappW7urXj+Oafp1wVafJOXzjd9utr8WT3AhaPeqMx3FYH20e2b7QNCI3owtm0ogHRg36neahe78PikiMe15AUpD3+BD6pKeLV7tsExeXZjxDxhFUSpScD0TrCOUEJdKL2Cfx8rM3ceISSiTTYmuJmU7fznQ122A6GNW58mpSk8miPYb3MzbLW0JFPRrEDiyT8dW1M9s98DL+7VR0z2QxgxhNMKyrVgBM7YgQtbtPLz26NBqAQsqG50rOdn7XmprzvnTmnb+r2PUQuqb6rCTAQFTJ3MjH7BviP3GkwJyvzMZ+S6OnUAGB2Fn3Y='
@@ -262,7 +264,7 @@ function Get-EpsLicenceView {
 # ---- LICENCE-REFUSED-ALERT-1 (2.1.104): a licence the licence step REFUSED here - a delivered licence NOT installed (Invalid, for
 # another tenant or product, not Pro, a SHA-256 that does not match) or the stored licence no longer verifying - is shown on
 # Administration > License and raised to Invardia as the uplink alert eps.licence.refused. The id is PROPOSED to Invardia: it is
-# not in the closed list ($script:EpsUplinkLists.AlertId) until Invardia's catalogue has it, and an id outside the list is never
+# (until 2.1.160: not yet) in the closed list ($script:EpsUplinkLists.AlertId); Invardia's catalogue has it. An id outside the list is never
 # sent (New-EpsUplinkAlertRecord) - the alert goes out by itself once the id is added there. Invardia's own rejection of a
 # request (RequestStatus Rejected) is Invardia's decision, not this alert.
 $script:EpsLicenceRefusedAlertId = 'eps.licence.refused'
@@ -294,6 +296,33 @@ function Get-EpsLicenceRefused {
     # The refused state as stored now (eps.License; the web app and the update job both read it). Never throws: $null when none or not readable.
     param([Parameter(Mandatory)][string]$ConnectionString)
     try { $s = Get-EpsStoredLicence -ConnectionString $ConnectionString; Get-EpsLicenceRefusedState -Stored $s -Licence $(if ($s -and "$($s.Text)".Trim()) { Resolve-EpsLicenceStatus -Document "$($s.Text)" }) } catch { $null }
+}
+
+function Get-EpsLicenceNow {
+    # SQL READ. The licence stored now, verified again (Resolve-EpsLicenceStatus) and only when it is this tenant's; $null when none. A read that fails throws
+    param([Parameter(Mandatory)][string]$ConnectionString, [string]$TenantId = (Get-EpsLicenceTenantId), [AllowNull()][object]$Now)
+    $s = Get-EpsStoredLicence -ConnectionString $ConnectionString
+    if (-not $s -or -not "$($s.Text)".Trim()) { return $null }
+    $l = Resolve-EpsLicenceStatus -Document "$($s.Text)" -Now $Now
+    if (Test-EpsLicenceTenant -License $l -TenantId $TenantId) { $l }
+}
+
+function Get-EpsLicenceEndAlert {
+    <# PURE. 2.1.160: the licence (Get-EpsLicenceNow) -> the alert that it ends: Stage 30, 7 or 1 (days left) - the mail goes once per stage, never as a reminder. In the
+       days after its end the stage stays 1, so nothing is mailed twice, and the words say that it ended. Ended for good = no alert (the mail's end says it:
+       Get-EpsAlertEnd); a new licence = solved. $null = nothing to say. #>
+    param($Licence, [datetime]$NowUtc = [datetime]::UtcNow)
+    if (-not $Licence -or "$($Licence.Status)" -notin 'Valid', 'Grace' -or -not $Licence.ValidTo) { return $null }
+    $end = ([datetime]$Licence.ValidTo).Date; $left = [int]($end - $NowUtc.Date).TotalDays
+    if ($left -gt 30) { return $null }
+    $ci = [Globalization.CultureInfo]::InvariantCulture; $d = $end.ToString('yyyy-MM-dd', $ci); $g = if ($Licence.GraceUntil) { ([datetime]$Licence.GraceUntil).ToString('yyyy-MM-dd', $ci) }
+    $stage = if ($left -le 1) { '1' } elseif ($left -le 7) { '7' } else { '30' }
+    $trial = "$($Licence.Sku)" -match '(?i)trial'; $what = if ($trial) { 'Your trial of Entra Policy Suite Pro' } else { 'Your Entra Policy Suite licence' }
+    $on = if ($g -and $g -gt $d) { "The Pro features go on until $g; after that only the Community features go on." } else { 'After that day only the Community features go on.' }
+    $new = if ($trial) { 'To go on with Pro, order it at invardia.com.' } else { 'When the agreement with Invardia is renewed, the new licence comes to this installation by itself.' }
+    $when = if ($left -lt 0) { "ended on $d" } elseif ($left -eq 0) { "ends today ($d)" } elseif ($left -eq 1) { "ends tomorrow ($d)" } else { "ends on $d, in $left days" }
+    @{ AlertId = 'eps.licence.ends'; Stage = $stage; Severity = 'warning'; Area = 'update'; Job = 'update'; Measured = [ordered]@{ days = [math]::Max(0, $left) }; FirstSeenUtc = $end.AddDays(-30); Page = 'license'
+       Title = "$(if ($trial) { 'The Pro trial' } else { 'The licence' }) $when"; ActionText = "$what $when. $on $new" }
 }
 
 function Get-EpsLicenceUplinkFields {

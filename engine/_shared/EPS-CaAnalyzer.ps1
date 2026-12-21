@@ -529,6 +529,42 @@ function Get-EpsCaTemplateUpdates {
     $out
 }
 
+# TEMPLATES-TRIAGE-1 (owner 2026-12-20: "i need a sorted view so i can see any updates like pending new policies like or updates
+# to existing"; DESIGN 24.8 step 2): ONE status per template row, in the words the admin sees, with its order (pending first).
+function Get-EpsCaTemplateStatus {
+    <#
+      Pure. -InTenant: a policy of yours carries the number; -Incomplete: the template needs an input first; -Retire: the
+      library recommends to retire it; -UpdateWaiting: a changed template with a policy of yours (Get-EpsCaTemplateUpdates,
+      kind 'changed' with policies). First match wins: Update available > Recommended to retire > In the tenant > Needs an
+      input > New. Returns @{ status; order }.
+    #>
+    param([bool]$InTenant, [bool]$Incomplete, [bool]$Retire, [bool]$UpdateWaiting)
+    $s = if ($UpdateWaiting) { 'Update available' } elseif ($Retire) { 'Recommended to retire' } elseif ($InTenant) { 'In the tenant' } elseif ($Incomplete) { 'Needs an input' } else { 'New - not in your tenant' }
+    $order = @{ 'Update available' = 1; 'New - not in your tenant' = 2; 'Needs an input' = 3; 'Recommended to retire' = 4; 'In the tenant' = 5 }
+    [ordered]@{ status = $s; order = [int]$order[$s] }
+}
+
+function Add-EpsCaTemplateStatus {
+    <#
+      Pure. Joins the Templates rows (each: id, inTenant (text or bool), incomplete, retire) with what Get-EpsCaTemplateUpdates
+      knows (-Updates: its result, or $null when it could not be read) and sets on each row: status, statusOrder ('1'..'5', the
+      sort key) and updatePolicies (the policies the update touches). Returns @{ Rows; New = rows New (the Deploy new policies
+      count); Updates = rows Update available; UpdatesPending = what the Updates view lists (templates + persona changes) }.
+    #>
+    param([object[]]$Rows = @(), $Updates)
+    $chg = @{}
+    foreach ($t in @(if ($Updates) { $Updates.Templates })) { if ($t -and "$($t.kind)" -eq 'changed' -and @($t.policies | Where-Object { $_ }).Count) { $chg["$($t.id)".ToUpperInvariant()] = @($t.policies | Where-Object { $_ }) } }
+    $n = 0; $u = 0
+    foreach ($r in @($Rows | Where-Object { $_ })) {
+        $id = "$($r.id)".ToUpperInvariant()
+        $s = Get-EpsCaTemplateStatus -InTenant ([bool]"$($r.inTenant)" -and "$($r.inTenant)" -ne 'False') -Incomplete ([bool]$r.incomplete) -Retire ([bool]"$($r.retire)") -UpdateWaiting ([bool]$chg[$id])
+        $set = @{ status = $s.status; statusOrder = "$($s.order)"; updatePolicies = @(foreach ($p in @($chg[$id] | Where-Object { $_ })) { [ordered]@{ id = "$($p.policyId)"; name = "$($p.displayName)" } }) }
+        foreach ($k in $set.Keys) { if ($r -is [System.Collections.IDictionary]) { $r[$k] = $set[$k] } else { $r | Add-Member -NotePropertyName $k -NotePropertyValue $set[$k] -Force } }
+        if ($s.order -eq 2) { $n++ } elseif ($s.order -eq 1) { $u++ }
+    }
+    @{ Rows = @($Rows); New = $n; Updates = $u; UpdatesPending = $(if ($Updates) { @($Updates.Templates).Count + @($Updates.Personas).Count } else { 0 }) }
+}
+
 function Invoke-EpsCaTemplateTake {
     <#
       The operator takes (engine only, from his signed request): -Templates = CA numbers whose new / changed / removed
@@ -1072,8 +1108,19 @@ function Invoke-EpsCaPolicyAnalyzer {
         if ($Request.WindowStart -and $Request.WindowEnd) { $winStart = ([datetime]$Request.WindowStart).ToUniversalTime(); $winEnd = ([datetime]$Request.WindowEnd).ToUniversalTime(); $hours = ($winEnd - $winStart).TotalHours }
         $tg = @($full.Values | ForEach-Object { Get-EpsCaTargeting $_ })
         $kinds = @(); if (@($tg | Where-Object Users).Count) { $kinds += 'user-interactive'; if ($Request.IncludeNonInteractive) { $kinds += 'user-noninteractive' } }; if (@($tg | Where-Object Spns).Count) { $kinds += 'spn' }
+        # SIGNIN-WATCH-1 (DESIGN 24.9; owner 2026-12-20 "problem with the current analyzer is that worst case it is 24 hr old data"):
+        # the daily analysis reads the sign-ins the 5-minute store already holds - no read of a day of sign-ins of its own - when the store
+        # covers the whole day and was read in the last half hour; the window then ends at the store's "as of". Else the read as before.
+        $store = if ($daily -and (Get-Command Get-EpsCaStoreState -ErrorAction SilentlyContinue)) { try { Get-EpsCaStoreState -ConnectionString $ConnectionString -Kinds $kinds -StartUtc $winStart } catch { @{ Covers = $false; Why = "the store could not be read: $($_.Exception.Message)" } } }
+        if ($store -and $store.Covers) {
+            $winEnd = $store.AsOfUtc; $winStart = $winEnd.AddHours(-$hours)
+            $shared = @{ ByPolicy = @{}; Rows = @{}; Scanned = 0; Capped = $false; Store = $true; AsOfUtc = $store.AsOfUtc }
+            & $Log 'Info' "sign-ins $($winStart.ToString('u')) .. $($winEnd.ToString('u')): from the 5-minute store (as of $($winEnd.ToString('u'))), read per policy - no read of the sign-in log of its own"
+        } else {
+        if ($store) { & $Log 'Info' "the sign-ins are read from the sign-in log: $($store.Why)" }
         $shared = Get-EpsCaSignIns -Start $winStart -End $winEnd -PolicyIds $sel.Ids -Kinds $kinds -SliceHours $(if ($daily) { 1 } elseif ($hours -gt 24) { 24 } else { 0 }) -MaxSignIns ([int]$Request.MaxSignIns) -Slim:$daily   # CA-ANALYZER-PARTS (owner 2026-11-03): EPS decides - a day at a time; a stored value is ignored
         & $Log 'Info' "sign-ins $($winStart.ToString('u')) .. $($winEnd.ToString('u')): $($shared.Scanned) scanned once for $($sel.Ids.Count) policy(ies) ($($kinds -join ', '))"
+        }
         if ($shared.Capped) { & $Log 'Warning' "the sign-in cap of $([int]$Request.MaxSignIns) was reached - not every sign-in of the window was read" }
     }
     $analyses = [System.Collections.Generic.List[object]]::new(); $impactedTotal = 0
@@ -1093,6 +1140,8 @@ function Invoke-EpsCaPolicyAnalyzer {
             $cond = $sim.Conditions + @{ includeApplications = ($sim.Applications -join ', ') }; $unres = $sim.Unresolved; $warn += $sim.Warnings
             if ($sim.TargetsUserRisk) { $warn += $(if ($risk) { "risk-gated: each user evaluated at their ACTUAL user risk today ($($risk.Count) at risk)" } else { 'risk-gated: a fixed user risk was pinned for the scenario' }) }
         } else {
+            # SIGNIN-WATCH-1: from the store, one policy's sign-ins at a time (never every policy's people in memory at once)
+            if ($shared.Store) { $one = Get-EpsCaSignInsFromStore -ConnectionString $ConnectionString -PolicyIds @($id) -StartUtc $winStart -EndUtc $winEnd; $shared.ByPolicy = $one.ByPolicy; $shared.Scanned = [int]$shared.Scanned + [int]$one.Scanned }
             $m = Measure-EpsCaSignIns -Policy $p -ScopedUsers $users -SignIns $shared -Targeting $tg -CountNoSignIn:$daily; $records = $m.Records
             if ($m.MixedState) { $warn += "the policy's state changed in the window: $($m.MixedState) result(s) of the other mode left out" }
             if ($shared.Capped) { $warn += "the sign-in cap ($([int]$Request.MaxSignIns)) was reached: not every sign-in of the window was read" }
@@ -1138,7 +1187,7 @@ function Invoke-EpsCaPolicyAnalyzer {
         if ($off) { try { [void](Set-EpsCaAlertHandled -ConnectionString $ConnectionString -RunId $RunId -Message 'alert handled: mail is off - this run''s mail is not sent') } catch { } }
         & $Log 'Info' "alert: $(if ($mail.Skipped) { $mail.Reason } elseif ($mail.Sent) { 'mailed' } elseif ($off) { 'NOT mailed - mail is off; not queued' } else { 'NOT mailed - ' + $mail.Reason + '; tried again next cycle' })"
     }
-    @{ Daily = $(if ($daily) { [ordered]@{ policies = $analyses.Count; failed = $bad.Count; off = $dl.Off; covered = $dl.Covered; signIns = [int]$shared.Scanned; readSeconds = $readSec; seconds = [int]$watch.Elapsed.TotalSeconds; impacted = $impactedTotal } })
+    @{ Daily = $(if ($daily) { [ordered]@{ policies = $analyses.Count; failed = $bad.Count; off = $dl.Off; covered = $dl.Covered; signIns = [int]$shared.Scanned; readSeconds = $readSec; seconds = [int]$watch.Elapsed.TotalSeconds; impacted = $impactedTotal; source = $(if ($shared -and $shared.Store) { 'store' } else { 'log' }); asOfUtc = $(if ($shared -and $shared.Store) { ([datetime]$shared.AsOfUtc).ToString('o') }) } })
        DailyFailed = $(if ($bad.Count) { "$($bad.Count) policy(ies) could not be analyzed and keep their last number: $(@($bad | Select-Object -First 5) -join ', ')$(if ($bad.Count -gt 5) { ' ...' })" } else { '' })
        Analyses = @($analyses); Impacted = $impactedTotal; Mail = $mail; AlertNote = $partialNote; Partial = [bool]$partialWhy.Count; PartialWhy = ($partialWhy -join '; '); PartialKind = $(if (-not $partialWhy.Count) { '' } elseif ($shared -and $shared.Capped -and $partialWhy.Count -eq 1) { 'cap' } elseif ($shared -and $shared.Capped) { 'cap+errors' } else { 'errors' }); Codes = @(@(if ($inv -and $inv.Monitor) { @($inv.Monitor.Codes) } elseif (-not $inv) { 'eps-rule-0102' }) + @(if (@($analyses | Where-Object { [int]$_.Summary.Errors -gt 0 }).Count) { 'eps-rule-0103' })) }   # TRUST-1: the run's catalogue warning codes; eps-rule-0103 = users not evaluated (Invardia (a): ONE item per signature, never one per run)
 }
@@ -1162,7 +1211,7 @@ function Send-EpsCaAnalyzerAlert {
     # (the subject, the summary and the button)
     $mb = @{ Summary = "$(if ($PartialNote) { "$PartialNote. " })Sign-in impact found $(if ($PartialNote) { 'at least ' })$n user(s) a Conditional Access policy would block or challenge. Nothing was changed - Sign-in impact only reads."; Rows = $rows; Columns = @('Policy', 'State', 'Method', 'In scope', 'Impacted', 'Errors')
              WhatToDo = 'Open the Sign-in impact page for the users and the reason per user before changing the policy.'; ButtonText = $(if ($one) { 'Open the result' } else { 'Open Sign-in impact' }); Footer = @{ Environment = $cfg.Environment; TenantName = $cfg.TenantName; TenantId = $cfg.TenantId; Version = $Version } }
-    # 2.1.120 owner ticket SUP-2026-00962 ("it would be nie to show impacted users with less than 50 or a direct link to see
+    # 2.1.120 owner ticket ("it would be nie to show impacted users with less than 50 or a direct link to see
     # more"): the impacted users by name (display name + UPN) - every one below 50, else the first ones and, per policy, a
     # link straight to that result's impacted-users list (#ca/<analysis id> opens on the impacted users). The names are
     # tenant data: only recipients with a role in Entra Policy Suite (eps.WebAccess) get them; any other recipient gets the
@@ -1187,7 +1236,7 @@ function Send-EpsCaAnalyzerAlert {
     @{ Sent = -not @($results | Where-Object { -not $_.Sent }).Count; Skipped = -not @($results | Where-Object { -not $_.Skipped }).Count; Reason = (@($results | ForEach-Object { "$($_.Reason)" }) -join '; ') }
 }
 
-# 2.1.120 SUP-2026-00962: below this many impacted users every one is named; at or above it the first ones + the list link
+# 2.1.120: below this many impacted users every one is named; at or above it the first ones + the list link
 $script:EpsCaAlertUserListMax = 50
 $script:EpsCaAlertUserListFirst = 20
 
@@ -1215,7 +1264,7 @@ ORDER BY CONVERT(INT, j.[key]), r.Seq
 }
 
 function New-EpsCaAlertUsersHtml {
-    <# PURE. 2.1.120 SUP-2026-00962: the impacted users block of the analyzer mail (every value encoded). -Users: the rows read
+    <# PURE. 2.1.120: the impacted users block of the analyzer mail (every value encoded). -Users: the rows read
        (AnalysisId, DisplayName, UserPrincipalName, IsSpn), -Total: the impacted count of the mail. Below
        $script:EpsCaAlertUserListMax every user is listed; at or above it the first $script:EpsCaAlertUserListFirst, then per
        policy a link to its whole impacted-users list (no web address known = the line names the page instead). '' = none. #>

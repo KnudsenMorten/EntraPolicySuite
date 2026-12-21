@@ -210,7 +210,7 @@ function Invoke-EpsApplyChanges {
     # Exchange (Set-Mailbox / Set-MailUser). A device goes through Graph. An AD-synced user is the hybrid worker's.
     # Used by the tagging job and, unchanged, by the live write proof.
     param([Parameter(Mandatory)][ValidateSet('User', 'Device')][string]$ObjectType, [object[]]$Changes = @(), [hashtable]$Context = @{}, [string]$TenantId)
-    $applied = 0; $failed = 0; $queued = 0
+    $applied = 0; $failed = 0; $queued = 0; $notApplicable = 0
     foreach ($c in $Changes) {
         # an AD-synced user: AD is the source of truth, so the hybrid worker writes it (a work package, DESIGN §6)
         if ($c.Directory -eq 'AD') { $c | Add-Member -NotePropertyName Status -NotePropertyValue 'Queued' -Force; $c | Add-Member -NotePropertyName Via -NotePropertyValue 'Worker' -Force; $queued++; continue }
@@ -228,11 +228,87 @@ function Invoke-EpsApplyChanges {
             $c | Add-Member -NotePropertyName Status -NotePropertyValue 'Applied' -Force; $applied++
             $c | Add-Member -NotePropertyName Via -NotePropertyValue $via -Force
         } catch {
+            $em = "$($_.Exception.Message)"
+            # 2.1.161: Microsoft does not allow extension attributes on this kind of account (an agent user) - Skipped, never Failed
+            if (Test-EpsTagNotApplicableError -Message $em) {
+                $c | Add-Member -NotePropertyName Status -NotePropertyValue 'Skipped' -Force
+                $c | Add-Member -NotePropertyName Error -NotePropertyValue $script:EpsTagNotApplicableText -Force
+                $c | Add-Member -NotePropertyName NotApplicable -NotePropertyValue $true -Force; $notApplicable++
+                continue
+            }
             $c | Add-Member -NotePropertyName Status -NotePropertyValue 'Failed' -Force
-            $c | Add-Member -NotePropertyName Error -NotePropertyValue "$($_.Exception.Message)" -Force; $failed++
+            $c | Add-Member -NotePropertyName Error -NotePropertyValue $em -Force; $failed++
         }
     }
-    [pscustomobject]@{ Applied = $applied; Failed = $failed; Queued = $queued }
+    [pscustomobject]@{ Applied = $applied; Failed = $failed; Queued = $queued; NotApplicable = $notApplicable }
+}
+
+# ---- 2.1.161: an account that cannot carry tags - that cannot carry tags ------------------------------------
+# Graph refuses an extension attribute on some accounts (a Microsoft Security Copilot agent user) with 400 "Property is not
+# applicable and cannot be set". Such a change is Skipped with its own code (eps-run-0110, internal/errors/errors.json), the run
+# is not failed by it, and the account is remembered (eps.MonitorState tagNotApplicable:<User|Device>: { id: last try UTC }) so
+# the next runs leave it out without a try - once a week it is tried again.
+$script:EpsTagNotApplicableCode = 'eps-run-0110'
+$script:EpsTagNotApplicableText = 'eps-run-0110: This account cannot carry tags: Microsoft does not allow extension attributes on this kind of account (for example an agent account). It is left out.'
+$script:EpsTagNotApplicableRetryDays = 7
+function Get-EpsTagFirstError {
+    # PURE. 2.1.161: the first FAILED change's error as one line (the tag type, then the error; at most 400 characters) - the run's text when
+    # it has none of its own, so the run record to Invardia says what failed; '' when no change failed
+    param([object[]]$Changes = @())
+    $c = @($Changes | Where-Object { $_ -and "$($_.Status)" -eq 'Failed' -and "$($_.Error)".Trim() })[0]
+    if (-not $c) { return '' }
+    $l = (@("$($c.Error)" -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ' ')
+    $t = "$(if ($c.TagType) { "$($c.TagType): " })$l"
+    if ($t.Length -gt 400) { $t.Substring(0, 400) } else { $t }
+}
+function Test-EpsTagNotApplicableError {
+    # PURE. Graph's answer that this kind of object cannot have the attribute
+    param([AllowNull()][string]$Message)
+    "$Message" -match '(?i)Property is not applicable and cannot be set'
+}
+function ConvertFrom-EpsTagNotApplicableState {
+    # PURE. The stored state -> @{ <object id lower> = [datetime] UTC }; anything not that shape = empty
+    param([AllowNull()]$Json)
+    $m = @{}
+    if ($null -eq $Json -or $Json -is [DBNull] -or -not "$Json".Trim()) { return $m }
+    $o = try { "$Json" | ConvertFrom-Json } catch { $null }
+    if (-not $o) { return $m }
+    foreach ($p in @($o.PSObject.Properties)) {
+        $g = [guid]::Empty; $t = [datetime]::MinValue
+        if ([guid]::TryParse("$($p.Name)", [ref]$g) -and [datetime]::TryParse("$($p.Value)", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal', [ref]$t)) { $m["$g".ToLowerInvariant()] = [datetime]::SpecifyKind($t, 'Utc') }
+    }
+    $m
+}
+function Select-EpsTagNotApplicable {
+    <# PURE. The changes to write -> @{ Write; Left } : a change on an account remembered as one that cannot carry tags, tried less than
+       -Days ago, is left out (Skipped with the code's text, not written); the rest are written. An AD change is the hybrid worker's - never left out here. #>
+    param([object[]]$Changes = @(), [hashtable]$State = @{}, [datetime]$NowUtc = [datetime]::UtcNow, [int]$Days = $script:EpsTagNotApplicableRetryDays)
+    $write = [System.Collections.Generic.List[object]]::new(); $left = [System.Collections.Generic.List[object]]::new()
+    foreach ($c in @($Changes)) {
+        if (-not $c) { continue }
+        $k = "$($c.ObjectId)".ToLowerInvariant()
+        if ($c.Directory -ne 'AD' -and $State.ContainsKey($k) -and ($NowUtc - $State[$k]).TotalDays -lt $Days) {
+            $c | Add-Member -NotePropertyName Status -NotePropertyValue 'Skipped' -Force
+            $c | Add-Member -NotePropertyName Error -NotePropertyValue $script:EpsTagNotApplicableText -Force
+            $left.Add($c)
+        } else { $write.Add($c) }
+    }
+    @{ Write = @($write); Left = @($left) }
+}
+function Get-EpsTagNotApplicableStateJson {
+    <# PURE. The new state after a run: the accounts Graph refused now get -NowUtc; an account whose last try is -Days old or more is
+       dropped (it is tried again; refused again = back in); an account written this run is dropped. -> JSON, or $null = nothing to store #>
+    param([hashtable]$State = @{}, [object[]]$Refused = @(), [object[]]$Written = @(), [datetime]$NowUtc = [datetime]::UtcNow, [int]$Days = $script:EpsTagNotApplicableRetryDays)
+    $m = [ordered]@{}
+    foreach ($k in @($State.Keys | Sort-Object)) { if (($NowUtc - $State[$k]).TotalDays -lt $Days) { $m[$k] = $State[$k] } }
+    foreach ($c in @($Written)) { if ($c) { $m.Remove("$($c.ObjectId)".ToLowerInvariant()) } }
+    foreach ($c in @($Refused)) { $g = [guid]::Empty; if ($c -and [guid]::TryParse("$($c.ObjectId)", [ref]$g)) { $m["$g".ToLowerInvariant()] = $NowUtc } }
+    $f = { param($d) ([datetime]$d).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", [Globalization.CultureInfo]::InvariantCulture) }
+    $o = [ordered]@{}; foreach ($k in @($m.Keys | Sort-Object)) { $o[$k] = & $f $m[$k] }
+    $w = [ordered]@{}; foreach ($k in @($State.Keys | Sort-Object)) { $w[$k] = & $f $State[$k] }
+    $j = ConvertTo-Json -Compress -InputObject $o
+    if ($j -eq (ConvertTo-Json -Compress -InputObject $w)) { return $null }
+    $j
 }
 
 function Get-EpsMissingGroupRules {
@@ -670,7 +746,7 @@ function Invoke-EpsTagJob {
         # is changed, then each row gets its outcome. A failed last write leaves Planned rows - EPS's own writes stay visible
         # (the tamper monitor reads a failed apply run's Planned rows as its own; undo takes only Applied rows)
         [void](Write-EpsTagChanges -ConnectionString $ConnectionString -RunId $runId -Changes (@($plan.Changes) + @(if ($plan.UnknownRows) { $plan.UnknownRows }) + @($bgRows)) -Log $log)
-        $status = 'Succeeded'; $held = $null; $applied = 0; $failed = 0; $queuedAd = 0; $guardWarning = $null; $partHold = $null
+        $status = 'Succeeded'; $held = $null; $applied = 0; $failed = 0; $queuedAd = 0; $guardWarning = $null; $partHold = $null; $notApplicable = 0
         if ($Mode -eq 'Apply') {
             $prev = @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ j = $job; id = $runId } -Query "SELECT TOP 1 Planned, Overwrites, Objects FROM eps.Run WHERE Job = @j AND Mode = 'Apply' AND Status IN ('Succeeded', 'PartlyFailed') AND Scope IS NULL AND RunId <> @id ORDER BY StartedAtUtc DESC")[0]
             # 2.1.96 review A-H1: a SCOPED run (a filter, a group, a list, the directory trigger) is measured against the last FULL
@@ -742,8 +818,24 @@ function Invoke-EpsTagJob {
                     $toWrite = @($partHold.Write)
                 }
                 & $jobStep 3
+                # 2.1.161: an account Graph refused before as one that cannot carry tags is left out (tried again once a week)
+                $naName = "tagNotApplicable:$ObjectType"; $naState = $null
+                try { $naState = ConvertFrom-EpsTagNotApplicableState (Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $naName } -Query 'SELECT Value FROM eps.MonitorState WHERE Name = @n') }
+                catch { & $log 'Warning' "the accounts that cannot carry tags were not read ($((("$($_.Exception.Message)") -split "`n")[0])) - every change is tried this run" }
+                $naLeft = @()
+                if ($naState -and $naState.Count) { $sel = Select-EpsTagNotApplicable -Changes $toWrite -State $naState; $toWrite = @($sel.Write); $naLeft = @($sel.Left) }
                 $res = Invoke-EpsApplyChanges -ObjectType $ObjectType -Changes $toWrite -Context $Context -TenantId $TenantId
                 $applied = $res.Applied; $failed = $res.Failed; $queuedAd = $res.Queued
+                $naRefused = @($toWrite | Where-Object { $_.NotApplicable })
+                $notApplicable = $naRefused.Count + $naLeft.Count
+                if ($notApplicable) {
+                    $naObjs = @(@($naRefused) + @($naLeft) | ForEach-Object { "$($_.ObjectId)" } | Select-Object -Unique).Count
+                    & $log 'Info' "${script:EpsTagNotApplicableCode}: $naObjs account(s) cannot carry tags - Microsoft does not allow extension attributes on this kind of account (for example an agent account); $notApplicable change(s) left out, not a failure$(if ($naLeft.Count) { " ($($naLeft.Count) not tried again: refused less than $script:EpsTagNotApplicableRetryDays days ago)" })"
+                }
+                if ($null -ne $naState) {
+                    $naJson = Get-EpsTagNotApplicableStateJson -State $naState -Refused $naRefused -Written @($toWrite | Where-Object { "$($_.Status)" -eq 'Applied' })
+                    if ($naJson) { try { [void](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ n = $naName; v = $naJson } -Query 'MERGE eps.MonitorState AS d USING (SELECT @n AS Name) AS s ON d.Name = s.Name WHEN MATCHED THEN UPDATE SET Value = @v, UpdatedAtUtc = SYSUTCDATETIME() WHEN NOT MATCHED THEN INSERT (Name, Value) VALUES (@n, @v);') } catch { & $log 'Warning' "the accounts that cannot carry tags were not stored ($((("$($_.Exception.Message)") -split "`n")[0])) - they are tried again next run" } }
+                }
                 if ($partHold) { $status = 'Held'; $held = $partHold.Text; if ($failed) { & $log 'Warning' "$failed change(s) failed - see the run's changes" } }
                 elseif ($failed) { $status = 'PartlyFailed'; & $log 'Warning' "$failed change(s) failed - see the run's changes" }
             }
@@ -790,15 +882,17 @@ function Invoke-EpsTagJob {
             & $log $(if ($ws.Alive) { 'Info' } else { 'Warning' }) "$queuedAd AD-synced change(s) queued for the hybrid worker$(if (-not $ws.Alive) { ' - NO worker heartbeat in 30 min: they wait until a worker runs' })"
         }
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{
-            id = $runId; st = $status; h = $held; o = $sum.Objects; p = $sum.Changes; ow = $sum.Overwrites; a = $applied; f = $failed; sk = $sum.Skipped
+            id = $runId; st = $status; h = $held; o = $sum.Objects; p = $sum.Changes; ow = $sum.Overwrites; a = $applied; f = $failed; sk = ([int]$sum.Skipped + [int]$notApplicable)
             js = ([ordered]@{ ByValue = $sum.ByValue; ByRule = $sum.ByRule; Matched = $sum.Matched; Unavailable = $sum.Unavailable; Unchanged = $sum.Unchanged; ObjectsChanged = $sum.ObjectsChanged
-                    UnknownTags = $sum.UnknownTags; Codes = @(@($sum.Codes) + @(if ($missingRules.Count) { 'eps-rule-0105' })); Sources = @($sum.Sources); FailedConditions = @($sum.FailedConditions.Keys)
+                    UnknownTags = $sum.UnknownTags; Codes = @(@($sum.Codes) + @(if ($missingRules.Count) { 'eps-rule-0105' }) + @(if ($notApplicable) { $script:EpsTagNotApplicableCode })); Sources = @($sum.Sources); FailedConditions = @($sum.FailedConditions.Keys)
                     MissingRules = @($missingRules | ForEach-Object { "rule-$($_.RuleId)" } | Select-Object -Unique); MissingGroups = @($missingRules | ForEach-Object { [ordered]@{ rule = "$($_.RuleId)"; group = "$($_.Group)"; was = [bool]($null -ne $Context.EntraGroupsRefused -and $Context.EntraGroupsRefused.Contains("$($_.Group)")) } })
                     RuleSetHash = $ruleHash; Test = $isTest; TagTypes = @($pickTypes); TracedMax = $(if ($isTest) { $script:EpsTagTestTraceMax })
                     HitMax = $script:EpsRuleHitMax; HitsCapped = @($hitsCapped)
                     GoLive = $(if ($goLive) { [ordered]@{ TestRunId = $testRunId } }); Staged = $stagedInfo
                     GuardWarning = $(if ($guardWarning) { "$($guardWarning.Text)" })   # 2.1.119: the mass-change warning (Get-EpsAnomalyReport reads it)
                     PartlyHeld = $(if ($partHold) { [ordered]@{ Held = $partHold.Hold.Count; Written = $partHold.Write.Count } })   # 2.1.119 review D M1
+                    NotApplicable = $(if ($notApplicable) { [int]$notApplicable })   # 2.1.161: changes left out on accounts that cannot carry tags (eps-run-0110)
+                    FirstError = $(if ($failed) { Get-EpsTagFirstError -Changes @($plan.Changes) })   # 2.1.161: the first failed change's error - the run record to Invardia carries it
                     AssetCounts = $assetCounts   # 2.1.142 ASSET-COUNTS: { users (enabled members), guests } of this whole-tenant read
                     Version = $(if ("$script:EpsTagJobVersion" -match '^\d+\.\d+\.\d+(\.\d+)?$') { "$script:EpsTagJobVersion" })   # 2.1.142 PERF-REGRESS-1 point 1: the version this run ran on (the heartbeat's LastRun steps)
                     Traces = $(if ($traceIds.Count) { @($plan.Traces.Values) }) } | ConvertTo-Json -Compress -Depth 8)
@@ -828,8 +922,9 @@ function Invoke-EpsTagDirectoryCheck {
           [Parameter(Mandatory)][string]$ConnectionString, [hashtable]$GuardSettings = @{})
     $catalog = Import-EpsConditionCatalog -CustomConditions @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT Id AS id, ObjectType AS objectType, Property AS property, Operator AS operator, Guard AS guard, Description AS description, CAST(1 AS bit) AS custom FROM eps.ConditionType WHERE Enabled = 1")
     $rules = Read-EpsTagRules -ConnectionString $ConnectionString -ObjectType $ObjectType
-    # the properties the rules read - a delta of them (the tag attributes only when a rule reads one: the engine's own
-    # writes are then one extra no-change run, never a loop)
+    # the properties the rules read - a delta of them. 2.1.161 TAG-FILL-1 (corrected note): the tag attributes are ALWAYS in it - the base select carries
+    # onPremisesExtensionAttributes (users) / extensionAttributes (devices) - so a tag set outside EPS is a change this check sees, and its object goes to its
+    # groups at once (Invoke-EpsTgtFillAfterTagging). The engine's own writes are then one extra no-change run, never a loop
     $select = @(Get-EpsConditionSelect -Catalog $catalog -ObjectType $ObjectType -Rules $rules -Base (Get-EpsTagBaseSelect -ObjectType $ObjectType) | Sort-Object -Unique)
     $name = "tagDelta:$ObjectType"; $sel = $select -join ','
     $state = try { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $name } -Query 'SELECT Value FROM eps.MonitorState WHERE Name = @n' | ConvertFrom-Json } catch { $null }

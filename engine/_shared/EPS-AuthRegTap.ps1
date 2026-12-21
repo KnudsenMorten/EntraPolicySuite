@@ -393,6 +393,8 @@ function Get-EpsTapUserStates {
             act = "roleManagement/directory/transitiveRoleAssignments?`$filter=principalId eq '$id'&`$count=true"; eli = "roleManagement/directory/roleEligibilityScheduleInstances?`$filter=principalId eq '$id'" }
         if (-not $NoGroupPaths) { $h.grp = "users/$id/transitiveMemberOf/microsoft.graph.group?`$select=id" }; $h }
     $ans = Read-EpsTapBatch -Paths @($ids | ForEach-Object { (& $of $_).Values })
+    # 2.1.160: a person Help took back to MFA - the passkeys from before that (on the lost phone) no longer stop a pass; not readable = they do
+    $help = if (Get-Command Get-EpsArwBackOnMfa -ErrorAction SilentlyContinue) { try { Get-EpsArwBackOnMfa -ConnectionString $ConnectionString } catch { @{} } } else { @{} }
     foreach ($id in $ids) {
         $s = @{ Id = $id; Upn = ''; Found = $true; Unread = $false; BreakGlass = $false; Passkey = $false; Tap = $false; Admin = $false }
         $q = & $of $id; $r = @{}; foreach ($k in $q.Keys) { $r[$k] = $ans[$q[$k]] }
@@ -403,7 +405,7 @@ function Get-EpsTapUserStates {
         $eliNone = -not $r.eli.Ok -and (Test-EpsTapPimNone -Code $r.eli.Code)
         $bad = @($q.Keys | Where-Object { -not $r[$_].Ok -and -not ($_ -eq 'eli' -and $eliNone) })
         if ($bad.Count -or -not $s.Upn -or (-not $NoGroupPaths -and -not $paths)) { $s.Unread = $true; [pscustomobject]$s; continue }
-        $s.Passkey = [bool]@($r.fido.Value).Count; $s.Tap = [bool]@(Select-EpsTapLive -Entries $r.tap.Value).Count
+        $hp = $help[$id]; $s.Passkey = [bool]@($r.fido.Value | Where-Object { $_ -and -not ($hp -and $hp.Done -and $hp.At -and ($pc = ConvertTo-EpsArwDate $_.createdDateTime) -and $pc -le $hp.At) }).Count; $s.Tap = [bool]@(Select-EpsTapLive -Entries $r.tap.Value).Count
         $s.Admin = [bool](@($r.act.Value).Count + @($r.eli.Value).Count)
         if (-not $NoGroupPaths -and -not $s.Admin) { $s.Admin = $paths.People.Contains($id) -or [bool]@($r.grp.Value | Where-Object { $paths.Groups.Contains("$($_.id)") }).Count }
         [pscustomobject]$s
@@ -430,6 +432,12 @@ function Invoke-EpsTapPrepare {
     $ids = @(); $target = 'people'
     if ($b -and "$($b.waveId)" -match '^\d{1,9}$') { $ids = @(Get-EpsTapWaveMissing -ConnectionString $cs -WaveId ([int]$b.waveId)); $target = "wave:$($b.waveId)" }
     else { $ids = @(@($(if ($b) { $b.userIds })) | ForEach-Object { "$_".Trim() } | Where-Object { $_ }) }
+    # 2.1.160: one person may be given by sign-in name (the Help for a lost phone)
+    if ($ids.Count -eq 1 -and $ids[0] -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') {
+        $u0 = try { Invoke-EpsGraph -Path "users/$([uri]::EscapeDataString($ids[0]))?`$select=id" } catch { $null }
+        if (-not "$($u0.id)") { return (& $no 404 "$($ids[0]) was not found in Microsoft Entra, or could not be read just now. Nothing was prepared.") }
+        $ids = @("$($u0.id)")
+    }
     if (-not $ids.Count) { return (& $no 400 'nobody to give a pass to: pick people, or a wave with people still missing') }
     if ($ids.Count -gt $script:EpsTapMaxUsers) { return (& $no 400 "at most $script:EpsTapMaxUsers people in one change - make smaller waves") }
     $pol = Get-EpsTapPolicy

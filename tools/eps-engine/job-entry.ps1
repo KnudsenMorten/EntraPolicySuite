@@ -28,7 +28,7 @@ if ($Job -eq 'Web') {
     & (Join-Path $sol 'tools\eps-web\Start-EpsWeb.ps1') -ConnectionString $ConnectionString
     exit $LASTEXITCODE
 }
-foreach ($f in 'EPS-Conditions', 'EPS-TagEngine', 'EPS-Guard', 'EPS-SqlStore', 'EPS-Graph', 'EPS-Exchange', 'EPS-TagJob', 'EPS-Scheduler', 'EPS-TamperMonitor', 'EPS-HybridWorker', 'EPS-WorkerPage', 'EPS-BreakGlassPage', 'EPS-Mail', 'EPS-WebAuth', 'EPS-Audit', 'EPS-CaAnalyzer', 'EPS-DeployReady', 'EPS-CaManage', 'EPS-CaWrite', 'EPS-CaOptions', 'EPS-Backup', 'EPS-Onboarding', 'EPS-GroupManage', 'EPS-GroupWrite', 'EPS-OnboardManage', 'EPS-OnboardWrite', 'EPS-IdentityReport', 'EPS-SignInMethods', 'EPS-LogAnalytics', 'EPS-Settings', 'EPS-Rules', 'EPS-V1Import', 'EPS-WebApi', 'EPS-ConfigEngine', 'EPS-Uplink', 'EPS-UplinkKinds', 'EPS-Health', 'InvardiaUpdate.verify', 'EPS-Updater', 'EPS-Licence', 'EPS-SupportRead', 'EPS-Watchdog', 'EPS-SqlAdminPersons', 'EPS-Wizard', 'EPS-DirectoryEngine', 'EPS-TgtModel', 'EPS-TgtSync', 'EPS-TgtDelegation', 'EPS-TgtMembership', 'EPS-TgtSwitch', 'EPS-TgtReports', 'EPS-IntuneBaseline', 'EPS-AuthRegistration', 'EPS-AuthRegWaves', 'EPS-TgtWebBridge', 'EPS-CustomerTrust') { . (Join-Path $sol "engine\_shared\$f.ps1") }   # EPS-CustomerTrust: 2.1.111 CUSTOMER-TRUST-LAYER-1 (the support link refreshes the block from its own mount)
+foreach ($f in 'EPS-Conditions', 'EPS-TagEngine', 'EPS-Guard', 'EPS-SqlStore', 'EPS-Graph', 'EPS-Exchange', 'EPS-TagJob', 'EPS-Scheduler', 'EPS-TamperMonitor', 'EPS-HybridWorker', 'EPS-WorkerPage', 'EPS-BreakGlassPage', 'EPS-Mail', 'EPS-WebAuth', 'EPS-Audit', 'EPS-CaAnalyzer', 'EPS-SignInWatch', 'EPS-DeployReady', 'EPS-CaManage', 'EPS-CaWrite', 'EPS-CaOptions', 'EPS-Backup', 'EPS-Onboarding', 'EPS-GroupManage', 'EPS-GroupWrite', 'EPS-OnboardManage', 'EPS-OnboardWrite', 'EPS-IdentityReport', 'EPS-SignInMethods', 'EPS-LogAnalytics', 'EPS-Settings', 'EPS-Rules', 'EPS-V1Import', 'EPS-WebApi', 'EPS-ConfigEngine', 'EPS-Uplink', 'EPS-UplinkKinds', 'EPS-Health', 'InvardiaUpdate.verify', 'EPS-Updater', 'EPS-Licence', 'EPS-SupportRead', 'EPS-Watchdog', 'EPS-SqlAdminPersons', 'EPS-Wizard', 'EPS-DirectoryEngine', 'EPS-TgtModel', 'EPS-TgtSync', 'EPS-TgtDelegation', 'EPS-TgtMembership', 'EPS-TgtMembershipScale', 'EPS-TgtSwitch', 'EPS-TgtReports', 'EPS-IntuneBaseline', 'EPS-AuthRegistration', 'EPS-AuthRegWaves', 'EPS-PasskeyView', 'EPS-PasskeyState', 'EPS-TgtWebBridge', 'EPS-CustomerTrust', 'EPS-CaMove', 'EPS-IntuneMove', 'EPS-GroupPairs') { . (Join-Path $sol "engine\_shared\$f.ps1") }   # EPS-CustomerTrust: 2.1.111 CUSTOMER-TRUST-LAYER-1 (the support link refreshes the block from its own mount)
 # EPS PRO: the Pro package's modules (pro/engine/*.ps1, their engine-only writes included); absent without the Pro package
 $proEngine = Join-Path $sol 'pro\engine'
 if (Test-Path -LiteralPath $proEngine) { foreach ($pf in @(Get-ChildItem -LiteralPath $proEngine -Filter '*.ps1' -File | Sort-Object Name)) { . $pf.FullName } }
@@ -59,6 +59,8 @@ function Start-EpsServiceRun {
         $id = [guid]::NewGuid()
         Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $id; j = $RunJob; t = $script:__started; p = (Get-EpsJobSteps -Job $RunJob)[0] } `
             -Query 'INSERT INTO eps.ServiceRun (RunId, Job, StartedAtUtc, Phase, PhaseSinceUtc, PhaseAtUtc) VALUES (@id, @j, @t, @p, SYSUTCDATETIME(), SYSUTCDATETIME())' | Out-Null
+        # 2.1.160: ended by its own watchdog = its own time limit: marked, so the next check does not call it "stopped from outside"
+        if (Get-Command Set-EpsWatchEndMark -ErrorAction SilentlyContinue) { Set-EpsWatchEndMark -ConnectionString $ConnectionString -RunId $id -Sql "UPDATE eps.ServiceRun SET Status = N'TimeLimit' WHERE RunId = @r AND EndedAtUtc IS NULL" }
         try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Query 'DELETE TOP (500) FROM eps.ServiceRun WHERE StartedAtUtc < DATEADD(DAY, -7, SYSUTCDATETIME())' | Out-Null } catch { }
         $id
     } catch { $null }
@@ -82,6 +84,42 @@ function Stop-EpsServiceRun {
     if (-not $RunId) { return }
     try { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $RunId; s = $Status } -Query 'UPDATE eps.ServiceRun SET EndedAtUtc = SYSUTCDATETIME(), Status = @s, PhaseAtUtc = SYSUTCDATETIME() WHERE RunId = @r AND EndedAtUtc IS NULL' | Out-Null } catch { }
 }
+function Close-EpsDeadRuns {
+    <# 2.1.160 (seen live: the engine's check was killed again and again, and nobody was told): an execution that ended in the middle - no end, no error - is closed as
+       what it is: stopped from outside - or ended by its own time limit, when its watchdog marked the row - with the step it was in. The engine's check does it, for the jobs that write eps.ServiceRun (saved changes, the database
+       setup, support access, the engine's own check after it started the jobs) and for its own row that never ended. ONE finished eps.Run row per
+       execution: the Runs page, the alert mail and Invardia read it there. No sign of life for an hour = ended (its own watchdog ends it then at the latest;
+       the database setup and the saved changes: 6 hours, as their watchdog - before that one may still work on a long step). Saved changes: not while a request of it still gives signs. One that ended more than a day ago is closed
+       with that time, so it is on the page and is not told as news. -> lines for the log. Never throws. #>
+    param([datetime]$NowUtc = [datetime]::UtcNow)
+    try {
+        foreach ($s in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query @'
+SELECT TOP (50) s.RunId, s.Job, s.StartedAtUtc, s.Phase, s.PhaseDone, s.PhaseTotal, ISNULL(s.PhaseAtUtc, s.StartedAtUtc) AS LastUtc, s.Status AS EndMark
+FROM eps.ServiceRun s WHERE s.EndedAtUtc IS NULL AND (s.Status = N'TimeLimit' OR (ISNULL(s.PhaseAtUtc, s.StartedAtUtc) < DATEADD(MINUTE, CASE WHEN s.Job IN (N'DbInit', N'Config') THEN -360 ELSE -60 END, SYSUTCDATETIME())
+  AND NOT (s.Job = N'Config' AND EXISTS (SELECT 1 FROM eps.JobRequest q WHERE q.Job = N'Config' AND q.Status = N'Running' AND q.UpdatedAtUtc > DATEADD(MINUTE, -60, SYSUTCDATETIME())))))
+ORDER BY s.StartedAtUtc
+'@)) {
+            if (-not $s -or -not $s.Job) { continue }
+            $more = switch ("$($s.Job)") { 'Config' { 'A change that was being applied is closed as not finished: look at it, and make it again if it is not there.' } 'DbInit' { 'The database setup runs again with the next update.' } default { 'The next run goes on by itself.' } }
+            $last = [datetime]$s.LastUtc; $job = if ("$($s.Job)" -eq 'Wake') { 'Tick' } else { "$($s.Job)" }
+            $lim = if ("$($s.EndMark)" -eq 'TimeLimit') { if ("$($s.Job)" -in $script:EpsLocalNeverStop) { 60 * $script:EpsLocalHangHours } else { $script:EpsStallQuietMinutes } } else { 0 }   # its own watchdog said so
+            $n = Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ id = $s.RunId; n = [guid]::NewGuid(); j = $job; t = [datetime]$s.StartedAtUtc; e = $(if (($NowUtc - $last).TotalHours -ge 24) { $last } else { $NowUtc }); h = (Get-EpsStoppedOutsideText -StartedUtc $s.StartedAtUtc -LastUtc $last -Step "$($s.Phase)" -Done $s.PhaseDone -Total $s.PhaseTotal -More $more -LimitMinutes $lim) } -Query @'
+SET XACT_ABORT ON; SET NOCOUNT ON; DECLARE @c INT;
+BEGIN TRAN;
+UPDATE eps.ServiceRun SET EndedAtUtc = @e, Status = N'Failed' WHERE RunId = @id AND EndedAtUtc IS NULL; SET @c = @@ROWCOUNT;
+IF @c = 1 INSERT INTO eps.Run (RunId, Job, Mode, StartedAtUtc, EndedAtUtc, Status, HeldReason, Applied, Failed, Skipped) VALUES (@n, @j, 'Apply', @t, @e, 'Failed', @h, 0, 0, 0);
+COMMIT; SELECT @c;
+'@
+            if ([int]$n -eq 1) { "${job}: an earlier run was $(if ($lim) { 'ended by its own time limit' } else { 'stopped from outside' }) (step '$($s.Phase)', last sign $($last.ToString('yyyy-MM-dd HH:mm'))Z) - closed" }
+        }
+        foreach ($k in @(Invoke-EpsSql -ConnectionString $ConnectionString -Query "SELECT TOP (500) RunId, StartedAtUtc FROM eps.Run WHERE Job = 'Tick' AND Status = 'Running' AND StartedAtUtc < DATEADD(MINUTE, -60, SYSUTCDATETIME()) ORDER BY StartedAtUtc DESC")) {
+            if (-not $k -or -not $k.StartedAtUtc) { continue }
+            $n = Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $k.RunId; e = $(if (($NowUtc - [datetime]$k.StartedAtUtc).TotalHours -ge 24) { [datetime]$k.StartedAtUtc } else { $NowUtc }); h = (Get-EpsStoppedOutsideText -StartedUtc $k.StartedAtUtc -Step 'starting the jobs that are due' -More 'The next run goes on by itself.') } `
+                -Query "UPDATE eps.Run SET Status = 'Failed', EndedAtUtc = @e, HeldReason = @h WHERE RunId = @id AND Status = 'Running'"
+            if ($n -eq 1) { "Tick: the check of $(([datetime]$k.StartedAtUtc).ToString('yyyy-MM-dd HH:mm'))Z was stopped from outside - closed" }
+        }
+    } catch { "earlier runs: looked at again at the next check ($((("$($_.Exception.Message)") -split "`n")[0]))" }
+}
 function Invoke-EpsPassSweep {
     # The two steps for the sealed Temporary Access Passes (2.1.156 / 2.1.157), both checks (Tick and Wake). 2.1.159: they run FIRST after the check's
     # decisions: the housekeeping after them can be stopped from outside (seen live: out of memory in the Get Started numbers), and the sweep stood
@@ -92,12 +130,15 @@ function Invoke-EpsPassSweep {
     if (Get-Command Close-EpsTapDeadChanges -ErrorAction SilentlyContinue) { foreach ($l in @(Close-EpsTapDeadChanges -ConnectionString $ConnectionString)) { Say "sign-in passes: $l" } }
 }
 $script:__started = [datetime]::UtcNow
+$script:EpsStallLastLookSql = 'SELECT MAX(AtUtc) FROM eps.RunLog WHERE RunId = @r AND Seq >= 1000000000'   # 2.1.160: the lines of a run's own watchdog (EPS-Watchdog.ps1)
 
 if (-not $Job) { Say 'EPS_JOB is not set'; exit 2 }
 if (-not $ConnectionString) { Say 'EPS_SQL_CONNECTION is not set'; exit 2 }
 # UPD-STUCK-RUN (internal 2026-11-06): caj-eps-tamper-4w76v ran 5.5 h and printed NOTHING - every job says it started, so
 # a hang is placed (before this line = the container; after it = SQL, the queue or the job's own work)
 Say "start$(if ($env:CONTAINER_APP_REPLICA_NAME) { " ($env:CONTAINER_APP_REPLICA_NAME)" })"
+# 2.1.160: which version runs since when - a run is later told with the version it ran on (Get-EpsRunVersion). One read per start; never fails the job
+if ($Job -notin 'MailProbe', 'SupportRead' -and (Get-Command Update-EpsVersionHistory -ErrorAction SilentlyContinue)) { Update-EpsVersionHistory -ConnectionString $ConnectionString -Version $version }
 # STALL-1 (framework 8.18): the work jobs report their progress, and end themselves when the engine marks the run stalled
 # (EPS-Watchdog.ps1); the jobs without a running run row (the checks, the setup, the GUI) have nothing to watch
 if ($Job -notin 'Tick', 'Wake', 'Web', 'DbInit', 'SupportAccess', 'SupportRead', 'Config', 'MailProbe') {
@@ -161,6 +202,10 @@ try {
         # 2.1.101 OFFSWITCH-STORED-1 (review): the tick runs even when every job is switched off - the stored switched-off list
         # is refreshed when it is missing or over 15 minutes old (the Uplink job may not run at all on such an install)
         Save-EpsOffSwitchesStored -ConnectionString $ConnectionString -IfOlderThanMinutes 15 -Log { param($l, $m) Say "$l $m" }
+        # 2.1.160: the check's own row is closed already (Succeeded: it started what was due) - from here it has a service run row, so a check that is killed in
+        # the rest is seen by the next one
+        $script:__svcCheck = Start-EpsServiceRun -RunJob 'Tick'
+        foreach ($l in @(Close-EpsDeadRuns)) { Say $l }
         # 2.1.104 GUARD-STRICT pt 1: the engine hash of the version that runs (one SELECT while nothing changed; the first check
         # after an update starts the 24 h stricter guards when the engine code changed)
         try { $gsx = Sync-EpsEngineHash -ConnectionString $ConnectionString -Version $version; if ($gsx.Strict) { Say "guard mode: Strict until $($gsx.Until.ToString('yyyy-MM-dd HH:mm'))Z (release $($gsx.StartedBy))" } } catch { }
@@ -169,11 +214,12 @@ try {
         # 2.1.153 AUTHREG-WAVES-1: the registration waves (a start date an operator set, the campaign changes, the running waves' people every
         # 15 minutes, the nudge group) and the registration-based groups (15 minutes while their wave runs, else hourly) - nothing without an
         # operator's wave or group; never throws
-        if (Get-Command Invoke-EpsArwTick -ErrorAction SilentlyContinue) { try { $aw = Invoke-EpsArwTick -ConnectionString $ConnectionString -Log { param($l, $m) Say "$l $m" }; foreach ($l in @($aw.Lines)) { Say $l } } catch { Say "registration waves: $($_.Exception.Message)" } }
+        if (Get-Command Invoke-EpsArwTick -ErrorAction SilentlyContinue) { try { $aw = Invoke-EpsArwTick -ConnectionString $ConnectionString -StoredElsewhere -Log { param($l, $m) Say "$l $m" }; foreach ($l in @($aw.Lines)) { Say $l } } catch { Say "registration waves: $($_.Exception.Message)" } }
         # 2.1.159: AT MOST ONE larger part per check - the hourly steps, or Home's numbers (the block at the end of this file), or neither. Both in one process
         # came over the memory of this small job, and the process was killed in the middle
         $script:__part = Select-EpsHousekeepingPart -ConnectionString $ConnectionString
         Say "the larger part of this check: $(switch ("$script:__part") { 'hourly' { 'the hourly steps' } 'home' { 'the numbers for Home' } default { 'none is due' } })"
+        if ($script:__part -eq 'hourly') { Set-EpsServiceRunStep -RunId $script:__svcCheck -RunJob 'Tick' -Step 2 }
         # V1-PARITY P16: run log lines older than Log.KeepDays go - once an hour, a bounded batch
         if ($script:__part -eq 'hourly') { $gone = Remove-EpsExpiredRunLogs -ConnectionString $ConnectionString; if ($gone) { Say "run log retention: $gone old line(s) removed$(if ($gone -lt 0) { ' - FAILED' })" } }
         # 2.1.75 review L4: the analyzer's expired analyses in small batches for at most ~60 s, logged on their own (a failure here
@@ -249,6 +295,8 @@ try {
         # through ARM. Take ONE message (deleted at once); its per-run parameters are checked in Read-EpsJobMessage and
         # are the only way in - anything set in the environment for them before is dropped.
         foreach ($k in 'EPS_REQUEST_ID', 'EPS_CA_MONITOR', 'EPS_TAG_TRIGGER', 'EPS_CA_DAILY') { Remove-Item "env:$k" -ErrorAction SilentlyContinue }
+        Remove-Item 'env:EPS_TGT_TRIGGER' -ErrorAction SilentlyContinue   # SCALE-OUT-1: only from the checked message
+        Remove-Item 'env:EPS_SIGNIN_WATCH' -ErrorAction SilentlyContinue  # SIGNIN-WATCH-1: only from the checked message
         Remove-Item 'env:EPS_UPDATE_MODE' -ErrorAction SilentlyContinue   # SEC-PATCH-PIPELINE-1: the update job's mode, only from its checked message
         Remove-Item 'env:EPS_UPDATE_NOW' -ErrorAction SilentlyContinue    # 2.1.139 UPDATE-NOW: only from the checked message
         foreach ($k in 'EPS_FORCE_VERSION', 'EPS_FORCE_RAISED_AT') { Remove-Item "env:$k" -ErrorAction SilentlyContinue }   # UPDATE-NOW-FORCE-1: only from the checked message
@@ -273,8 +321,9 @@ try {
     # UPDATE-NOW-FORCE-1 review rounds 2 R4 + 3 S2: while a FORCED update holds the dispatch, a WORK job that a message started
     # anyway ends at once and puts back only its own start (Invoke-EpsForceHeldExit); the normal update hold keeps today's
     # behaviour (the update waits for the run). (The image-only update hold is gone with the image-only mode, 2.1.141.)
-    $fx = Invoke-EpsForceHeldExit -ConnectionString $ConnectionString -Job $Job -AcaJobName "$env:EPS_ACA_JOB" -RequestId "$env:EPS_REQUEST_ID" -Monitor "$env:EPS_CA_MONITOR" -TagTrigger "$env:EPS_TAG_TRIGGER"
+    $fx = Invoke-EpsForceHeldExit -ConnectionString $ConnectionString -Job $Job -AcaJobName "$env:EPS_ACA_JOB" -RequestId "$env:EPS_REQUEST_ID" -Monitor "$env:EPS_CA_MONITOR" -TagTrigger "$env:EPS_TAG_TRIGGER$env:EPS_TGT_TRIGGER"
     if ($fx.Exit) { foreach ($l in $fx.Lines) { Say $l }; exit 0 }
+    $script:__changeRun = ($Job -in 'UserTagging', 'DeviceTagging' -and $env:EPS_TAG_TRIGGER -eq 'directory') -or ($Job -eq 'TargetingMembership' -and $env:EPS_TGT_TRIGGER -eq 'changes')   # SCALE-OUT-1: the check for changes runs at the end of this run, whatever the tagging itself ends in (off in the product: Invoke-EpsDirectoryChangeRun)
     if ($Job -eq 'Wake') {
         # FAST-START: the web app's wake-up - one normal engine check now (claims, guards and the run record as every tick)
         # ENGINE-ONDEMAND-1 (EVENTS-WAKE-1: a flood of events = ONE wake): the other wake-ups waiting now are taken too - this
@@ -299,6 +348,7 @@ try {
         foreach ($d in $t.Decisions) { Say ("{0,-15} {1,-11} {2}" -f $d.Job, $d.Action, $d.Reason) }
         Say "wake-up check $($t.RunId): $($t.Status)"
         Invoke-EpsPassSweep   # 2.1.159: as in the timer's check - before the saved changes and Home's numbers
+        $script:__svcCheck = Start-EpsServiceRun -RunJob 'Wake'; Set-EpsServiceRunStep -RunId $script:__svcCheck -RunJob 'Wake' -Step 2   # 2.1.160: as in the timer's check
         # PEOPLE-SEARCH-1 (2.1.89): a lookup the web app queued is answered at once (the wake-up it sent) - before the Config apply
         try { $dl = Invoke-EpsDirectoryLookups -ConnectionString $ConnectionString; foreach ($l in $dl.Lines) { Say $l } } catch { Say "people store lookups: $($_.Exception.Message)" }
         # 2.1.135 D10 item 1 (DESIGN §15.3, Invardia as framework owner 2026-12-14): the waiting Config requests are applied HERE, by
@@ -309,7 +359,16 @@ try {
         if ($t.Status -ne 'Failed') {
             $wForce = try { [bool](Test-EpsForceHold -ConnectionString $ConnectionString) } catch { $true }
             if ($wForce) { Say 'configuration: an urgent update holds the dispatch - the wake job applies no request now' }
-            else { try { [void](Invoke-EpsConfigQueue -ConnectionString $ConnectionString -AppliedBy 'Wake' -Version $version -TakePending -MaxSeconds $script:EpsConfigLinger.WakeMaxSeconds -Say { param($m) Say $m }) } catch { Say "configuration: not applied by the wake job ($((("$($_.Exception.Message)") -split "`n")[0])) - the Config job takes the requests" } }
+            else {
+                $applyT0 = try { Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Query 'SELECT SYSUTCDATETIME()' } catch { $null }
+                try { [void](Invoke-EpsConfigQueue -ConnectionString $ConnectionString -AppliedBy 'Wake' -Version $version -TakePending -MaxSeconds $script:EpsConfigLinger.WakeMaxSeconds -Say { param($m) Say $m }) } catch { Say "configuration: not applied by the wake job ($((("$($_.Exception.Message)") -split "`n")[0])) - the Config job takes the requests" }
+                # 2.1.161 TAG-FILL-1 (owner 2026-12-20: "it must work instantly so when an oeprator defines it it must start"): a commit applied HERE (a tag rule
+                # saved) asked for its tagging run AFTER this job's check - one more wake starts it now (its tag writes fill the groups at once), never at the next timer
+                try {
+                    $newReq = if ($applyT0 -and $applyT0 -isnot [DBNull]) { [int](Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ s = $applyT0 } -Query "SELECT COUNT(RequestId) FROM eps.JobRequest WHERE Status = N'Pending' AND Job <> N'Config' AND RequestedAtUtc >= @s") } else { 0 }
+                    if (Test-EpsWakeAfterConfigApply -NewRequests $newReq -CheckFailed ($t.Status -eq 'Failed')) { $wk = Send-EpsEngineWake -StorageAccount $env:EPS_STORAGE_ACCOUNT -Why "the saved change asked for $newReq run(s)"; Say "wake-up: $($wk.Reason)" }
+                } catch { Say "wake-up after the saved change: not sent ($((("$($_.Exception.Message)") -split "`n")[0])) - the next timer check starts the run" }
+            }
         }
         exit $(if ($t.Status -eq 'Failed') { 1 } else { 0 })
     }
@@ -432,6 +491,28 @@ WHERE q.Job = 'Update' AND q.Status = 'Dispatched'
             Say "the update request $($req.RequestId) $(if ($back -eq 1) { 'waits again (Pending) - the engine check starts the next update run for it' } else { 'could not be put back' }) - $(if ($u.Deferred) { 'this run was deferred by a setup run (nothing installed)' } else { 'this forced run did nothing' })"
         }
         elseif ($req) { Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $req.RequestId; s = $(if ($ok) { 'Done' } else { 'Failed' }); t = $sum } -Query 'UPDATE eps.JobRequest SET Status = @s, StatusText = @t, UpdatedAtUtc = SYSUTCDATETIME() WHERE RequestId = @id' | Out-Null }
+        exit $(if ($ok) { 0 } else { 1 })
+    }
+    if ($Job -eq 'CAPolicyAnalyzer' -and "$env:EPS_SIGNIN_WATCH" -eq '1' -and -not $env:EPS_REQUEST_ID -and -not $env:EPS_CA_MONITOR) {
+        # SIGNIN-WATCH-1 (DESIGN 24.9): "Watch sign-ins" - the sign-in logs and the Intune devices since the cursor into SQL,
+        # the issues, the watches, who is told. Read only towards the tenant; its own guarded run row (one at a time).
+        if ("$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'CAPolicyAnalyzer.Enabled' -Default 'true')" -ne 'true') { Say 'Watch sign-ins: the CA Policy Analyzer is switched off - nothing to do'; exit 0 }
+        $runId = [guid]::NewGuid()
+        Set-EpsWatchRun -RunId $runId
+        $mine = [int](Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; s = $script:EpsSiw.Scope } -Query (Get-EpsSignInWatchRunInsertSql))
+        if ($mine -ne 1) { Say 'Watch sign-ins runs already - this execution ends here'; exit 0 }
+        $script:__seq = 0
+        $log = { param($level, $msg) if (-not (Test-EpsLogLine -Level $script:__logLevel -Line $level)) { return }; $script:__seq++; Say "$level $msg"; Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ r = $runId; s = $script:__seq; l = $level; m = $msg } -Query 'INSERT INTO eps.RunLog (RunId, Seq, Level, Message) VALUES (@r, @s, @l, @m)' | Out-Null }
+        [void](Set-EpsJobStep -ConnectionString $ConnectionString -RunId $runId -Job 'SignInWatch' -Step 2)
+        $ok = $false; $res = $null; $failText = ''
+        try { $res = Invoke-EpsSignInWatch -ConnectionString $ConnectionString -Version $version -Log $log; $ok = [bool]$res.Ok; if (-not $ok) { $failText = "$($res.Why)" } }
+        catch { $failText = "$($_.Exception.Message)"; & $log 'Error' $failText }
+        finally {
+            [void](Set-EpsJobStep -ConnectionString $ConnectionString -RunId $runId -Job 'SignInWatch' -Step 3)
+            Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $runId; s = $(if (-not $ok) { 'Failed' } elseif ($res.Partial) { 'PartlyFailed' } else { 'Succeeded' }); o = $(if ($res) { [int]$res.Summary.signIns } else { 0 }); p = $(if ($res) { [int]$res.Issues } else { 0 })
+                h = $(if (-not $ok) { Get-EpsFailedRunReason -Message $failText } elseif ($res.Partial) { "partial: $($res.Why)" } else { [DBNull]::Value }); js = $(if ($res) { ([ordered]@{ Watch = $res.Summary } | ConvertTo-Json -Compress) } else { [DBNull]::Value }) } `
+                -Query 'UPDATE eps.Run SET Status = @s, EndedAtUtc = SYSUTCDATETIME(), Objects = @o, Planned = 0, Applied = @p, SummaryJson = COALESCE(@js, SummaryJson), HeldReason = CASE WHEN HeldReason LIKE ''stalled (stopping):%'' THEN HeldReason ELSE COALESCE(@h, HeldReason) END WHERE RunId = @id' | Out-Null
+        }
         exit $(if ($ok) { 0 } else { 1 })
     }
     if ($Job -eq 'CAPolicyAnalyzer') {
@@ -561,7 +642,12 @@ WHERE q.Job = 'TamperMonitor' AND q.Status = 'Dispatched'
         Say "tamper monitor ($(if ($full) { 'full compare' } else { 'delta' })): $($m.Objects) object(s) read, $($open.Count) foreign change(s), $(@($open | Where-Object Severity -eq 'High').Count) high"
         foreach ($e in $open) { Say "  FOREIGN [$($e.Severity)] $($e.Detail)" }
         foreach ($n in $m.Notes) { Say "  note: $n" }
-        # the alert at once (DESIGN §5.7a): one mail for the events not alerted yet - before anything restores them
+        # 2.1.160: FIRST the automatic restore, THEN the one mail, which says what is true then (put back, being put back, could not be put back)
+        # 2.1.146: never while v1 writes the tags (Tagging > Set up) - what v1 writes is not a foreign change to take back
+        if ($open -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'TamperMonitor.AutoRestore' -Default 'true')" -eq 'true' -and -not (Get-EpsOldTagHold -ConnectionString $ConnectionString)) {
+            foreach ($l in @(Invoke-EpsTamperAutoRestore -ConnectionString $ConnectionString -RunId $m.RunId)) { Say "  $l" }
+        }
+        # the alert (DESIGN §5.7a): one mail for the changes not told yet
         $al = Send-EpsTamperAlert -ConnectionString $ConnectionString -Version $version
         if ($al.Events) { Say "  alert: $($al.Events) event(s), $(if ($al.Sent) { "mailed ($($al.Reason))" } else { "NOT mailed - $($al.Reason); tried again next run" })" }
         # framework lesson 2026-11-08 (2.0.104): an alert mail that could not be sent while mail IS set up makes this run
@@ -569,13 +655,6 @@ WHERE q.Job = 'TamperMonitor' AND q.Status = 'Dispatched'
         if ($al.Events -and -not $al.Sent -and -not $al.Skipped -and $m.RunId -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'Mail.Mode' -Default 'none')" -ne 'none') {
             Invoke-EpsSql -ConnectionString $ConnectionString -NonQuery -Parameters @{ id = $m.RunId; h = "the tamper alert mail was not sent: $("$($al.Reason)".Substring(0, [Math]::Min(300, "$($al.Reason)".Length)))" } `
                 -Query "UPDATE eps.Run SET Status = 'PartlyFailed', HeldReason = @h WHERE RunId = @id AND Status = 'Succeeded'" | Out-Null
-        }
-        # 2.1.146: never while v1 writes the tags (Tagging > Set up) - what v1 writes is not a foreign change to take back
-        if ($open -and "$(Get-EpsSetting -ConnectionString $ConnectionString -Name 'TamperMonitor.AutoRestore' -Default 'true')" -eq 'true' -and -not (Get-EpsOldTagHold -ConnectionString $ConnectionString)) {
-            foreach ($e in @(Invoke-EpsSql -ConnectionString $ConnectionString -Parameters @{ r = $m.RunId } -Query "SELECT EventId FROM eps.TamperEvent WHERE RunId = @r AND Status = 'Open'")) {
-                $x = Restore-EpsTamperEvent -ConnectionString $ConnectionString -EventId $e.EventId -By 'automatic restore (Entra Policy Suite)'
-                Say "  auto-restore of event $($e.EventId): $(if ($x.Queued) { "queued for the hybrid worker - it writes '$($x.Value)' to AD; the event closes when the value is read back" } elseif ($x.Pending) { "not queued again: $($x.Error)" } elseif ($x.Restored) { "restored '$($x.Value)'" } else { "FAILED: $($x.Error)" })"
-            }
         }
         exit 0
     }
@@ -700,6 +779,7 @@ WHERE q.Job = 'TargetingSync' AND q.Status = 'Dispatched'
         }
         exit $(if ($ok) { 0 } else { 1 })
     }
+    if ($Job -eq 'TargetingMembership' -and $env:EPS_TGT_TRIGGER -eq 'changes') { Say 'the check for changes (no tagging check could carry it)'; exit 0 }   # SCALE-OUT-1: done below, as for the tagging checks
     if ($Job -eq 'TargetingMembership') {
         # TARGETING PACKAGES (2.1.94): the membership engine (EPS-TgtMembership.ps1, item 34 "Standing, on schedule"), OFF by
         # default (TargetingMembership.Enabled) and dry-run per package until an operator switches the package live; it starts
@@ -892,6 +972,12 @@ WHERE q.Job = 'IdentityReport' AND q.Status = 'Dispatched'
             # 2.1.106 (exact): it also counts a PARTIAL run (an Exchange / Intune part held) - it reads only the registration report,
             # which such a run read whole; its digest mail can go out from that run (the workbook mail and Log Analytics rows do not)
             if (Get-Command Update-EpsProPasskeyProgress -ErrorAction SilentlyContinue) { [void](Update-EpsProPasskeyProgress -ConnectionString $ConnectionString -Log $log -Version $version) }
+            # 2.1.160 EXPOSURE-CLEANUP-1 (owner "Scale without limits"): Exposure Clean-up's facts of this run, worked out page by page and
+            # stored, so its pages read SQL pages, never the whole tenant. Never fails the run: the pages keep the last complete run
+            if (Get-Command Update-EpsExposureFacts -ErrorAction SilentlyContinue) {
+                try { $xf = Update-EpsExposureFacts -ConnectionString $ConnectionString -RunId $runId -Log $log; & $log 'Info' "Exposure Clean-up: the facts of $($xf.Accounts) account(s) worked out ($($xf.Pages) page(s))" }
+                catch { & $log 'Warning' "Exposure Clean-up: the facts could not be worked out ($($_.Exception.Message)) - its pages show the last complete run" }
+            }
         } catch { $failText = "$($_.Exception.Message)"; & $log 'Error' $failText }
         finally {
             [void](Set-EpsJobStep -ConnectionString $ConnectionString -RunId $runId -Job $Job -Step 3)   # 2.1.136 JOB-PROGRESS point 1: finishing (the run record and the request)
@@ -921,6 +1007,8 @@ WHERE q.Job = 'SignInMethods' AND q.Status = 'Dispatched'
         $ok = $false; $res = $null; $failText = ''
         try {
             & $log 'Info' "$(if ($req) { "request $($req.RequestId) by $($req.RequestedBy)" } else { 'scheduled run' }) - read only (nothing in the tenant is changed)"
+            # SCALE-OUT-1 (DESIGN 20.10, off in the product): everybody's methods once from the registration report, when that is due; a failure never stops the job's own work
+            if (Get-Command Invoke-EpsPasskeyReadIfDue -ErrorAction SilentlyContinue) { try { [void](Invoke-EpsPasskeyReadIfDue -ConnectionString $ConnectionString -RunId $runId -Log $log) } catch { & $log 'Warning' "the registration report was not read whole ($((("$($_.Exception.Message)") -split "`n")[0])) - nobody is changed, the next run tries again" } }
             $res = Invoke-EpsSignInMethodsFill -ConnectionString $ConnectionString -Log $log -RunId $runId   # 2.1.104 JOB-PROGRESS: its phase record
             $ok = -not $res.Refused
         } catch { $failText = "$($_.Exception.Message)"; & $log 'Error' $failText }
@@ -1090,7 +1178,7 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
         # hourly run. Also when nothing changed: a queue another run left is taken (one COUNT when there is none). Never fails the check
         if (Get-Command Invoke-EpsTgtFillAfterTagging -ErrorAction SilentlyContinue) {
             $fx = Invoke-EpsTgtFillAfterTagging -ConnectionString $ConnectionString -ObjectType $objectType -Ids @($x.Ids) -Run $x.Run -Trigger 'directory' -Log { param($l, $m) Say "$l $m" }
-            if ($fx.Queued -or $fx.Runs.Count) { Say "groups (scoped fill): $($fx.Queued) queued, $($fx.Objects) object(s) in $($fx.Runs.Count) run(s), $($fx.Applied) member change(s) written in $($fx.Seconds) s$(if ($fx.Reason) { " - $($fx.Reason)" })" }
+            if ($fx.Queued -or $fx.Runs.Count) { Say "groups (scoped fill): $($fx.Queued) queued, $($fx.Objects) object(s) in $($fx.Runs.Count) run(s)$(if ($fx.Runs.Count) { " ($(@($fx.Runs) -join ', '))" }), $($fx.Applied) member change(s) written in $($fx.Seconds) s$(if ($fx.Reason) { " - $($fx.Reason)" })" }   # 2.1.161 TAG-FILL-1: the membership run ids (each names this run as its start)
         }
         exit 0
     }
@@ -1116,7 +1204,7 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
         # the objects whose tags were written (a Preview writes none). Never fails the tagging run
         if ($r -and [int]$r.Applied -gt 0 -and (Get-Command Invoke-EpsTgtFillAfterTagging -ErrorAction SilentlyContinue)) {
             $fx = Invoke-EpsTgtFillAfterTagging -ConnectionString $ConnectionString -ObjectType $objectType -Run $r -Trigger 'tagging' -Log { param($l, $m) Say "$l $m" }
-            Say "groups (scoped fill): $($fx.Objects) object(s), $($fx.Applied) member change(s) written in $($fx.Seconds) s$(if ($fx.Reason) { " - $($fx.Reason)" })"
+            Say "groups (scoped fill): $($fx.Objects) object(s) in $(@($fx.Runs).Count) run(s)$(if (@($fx.Runs).Count) { " ($(@($fx.Runs) -join ', '))" }), $($fx.Applied) member change(s) written in $($fx.Seconds) s$(if ($fx.Reason) { " - $($fx.Reason)" })"   # 2.1.161 TAG-FILL-1
         }
         $ok = $true
     } finally {
@@ -1129,6 +1217,8 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
     exit 0
 } catch {
     Say "FAILED: $($_.Exception.Message)"
+    # 2.1.160: a service job that ended with an ERROR says so - an open row would be read as "stopped from outside" an hour later
+    if ($Job -in 'DbInit', 'SupportAccess', 'Config' -and $svc) { Stop-EpsServiceRun -RunId $svc -Status 'Failed'; Write-EpsFinishedRunRow -RunJob $Job -StartedUtc $script:__started -Status 'Failed' -Text (("$($_.Exception.Message)") -split "`n")[0] }
     exit 1
 } finally {
     # 2.1.147 BG-GONE-1: does every break-glass account on the list still work in Entra? Inside the run that is going (the tamper monitor
@@ -1151,6 +1241,13 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
             Say (Invoke-EpsTgtPerChangeCheck -ConnectionString $ConnectionString).Text
         }
     } catch { Say "the rights given for one change: the check did not complete ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again at a later run" }
+    # SCALE-OUT-1 (DESIGN 20.10): passkeys and group members by Microsoft's change links, every 5 minutes, in this container that runs anyway
+    try { if ($script:__changeRun -and (Get-Command Invoke-EpsDirectoryChangeRun -ErrorAction SilentlyContinue)) { foreach ($n in @(Invoke-EpsDirectoryChangeRun -ConnectionString $ConnectionString -Job $Job -Log { param($l, $m) Say "$l $m" })) { if ($n) { Say $n } } } }
+    catch { Say "check for changes: $((("$($_.Exception.Message)") -split "`n")[0])" }
+    # GROUPS-FAST-1 (2.1.160): the Groups page as it is after a run that read the groups or filled them - both every hour, so what is stored is at most about
+    # an hour old (and as old as the last of the two when they are switched off). 2.1.160: also at the end of the update job's Converge run (the NEW
+    # version, once per installed version, 4 GiB), so a page of this version is there right after every update. Never in the 5-minute check. Never fails the job
+    try { if (($Job -in 'TargetingSync', 'TargetingMembership' -or ($Job -eq 'Update' -and "$env:EPS_UPDATE_MODE" -eq 'Converge')) -and $ConnectionString) { Save-EpsPageCache -ConnectionString $ConnectionString -Version "$version" -Plans:($Job -eq 'TargetingSync') -Log { param($l, $m) Say "$l $m" } } } catch { Say "the Groups page: not stored ($((("$($_.Exception.Message)") -split "`n")[0]))" }
     # HOME-CACHE-1 (2.1.110, owner 2026-12-09 "yes build the cache"): Home's numbers are computed HERE, by the engine, after each
     # run that can change them, and stored in eps.HomeCache - the web app only reads them (Home opens in under a second). Every
     # work job's end and the wake-up after a person's request store them now; the 5-minute check only as the
@@ -1158,7 +1255,8 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
     # mail probe) or the web app. Never fails the job (Save-EpsHomeCache never throws).
     try {
         if ($Job -and $ConnectionString -and $Job -notin 'Web', 'DbInit', 'SupportAccess', 'SupportRead', 'MailProbe' -and ($Job -ne 'Tick' -or $script:__part -eq 'home')) {
-            Save-EpsHomeCache -ConnectionString $ConnectionString -Version $version -IfOlderThanMinutes $(if ($Job -eq 'Tick') { $script:EpsHomeStandInMinutes } else { 0 }) -Log { param($l, $m) Say "$l $m" }
+            if ($script:__svcCheck) { Set-EpsServiceRunStep -RunId $script:__svcCheck -RunJob $Job -Step 3 }
+            Save-EpsHomeCache -ConnectionString $ConnectionString -Version $version -IfOlderThanMinutes $(if ($Job -eq 'Tick') { $script:EpsHomeStandInMinutes } else { 0 }) -StoredOnly:($Job -eq 'Tick') -Log { param($l, $m) Say "$l $m" }
         }
     } catch { Say "Home numbers: not stored ($((("$($_.Exception.Message)") -split "`n")[0]))" }
     # ENGINE-ONDEMAND-1 (EVENTS-WAKE-1 "wake only when work waits", 2.1.103): a WORK job that ends (every exit above runs this
@@ -1195,4 +1293,5 @@ WHERE q.Job = @j AND q.Status = 'Dispatched' AND q.RequestedAtUtc = (SELECT MIN(
             foreach ($l in @($cex.Lines)) { Say $l }
         }
     } catch { Say "Conditional Access exceptions: their end dates could not be read ($((("$($_.Exception.Message)") -split "`n")[0])) - tried again at the next run" }
+    if ($script:__svcCheck) { Stop-EpsServiceRun -RunId $script:__svcCheck -Status 'Succeeded' }   # 2.1.160: the engine's check came to its end
 }

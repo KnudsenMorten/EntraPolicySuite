@@ -20,7 +20,9 @@ $script:EpsTgtRoleRank = @{ None = 0; Viewer = 1; Operator = 2; Manager = 3 }
 # the EPS app role caps the package role: a Reader is never more than a Viewer
 $script:EpsTgtAppRoleCap = @{ Reader = 'Viewer'; Admin = 'Manager'; SuperAdmin = 'Manager' }
 # actions that need the EPS SuperAdmin role whatever the package role says (item 35 f, g, h; item 10; item 37 release)
-$script:EpsTgtSuperAdminActions = @('ca.switch', 'ca.rollback', 'ca.link', 'dimension.apply', 'package.roles', 'package.approver', 'stop.release', 'killswitch.off', 'membership.live', 'package.custom')
+# 2.1.162 CA-MOVE-1 (DESIGN 24.3 / 24.4, owner 2026-12-20): moving a Conditional Access policy to its EPS-assigned groups and rolling it back
+# ('ca.switch', 'ca.rollback') no longer need the SuperAdmin - the CA package Manager (the CA admin) moves under Conditional Access
+$script:EpsTgtSuperAdminActions = @('ca.link', 'dimension.apply', 'package.roles', 'package.approver', 'stop.release', 'killswitch.off', 'membership.live', 'package.custom')
 # 2.1.99 TGT-GROUP-CREATE-1: creating a group in the tenant from a definition needs the package Manager role AND the EPS
 # SuperAdmin role - unless the package allows its Managers to create groups (Targeting.GroupCreate.Managers.<package>, off by
 # default; Test-EpsTgtGroupCreateAllowed). A custom package (TGT-CUSTOM-PACKAGE-1) is made, changed and removed by a SuperAdmin.

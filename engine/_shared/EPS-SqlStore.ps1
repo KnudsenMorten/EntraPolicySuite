@@ -82,7 +82,8 @@ function Get-EpsJobDisplayName {
     $names = @{ UserTagging = 'User tagging'; DeviceTagging = 'Device tagging'; IdentityReport = 'Identity report'; NamedLocations = 'Named locations (Azure service tags)'
         TamperMonitor = 'Tamper monitor'; PolicyDeploy = 'Policy deploy'; CAPolicyAnalyzer = 'CA Policy Analyzer'; Config = 'Configuration changes'; Uplink = 'Invardia support link'
         Update = 'Update check'; Backup = 'Backup'; CaOptions = 'Conditional Access options'; SignInMethods = 'Sign-in methods'; Wake = 'Start waiting work'
-        TargetingSync = 'Read the groups'; TargetingMembership = 'Fill the groups'; TargetingReports = 'Group reports'; TargetingSwitch = 'Switch policies to other groups' }
+        TargetingSync = 'Read the groups'; TargetingMembership = 'Fill the groups'; TargetingReports = 'Group reports'; TargetingSwitch = 'Switch policies to other groups'
+        Tick = 'Engine'; SupportAccess = 'Invardia support access'; DbInit = 'Database setup'; SignInWatch = 'Watch sign-ins' }
     if ($names.ContainsKey($Job)) { return $names[$Job] }
     $Job -creplace '([a-z])([A-Z])', '$1 $2'
 }
@@ -104,6 +105,44 @@ function Get-EpsShrunkSize {
     param([Parameter(Mandatory)][int]$Base, [int]$Min = 50)
     $f = [math]::Max(1, [int]$script:EpsSizeShrink)
     [int][math]::Max([math]::Min($Min, $Base), [math]::Floor($Base / $f))
+}
+
+# ---- SCALE-OUT-1 (owner 2026-12-19: "no limits" / "you cannot have 1000000 users in memory"): the new road ----------------------
+# OFF in the product until it is proven at a real installation (Invardia security decision 2026-12-19). Everything new asks Test-EpsScaleOut
+$script:EpsScaleOutLive = $false
+$script:EpsScaleOutSetting = 'ScaleOut.Jobs'   # this installation's own switch: the jobs that use the new road, comma separated
+$script:EpsScaleOutPrivate = $null             # kept per process: is this a private installation?
+
+function Test-EpsPrivateInstall {
+    # $true = the database answers on a private address only (its private endpoint). Such an installation has no blob endpoint, so it keeps the old road
+    param([Parameter(Mandatory)][string]$ConnectionString, [scriptblock]$Resolve)
+    if (-not $Resolve -and $null -ne $script:EpsScaleOutPrivate) { return $script:EpsScaleOutPrivate }
+    $h = if ($ConnectionString -match '(?i)(?:^|;)\s*(?:Server|Data Source)\s*=\s*(?:tcp:)?([A-Za-z0-9.-]+)') { $Matches[1] } else { '' }
+    if ($h -notmatch '(?i)\.database\.windows\.net$') { return $false }
+    $a = @(if ($Resolve) { & $Resolve $h } else { [System.Net.Dns]::GetHostAddresses($h) | ForEach-Object { "$_" } })   # no answer throws: the caller keeps the old road
+    $p = $a.Count -gt 0 -and -not @($a | Where-Object { $_ -notmatch '^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)' }).Count
+    if (-not $Resolve) { $script:EpsScaleOutPrivate = $p }
+    $p
+}
+
+function Test-EpsScaleOut {
+    # Does -Job use the new road here? Off = today's way, unchanged. A question that cannot be answered = off
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Job)
+    try {
+        $on = [bool]$script:EpsScaleOutLive
+        if (-not $on) { $v = "$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsScaleOutSetting } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')"; $on = @($v.Trim('"') -split ',' | ForEach-Object { $_.Trim() }) -contains $Job }
+        $on -and -not (Test-EpsPrivateInstall -ConnectionString $ConnectionString)
+    } catch { $false }
+}
+
+function Get-EpsScaleOutNote {
+    # What a page says at a private installation whose other installations follow each change: '' everywhere else. Never throws
+    param([Parameter(Mandatory)][string]$ConnectionString, [Parameter(Mandatory)][string]$Job)
+    try {
+        $on = [bool]$script:EpsScaleOutLive; if (-not $on) { $on = @("$(Invoke-EpsSql -ConnectionString $ConnectionString -Scalar -Parameters @{ n = $script:EpsScaleOutSetting } -Query 'SELECT Value FROM eps.Setting WHERE Name = @n')".Trim('"') -split ',' | ForEach-Object { $_.Trim() }) -contains $Job }
+        if ($on -and (Test-EpsPrivateInstall -ConnectionString $ConnectionString)) { return $(if ($Job -eq 'Registration') { 'This is a private installation: everybody''s passkeys are read again at fixed times instead of following each change, so a change can take an hour to show here.' } else { 'This is a private installation: the groups are compared with Microsoft Entra every hour instead of following each change, so a change can take an hour.' }) }
+    } catch { }
+    ''
 }
 
 function Resolve-EpsSqlClientType {
